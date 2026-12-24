@@ -986,7 +986,6 @@ impl Threads {
             live.copy_job = Some(job.clone());
         }
         live.proc = Some(proc);
-        live.thread.mode_dropped = false;
         live.results.clear();
         live.owed = Owed::default();
         live.unconfirmed = 0;
@@ -1741,6 +1740,8 @@ impl Threads {
                 live.thread.session = text("session_id").or(live.thread.session.take());
                 live.thread.model_now = text("model");
                 live.thread.mode_now = text("permissionMode");
+                // Not before: an agent that was only started has left nothing in the conversation. One that is stale had the mode.
+                live.thread.mode_dropped &= live.stale;
                 if let (true, Some(cwd)) = (live.thread.copy, text("cwd")) {
                     live.thread.cwd = cwd;
                     live.thread.copy = false;

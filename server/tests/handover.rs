@@ -416,6 +416,7 @@ if [ "$1" = agents ]; then
   [ -e '{dir}/here' ] && printf '[{"pid":1,"sessionId":"%s"}]' "$(cat '{dir}/session')" || echo '[]'
   exit
 fi
+[ -e '{dir}/here' ] && touch '{dir}/two'
 touch '{dir}/here'
 '{fake}' "$@"
 sleep "$(cat '{dir}/slow')"
@@ -453,6 +454,28 @@ async fn the_command_comes_when_the_agent_here_has_ended() -> Result<()> {
     std::fs::write(dir.path().join("slow"), "60")?;
     let (status, answer) = styr.post(&command, json!({})).await?;
     assert_eq!(status, 200, "{answer}");
+    Ok(())
+}
+
+/// Stop lets the agent end what it started, and the next message can come before that is done.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_message_after_stopping_background_work_waits_for_the_agent_to_end() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project)?;
+    std::fs::write(dir.path().join("slow"), "1")?;
+    let styr = Styr::start_with(dir.path(), &stand_in(dir.path(), SLOW_END)?).await?;
+    let (thread, _) = talked(&styr, &project).await?;
+    let send = format!("/api/threads/{thread}/send");
+    assert_eq!(styr.post(&send, json!({ "text": "bakgrund", "uuid": id() })).await?.0, 200);
+    assert_eq!(styr.rested(&thread).await?["background"], true);
+    assert_eq!(styr.post(&format!("/api/threads/{thread}/stop"), json!({})).await?.0, 200);
+    let (status, answer) = styr.post(&send, json!({ "text": "two", "uuid": id() })).await?;
+    assert_eq!(status, 200, "{answer}");
+    styr.rested(&thread).await?;
+    assert_eq!(styr.starts(), 2);
+    assert!(!dir.path().join("two").exists(), "two agents had the conversation at once");
     Ok(())
 }
 

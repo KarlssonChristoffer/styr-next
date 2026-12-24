@@ -180,6 +180,15 @@ impl Threads {
             if !self.trusts(&live.thread.cwd).unwrap_or(false) {
                 return Ok(live);
             }
+            if live.proc.is_none() && !live.leaving().is_empty() {
+                // Stopped or let go, it can still write until it has ended.
+                let leaving = live.leaving();
+                drop(live);
+                if !over(leaving, false).await {
+                    bail!(STAYS);
+                }
+                continue;
+            }
             let before = live.at();
             let told = live.thread.followed.unwrap_or(live.thread.created);
             let (updated, pid) = (live.thread.updated, live.proc.as_ref().and_then(|p| p.pid));
@@ -234,10 +243,12 @@ impl Threads {
                     continue;
                 }
                 if there == Elsewhere::Open {
-                    // It can have been Styr's own, which has now ended.
+                    // It can have been Styr's own, which has now ended. Only a clear no says so, not a missing answer.
                     let before = live.at();
                     drop(live);
-                    there = elsewhere(&cwd, &session, None).await;
+                    if elsewhere(&cwd, &session, None).await == Elsewhere::Free {
+                        there = Elsewhere::Free;
+                    }
                     live = self.locked(&handle).await?;
                     if live.at() != before {
                         continue;
