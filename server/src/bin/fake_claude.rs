@@ -185,7 +185,10 @@ impl Fake {
                         if v["type"] == "control_response" && v["response"]["request_id"] == "shared" {
                             break v;
                         }
-                        self.take(v)?;
+                        if self.take(v).is_err() {
+                            say(json!({"type":"control_cancel_request","request_id":"shared"}));
+                            return Err(Interrupted);
+                        }
                     };
                     self.text(&format!("[{}]", reply["response"]["response"]["behavior"].as_str().unwrap_or("error")))?;
                 }

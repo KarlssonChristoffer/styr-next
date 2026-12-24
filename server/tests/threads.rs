@@ -626,6 +626,28 @@ async fn true_reuse_works_after_every_kind_of_reply() {
     assert_eq!(asks, ["allowed", "denied", "denied", "allowed", "gone", "allowed"]);
 }
 
+/// The first reply was read, and Stop closed the question after it. The agent reads in order, so once it has the next
+/// message it has every earlier reply as well, and the ID is free again for the same agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_message_the_agent_has_read_frees_the_id() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("one id: ask A, read, ask B, read").await;
+    let request = open_ask(&styr.until(&t, "A", |_, i| open_ask(i).is_some()).await);
+    assert_eq!(styr.post(&format!("/api/threads/{t}/v1/answer"), json!({ "request": request, "choice": "allow" })).await.0, 200);
+    styr.until(&t, "B", |_, i| of(i, "ask").len() == 2).await;
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({})).await.0, 200);
+    styr.done(&t).await;
+    assert!(styr.threads.has_engine(&t).await);
+    styr.send(&t, "one id: ask C, read").await;
+    let items = styr.until(&t, "C or a failure", |t, i| t["state"] == "failed" || of(i, "ask").len() == 3).await;
+    assert_eq!(styr.post(&format!("/api/threads/{t}/v1/answer"), json!({ "request": open_ask(&items), "choice": "allow" })).await.0, 200);
+    let items = styr.until(&t, "C read", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
+    assert_eq!(said(&items), "[allow][allow]");
+    let asks: Vec<_> = of(&items, "ask").iter().map(|a| a["status"].as_str().unwrap()).collect();
+    assert_eq!(asks, ["allowed", "denied", "allowed"]);
+}
+
 /// Two requests open at once under one ID. Nobody can say which of them an answer is for, so none may be sent and nothing
 /// more may be asked by that agent. A restart keeps the reason, and the next agent can use the ID again.
 async fn overlapping_requests(prompt: &str, attempted: bool) {

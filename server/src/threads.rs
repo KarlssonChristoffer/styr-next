@@ -25,10 +25,13 @@ pub const PICTURES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/
 const LONG_TEXT: usize = 20_000;
 const LONG_OUTPUT: usize = 12_000;
 
-/// A complete line in this engine's input. Only the engine knows when it has read it.
-enum WrittenReply {
-    Sent,
-    Cancelled,
+/// The latest reply under one request ID, from the user or from Styr itself. Only the engine knows when it has read it.
+struct Reply {
+    line: Arc<Answer>,
+    /// The engine cancelled something under this ID after a reply, so it may never have taken that reply as read.
+    cancelled: bool,
+    /// Its place among the replies to this engine.
+    number: u64,
 }
 
 /// One thread while the server runs.
@@ -49,8 +52,14 @@ pub struct Live {
     asks: HashMap<String, i64>,
     /// Those of them with an answer on its way to the engine.
     answering: HashMap<i64, Arc<Answer>>,
-    /// A later cancellation can race a full reply even after settle removed the open question.
-    written: HashMap<String, WrittenReply>,
+    /// What this engine has been told under each request ID. Kept when the ID is used again: without a receipt from the
+    /// engine, a later cancellation can still mean that an earlier reply is unread.
+    replies: HashMap<String, Reply>,
+    /// The number of the latest reply.
+    replied: u64,
+    /// Messages the engine is not known to have, by uuid, with the latest reply sent before each. It reads in order, so
+    /// having the message means having those replies.
+    after_reply: HashMap<String, u64>,
     /// Messages the engine has not finished with, by uuid.
     sent: HashMap<String, i64>,
     /// Do not forward these to a replacement engine. Only withdraw can delete them.
@@ -113,6 +122,27 @@ impl Live {
         torn
     }
 
+    fn remember_reply(&mut self, request: &str, line: Arc<Answer>) {
+        self.replied += 1;
+        let cancelled = self.replies.get(request).is_some_and(|r| r.cancelled);
+        self.replies.insert(request.into(), Reply { line, cancelled, number: self.replied });
+    }
+
+    /// The engine has this message, and so every reply that was sent before it. Their IDs are free again.
+    fn has_message(&mut self, uuid: &str) {
+        if let Some(read) = self.after_reply.remove(uuid) {
+            self.replies.retain(|_, reply| reply.number > read);
+        }
+    }
+
+    /// Styr's own reply to a request nobody will answer. The engine reads it like the user's, so it is remembered like one.
+    fn reply(&mut self, request: &str, message: Value) {
+        if let Some(proc) = &self.proc {
+            let (line, _) = proc.deliver(message);
+            self.remember_reply(request, line);
+        }
+    }
+
     fn new(thread: Thread) -> Self {
         Self {
             thread,
@@ -124,7 +154,9 @@ impl Live {
             tools: HashMap::new(),
             asks: HashMap::new(),
             answering: HashMap::new(),
-            written: HashMap::new(),
+            replies: HashMap::new(),
+            replied: 0,
+            after_reply: HashMap::new(),
             sent: HashMap::new(),
             withdrawn: HashSet::new(),
             background: HashSet::new(),
@@ -530,7 +562,8 @@ impl Threads {
                 }
             })
         })?;
-        live.written.clear();
+        live.replies.clear();
+        live.after_reply.clear();
         live.run = run;
         live.stale = false;
         live.proc = Some(proc);
@@ -594,6 +627,7 @@ impl Threads {
         }
         if let Some(proc) = &live.proc {
             proc.send(claude::user(uuid, content));
+            live.after_reply.insert(uuid.into(), live.replied);
         }
         Ok(())
     }
@@ -743,9 +777,7 @@ impl Threads {
                 live.asks.insert(request, item);
                 continue;
             }
-            if let Some(proc) = &live.proc {
-                proc.send(claude::answer(&request, json!({ "behavior": "deny", "message": "The user stopped this." })));
-            }
+            live.reply(&request, claude::answer(&request, json!({ "behavior": "deny", "message": "The user stopped this." })));
             self.edit(live, item, false, |b| {
                 close(b, how);
             });
@@ -855,8 +887,8 @@ impl Threads {
         self.after_ask(&mut live);
         if arrived {
             // A cancellation may already have seen Written while we waited to regain the lock.
-            if live.run == run {
-                live.written.entry(engine_id).or_insert(WrittenReply::Sent);
+            if let Some(line) = mine.filter(|_| live.run == run) {
+                live.remember_reply(&engine_id, line);
             }
             return Ok(());
         }
@@ -1071,6 +1103,9 @@ impl Threads {
 
     fn on_message_state(&self, live: &mut Live, m: &Value) {
         let Some(uuid) = m["command_uuid"].as_str() else { return };
+        if matches!(m["state"].as_str(), Some("queued" | "started")) {
+            live.has_message(uuid);
+        }
         let Some(&item) = live.sent.get(uuid) else { return };
         let read = matches!(live.open.get(&item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
         match m["state"].as_str() {
@@ -1317,27 +1352,27 @@ impl Threads {
 
     fn cancel_ask(self: &Arc<Self>, live: &mut Live, m: &Value) {
         let Some(request) = m["request_id"].as_str() else { return };
-        let Some(&item) = live.asks.get(request) else {
-            if let Some(reply) = live.written.get_mut(request) {
-                *reply = WrittenReply::Cancelled;
-            }
-            return;
-        };
         // Retire only this decision before the engine can reuse its ID. A complete line belongs to settle.
-        if let Some(answer) = live.answering.get(&item) {
-            match answer.take_back() {
-                Stage::Written => {
-                    live.written.insert(request.into(), WrittenReply::Cancelled);
-                    return;
-                }
-                Stage::Begun => {
-                    self.drop_engine(live);
-                    let why = "The agent cancelled a question mid-reply. Styr ended the agent because its input was incomplete.";
-                    self.end_turn(live, "failed", Some(why.into()));
-                    return;
-                }
-                Stage::Waiting | Stage::TakenBack => {}
+        let item = live.asks.get(request).copied();
+        let answer = item.and_then(|item| live.answering.get(&item)).cloned();
+        let stage = answer.as_ref().map(|answer| answer.take_back());
+        if let Some(line) = answer.filter(|_| stage == Some(Stage::Written)) {
+            live.remember_reply(request, line);
+        }
+        // Also when a newer question is what closes here: an earlier reply under the ID may be unread all the same.
+        if let Some(reply) = live.replies.get_mut(request) {
+            reply.cancelled = true;
+        }
+        let Some(item) = item else { return };
+        match stage {
+            Some(Stage::Written) => return,
+            Some(Stage::Begun) => {
+                self.drop_engine(live);
+                let why = "The agent cancelled a question mid-reply. Styr ended the agent because its input was incomplete.";
+                self.end_turn(live, "failed", Some(why.into()));
+                return;
             }
+            Some(Stage::Waiting | Stage::TakenBack) | None => {}
         }
         live.asks.remove(request);
         let how = if live.stopping { "stopped" } else { "gone" };
@@ -1350,9 +1385,14 @@ impl Threads {
     fn on_ask(self: &Arc<Self>, live: &mut Live, m: &Value) {
         let Some(request) = m["request_id"].as_str() else { return };
         // The old reply may still be unread. Do not invite a second answer or claim the tool was stopped in time.
-        if matches!(live.written.remove(request), Some(WrittenReply::Cancelled)) {
+        // One that is not yet whole in its input is certainly unread. One that is may have been read, and the ID is then free.
+        if let Some(reply) = live.replies.get(request).filter(|r| r.cancelled || !r.line.is_written()) {
+            let why = if reply.cancelled {
+                "The agent reused a cancelled question ID. Styr requested a stop. Check what ran before continuing."
+            } else {
+                "The agent reused a request ID before it could read the last reply. Styr requested a stop. Check what ran before continuing."
+            };
             self.drop_engine(live);
-            let why = "The agent reused a cancelled question ID. Styr requested a stop. Check what ran before continuing.";
             self.end_turn(live, "failed", Some(why.into()));
             return;
         }
@@ -1370,9 +1410,7 @@ impl Threads {
         }
         let q = &m["request"];
         if q["subtype"] != "can_use_tool" {
-            if let Some(proc) = &live.proc {
-                proc.send(claude::refuse(request, "Styr cannot answer this"));
-            }
+            live.reply(request, claude::refuse(request, "Styr cannot answer this"));
             return;
         }
         let tool = q["tool_name"].as_str().unwrap_or("").to_string();
@@ -1397,9 +1435,7 @@ impl Threads {
         if let Err(e) = self.store.add_item(&live.thread.id, &mut item) {
             // Without a number of its own it would take the place of another request, and a yes to one could run the other.
             saved(Err(e));
-            if let Some(proc) = &live.proc {
-                proc.send(claude::answer(request, json!({ "behavior": "deny", "message": UNSAVED_REQUEST })));
-            }
+            live.reply(request, claude::answer(request, json!({ "behavior": "deny", "message": UNSAVED_REQUEST })));
             return;
         }
         self.announce(live, &item);
@@ -2070,6 +2106,32 @@ mod tests {
             let why = live.thread.error.clone().context("no reason")?;
             assert!(why.ends_with("Check what ran before continuing."), "{replied}: {why}");
         }
+        Ok(())
+    }
+
+    /// Only a message sent after a reply shows that the engine has read that reply.
+    #[tokio::test]
+    async fn a_message_frees_only_the_ids_replied_to_before_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (hub, handle, _) = with_waiting(&dir.path().join("test.db")).await?;
+        let mut live = handle.lock().await;
+        for (step, name) in ["first", "second"].into_iter().enumerate() {
+            live.after_reply.insert(format!("before {name}"), step as u64);
+            live.remember_reply(name, Arc::new(Answer::waiting()));
+            hub.on_line(&mut live, &json!({ "type": "control_cancel_request", "request_id": name }));
+        }
+        live.after_reply.insert("last".into(), 2);
+        let mut left = |uuid: &str, state: &str| {
+            hub.on_line(&mut live, &json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": state }));
+            let mut ids: Vec<_> = live.replies.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(left("before first", "queued"), ["first", "second"]);
+        assert_eq!(left("unknown", "started"), ["first", "second"]);
+        assert_eq!(left("before second", "started"), ["second"]);
+        assert_eq!(left("last", "cancelled"), ["second"]);
+        assert_eq!(left("last", "queued"), [""; 0]);
         Ok(())
     }
 
