@@ -29,7 +29,7 @@ Vid avbrott under första meddelandet återställs texten. Se efter om tråden r
 
 ## Vad som granskar en ändring
 
-GitHub Actions testar fönstret och servern, granskar npm-paket i drift och bygger Windows-paketet. macOS testar servern separat. Ett installerarpaket betyder inte att den körningen är helt godkänd. Kontrollera samtliga jobb på aktuell commit. Inget publiceras automatiskt.
+GitHub Actions testar fönstret och servern, granskar npm-paket inklusive byggverktyg och bygger Windows-paketet. macOS testar servern separat. Ett installerarpaket betyder inte att den körningen är helt godkänd. Kontrollera samtliga jobb på aktuell commit. Inget publiceras automatiskt. Se [granskningen av leverans, feltexter och återställning](security-review.md).
 
 Devkits check körs separat. För den gemensamma granskningen behövs stöd för Rust i vald testmiljö, en provkörning enligt fixer, en godkänd ändring i pipeline och fixer samt din avgränsade GitHub-behörighet. Se [anslutningsguiden](https://github.com/KarlssonChristoffer/devkit/tree/main/templates/checks). Inga nycklar ska in i Styr. GitHub tillåter inte tekniskt grenskydd för det privata repot på den nuvarande planen. Ditt godkännande kontrolleras därför av den som hanterar ändringen.
 
