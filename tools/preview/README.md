@@ -44,8 +44,14 @@ The small-screen toggle is for the preview only. This does not certify the deskt
 
 A failed restart, health check or browser check triggers a switch back, restart and browser verification of
 the previous UI. HUP, INT and TERM do the same, possibly after the current command finishes. A failed
-promotion still exits nonzero after successful recovery. Look for "Restored and verified" with the previous
-version. "Rollback failed" means the previous version could not be confirmed.
+promotion exits 1 after successful recovery, or 129, 130 or 143 for HUP, INT or TERM. Look for
+"Restored and verified" with the previous version. "Rollback failed" and exit 2 mean the previous
+version could not be confirmed.
+
+Recovery uses a separate temporary link before attempting cleanup. A cleanup warning does not change
+the recovery result. Inspect any leftover `.next-*` or `.restore-*` link before removing it. The script
+leaves conflicting names and unexpected `current` targets alone. Keep the directory private and run
+only one switch at a time.
 
 After an unconfirmed rollback, power loss or SIGKILL, check the current symlink and the version actually
 served. If needed, point current back to the recorded directory in the private preview folder, restart only

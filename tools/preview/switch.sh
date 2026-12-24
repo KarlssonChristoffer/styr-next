@@ -35,28 +35,51 @@ verify_release() {
     done
 }
 
+# Only replace the expected link. Preserve trailing newlines when comparing targets.
+points_to() {
+    actual=$(readlink -n "$1" && printf .) && test "$actual" = "$2."
+}
+
+pending=
 switch_to() {
+    # Never follow a pre-existing directory link or clean up a name we failed to create.
+    if ! points_to current "$1"; then
+        points_to current "$3" || return 1
+        ln -sT "$1" "$2" || return 1
+        pending=$2
+        points_to current "$3" && points_to "$2" "$1" && mv -Tf "$2" current || return 1
+        pending=
+    fi
     release=${1#ui-}
     # A release can bring its own browser expectations. A broken link must fail, not fall back.
     verifier=verify-$release.cjs
     test -e "$verifier" || test -L "$verifier" || verifier=verify.cjs
-    ln -s "$1" ".next-$$" && mv -Tf ".next-$$" current &&
     systemctl --user restart styr-preview &&
     curl --max-time 5 --retry 5 --retry-connrefused --retry-delay 1 -fs -o /dev/null "http://127.0.0.1:$PREVIEW_TEST_PORT/" &&
     verify_release "$verifier" "$release"
+}
+
+cleanup() {
+    if test -n "$1" && points_to "$1" "$2"; then
+        rm -f "$1" || echo "Could not remove temporary link $1" >&2
+    fi
 }
 
 rollback() {
     status=$?
     trap '' HUP INT TERM
     trap - EXIT
-    # An interruption between ln and mv may have left this temporary link.
-    rm -f ".next-$$"
-    if switch_to "$previous"; then
+    # Recovery has its own link and never depends on removing a failed promotion's link.
+    abandoned=$pending
+    pending=
+    if switch_to "$previous" ".restore-$$" "ui-$version"; then
         echo "Restored and verified $previous" >&2
     else
+        status=2
         echo "Rollback failed for $previous. Check current and the preview service." >&2
     fi
+    cleanup "$abandoned" "ui-$version"
+    cleanup "$pending" "$previous"
     exit "$status"
 }
 
@@ -64,6 +87,6 @@ trap rollback EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-switch_to "ui-$version" || exit 1
+switch_to "ui-$version" ".next-$$" "$previous" || exit 1
 trap - EXIT HUP INT TERM
 echo "Verified $version"

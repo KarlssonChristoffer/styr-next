@@ -35,12 +35,32 @@ class SwitchTest(unittest.TestCase):
                     (root / name).write_text(language + "\n")
             current = root / "current"
             current.symlink_to(previous)
-            # Only filesystem tools and our three stand-ins can be found on PATH.
+            # Keep every service, HTTP and browser command inside this private bin directory.
             commands = Path(home) / "bin"
             commands.mkdir()
-            for name in ("ln", "mv", "readlink", "rm", "grep"):
+            for name in ("readlink", "grep"):
                 (commands / name).symlink_to(shutil.which(name))
+            real = {f"REAL_{name.upper()}": shutil.which(name) or "" for name in ("rm", "ln", "mv")}
             for name, body in {
+                "rm": 'case "$SCENARIO" in rm-denied|cleanup-denied) exit 77 ;; esac; exec "$REAL_RM" "$@"',
+                "ln": """
+case "$SCENARIO" in
+    file|link)
+        if test ! -f collision; then
+            echo "$3" > collision
+            if test "$SCENARIO" = file; then echo keep > "$3"; else "$REAL_LN" -s "$2" "$3"; fi
+        fi ;;
+esac
+exec "$REAL_LN" "$@"
+""",
+                "mv": """
+case "$SCENARIO" in
+    cleanup-denied) exit 77 ;;
+    replaced-link) "$REAL_LN" -sTf ui-33333333 "$2"; exit 77 ;;
+    second-mv) if test -f events; then exit 77; fi ;;
+esac
+exec "$REAL_MV" "$@"
+""",
                 "systemctl": 'test "$*" = "--user restart styr-preview" && echo "restart $(readlink current)" >> events',
                 "curl": """
 echo "health ${*##* }" >> events
@@ -57,7 +77,8 @@ read -r served < current/index.html
 test "$served" = "$expected" || exit 1
 case "$2/$SCENARIO" in
     22222222/HUP|22222222/INT|22222222/TERM) kill -s "$SCENARIO" "$PPID" ;;
-    22222222/fail|*/both-fail) exit 1 ;;
+    22222222/foreign-current) "$REAL_LN" -sTf ui-33333333 current; exit 1 ;;
+    22222222/rm-denied|22222222/second-mv|22222222/fail|*/both-fail) exit 1 ;;
     22222222/silent) exit 0 ;;
     22222222/wrong) set -- "$1" deadbeef ;;
 esac
@@ -74,7 +95,7 @@ if test "$2/$SCENARIO" = 22222222/late-failure; then exit 1; fi
 
             result = subprocess.run(
                 ["/bin/sh", SCRIPT, target],
-                env={"HOME": home, "PATH": str(commands), "SCENARIO": scenario,
+                env={**real, "HOME": home, "PATH": str(commands), "SCENARIO": scenario,
                      "PREVIEW_TEST_PORT": "19999"},
                 capture_output=True, text=True, timeout=10,
             )
@@ -86,7 +107,23 @@ if test "$2/$SCENARIO" = 22222222/late-failure; then exit 1; fi
                 return
             chosen = {version: f"verify-{version}.cjs" if f"verify-{version}.cjs" in verifiers else "verify.cjs"
                       for version in versions}
-            self.assertEqual(os.readlink(current), f"ui-{versions[-1]}")
+            if scenario in ("file", "link"):
+                collision = root / (root / "collision").read_text().strip()
+                if scenario == "file":
+                    self.assertEqual(collision.read_text(), "keep\n")
+                else:
+                    self.assertEqual(os.readlink(collision), f"ui-{NEW}")
+            elif scenario == "replaced-link":
+                self.assertEqual([os.readlink(p) for p in root.glob(".next-*")], ["ui-33333333"])
+            elif scenario == "second-mv" and "Could not remove" in result.stderr:
+                self.assertEqual([os.readlink(p) for p in root.glob(".restore-*")], [previous])
+            elif scenario == "cleanup-denied":
+                self.assertIn("Could not remove", result.stderr)
+                self.assertEqual([os.readlink(p) for p in root.glob(".next-*")], [f"ui-{NEW}"])
+            else:
+                self.assertFalse(list(root.glob(".next-*")) + list(root.glob(".restore-*")))
+            expected = "ui-33333333" if scenario == "foreign-current" else f"ui-{versions[-1]}"
+            self.assertEqual(os.readlink(current), expected, result.stderr)
             self.assertEqual((root / "events").read_text().splitlines(), [
                 line for version in versions for line in (
                     f"restart ui-{version}", "health http://127.0.0.1:18741/", f"{chosen[version]} {version} 18741",
@@ -95,7 +132,7 @@ if test "$2/$SCENARIO" = 22222222/late-failure; then exit 1; fi
             self.assertEqual(result.returncode, expected_status, result.stderr)
             if scenario == "late-failure":
                 self.assertIn(f"webkit {NEW} OK", result.stdout)
-            if scenario == "both-fail":
+            if scenario in ("both-fail", "second-mv", "foreign-current"):
                 self.assertIn("Rollback failed", result.stderr)
                 self.assertNotIn("Restored and verified", result.stderr)
             elif expected_status:
@@ -116,7 +153,24 @@ if test "$2/$SCENARIO" = 22222222/late-failure; then exit 1; fi
         self.exercise("fail", 1, [NEW, OLD])
 
     def test_failed_rollback_is_reported(self):
-        self.exercise("both-fail", 1, [NEW, OLD])
+        self.exercise("both-fail", 2, [NEW, OLD])
+
+    def test_denied_cleanup_does_not_prevent_recovery(self):
+        with self.subTest(stage="verification"):
+            self.exercise("rm-denied", 1, [NEW, OLD])
+        with self.subTest(stage="move"):
+            self.exercise("cleanup-denied", 1, [OLD])
+
+    def test_failed_rollback_move_reports_failure(self):
+        self.exercise("second-mv", 2, [NEW])
+
+    def test_unowned_paths_are_preserved(self):
+        for kind in ("file", "link", "replaced-link", "foreign-current"):
+            with self.subTest(kind=kind):
+                if kind == "foreign-current":
+                    self.exercise(kind, 2, [NEW])
+                else:
+                    self.exercise(kind, 1, [OLD])
 
     def test_english_promotion_uses_its_own_verifier(self):
         self.exercise("ok", 0, [NEW], ("sv", "en"), {"verify.cjs": "sv", f"verify-{NEW}.cjs": "en"})
