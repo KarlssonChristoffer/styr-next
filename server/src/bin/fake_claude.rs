@@ -1,8 +1,10 @@
 //! Pretends to be Claude Code, for tests and for trying the window without spending anything. It answers to words in the
-//! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar", "döv". Everything else is echoed.
+//! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar", "döv", "abandoned", "busy".
+//! Everything else is echoed.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
@@ -26,6 +28,9 @@ struct Fake {
     /// Queues messages but hears neither an interrupt nor a cancel, so only a kill ends it.
     deaf: bool,
 }
+
+/// Set when the agent no longer reads what it is sent, until a file named `go` is in its folder.
+static BUSY: AtomicBool = AtomicBool::new(false);
 
 struct Interrupted;
 type Step<T = ()> = Result<T, Interrupted>;
@@ -170,6 +175,15 @@ impl Fake {
             say(json!({"type":"control_request","request_id":format!("ask-{}-{}", std::process::id(), self.n),"request":request}));
             self.wait(10)?;
         }
+        if has("abandoned") {
+            // The agent ends, but what it started holds its pipes, so nobody hears from them that it is gone.
+            let me = std::env::current_exe().expect("own path");
+            drop(std::process::Command::new(me).arg("--left-behind").spawn().expect("a child"));
+            std::process::exit(3);
+        }
+        if has("busy") {
+            BUSY.store(true, Ordering::Relaxed);
+        }
         if has("krasch") {
             eprintln!("fake crash");
             std::process::exit(3);
@@ -272,6 +286,14 @@ fn cwd() -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--left-behind") {
+        // Asks when its parent has had the time to end, so the test knows that nobody can hear the answer.
+        std::thread::sleep(Duration::from_millis(700));
+        let request = json!({"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git fetch"}});
+        say(json!({"type":"control_request","request_id":format!("ask-{}", std::process::id()),"request":request}));
+        std::thread::sleep(Duration::from_secs(5));
+        return;
+    }
     let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let resumed = after("--resume");
     if resumed.as_deref() == Some("borta") {
@@ -283,6 +305,14 @@ fn main() {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             if tx.send(serde_json::from_str(&line).unwrap_or(Value::Null)).is_err() {
                 return;
+            }
+            let since = std::time::Instant::now();
+            while BUSY.load(Ordering::Relaxed) && !std::path::Path::new("go").exists() {
+                std::thread::sleep(Duration::from_millis(20));
+                if since.elapsed() > Duration::from_secs(60) {
+                    // The test that wanted this is gone.
+                    std::process::exit(0);
+                }
             }
         }
     });

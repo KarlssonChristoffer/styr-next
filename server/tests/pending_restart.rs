@@ -1,5 +1,6 @@
 //! A permission nobody answered must not be answerable after the server restarts. No listener: the threads are driven directly.
 use anyhow::{Context, Result};
+use std::sync::Arc;
 use std::time::Duration;
 use styrd::model::{Body, Item, State, Thread};
 use styrd::{store::Store, threads::Threads};
@@ -25,7 +26,7 @@ fn ask(items: &[Item]) -> Option<(&str, &str)> {
     })
 }
 
-async fn refused(threads: &Threads, thread: &str, request: &str) {
+async fn refused(threads: &Arc<Threads>, thread: &str, request: &str) {
     for choice in ["allow", "allow_thread", "deny"] {
         assert!(threads.answer(thread, request, choice, None, None).await.is_err(), "{choice} was taken after the restart");
     }

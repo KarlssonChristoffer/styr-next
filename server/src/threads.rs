@@ -10,13 +10,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
 use std::time::Duration;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, oneshot};
 
 const FOLLOW_CHECKS: i64 = 6 * 60 * 60 * 1000;
 /// An engine nobody has used for this long is stopped; the next message starts it again.
 const IDLE_STOP: i64 = 30 * 60_000;
 /// How long Stop waits for the agent to stop by itself.
 const STOP_GRACE: Duration = Duration::from_secs(8);
+/// How long an answer keeps the thread to itself. Getting it to the engine takes far less, unless the engine is not reading.
+const ANSWER_HOLD: Duration = Duration::from_millis(250);
 /// Kinds of pictures that go both ways.
 pub const PICTURES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const LONG_TEXT: usize = 20_000;
@@ -38,6 +40,8 @@ pub struct Live {
     tools: HashMap<String, i64>,
     /// Items by permission request.
     asks: HashMap<String, i64>,
+    /// Those of them with an answer on its way to the engine.
+    answering: HashSet<i64>,
     /// Messages the engine has not finished with, by uuid.
     sent: HashMap<String, i64>,
     /// Do not forward these to a replacement engine. Only withdraw can delete them.
@@ -87,6 +91,7 @@ impl Live {
             writing: None,
             tools: HashMap::new(),
             asks: HashMap::new(),
+            answering: HashSet::new(),
             sent: HashMap::new(),
             withdrawn: HashSet::new(),
             background: HashSet::new(),
@@ -109,6 +114,10 @@ impl Live {
 }
 
 const UNREADABLE: &str = "Styr cannot read the thread history. The thread is still here. Restore its history before continuing.";
+
+/// Said to the agent, which is the one that can tell the user: a note about it could not be saved either.
+const UNSAVED_REQUEST: &str = "Styr could not save this request, so it was refused without asking the user. \
+                               Do not try it another way. Tell the user that Styr could not save it.";
 
 pub struct Threads {
     pub store: Store,
@@ -251,9 +260,13 @@ impl Threads {
         self.say_in(live, json!({ "t": "thread", "data": thread }));
     }
 
-    fn put(&self, live: &mut Live, item: &Item) {
-        saved(self.store.save_item(item));
+    /// True when it was saved. The windows hear about it either way.
+    fn put(&self, live: &mut Live, item: &Item) -> bool {
+        let result = self.store.save_item(item);
+        let kept = result.is_ok();
+        saved(result);
         self.say_in(live, json!({ "t": "item", "item": item }));
+        kept
     }
 
     fn add(&self, live: &mut Live, body: Body) -> Item {
@@ -285,12 +298,13 @@ impl Threads {
         moved
     }
 
-    /// Changes an open item, saves it and shows it. It stays open only while `keep`.
+    /// Changes an open item, saves it and shows it. It stays open only while `keep`, except a decision that could not be
+    /// saved: it is read from here instead of from disk, and saved again when a turn ends.
     fn edit(&self, live: &mut Live, id: i64, keep: bool, change: impl FnOnce(&mut Body)) {
         let Some(mut item) = live.open.remove(&id) else { return };
         change(&mut item.body);
-        self.put(live, &item);
-        if keep {
+        let kept = self.put(live, &item);
+        if keep || !kept && matches!(item.body, Body::Ask { .. }) {
             live.open.insert(id, item);
         }
     }
@@ -587,6 +601,12 @@ impl Threads {
         let live = self.get(id)?;
         let mut live = live.lock().await;
         if live.turn.is_none() && !live.asks.is_empty() {
+            if live.asks.values().any(|item| live.answering.contains(item)) {
+                // An answer is stuck on its way and could still arrive after a no. Only ending the engine stops it.
+                self.drop_engine(&mut live);
+                self.end_turn(&mut live, "stopped", None);
+                return Ok(());
+            }
             // Something it left running asked. There is no turn to stop, only a question to say no to.
             self.refuse_asks(&mut live, "stopped");
             self.after_ask(&mut live);
@@ -636,9 +656,13 @@ impl Threads {
     }
 
     /// Says no to every open question, so nothing waits for an answer that will not come. `how` is `stopped` when the
-    /// user stopped it, `gone` when the engine went away.
+    /// user stopped it, `gone` when the engine went away. An answer already on its way to a running engine is left to `settle`.
     fn refuse_asks(&self, live: &mut Live, how: &str) {
         for (request, item) in std::mem::take(&mut live.asks) {
+            if live.proc.is_some() && live.answering.contains(&item) {
+                live.asks.insert(request, item);
+                continue;
+            }
             if let Some(proc) = &live.proc {
                 proc.send(claude::answer(&request, json!({ "behavior": "deny", "message": "The user stopped this." })));
             }
@@ -657,15 +681,28 @@ impl Threads {
         live.background.clear();
     }
 
-    pub async fn answer(&self, id: &str, request: &str, choice: &str, message: Option<String>, answers: Option<Value>) -> Result<()> {
-        let live = self.get(id)?;
-        let mut live = live.lock().await;
+    /// Gives the engine the user's answer. It counts only when it is saved and has reached the engine. It is never sent twice.
+    pub async fn answer(
+        self: &Arc<Self>,
+        id: &str,
+        request: &str,
+        choice: &str,
+        message: Option<String>,
+        answers: Option<Value>,
+    ) -> Result<()> {
+        let mut live = self.get(id)?.lock_owned().await;
         let Some(&item_id) = live.asks.get(request) else { bail!("This question is closed.") };
-        let Some(Body::Ask { what, input, rules, .. }) = live.open.get(&item_id).map(|i| i.body.clone()) else {
-            bail!("This question is closed.")
-        };
+        if live.stopping {
+            // The stop went out first, so a yes would be kept for something that never ran. The end of the stop closes it.
+            bail!("The agent is stopping. It no longer takes an answer.");
+        }
+        if live.answering.contains(&item_id) {
+            bail!("Another answer is already on its way to the agent.");
+        }
+        let Some(mut chosen) = live.open.get(&item_id).cloned() else { bail!("This question is closed.") };
+        let Body::Ask { what, input, rules, answer, .. } = &mut chosen.body else { bail!("This question is closed.") };
         let Some(proc) = &live.proc else { bail!("The agent is no longer waiting for an answer.") };
-        let mut input = input;
+        let mut input = input.clone();
         let (status, response) = match (what.as_str(), choice) {
             ("question", "allow") => {
                 input["answers"] = answers.clone().filter(Value::is_object).context("The answer is missing.")?;
@@ -682,17 +719,60 @@ impl Threads {
             }
             _ => bail!("Unknown answer."),
         };
-        proc.send(claude::answer(request, response));
-        live.asks.remove(request);
         let given = json!({ "choice": choice, "message": message, "answers": answers });
-        self.edit(&mut live, item_id, false, |b| {
+        *answer = Some(given.clone());
+        // Saved as chosen but still open: whatever happens next, a restart never finds a success that nobody confirmed.
+        self.store.save_item(&chosen).context("Styr could not save your answer, so the agent has not got it. Try again.")?;
+        let receipt = proc.deliver(claude::answer(request, response));
+        live.answering.insert(item_id);
+        // On its own, so a window that goes away cannot leave the question half answered.
+        tokio::spawn(self.clone().settle(live, request.into(), item_id, status, given, receipt))
+            .await
+            .context("Styr could not tell whether the agent got your answer.")?
+    }
+
+    /// Closes a question when its answer has reached the engine, or when it is known that it never will.
+    async fn settle(
+        self: Arc<Self>,
+        mut live: OwnedMutexGuard<Live>,
+        request: String,
+        item: i64,
+        status: &'static str,
+        given: Value,
+        mut receipt: oneshot::Receiver<()>,
+    ) -> Result<()> {
+        let run = live.run;
+        let arrived = match tokio::time::timeout(ANSWER_HOLD, &mut receipt).await {
+            Ok(receipt) => receipt.is_ok(),
+            Err(_) => {
+                // The engine is not reading. Stop, the list and everything else must get to the thread meanwhile.
+                let thread = OwnedMutexGuard::mutex(&live).clone();
+                drop(live);
+                let arrived = receipt.await.is_ok();
+                live = thread.lock_owned().await;
+                arrived
+            }
+        };
+        live.answering.remove(&item);
+        if live.asks.get(&request) != Some(&item) {
+            bail!("The question closed before your answer counted.");
+        }
+        live.asks.remove(&request);
+        self.edit(&mut live, item, false, |b| {
             if let Body::Ask { status: s, answer, .. } = b {
-                *s = status.into();
+                *s = if arrived { status } else { "gone" }.into();
                 *answer = Some(given);
             }
         });
         self.after_ask(&mut live);
-        Ok(())
+        if arrived {
+            return Ok(());
+        }
+        if let Some(proc) = live.proc.as_ref().filter(|_| live.run == run) {
+            // It hears nothing more, not even a stop. Ending what is left of it lets `on_gone` close the turn and say why.
+            proc.kill();
+        }
+        bail!("The agent ended before it got your answer.")
     }
 
     /// Closes what something left in the background asked, when the engine that would hear the answer is gone.
@@ -713,9 +793,12 @@ impl Threads {
             live.waited += waited;
             live.thread.state = State::Working;
             live.thread.activity = None;
-            self.doing(live, "waiting", None);
+            self.doing(live, if live.stopping { "stopping" } else { "waiting" }, None);
         } else {
-            live.thread.state = State::Idle;
+            // A turn that failed while an answer was on its way stays failed.
+            if live.thread.state != State::Failed {
+                live.thread.state = State::Idle;
+            }
             self.changed(live);
         }
     }
@@ -1163,7 +1246,16 @@ impl Threads {
             status: "open".into(),
             answer: None,
         };
-        let item = self.add(live, body);
+        let mut item = Item { id: 0, ts: now(), body };
+        if let Err(e) = self.store.add_item(&live.thread.id, &mut item) {
+            // Without a number of its own it would take the place of another request, and a yes to one could run the other.
+            saved(Err(e));
+            if let Some(proc) = &live.proc {
+                proc.send(claude::answer(request, json!({ "behavior": "deny", "message": UNSAVED_REQUEST })));
+            }
+            return;
+        }
+        self.announce(live, &item);
         live.asks.insert(request.into(), item.id);
         live.open.insert(item.id, item);
         live.asked_at.get_or_insert(now());
@@ -1672,6 +1764,41 @@ mod tests {
             assert!(kept(&path, &id)?.is_empty());
             assert_eq!(restarted.list().await[0].unsent, 0);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsaved_requests_never_open_or_share_an_answer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let hub = Threads::new(Store::open(&path)?)?;
+        let cwd = dir.path().to_string_lossy();
+        hub.trust(&cwd)?;
+        let id = hub.create(&cwd, None, None, false, "test").await?.id;
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch("CREATE TRIGGER cut BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT,'full'); END;")?;
+        let ask = |request: &str| json!({ "request_id": request, "request": {"subtype":"can_use_tool","tool_name":"Bash","input":{"command":request}} });
+        let handle = hub.get(&id)?;
+        {
+            let mut live = handle.lock().await;
+            live.turn = Some(now());
+            live.thread.state = State::Working;
+            let rev = live.rev;
+            hub.on_ask(&mut live, &ask("first"));
+            hub.on_ask(&mut live, &ask("second"));
+            assert!(live.asks.is_empty() && live.open.is_empty(), "nothing unsaved may wait for an answer");
+            assert_eq!((live.thread.state, live.rev), (State::Working, rev), "no window hears about it");
+            assert!(live.thread.wants.is_none() && live.asked_at.is_none());
+        }
+        for request in ["first", "second"] {
+            let refused = hub.answer(&id, request, "allow", None, None).await.expect_err("an unsaved request took an answer");
+            assert_eq!(refused.to_string(), "This question is closed.");
+        }
+        db.execute_batch("DROP TRIGGER cut")?;
+        let mut live = handle.lock().await;
+        hub.on_ask(&mut live, &ask("third"));
+        assert_eq!((live.asks.len(), live.thread.state), (1, State::NeedsYou));
+        assert!(live.asks["third"] > 0);
         Ok(())
     }
 

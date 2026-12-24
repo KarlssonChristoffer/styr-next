@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Modes the window may ask for. The one that skips every question is left out on purpose.
 pub const MODES: [&str; 4] = ["default", "acceptEdits", "plan", "auto"];
@@ -33,13 +33,21 @@ pub enum Out {
 /// A running Claude Code. Dropping it closes its input, which ends it.
 pub struct Proc {
     pub pid: Option<u32>,
-    input: mpsc::UnboundedSender<Value>,
+    input: mpsc::UnboundedSender<(Value, Option<oneshot::Sender<()>>)>,
 }
 
 impl Proc {
     pub fn send(&self, message: Value) {
         // A closed channel means it just ended; `Out::Gone` is on its way and says so.
-        self.input.send(message).ok();
+        self.input.send((message, None)).ok();
+    }
+
+    /// Sends something that must not be told as sent when it was not. An error means that the engine ended or closed its
+    /// input first. A receipt means that the whole message is in its input, not that it has read it.
+    pub fn deliver(&self, message: Value) -> oneshot::Receiver<()> {
+        let (written, receipt) = oneshot::channel();
+        self.input.send((message, Some(written))).ok();
+        receipt
     }
 
     /// Ends it and everything it started.
@@ -133,11 +141,29 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
     let stdout = child.stdout.take().context("no stdout")?;
     let stderr = child.stderr.take().context("no stderr")?;
 
-    let (input, mut queue) = mpsc::unbounded_channel::<Value>();
+    // Something it left running can hold its pipes open, so they do not tell when it ends.
+    let (ending, mut ended) = watch::channel(false);
+    let exit = tokio::spawn(async move {
+        let code = child.wait().await.ok().and_then(|s| s.code());
+        ending.send_replace(true);
+        code
+    });
+    let (input, mut queue) = mpsc::unbounded_channel::<(Value, Option<oneshot::Sender<()>>)>();
     tokio::spawn(async move {
-        while let Some(message) = queue.recv().await {
-            if stdin.write_all(format!("{message}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+        while let Some((message, written)) = queue.recv().await {
+            let line = format!("{message}\n");
+            let write = async { stdin.write_all(line.as_bytes()).await.is_ok() && stdin.flush().await.is_ok() };
+            let whole = tokio::select! {
+                biased;
+                _ = ended.wait_for(|ended| *ended) => false,
+                whole = write => whole,
+            };
+            if !whole {
+                // Letting go of the queue tells everyone who waits for a receipt.
                 break;
+            }
+            if let Some(written) = written {
+                written.send(()).ok();
             }
         }
     });
@@ -163,7 +189,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
                 out(Out::Line(value)).await;
             }
         }
-        let code = child.wait().await.ok().and_then(|s| s.code());
+        let code = exit.await.ok().flatten();
         // Something it left running can hold the error pipe open.
         let said = tokio::time::timeout(std::time::Duration::from_secs(1), errors).await;
         let said = said.ok().and_then(Result::ok).unwrap_or_default();
