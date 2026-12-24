@@ -264,7 +264,7 @@ async fn a_thread_with_a_server_in_the_background_can_be_stopped_and_handed_over
     let command = format!("/api/threads/{thread}/terminal");
     let (status, refused) = styr.post(&command, json!({})).await?;
     assert_eq!(status, 400, "{refused}");
-    assert_eq!(styr.post(&format!("/api/threads/{thread}/stop"), json!({})).await?.0, 200);
+    assert_eq!(styr.post(&format!("/api/threads/{thread}/background/stop"), json!({})).await?.0, 200);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let (status, refused) = styr.post(&command, json!({})).await?;
     assert_eq!(status, 200, "stopped as told, and still: {refused}");
@@ -373,5 +373,70 @@ async fn a_mode_taken_back_is_not_restored_because_an_agent_was_warmed() -> Resu
     for one in given["commands"].as_array().context("commands")? {
         assert!(one["command"].to_string().contains("--permission-mode"), "the terminal can go back to accepting edits: {one}");
     }
+    Ok(())
+}
+
+/// Has read the first message and left something running. The second is in its input for a while before it begins with that.
+const GAP: &str = r#"#!/bin/sh
+[ "$1" = agents ] && exec '{fake}' "$@"
+n=0
+while IFS= read -r line; do
+  case "$line" in *'"type":"user"'*) ;; *) continue ;; esac
+  n=$((n + 1))
+  uuid=$(printf '%s' "$line" | sed 's/.*"uuid":"\([^"]*\)".*/\1/')
+  echo "$$" >>'{dir}/readers'
+  echo "{\"type\":\"command_lifecycle\",\"command_uuid\":\"$uuid\",\"state\":\"started\"}"
+  echo '{"type":"system","subtype":"init","session_id":"44444444-4444-4444-8444-444444444444"}'
+  if [ $n = 1 ]; then
+    echo '{"type":"system","subtype":"task_started","task_id":"server","is_backgrounded":true}'
+    while [ ! -e '{dir}/end' ]; do sleep 0.05; done
+  fi
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
+  echo "{\"type\":\"command_lifecycle\",\"command_uuid\":\"$uuid\",\"state\":\"completed\"}"
+  [ $n != 1 ] || while [ ! -e '{dir}/next' ]; do sleep 0.05; done
+done
+"#;
+
+#[tokio::test]
+async fn a_stop_between_two_turns_never_lets_go_of_an_agent_with_a_message() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project)?;
+    let styr = Styr::start_with(dir.path(), &stand_in(dir.path(), &GAP.replace("{dir}", &dir.path().display().to_string()))?).await?;
+    styr.trust(&project).await?;
+    let (_, new) = styr.post("/api/threads", json!({ "cwd": project, "text": "one", "uuid": id() })).await?;
+    let thread = new["id"].as_str().context("id")?.to_string();
+    let readers = || std::fs::read_to_string(dir.path().join("readers")).unwrap_or_default();
+    for _ in 0..200 {
+        if !readers().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(say(&styr, &thread, "two").await?.0, 200);
+    std::fs::write(dir.path().join("end"), "")?;
+    for _ in 0..200 {
+        let items = styr.get(&format!("/api/threads/{thread}")).await?.1["items"].clone();
+        if items.as_array().context("items")?.iter().any(|i| i["kind"] == "turn") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Meant for the turn that has just ended.
+    assert_eq!(styr.post(&format!("/api/threads/{thread}/stop"), json!({ "read": true })).await?.0, 200);
+    assert_eq!(styr.thread(&thread).await?["background"], true, "a stop ended something else than the turn");
+    let (status, why) = styr.post(&format!("/api/threads/{thread}/background/stop"), json!({})).await?;
+    assert_eq!(status, 400, "{why}");
+    std::fs::write(dir.path().join("next"), "")?;
+    assert_eq!(say(&styr, &thread, "three").await?.0, 200);
+    for _ in 0..200 {
+        if readers().lines().count() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let all = readers();
+    assert_eq!(all.lines().count(), 3, "a message was lost");
+    assert_eq!(all.lines().collect::<std::collections::HashSet<_>>().len(), 1, "two agents had the conversation");
     Ok(())
 }

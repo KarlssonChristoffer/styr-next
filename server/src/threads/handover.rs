@@ -16,6 +16,9 @@ const STILL_RUNS: &str = "Something the agent started here still runs in the bac
 const STAYS: &str = "The agent here has not ended yet. Wait a moment, then try again.";
 const STAYS_THERE: &str = "The agent on the other computer has not ended yet, so it may still write in this conversation. Wait a moment, then \
                            try again. Go on only if you have checked on that computer that it has ended.";
+const LOST: &str = "Styr lost the connection to an agent on the other computer, or had to cut it, so that agent may still work in this \
+                    conversation. Go on only if you have checked on that computer that it has ended.";
+const BUSY: &str = "The agent has begun something new, so nothing was stopped.";
 const STOPPED: &str = "You stopped what the agent had left running in the background.";
 /// Claude Code saves its last words a moment after it has told them.
 const SETTLING: i64 = 1000;
@@ -29,6 +32,9 @@ pub enum Unchecked {
     Terminal,
     /// Styr's own agent on another computer, which has been told to end.
     Agent,
+    /// The same, when the connection to it is gone. The window says the same thing back.
+    #[serde(rename = "agent")]
+    Lost,
 }
 
 impl std::fmt::Display for Unchecked {
@@ -36,6 +42,7 @@ impl std::fmt::Display for Unchecked {
         f.write_str(match self {
             Self::Terminal => UNCHECKED,
             Self::Agent => STAYS_THERE,
+            Self::Lost => LOST,
         })
     }
 }
@@ -124,8 +131,7 @@ impl Threads {
     pub async fn hand_over(&self, id: &str, closed: bool) -> Result<Vec<Command>> {
         let live = self.get(id)?;
         let _door = self.door(id)?.lock_owned().await;
-        let mut live = live.lock().await;
-        self.still_open()?;
+        let mut live = self.locked(&live).await?;
         let session = live.thread.session.clone().context("There is no conversation to carry on yet. Send a message first.")?;
         if live.turn.is_some() || !live.sent.is_empty() {
             bail!("The agent is not done here. Wait for it or stop it first, so that two do not work at once.");
@@ -147,19 +153,41 @@ impl Threads {
             self.changed(&mut live);
         }
         let (remote, leaving) = (live.is_remote(), live.leaving());
+        let handle = OwnedMutexGuard::mutex(&live).clone();
         drop(live);
-        over(leaving, remote, closed).await?;
+        over(leaving, remote, closed, false).await?;
+        let mut live = self.locked(&handle).await?;
+        live.leaving();
+        if let Some(told) = live.lost
+            && !(closed && told)
+        {
+            live.lost = Some(true);
+            return Err(Unchecked::Lost.into());
+        }
+        live.lost = None;
         Ok(commands)
     }
 
     /// Stops what an agent at rest has left running. Only its end does that for certain, and its next start remembers the talk.
-    pub(super) fn stop_background(&self, live: &mut Live) {
+    pub async fn stop_background(&self, id: &str) -> Result<()> {
+        let live = self.get(id)?;
+        let mut live = self.locked(&live).await?;
+        if live.background.is_empty() {
+            return Ok(());
+        }
+        // A message can be in its input already, though the next turn has not begun.
+        if live.turn.is_some() || !live.sent.is_empty() || !live.asks.is_empty() {
+            bail!(BUSY);
+        }
         live.background.clear();
         live.let_go();
-        self.add(live, Body::Note { text: STOPPED.into() });
-        self.changed(live);
-        // Claude Code ends what it started before it ends itself, so it is killed only if it does not.
-        tokio::spawn(over(live.leaving(), live.is_remote(), false));
+        self.add(&mut live, Body::Note { text: STOPPED.into() });
+        self.changed(&mut live);
+        if !live.is_remote() {
+            // Claude Code ends what it started before it ends itself, so it is killed only if it does not.
+            tokio::spawn(over(live.leaving(), false, false, false));
+        }
+        Ok(())
     }
 
     /// Before Styr goes on: makes sure nobody else has the conversation, and that its own agent does not go on with an older
@@ -180,10 +208,19 @@ impl Threads {
             }
             if live.is_remote() {
                 // Nobody here can see what a terminal over there adds or has.
-                if !marked || live.proc.is_none() && live.leaving().is_empty() {
+                if live.proc.is_some() {
+                    if !marked {
+                        return Ok(live);
+                    }
+                    self.replace(live, closed).await?;
+                    continue;
+                }
+                let leaving = live.leaving();
+                if leaving.is_empty() {
                     return Ok(live);
                 }
-                self.replace(live, closed).await?;
+                drop(live);
+                over(leaving, true, closed, false).await?;
                 continue;
             }
             if !self.trusts(&live.thread.cwd).unwrap_or(false) {
@@ -194,7 +231,7 @@ impl Threads {
                 let leaving = live.leaving();
                 drop(live);
                 let Some(last) = leaving.iter().find(|e| e.has_workers()).cloned() else {
-                    over(leaving, false, false).await?;
+                    over(leaving, false, false, false).await?;
                     continue;
                 };
                 // Never killed for a message. `ensure` refuses to start another, and the message is kept.
@@ -305,7 +342,7 @@ impl Threads {
         let (remote, leaving) = (live.is_remote(), live.leaving());
         let handle = OwnedMutexGuard::mutex(&live).clone();
         drop(live);
-        over(leaving, remote, closed).await?;
+        over(leaving, remote, closed, true).await?;
         self.locked(&handle).await
     }
 }
@@ -329,13 +366,24 @@ impl Live {
 
     /// Those that have been told to end and have not.
     fn leaving(&mut self) -> Vec<claude::Ending> {
-        self.leaving.retain(|e| !e.is_over());
+        let remote = self.is_remote();
+        let gone = self.leaving.extract_if(.., |e| e.is_over());
+        if gone.filter(|e| remote && !e.is_clean()).count() > 0 {
+            self.lost = Some(false);
+        }
         self.leaving.clone()
+    }
+
+    /// When Styr itself ends, nobody is left to wait for them.
+    pub(super) fn end_leaving(&mut self) {
+        if !self.is_remote() {
+            self.leaving().iter().for_each(claude::Ending::kill);
+        }
     }
 
     /// Closes the engine's input, which ends it when it has read what is there.
     pub(super) fn close_engine(&mut self) {
-        self.leaving.retain(|e| !e.is_over());
+        self.leaving();
         self.leaving.extend(self.proc.take().map(Proc::close));
         self.run = 0;
     }
@@ -351,7 +399,8 @@ impl Live {
 
 /// Waits for agents to end, and kills those on this computer that do not. The end of an ssh does not prove the end of an agent over
 /// there, so it is killed only when the user has been told of it and says that the agent has ended (`closed`).
-async fn over(leaving: Vec<claude::Ending>, remote: bool, closed: bool) -> Result<()> {
+/// `spare`: nor is one whose workers a kill would end too.
+async fn over(leaving: Vec<claude::Ending>, remote: bool, closed: bool, spare: bool) -> Result<()> {
     let until = tokio::time::Instant::now() + ENDING;
     for mut one in leaving {
         let sure = remote && closed && one.is_told();
@@ -361,6 +410,12 @@ async fn over(leaving: Vec<claude::Ending>, remote: bool, closed: bool) -> Resul
         if remote && !sure {
             one.tell();
             return Err(Unchecked::Agent.into());
+        }
+        if spare && one.has_workers() {
+            bail!(STAYS);
+        }
+        if sure {
+            one.vouch();
         }
         one.kill();
         if !one.within(Duration::from_secs(2)).await {
@@ -469,6 +524,8 @@ mod tests {
         drop(held);
         assert!(hub.hand_over(&id, false).await.is_err());
         hub.stop(&id, false, None, None).await?;
+        assert!(live.lock().await.proc.is_some(), "a stop is for a turn, which can have ended meanwhile");
+        hub.stop_background(&id).await?;
         assert!(!live.lock().await.thread.background && live.lock().await.proc.is_none());
         assert_eq!(hub.hand_over(&id, false).await?.len(), 2);
         Ok(())

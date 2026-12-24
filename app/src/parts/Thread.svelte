@@ -41,6 +41,10 @@
     ask ? (ask.what === "question" ? "Or write your own answer" : ask.what === "plan" ? "Suggest a change" : "Give other instructions") : working ? "Guide the agent" : "Message the agent",
   );
 
+  // Open again after the turn, it would let go of the agent unasked.
+  $effect(() => {
+    if (atWork) leaving = false;
+  });
   $effect(() => composer.focus());
 
   function send(text: string, images: Picture[], uuid?: string): void | false | Promise<boolean> {
@@ -99,7 +103,7 @@
       {#if thread.pr}<button onclick={() => openUrl(thread.pr!.url)} title={thread.pr.title}>Pull request {thread.pr.number ?? thread.pr.url.split("/").pop()}{thread.pr.state === "MERGED" ? ", merged" : thread.pr.state === "CLOSED" ? ", closed" : thread.pr.isDraft ? ", draft" : ""}</button>
         {#if thread.pr.state === "OPEN" && thread.pr.checks}<span class={thread.pr.checks}>{TESTS[thread.pr.checks]}</span>{/if}{/if}
       {#if styr.canMove && thread.session && !atWork}<button bind:this={leave} aria-expanded={leaving} onclick={() => (leaving = !leaving)}>Continue in a terminal</button>{/if}
-      {#if thread.background && !atWork}<button onclick={() => styr.stop(thread.id)}>Stop background work</button>{/if}
+      {#if thread.background && !atWork}<button onclick={() => styr.stopBackground(thread.id)}>Stop background work</button>{/if}
     </p>
   </div>
   {#if thread.archived}

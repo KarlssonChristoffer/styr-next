@@ -176,6 +176,9 @@ pub struct Live {
     stamp: Option<claude::conversations::Stamp>,
     /// Agents that were told to end and may not have done so yet.
     leaving: Vec<claude::Ending>,
+    /// A connection to another computer was lost or cut, so an agent of this thread may still run there. Holds whether the user has
+    /// been told.
+    lost: Option<bool>,
     /// The user has written here since the command for a terminal was given.
     returned: bool,
     /// Last sign of use, for `IDLE_STOP`.
@@ -325,6 +328,7 @@ impl Live {
             repeats: HashSet::new(),
             stamp: None,
             leaving: vec![],
+            lost: None,
             returned: false,
             used: now(),
             spare: false,
@@ -936,6 +940,11 @@ impl Threads {
             bail!("Approve the folder in New thread before continuing.");
         }
         #[cfg(windows)]
+        if live.leaving.iter().any(claude::Ending::is_told) {
+            // `catch_up` has waited already. If it ended just now, nobody has looked for a terminal since.
+            bail!(crate::copy_job::STILL_RUNS);
+        }
+        #[cfg(windows)]
         if let Some(job) = &live.copy_job {
             if !job.active().context("Styr could not verify that the separate copy is free.")? {
                 live.copy_job = None;
@@ -945,10 +954,6 @@ impl Threads {
                 );
             } else {
                 // Keep the job open for its workers, but do not wait for them in a confirmed copy.
-                if live.leaving.iter().any(claude::Ending::is_told) {
-                    // `catch_up` has waited already.
-                    bail!(crate::copy_job::STILL_RUNS);
-                }
                 job.wait_for_agent().await?;
             }
         }
@@ -1217,10 +1222,6 @@ impl Threads {
             // Something it left running asked. There is no turn to stop, only a question to say no to.
             self.refuse_asks(&mut live, "stopped");
             self.after_ask(&mut live);
-            return Ok(());
-        }
-        if live.turn.is_none() && !live.background.is_empty() {
-            self.stop_background(&mut live);
             return Ok(());
         }
         if live.turn.is_none() || live.stopping {
@@ -1601,6 +1602,7 @@ impl Threads {
             let mut live = live.lock().await;
             // Under the same lock, so nothing more can be shown after the save.
             self.drop_engine(&mut live);
+            live.end_leaving();
             // drop_engine kept only complete writes. A late settle can save the choice, but no longer owns this run.
             if live.asks.values().any(|id| live.answering.contains_key(id)) && !self.mark_answer_unconfirmed(&mut live) {
                 // Leave the saved choice open for recovery. A late settle must not report success.
@@ -2205,6 +2207,9 @@ impl Threads {
             crashed || ssh && (live.thread.answer_unconfirmed || live.asks.values().any(|item| live.answering.contains_key(item)));
         live.proc = None;
         live.run = 0;
+        if ssh && !claude::ended_itself(code) {
+            live.lost = Some(false);
+        }
         live.background.clear();
         self.tell_background(live);
         if said.contains("No conversation found") {

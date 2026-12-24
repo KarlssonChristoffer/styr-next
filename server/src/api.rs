@@ -44,6 +44,7 @@ pub fn router(app: App) -> Router {
         .route("/api/threads", post(create))
         .route("/api/conversations", get(earlier).post(carry_on))
         .route("/api/threads/{id}/terminal", post(terminal))
+        .route("/api/threads/{id}/background/stop", post(stop_background))
         .route("/api/prepare", post(prepare))
         .route("/api/trust", get(trusts).post(trust))
         .route("/api/threads/{id}", get(read).patch(change))
@@ -292,6 +293,12 @@ struct HandOver {
 
 async fn terminal(State(app): State<App>, Path(id): Path<String>, Json(h): Json<HandOver>) -> Answer {
     Ok(Json(json!({ "commands": to_the_end(async move { app.threads.hand_over(&id, h.closed).await }).await? })))
+}
+
+/// Not the same as a stop: one meant for a turn must not end this when the turn has just ended.
+async fn stop_background(State(app): State<App>, Path(id): Path<String>) -> Answer {
+    app.threads.stop_background(&id).await?;
+    Ok(Json(json!({})))
 }
 
 #[derive(Deserialize)]

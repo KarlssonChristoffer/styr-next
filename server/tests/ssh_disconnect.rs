@@ -1606,3 +1606,61 @@ async fn an_agent_that_never_ends_over_there_holds_the_thread_only_until_the_use
     assert_eq!(third.messages(), ["three"]);
     Ok(())
 }
+
+/// Nobody has been told of the agent before the message, so a word about it can only come after that.
+#[tokio::test]
+async fn a_message_waits_for_the_agent_whose_background_work_was_stopped() -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, "bakgrund").await?;
+    let first = lab.accept(1, usize::MAX).await?;
+    let session = styr.idle().await?.thread["session"].clone();
+    lab.linger()?;
+    styr.tell("background/stop", json!({})).await?;
+    // Longer than an agent gets to end.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let mut message = json!({ "uuid": uuid::Uuid::new_v4().to_string(), "text": "two", "closed": true });
+    let why = styr.tell("send", message.clone()).await.err().context("two could write at once")?.to_string();
+    ensure!(why.contains(r#""unchecked":"agent""#) && lab.links() == 1, "{why}");
+    message["closed"] = json!(false);
+    ensure!(styr.tell("send", message.clone()).await.is_err() && lab.links() == 1, "two could write at once");
+    message["closed"] = json!(true);
+    styr.tell("send", message).await?;
+    first.client_ended().await?;
+    let second = lab.accept(2, usize::MAX).await?;
+    goes_on_in(&second, &session)?;
+    styr.until("the second answer", |v| v.of("turn").len() == 2).await?;
+    Ok(())
+}
+
+/// The end of the local `ssh` says nothing about the agent over there when it was killed or the connection broke.
+#[tokio::test]
+async fn the_command_is_not_given_unasked_after_a_forced_stop_or_a_lost_connection() -> Result<()> {
+    for forced in [true, false] {
+        let lab = Lab::new()?;
+        let styr = Styr::start(&lab).await?;
+        styr.begin(&lab, "one").await?;
+        let link = lab.accept(1, usize::MAX).await?;
+        styr.idle().await?;
+        if forced {
+            styr.send("döv").await?;
+            styr.until("the turn", |v| v.thread["state"] == "working").await?;
+            styr.tell("stop", json!({})).await?;
+            styr.until("the forced stop", |v| v.thread["state"] != "working").await?;
+        } else {
+            link.cut()?;
+            link.client_ended().await?;
+            styr.rests().await?;
+        }
+        for closed in [true, false] {
+            let why = styr.tell("terminal", json!({ "closed": closed })).await.err().context("the agent may still run")?.to_string();
+            ensure!(why.contains(r#""unchecked":"agent""#), "{why}");
+            if closed {
+                ensure!(why.contains("lost the connection"), "{why}");
+            }
+        }
+        styr.tell("terminal", json!({ "closed": true })).await?;
+        styr.tell("terminal", json!({})).await?;
+    }
+    Ok(())
+}

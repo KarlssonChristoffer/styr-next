@@ -93,6 +93,7 @@ pub struct Proc {
     pub(crate) copy_job: Option<Arc<crate::copy_job::CopyJob>>,
     input: mpsc::UnboundedSender<Outgoing>,
     ended: watch::Receiver<bool>,
+    clean: Arc<AtomicBool>,
 }
 
 /// One that has been told to end, by a closed input or a kill, and may still be doing so.
@@ -102,6 +103,8 @@ pub struct Ending {
     #[cfg(windows)]
     copy_job: Option<Arc<crate::copy_job::CopyJob>>,
     ended: watch::Receiver<bool>,
+    /// The program ended by itself. For an `ssh` that also means that the agent over there did.
+    clean: Arc<AtomicBool>,
     /// The user has been told that it stays.
     told: Arc<AtomicBool>,
 }
@@ -114,6 +117,16 @@ impl Ending {
 
     pub fn tell(&self) {
         self.told.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the end of an `ssh` was the agent's own, and not a lost connection or a kill.
+    pub fn is_clean(&self) -> bool {
+        self.clean.load(Ordering::Relaxed)
+    }
+
+    /// The user says that the agent over there has ended.
+    pub fn vouch(&self) {
+        self.clean.store(true, Ordering::Relaxed);
     }
 
     /// Whether a kill would also end the workers that may go on in a finished separate copy after it.
@@ -171,6 +184,7 @@ impl Proc {
             pid: None,
             input,
             ended: watch::channel(true).1,
+            clean: Arc::new(true.into()),
             #[cfg(windows)]
             copy_job: None,
         };
@@ -192,9 +206,15 @@ impl Proc {
             #[cfg(windows)]
             copy_job: self.copy_job,
             ended: self.ended,
+            clean: self.clean,
             told: Arc::default(),
         }
     }
+}
+
+/// Whether an exit code proves that the program ended by itself. `ssh` gives 255 when the connection fails, and a killed one has none.
+pub fn ended_itself(code: Option<i32>) -> bool {
+    code.is_some_and(|code| code != 255)
 }
 
 fn end_now(pid: Option<u32>, #[cfg(windows)] job: Option<&crate::copy_job::CopyJob>) {
@@ -323,8 +343,12 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
     let stderr = child.stderr.take().context("no stderr")?;
 
     // Something it left running can hold its pipes open, so they do not tell when it ends.
+    let clean = Arc::new(AtomicBool::new(false));
+    let own = clean.clone();
     let exit = tokio::spawn(async move {
         let status = child.wait().await;
+        // Before anyone can hear that it has ended.
+        own.fetch_or(ended_itself(status.as_ref().ok().and_then(|s| s.code())), Ordering::Relaxed);
         ending.send_replace(status.is_ok());
         status.ok().and_then(|s| s.code())
     });
@@ -375,6 +399,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         pid,
         input,
         ended: end,
+        clean,
         #[cfg(windows)]
         copy_job,
     };
@@ -486,6 +511,7 @@ mod tests {
         let (input, queue) = mpsc::unbounded_channel();
         let proc = Proc {
             ended: watch::channel(true).1,
+            clean: Arc::new(true.into()),
             pid: None,
             input,
             #[cfg(windows)]
