@@ -178,23 +178,37 @@ async fn nothing_starts_once_shutdown_has_begun() -> Result<()> {
     Ok(())
 }
 
-/// The agent reads a yes, too big for its input at once, just as shutdown takes the thread. It is killed before it says anything, so
-/// the next start must tell that Styr does not know, although the yes already reads as given.
+/// Shutdown gets the lock after a slow write but before its receipt can close the question.
 #[tokio::test]
 async fn an_answer_that_arrives_as_shutdown_begins_is_told_as_unconfirmed() -> Result<()> {
     let fake = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_fake_claude"));
-    if std::env::var_os("STYR_CLAUDE").as_deref() != Some(fake) {
+    if std::env::var_os("STYR_CLAUDE").as_deref() != Some(fake) || std::env::var("FAKE_RECEIPTS").as_deref() != Ok("receipts") {
         let status = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "an_answer_that_arrives_as_shutdown_begins_is_told_as_unconfirmed", "--nocapture"])
             .env("STYR_CLAUDE", fake)
             .env_remove("FAKE_PACE")
+            .env_remove("FAKE_RETRY")
+            .env_remove("FAKE_RETRY_NOTES")
+            .env("FAKE_RECEIPTS", "receipts")
             .status()?;
         ensure!(status.success(), "isolated shutdown test failed: {status}");
         return Ok(());
     }
+    for active in [false, true] {
+        for choice in ["allow", "deny"] {
+            answer_during_shutdown(choice, active, true).await?;
+        }
+        answer_during_shutdown("allow", active, false).await?;
+    }
+    Ok(())
+}
+
+async fn answer_during_shutdown(choice: &'static str, active: bool, complete: bool) -> Result<()> {
     let ask = |items: &[Item]| {
         items.iter().find_map(|i| match &i.body {
-            Body::Ask { request, status, answer, .. } => Some((request.clone(), status.clone(), answer.is_some())),
+            Body::Ask { request, status, answer, .. } => {
+                Some((request.clone(), status.clone(), answer.as_ref().and_then(|a| a["choice"].as_str()).map(String::from)))
+            }
             _ => None,
         })
     };
@@ -204,11 +218,17 @@ async fn an_answer_that_arrives_as_shutdown_begins_is_told_as_unconfirmed() -> R
     let hub = Threads::new(Store::open(&db)?)?;
     hub.trust(&folder)?;
     let id = hub.create(&folder, None, None, false, "answer").await?.id;
-    hub.send(&id, &uuid::Uuid::now_v7().to_string(), "kvar large request busy", vec![]).await?;
+    // With "lov" the agent waits on another question instead of finishing the turn.
+    let text = if active { "kvar large request busy lov" } else { "kvar large request busy" };
+    hub.send(&id, &uuid::Uuid::now_v7().to_string(), text, vec![]).await?;
     let soon = Duration::from_secs(20);
     let pause = || tokio::time::sleep(Duration::from_millis(10));
     let request = tokio::time::timeout(soon, async {
-        while !hub.store.items(&id)?.iter().any(|i| matches!(i.body, Body::Turn { .. })) {
+        while !hub.store.items(&id)?.iter().any(|i| match &i.body {
+            Body::Ask { tool_id: Some(_), .. } => active,
+            Body::Turn { .. } => !active,
+            _ => false,
+        }) {
             pause().await;
         }
         // It takes this and then nothing more, until there is a file named `go`.
@@ -221,14 +241,16 @@ async fn an_answer_that_arrives_as_shutdown_begins_is_told_as_unconfirmed() -> R
     .await??;
     let answer = tokio::spawn({
         let (hub, id, request) = (hub.clone(), id.clone(), request.clone());
-        async move { hub.answer(&id, &request, "allow", None, None).await }
+        // An allow echoes the large input. A denial needs a large reason to fill the pipe too.
+        let reason = (choice == "deny").then(|| "x".repeat(2_000_000));
+        async move { hub.answer(&id, &request, choice, reason, None).await }
     });
     // The choice is saved before it is sent, and the thread is let go once the agent turns out to be slow.
     let live = hub.get(&id)?;
     let held = tokio::time::timeout(soon, async {
         loop {
             let held = live.lock().await;
-            if ask(&hub.store.items(&id)?) == Some((request.clone(), "open".into(), true)) {
+            if ask(&hub.store.items(&id)?) == Some((request.clone(), "open".into(), Some(choice.into()))) {
                 return anyhow::Ok(held);
             }
             drop(held);
@@ -236,30 +258,49 @@ async fn an_answer_that_arrives_as_shutdown_begins_is_told_as_unconfirmed() -> R
         }
     })
     .await??;
-    // Shutdown is next in line for the thread. The answer arrives, and can only be recorded after it.
-    let closing = tokio::spawn({
-        let hub = hub.clone();
-        async move { hub.shut_down().await }
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!closing.is_finished() && !answer.is_finished());
-    std::fs::write(dir.path().join("go"), "")?;
-    tokio::time::timeout(soon, async {
-        while !std::fs::read_to_string(dir.path().join("answered")).is_ok_and(|read| read.contains("allow")) {
-            pause().await;
-        }
-    })
-    .await?;
+    // Poll up to the contended lock before letting the writer finish. Tokio grants the lock in queue order.
+    let mut closing = Box::pin(hub.shut_down());
+    assert!(futures::poll!(&mut closing).is_pending());
+    assert!(!answer.is_finished());
+    let receipts = || std::fs::read_to_string(dir.path().join("receipts"));
+    if complete {
+        std::fs::write(dir.path().join("go"), "")?;
+        tokio::time::timeout(soon, async {
+            while !receipts().is_ok_and(|read| read.lines().any(|line| line.ends_with(choice))) {
+                pause().await;
+            }
+        })
+        .await?;
+    }
     drop(held);
-    closing.await?;
-    answer.await?.context("the answer did arrive")?;
+    closing.await;
+    assert_eq!(tokio::time::timeout(soon, answer).await??.is_ok(), complete);
     drop((live, hub));
-
-    let hub = Threads::new(Store::open(&db)?)?;
-    let (_, items) = hub.read(&id).await?;
-    assert_eq!(ask(&items), Some((request, "allowed".into(), true)));
-    let doubts = items.iter().filter(|i| matches!(&i.body, Body::Note { text } if text.contains("cannot tell if it got your answer")));
-    assert_eq!((hub.list().await[0].state, doubts.count()), (State::Failed, 1), "nothing tells that the agent may not have got the yes");
+    let read = receipts()?;
+    assert_eq!(read.lines().filter(|line| line.ends_with(choice)).count(), usize::from(complete));
+    let status = match (complete, choice) {
+        (false, _) => "gone",
+        (true, "allow") => "allowed",
+        _ => "denied",
+    };
+    for _ in 0..2 {
+        let back = Threads::new(Store::open(&db)?)?;
+        let (_, items) = back.read(&id).await?;
+        assert_eq!(ask(&items), Some((request.clone(), status.into(), Some(choice.into()))));
+        let notes: Vec<_> = items
+            .iter()
+            .filter_map(|i| match &i.body {
+                Body::Note { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].contains("cannot tell if it got your answer"), complete, "{choice}, active={active}: {notes:?}");
+        assert_eq!(back.list().await[0].state, State::Failed);
+        assert!(back.answer(&id, &request, choice, None, None).await.is_err());
+        assert!(!back.has_engine(&id).await);
+        assert_eq!(receipts()?, read);
+    }
     Ok(())
 }
 
