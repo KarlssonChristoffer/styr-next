@@ -30,7 +30,7 @@ For the separate two-server probe, use the isolated setup below with Node suppor
 
 Before clearing an ordinary draft, save the outgoing message with its ID. If this fails, keep the draft and do not post. A successful POST alone cannot prove delivery. Reconcile only a user row in the requested thread with the same ID, exact text and equal images in order (media type and bytes). A missing or unreadable image leaves the local message available. Manual retries keep that ID. A new send after withdrawal gets a new ID.
 
-Enter writes the outbox record and removes the draft in one task, but closing the window at once can keep the first change and lose the second. The draft's revision and the message's UUID are then the same. On start the window clears such a draft under its lock, but only while its revision, text and pictures are still what was sent. A later edit, a lost picture edit or a pending withdrawal stays. Start does not wait for that lock. Until the draft is cleared, sending it again retries the message already in the outbox, never a second row with the same UUID. Other text or pictures always get a new UUID. The message itself stays unconfirmed with Try again, and nothing is sent without the user. A draft that got a random UUID because its revision could not be used as one cannot be recognized this way and can still show up beside its message. See app/src/lib/handoff.test.ts. Run `node tests/withdraw-recovery.test.cjs --close` with the isolated setup below. It forces the lost removal with the cleanup working, refused and followed by an edit, then closes the page 0 to 1 ms after Enter in `ROUNDS` real attempts.
+A local edit while startup cleanup waits for the draft lock cancels cleanup, even if trimming a new line would yield the same text. Enter writes the outbox record and removes the draft in one task, but closing the window at once can keep the first change and lose the second. The draft's revision and the message's UUID are then the same. On start the window clears such a draft under its lock, but only while its revision, text and pictures are still what was sent. A later edit, a lost picture edit or a pending withdrawal stays. Start does not wait for that lock. Until the draft is cleared, sending it again retries the message already in the outbox, never a second row with the same UUID. Other text or pictures always get a new UUID. The message itself stays unconfirmed with Try again, and nothing is sent without the user. A draft that got a random UUID because its revision could not be used as one cannot be recognized this way and can still show up beside its message. See app/src/lib/handoff.test.ts. Run `node tests/withdraw-recovery.test.cjs --close` with the isolated setup below. It forces the lost removal with the cleanup working, refused and followed by an edit, then closes the page 0 to 1 ms after Enter in `ROUNDS` real attempts.
 
 The reactive outbox stores a per-record order. Old records without an order precede newer records. Ignore inherited object keys when restoring malformed storage. A successful manual retry can be a duplicate without a WebSocket notification, so reconcile the loaded thread after that receipt. If a revision is missing during snapshot replay, fetch once more before showing a synchronization error. See app/src/lib/outbox.test.ts and talk.test.ts.
 
@@ -56,8 +56,10 @@ At server startup an indexed SQLite update marks user items still sending or que
 
 The optional SQLite benchmark uses synthetic data. Run `cargo test --release --locked -p styrd --lib history_speed -- --ignored --nocapture`. It excludes HTTP, the webview and rendering.
 
+When an ask is gone, a saved answer records an attempt only. Show the choice or original reply with unconfirmed delivery and omit the decision on the tool row. Without an answer the question simply expired. A denied request without an answer still represents Stop. For a question explicitly declined through the API, show the supplied message verbatim or indicate that the user declined to answer. See app/src/lib/words.test.ts and tests/approval-style.test.cjs.
+
 ## Reading the window
-<!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/take-back.test.cjs -->
+<!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/deny-reflow.test.cjs, tests/take-back.test.cjs -->
 
 The window and sample preview use English even with a Swedish browser locale. Dates and times use en-GB in the device's time zone. Keep agent output, command descriptions and user messages in their original language. A message matching the retry prompt still shows its text and images. Permission scope describes what choosing “Allow in this thread” would grant before the user decides. Both Swedish and English server messages identify a pending queue warning or an unexpected Claude Code exit.
 
@@ -93,7 +95,7 @@ Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The or
 - Before a desktop release use the signed-in engine in a private scratch project. Check actual consent, denied actions, close/reopen, stop, crash and restart. Collect no raw prompts, credentials or profile files. Test upgrade and restore separately. Record the exact commit and outcomes in the PR.
 - CI uses read-only checkout, pinned actions and locked dependencies. Packaging needs the window and both Linux and Windows server tests. After the installer is built, the Windows job runs the shell's Rust tests (`cargo test --release --locked -p styr`) with the same server binary and window files; a failure stops the upload. macOS remains a separate required review result. Review CI edits and dependency changes manually. Never install a package from an unreviewed branch on a live machine.
 
-### Four browser probes without a listener
+### Five browser probes without a listener
 
 From the same clean checkout, run `npm ci --prefix app` and `npm run build --prefix app`. From the repository root,
 pack the built window and tests together with `tar -cf probes.tar app/dist tests`. Copy `probes.tar` into a fresh private
@@ -103,17 +105,18 @@ in a separate shell. A missing file or failed probe must fail the run.
 ```sh
 tar -xf probes.tar || exit 1
 export NODE_PATH=/usr/local/lib/node_modules/@playwright/cli/node_modules
-for probe in tests/window.test.cjs tests/read-thread.test.cjs tests/approval-style.test.cjs tests/take-back.test.cjs
+for probe in tests/window.test.cjs tests/read-thread.test.cjs tests/approval-style.test.cjs tests/deny-reflow.test.cjs tests/take-back.test.cjs
 do
     node "$probe" || exit 1
 done
 ```
 
-All four probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebKit. Check all three results per file.
+All five probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebKit. Check all three results per file.
 
 - `window` covers SSH selection, draft recovery, withdrawal across thread switches, layout, search and permission decisions.
 - `read-thread` checks the unread list, scroll position, navigation to the next question and live completion.
-- `approval-style` checks permission controls, keyboard focus and status placement at three widths.
+- `approval-style` checks permission controls, keyboard focus and status placement at three widths. The decision panel reserves room for its heading and controls. Commands and permission rules scroll together. Focus the details to scroll with arrows, Page Up/Down or Home/End. On short screens the panel scrolls to the selected action. If it disappears again, the first confirmation key reveals it. Release Enter or Space and press again to decide. Key repeats and Ctrl, Alt or Meta shortcuts on the buttons cannot confirm a permission. See `tools/preview/decisions.test.cjs` for two and three actions.
+- `deny-reflow` narrows the permission controls a pixel at a time and checks that focus never moves or resizes a button, then presses Deny where it only just wraps. It covers two and three buttons.
 - `take-back` checks competing notices and two confirmed withdrawals before the corresponding WebSocket removals.
 
 Set `SHOTS` to a temporary file prefix for Chrome screenshots of the window fixtures and approval views in all three engines.
@@ -188,3 +191,13 @@ With server b300a92 or its replacement receipt API, run the same command with --
 The editor stages images of at least 1 MiB of base64 in IndexedDB under the server scope before showing them. A draft and the outgoing record can share that committed picture even when only one copy fits. Keep the existing inline format for small attachments. Large tab checkpoints can reference the same bytes. Only collect unused pictures on startup with an exclusive Web Lock. Open windows hold a shared lock while they can introduce references. These bytes are local and unencrypted. Older windows cannot interpret references, so finish outstanding drafts before downgrading. When storage is unavailable, an inline save can fail. Keep the window open and copy unsaved work before leaving.
 
 Run node tests/withdraw-recovery.test.cjs --large with the isolated setup above. Check two simultaneous drafts, delayed verification, reload during a queued write, offline recovery, orphan collection and the warning when storage is unavailable.
+
+#### Conflict copies across tabs
+
+A tab cannot inspect another tab's session storage. Before saving a large checkpoint with image references, publish a random server-scoped picture-pin entry in local storage containing only picture IDs. Startup collection skips those IDs without loading the other tab's private copy. Release the pin after replacing, consuming or dismissing the checkpoint. Closing a tab permanently without dismissing can retain its pin and bytes. Never expire a reference merely because another tab cannot see the checkpoint.
+
+An unavailable image leaves the original record in place. Display recoverable text with a warning and keep sending paused. Reload after storage recovers. Run node tests/withdraw-recovery.test.cjs --tab-pictures in the isolated browser setup. It makes the other tab finish cleanup first, then reloads both together, checks exact picture bytes, blocks IndexedDB, restores access and removes the test picture to check the missing-image path.
+
+A duplicated tab inherits its source checkpoint. Each open document takes a Web Lock on its pin or publishes an independent pin if another document holds it. A damaged reference prevents unsafe collection. A separate review observed about 14 MB retained after two tabs closed permanently. There is no automatic expiry because a restored tab may still need those bytes.
+
+If the shared revision changes during reload, keep the interrupted edit apart from the shared draft. Never resolve numeric image positions against a different revision. Show the available text and pictures even if some pictures are missing. A new edit made during recovery can coexist with the interrupted copy. The --tab-pictures probe also copies session storage into another tab, dismisses that copy and exercises a concurrent save during reload and edits during a storage failure.

@@ -32,6 +32,15 @@ const history = [
   { id: 4, ts: now, kind: "turn", result: "failed", error: "fixture", ms: 100 },
 ];
 
+// A saved choice records an attempt even when the agent never received it.
+const unconfirmed = ["allow", "allow_thread", "deny"].flatMap((choice, i) => {
+  const tool_id = "tool-" + i;
+  return [
+    { id: 2*i+1, ts: now, kind: "tool", name: "Bash", tool_id, status: "stopped", images: [], input: { command }, output: "" },
+    { ...items[2], id: 2*i+2, tool_id, request: choice, status: "gone", answer: { choice } },
+  ];
+});
+
 async function probe(page, name) {
   const answers = [];
   page.on("request", r => {
@@ -45,6 +54,7 @@ async function probe(page, name) {
     if (url.protocol === "blob:" && url.origin === "http://127.0.0.1:1430") return route.continue();
     if (url.pathname === "/api/state") return route.fulfill({ json: { threads, folders: [], decision_ids: 1, claude: true } });
     if (url.pathname === "/api/threads/draft") return route.fulfill({ json: { rev: 1, items: history } });
+    if (url.pathname === "/api/threads/long") return route.fulfill({ json: { rev: 1, items: unconfirmed } });
     if (url.pathname.startsWith("/api/images/")) {
       return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>' });
     }
@@ -145,6 +155,11 @@ async function probe(page, name) {
   const payload = (await resend).postDataJSON();
   assert.equal(payload.text, retry);
   assert.deepEqual(payload.images, []);
+  await row("long").click();
+  await page.locator("main .tool").nth(2).waitFor();
+  const transcript = await page.locator("main").innerText();
+  assert.doesNotMatch(transcript, /you allowed|you denied/i);
+  assert.equal(transcript.match(/Delivery of your answer could not be confirmed/g)?.length, 3);
   console.log(name, "neutral selections, approval, focus and status placement passed at all three widths");
 }
 
