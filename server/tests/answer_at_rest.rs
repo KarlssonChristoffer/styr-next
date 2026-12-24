@@ -229,6 +229,38 @@ enum End {
     Signal,
 }
 
+/// The mode change blocks the fake agent's next read. Stop must replace it after the grace period.
+async fn forced_stop(choice: Option<&str>) -> Result<()> {
+    let mut styr = Styr::begin(if choice.is_some() { "kvar busy" } else { "busy" }).await?;
+    let state = if choice.is_some() { "needs_you" } else { "idle" };
+    let ready = styr.until("between turns", |v| v.state == state && v.of("turn").len() == 1).await?;
+    styr.mode("plan").await?;
+    if let Some(choice) = choice {
+        styr.answer(&ready, choice).await?;
+    }
+    let before = styr.view().await?;
+    assert_eq!(before.asks(), choice.map(|c| (name(c), c)).into_iter().collect::<Vec<_>>());
+    assert_eq!(before.doubts(), 0);
+    styr.send("follow up").await?;
+    styr.tell("stop", json!({})).await?;
+    let stopped = styr.until("forced stop", |v| v.state == "idle" && v.of("turn").len() == 2).await?;
+    assert_eq!(stopped.of("turn")[1]["result"], "stopped");
+    assert_eq!(stopped.error, Value::Null);
+    assert_eq!(stopped.asks(), before.asks());
+    assert_eq!((styr.read("allow")?, styr.read("deny")?, styr.read("follow up")?), (0, 0, 0));
+    assert_eq!(styr.thread().await?["unsent"], 1);
+    assert_eq!(stopped.doubts(), usize::from(choice.is_some()), "decision: {choice:?}");
+    styr.goes_on(false, 1).await?;
+    assert_eq!(styr.read("follow up")?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn forced_stop_warns_only_about_an_unconfirmed_answer() -> Result<()> {
+    tokio::try_join!(forced_stop(Some("allow")), forced_stop(Some("deny")), forced_stop(None))?;
+    Ok(())
+}
+
 fn name(choice: &str) -> &str {
     if choice == "allow" { "allowed" } else { "denied" }
 }
