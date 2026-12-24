@@ -260,6 +260,8 @@ impl Threads {
 
     fn remove(&self, live: &mut Live, id: i64) {
         saved(self.store.delete_item(id));
+        // A cancelled message can still be waiting to move below the turn when the user takes it back.
+        live.left.retain(|item| item.id != id);
         self.say_in(live, json!({ "t": "drop", "id": id }));
     }
 
@@ -1573,6 +1575,7 @@ mod tests {
         let items = Store::open(&path)?.items(&id)?;
         let users: Vec<_> = items.iter().filter(|i| matches!(i.body, Body::User { .. })).collect();
         assert_eq!(users.len(), 1);
+        assert_eq!(items.last().context("remaining message")?.id, users[0].id);
         assert!(matches!(&users[0].body, Body::User { uuid, text, status, .. }
             if uuid == "other" && text == "keep this" && status == "failed"));
         assert_eq!(live.thread.unsent, 1);
