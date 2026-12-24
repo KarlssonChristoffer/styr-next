@@ -57,26 +57,25 @@
   const { rows, waiting } = $derived(history);
   const shown = $derived(rows.slice(-most));
 
-  // Keep the browser's layout work for a growing reply local. The boundaries
-  // follow the full history, so opening older rows leaves existing groups in place.
-  const groupSize = 128;
+  // Group by persistent item ID, not visible position. Revealing an answered
+  // question must not remount later rows. Queued messages stay together at
+  // the end even when new agent output has a higher ID.
   const groups = $derived.by(() => {
-    const result: { page: number; start: number; rows: Row[] }[] = [];
-    const hidden = rows.length - shown.length;
-    for (let start = 0; start < rows.length;) {
-      const page = Math.floor(start / groupSize);
-      let end = Math.min(rows.length, (page + 1) * groupSize);
-      // Keep adjacent tool styling and the author label with their neighbours.
-      while (end < rows.length) {
-        const prev = rows[end - 1], next = rows[end];
-        if ("item" in prev && "item" in next && !(prev.item.kind === "user" && next.item.kind === "text")) break;
-        end++;
-      }
-      if (end > hidden) result.push({ page, start: Math.max(0, start - hidden), rows: rows.slice(Math.max(start, hidden), end) });
-      start = end;
+    const result: { page: number | "queue"; start: number; rows: Row[] }[] = [];
+    const queued = shown.length - waiting;
+    for (const [index, row] of shown.entries()) {
+      const page = index >= queued ? "queue" : Math.floor((row.key - 1) / 128);
+      const last = result.at(-1);
+      if (last?.page === page) last.rows.push(row);
+      else result.push({ page, start: index, rows: [row] });
     }
     return result;
   });
+
+  // Tell CSS about adjacent rows without a :has() search through another group.
+  function kind(row: Row | undefined) {
+    return row && ("tools" in row ? "tools" : row.item.kind);
+  }
 
   let view: HTMLDivElement;
   let inner = $state<HTMLDivElement>();
@@ -225,7 +224,7 @@
     <div class="inner" bind:this={inner}>
       {#if rows.length > shown.length}<div class="older"><button class="btn quiet" onclick={older}>Show earlier messages</button></div>{/if}
       {#each groups as group (group.page)}
-        <div class="page">
+        <div class="page" data-last={kind(group.rows.at(-1))} data-next={kind(shown[group.start + group.rows.length])}>
           {#each group.rows as row, offset (row.key)}
             {const i = $derived(group.start + offset)}
             {#if "tools" in row}
@@ -303,14 +302,19 @@
   .older { display: flex; justify-content: center; padding-bottom: 16px; }
   .row { margin-top: 20px; }
   .author { display: none; }
+  .page[data-last="user"] + .page > .answer:first-child .author,
   .mine + .answer .author, .page:first-child > .answer:first-child .author { display: block; font-size: 13px; font-weight: 500; color: var(--muted); margin-bottom: 4px; }
   .page:first-child > .row:first-child, .inner > .row:first-child { margin-top: 0; }
   .tools { margin-top: 8px; }
+  .page[data-last="tools"] + .row,
+  .page[data-last="tools"] + .page > .row:first-child,
   .tools + .row { margin-top: 20px; }
+  .page[data-next="tools"] > .answer:last-child,
   .answer:has(+ .tools) { color: var(--text-2); }
   .result { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; color: var(--text-2); font-size: 14px; font-weight: 550; }
   .result :global(svg) { color: var(--green); }
   .result::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+  .page[data-last="user"] + .page > .answer:first-child .result,
   .mine + .answer .result { display: none; }
   .mine { margin-top: 32px; }
   .mine button { color: var(--text-2); font-weight: 500; background: var(--surface); padding: 4px 8px; border-radius: var(--r-s); }
