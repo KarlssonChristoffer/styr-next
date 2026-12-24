@@ -141,12 +141,12 @@ impl Threads {
         let mut lives = HashMap::new();
         let mut unreadable = HashMap::new();
         let mut threads = store.threads()?;
-        store.recover_pending(&mut threads)?;
-        let open_questions = store.threads_with_open_questions()?;
+        let mut interrupted = store.threads_with_open_questions()?;
+        interrupted.extend(threads.iter().filter(|t| matches!(t.state, State::Working | State::NeedsYou)).map(|t| t.id.clone()));
+        store.recover_pending(&mut threads, &interrupted)?;
         for mut thread in threads {
             // No engine survives the server, so whatever ran was cut off.
-            let cut = matches!(thread.state, State::Working | State::NeedsYou) || open_questions.contains(&thread.id);
-            if cut {
+            if interrupted.contains(&thread.id) {
                 thread.state = State::Failed;
                 thread.activity = None;
                 thread.wants = None;
@@ -161,15 +161,9 @@ impl Threads {
                     }
                     Err(error) => return Err(error),
                 };
-                for mut item in items {
-                    if close(&mut item.body, "gone") {
-                        store.save_item(&item)?;
-                    }
-                }
+                let closed = items.into_iter().filter_map(|mut item| close(&mut item.body, "gone").then_some(item));
                 let text = "Styr startade om mitt i arbetet. Skriv \"fortsätt\" så tar agenten vid där den var.".to_string();
-                store.add_item(&thread.id, &mut Item { id: 0, ts: now(), body: Body::Note { text } })?;
-                thread.unsent = store.unsent(&thread.id)?;
-                store.save_thread(&thread)?;
+                store.recover_interrupted(&mut thread, closed, Item { id: 0, ts: now(), body: Body::Note { text } })?;
             }
             lives.insert(thread.id.clone(), Arc::new(Mutex::new(Live::new(thread))));
         }
@@ -1711,7 +1705,15 @@ mod tests {
         db.execute_batch("DROP TRIGGER cut; DROP INDEX IF EXISTS open_questions;")?;
         db.execute("INSERT INTO items(thread,data) VALUES (?1,'bad JSON')", [&broken])?;
         let damaged = db.last_insert_rowid();
-        assert!(Store::open(&path)?.threads()?.iter().all(|t| t.state == State::Idle));
+        let store = Store::open(&path)?;
+        assert!(store.threads()?.iter().all(|t| t.state == State::Idle));
+        let body = Body::User { uuid: "pending".into(), text: "keep".into(), images: vec![], status: "queued".into() };
+        store.add_item(&broken, &mut Item { id: 0, ts: now(), body })?;
+        drop(store);
+        let history = || -> rusqlite::Result<Vec<String>> {
+            db.prepare("SELECT data FROM items WHERE thread = ?1 ORDER BY id")?.query_map([&broken], |row| row.get(0))?.collect()
+        };
+        let original = history()?;
 
         for _ in 0..2 {
             let hub = Threads::new(Store::open(&path)?)?;
@@ -1724,6 +1726,7 @@ mod tests {
             assert!(hub.read(&broken).await.expect_err("damaged history").to_string().contains("historik"));
             let raw: String = db.query_row("SELECT data FROM items WHERE id = ?1", [damaged], |r| r.get(0))?;
             assert_eq!(raw, "bad JSON");
+            assert_eq!(history()?, original, "unreadable history must stay intact");
             assert!(hub.read(&healthy).await?.1.is_empty());
             hub.patch(&healthy, &json!({"title":"still usable"})).await?;
             assert_eq!(hub.runs.load(Ordering::Relaxed), 0);
@@ -1909,5 +1912,69 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    async fn interrupted_question_recovery(cut: &str) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let hub = Threads::new(Store::open(&path)?)?;
+        let cwd = dir.path().to_string_lossy();
+        hub.trust(&cwd)?;
+        let id = hub.create(&cwd, None, None, false, "background").await?.id;
+        // Two requests reached disk before the thread's idle state could change.
+        for request in ["a", "b"] {
+            let body = Body::Ask {
+                request: request.into(),
+                tool_id: None,
+                what: "permission".into(),
+                tool: "Bash".into(),
+                input: json!({}),
+                rules: vec![],
+                reason: None,
+                status: "open".into(),
+                answer: None,
+            };
+            hub.store.add_item(&id, &mut Item { id: 0, ts: now(), body })?;
+        }
+        let original = serde_json::to_value(hub.store.items(&id)?)?;
+        drop(hub);
+
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(cut)?;
+        assert!(Threads::new(Store::open(&path)?).is_err());
+        db.execute_batch("DROP TRIGGER cut")?;
+        let store = Store::open(&path)?;
+        assert_eq!(store.threads()?[0].state, State::Idle);
+        assert_eq!(serde_json::to_value(store.items(&id)?)?, original, "partial restart committed");
+        drop(store);
+
+        for _ in 0..2 {
+            let hub = Threads::new(Store::open(&path)?)?;
+            let thread = hub.list().await.remove(0);
+            assert_eq!(thread.state, State::Failed);
+            assert!(thread.unread && thread.activity.is_none() && thread.wants.is_none());
+            let (_, items) = hub.read(&id).await?;
+            assert_eq!(items.len(), 3);
+            assert!(matches!(items[2].body, Body::Note { .. }));
+            for item in &items[..2] {
+                let Body::Ask { request, status, answer: None, .. } = &item.body else { anyhow::bail!("unexpected decision") };
+                assert_eq!(status, "gone");
+                for choice in ["allow", "allow_thread", "deny"] {
+                    assert!(hub.answer(&id, request, choice, None, None).await.is_err());
+                }
+            }
+            assert_eq!(hub.runs.load(Ordering::Relaxed), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn question_recovery_rolls_back_when_notice_fails() -> Result<()> {
+        interrupted_question_recovery("CREATE TRIGGER cut BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT,'notice'); END;").await
+    }
+
+    #[tokio::test]
+    async fn question_recovery_rolls_back_when_status_fails() -> Result<()> {
+        interrupted_question_recovery("CREATE TRIGGER cut BEFORE UPDATE ON threads BEGIN SELECT RAISE(ABORT,'status'); END;").await
     }
 }
