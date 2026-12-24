@@ -266,6 +266,59 @@ async fn a_message_the_next_agent_cannot_get_is_kept() {
     taken_back_while_a_deaf_agent_is_replaced(true).await;
 }
 
+/// The withdrawal gives up before the deaf agent is replaced. The message is still not passed on: it is kept, and can
+/// be sent again once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawal_that_times_out_before_the_agent_is_replaced_keeps_the_message_back() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("döv").await;
+    styr.until(&t, "read", |_, i| i[0]["status"] == "read").await;
+    for text in ["ångrat", "andra"] {
+        styr.send(&t, text).await;
+    }
+    let items = styr.until(&t, "both wait", |_, i| i.iter().filter(|x| x["status"] == "queued").count() == 2).await;
+    let since = std::time::Instant::now();
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await.0, 200);
+    let (status, body) = styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": items[1]["uuid"] })).await;
+    assert_ne!(status, 200, "{body}");
+    assert!(body.to_string().contains("Agenten svarar inte just nu"), "{body}");
+    assert!(since.elapsed() < Duration::from_secs(8), "the withdrawal must give up before the agent is replaced");
+
+    let settled = |i: &[Value]| of(i, "user").iter().all(|u| u["status"] == "read" || u["status"] == "failed");
+    let items = styr
+        .until(&t, "the new agent is done", |t, i| {
+            t["state"] == "idle" && settled(i) && said(i).contains("andra") && i.last().unwrap()["kind"] == "turn"
+        })
+        .await;
+    let users = |items: &[Value]| {
+        let mut users: Vec<_> = of(items, "user")
+            .iter()
+            .map(|u| (u["text"].as_str().unwrap().to_string(), u["status"].as_str().unwrap().to_string()))
+            .collect();
+        users.sort_unstable();
+        users
+    };
+    let user = |text: &str, status: &str| (text.to_string(), status.to_string());
+    assert_eq!(users(&items), [user("andra", "read"), user("döv", "read"), user("ångrat", "failed")]);
+    assert_eq!(said(&items), "Du skrev: andra");
+    assert_eq!(styr.thread(&t).await["unsent"], 1);
+
+    let kept = of(&items, "user").into_iter().find(|u| u["text"] == "ångrat").unwrap();
+    let (path, which) = (format!("/api/threads/{t}/again"), json!({ "uuid": kept["uuid"] }));
+    let (one, two) = tokio::join!(styr.post(&path, which.clone()), styr.post(&path, which.clone()));
+    assert_eq!([one.0, two.0].iter().filter(|&&status| status == 200).count(), 1, "{one:?} {two:?}");
+
+    let items = styr
+        .until(&t, "sent again", |t, i| {
+            t["state"] == "idle" && settled(i) && said(i).contains("ångrat") && i.last().unwrap()["kind"] == "turn"
+        })
+        .await;
+    assert_eq!(users(&items), [user("andra", "read"), user("döv", "read"), user("ångrat", "read")]);
+    assert_eq!(said(&items), "Du skrev: andraDu skrev: ångrat");
+    assert_eq!(styr.thread(&t).await["unsent"], 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_list_says_what_is_wanted_and_the_clock_leaves_out_the_wait() {
     let dir = TempDir::new().unwrap();
