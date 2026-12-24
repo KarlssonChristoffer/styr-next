@@ -16,11 +16,32 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  let acceptWithdrawal;
  const withdrawal=new Promise(r=>acceptWithdrawal=r);
  const thread={id:"trial",title:"Provtråd",cwd:"/tmp/project",state:"working",created:1,updated:1};
+ const now = Date.now();
+ const active = {state:"working",created:now,updated:now,activity:{phase:"thinking",since:now}};
+ const review = {...active,id:"review",title:"Granska backupjobbet",cwd:"ssh://studio/projects/drift",state:"needs_you",
+   activity:null,wants:{what:"permission",tool:"Bash",text:"Köra kommandot"},updated:now-70000};
+ const chat = {...active,id:"chat",title:"Återställ utkast vid trådbyte",cwd:"/tmp/styr-next",branch:"morning",
+   state:"idle",activity:null,updated:now-90000,pr:{url:"https://example.org/pull/2",number:2,isDraft:true,state:"OPEN",checks:"passed"}};
+ const threads = [review,{...active,id:"rules",title:"Kontrollera namngivning",cwd:"ssh://studio/projects/verktyg"},
+   {...thread,...active},chat,{...chat,id:"done",archived:true,title:"Äldre tråd"}];
+ const messages = [
+   {kind:"user",uuid:"a",status:"read",images:[],text:"Vad händer om jag tar tillbaka ett meddelande och byter tråd innan servern svarar?"},
+   {kind:"text",done:true,text:"Jag följer meddelandet från chatten till det sparade utkastet och provar med ett fördröjt svar."},
+   {kind:"tool",tool_id:"read",name:"Read",input:{file_path:"drafts.ts"},status:"ok",images:[],output:""},
+   {kind:"text",done:true,text:"Jag hittade ett fel. När du bytte tråd försvann den gamla skrivrutan innan servern hann svara. Då kunde meddelandet gå förlorat.\n\n**Nu hamnar meddelandet i rätt tråd.** Om det redan finns ett utkast läggs den återtagna texten ovanför det du har skrivit. Bilder följer också med.\n\nJag provade samma fördröjning i Firefox, Chrome och WebKit. Alla tre behöll både texten och bilden."},
+   {kind:"turn",result:"done",ms:33000}
+ ].map((m,i)=>({...m,id:i+1,ts:chat.updated}));
  const item={kind:"user",uuid:"test",id:1,ts:1,images:[],text:"Återtaget",status:"queued"};
  await page.route("**/*",async route=>{
  const url=new URL(route.request().url());
+ if (url.pathname==="/api/threads/chat") return route.fulfill({json:{rev:1,items:messages}});
+ if (url.pathname==="/api/threads/review") return route.fulfill({json:{rev:1,items:[
+   {...messages[0],text:"Kontrollera nattens säkerhetskopia utan att ändra några filer."},
+   {...messages[1],text:"Jag vill läsa rapporten från nattens körning. Kommandot visar de senaste 20 raderna."},
+   {kind:"ask",id:3,ts:now,what:"permission",tool:"Bash",request:"test",rules:[],status:"open",input:{command:"tail -n 20 backup.log"}}
+ ]}});
  if (url.pathname==="/api/trust") return route.fulfill({json:{trusted:false,git:false}});
- if (url.pathname==="/api/state") return route.fulfill({json:{folders:[],threads:[thread],claude:true,limit:null}});
+ if (url.pathname==="/api/state") return route.fulfill({json:{folders:[],threads,claude:true,limit:null}});
  if (url.pathname==="/api/threads/trial") return route.fulfill({json:{rev:1,items:[item]}});
  if (url.pathname==="/api/threads/trial/withdraw") { await withdrawal; return route.fulfill({json:{}}); }
  if (url.pathname==="/api/threads") {await delay;return route.fulfill({status:503,json:{error:"Provfel"}})}
@@ -74,6 +95,20 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await openThread.click();
  assert.equal(await box.inputValue(),"Återtaget\nUtkast");
  console.log(name,"withdrawal after switching threads passed");
+ await page.setViewportSize({width:1360,height:850});
+ const capture = async view => {
+   await page.evaluate(()=>document.fonts.ready);
+   if (name==="chrome" && process.env.SHOTS) await page.screenshot({path:process.env.SHOTS+"-"+view+".png",animations:"disabled"});
+ };
+ await page.getByText(chat.title,{exact:true}).click();
+ await page.getByText("Nu hamnar meddelandet i rätt tråd.").waitFor();
+ await capture("chat");
+ const start = await page.locator("main .mine").first().boundingBox();
+ await page.keyboard.press("Control+j");
+ await page.locator("main .ask").waitFor();
+ await capture("ask");
+ assert(start.y < 200,"Short conversation starts near the thread header");
+ assert.equal(await page.locator("nav [aria-current=true] .project").innerText(),"studio · drift");
  assert.equal(errors.length,0);
  } catch(e){console.log(name,e.name,String(e.message).split("\n")[0].slice(0,125)); process.exitCode=1}
  finally {await browser?.close()}
