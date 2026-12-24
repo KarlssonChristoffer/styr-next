@@ -1,4 +1,11 @@
 // Run against a private loopback styrd and fake_claude. Never use an existing server or project.
+const select = require("./recovery-options.cjs");
+const options = select(process.argv.slice(2), process.env);
+if (!options) {
+  console.error(select.usage);
+  process.exit(2);
+}
+const { mode, engines } = options;
 const { chromium, firefox, webkit } = require("playwright-core");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -6,6 +13,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { setTimeout: sleep } = require("node:timers/promises");
 
+const browsers = { chrome: chromium, webkit, firefox };
 let windowOrigin;
 const bin = path.resolve(process.env.CARGO_TARGET_DIR || "target", "debug");
 const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe" : ""));
@@ -400,7 +408,8 @@ async function compareServers(home, a, cwd) {
   try { await backup(db, path.join(copy, "styr.db")); } finally { db.close(); }
   await withServer(copy, async other => {
     assert.ok(other.token !== a.token);
-    for (const [name, engine] of Object.entries({ firefox, chrome: chromium, webkit })) {
+    for (const name of engines) {
+      const engine = browsers[name];
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try { await outbox(browser, a, other, id); console.log(name, "outbox"); }
       finally { await browser.close(); }
@@ -1445,7 +1454,7 @@ async function reusedWithdrawal(browser, home, cwd, otherThread) {
       const receipt = await response;
       assert.deepEqual(receipt.request().postDataJSON(), { uuid, text, images });
       console.log("withdrawn ID", otherThread ? "other thread" : "same thread", receipt.status());
-      assert.equal(receipt.status(), otherThread || process.argv.includes("--replacement") ? 400 : 200);
+      assert.equal(receipt.status(), otherThread || mode === "--replacement" ? 400 : 200);
       await check(page, server.api);
       await page.reload();
       await check(page, server.api);
@@ -1462,7 +1471,7 @@ async function reusedWithdrawal(browser, home, cwd, otherThread) {
 
 async function withServer(home, use) {
   const child = spawn(exe("styrd"), [], { stdio: "ignore", windowsHide: true,
-    env: { ...process.env, STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: process.argv.includes("--revision") ? "1" : "25" } });
+    env: { ...process.env, STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: mode === "--revision" ? "1" : "25" } });
   const exited = new Promise(resolve => child.once("exit", resolve));
   let api;
   try {
@@ -1494,10 +1503,10 @@ async function runEngine(name, engine) {
   await new Promise(resolve => windowServer.listen(0, "127.0.0.1", resolve));
   windowOrigin = "http://127.0.0.1:" + windowServer.address().port;
   try {
-    if (process.argv.includes("--withdrawn-id") || process.argv.includes("--replacement")) {
+    if (mode === "--withdrawn-id" || mode === "--replacement") {
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
-        if (process.argv.includes("--replacement")) {
+        if (mode === "--replacement") {
           await replacementReceipt(browser, home, cwd);
           console.log(name, "verified replacement and rejected wrong image");
         }
@@ -1513,17 +1522,17 @@ async function runEngine(name, engine) {
     await withServer(home, async server => {
       const { api, origin, token } = server;
       await api("trust", { cwd });
-      if (process.argv.includes("--outbox")) return compareServers(home, server, cwd);
+      if (mode === "--outbox") return compareServers(home, server, cwd);
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
-        if (process.argv.includes("--tab-pictures")) {
+        if (mode === "--tab-pictures") {
           await competingDrafts(browser, server, cwd, "resume");
           await competingDrafts(browser, server, cwd, "large-copy");
           console.log(name, "tab picture recovery passed");
           return;
         }
-        if (process.argv.includes("--large")) return await largeFollowups(browser, server, cwd);
-        if (process.argv.includes("--revision")) {
+        if (mode === "--large") return await largeFollowups(browser, server, cwd);
+        if (mode === "--revision") {
           console.log("Loopback ports", new URL(origin).port, new URL(windowOrigin).port);
           await interruptedFirst(browser, server, cwd);
           await competingFirst(browser, server, cwd, false);
@@ -1532,7 +1541,7 @@ async function runEngine(name, engine) {
           await raceRevision(browser, server, cwd, true, 2);
           return;
         }
-        if (process.argv.includes("--close")) {
+        if (mode === "--close") {
           for (const scenario of ["pending-edit", "closed", "refused", "edited", "real"]) {
             try {
               await closedAfterEnter(browser, server, cwd, scenario);
@@ -1544,7 +1553,7 @@ async function runEngine(name, engine) {
           }
           return;
         }
-        if (process.argv.includes("--drafts")) {
+        if (mode === "--drafts") {
           for (const scenario of ["race", "conflict", "quota", "first", "receipt"]) {
             try {
               await competingDrafts(browser, server, cwd, scenario);
@@ -1556,7 +1565,7 @@ async function runEngine(name, engine) {
           }
           return;
         }
-        if (process.argv.includes("--first")) {
+        if (mode === "--first") {
           for (const [what, how] of Object.entries({
             live: { concurrent: "live" }, concurrent: { restart: true, concurrent: true }, reload: {}, withdrawn: { withdraw: true },
             restart: { restart: true }, edited: { change: "edited message" }, "edited after restart": { restart: true, change: "edited message" },
@@ -1568,17 +1577,18 @@ async function runEngine(name, engine) {
           }
           return;
         }
-        if (process.argv.includes("--response")) {
+        if (mode === "--response") {
           console.log("Loopback ports", new URL(origin).port, new URL(windowOrigin).port);
           return await require("./response.cjs")(browser, server, cwd, windowOrigin, serve);
         }
-        if (process.argv.includes("--decisions")) {
+        if (mode === "--decisions") {
           await decisions(browser, server, cwd);
           console.log(name, "two decisions with one agent request ID");
           await decisions(browser, server, cwd, true);
           console.log(name, "reconnect and 503 before and after decision delivery");
           return;
         }
+        assert.equal(mode, "", "Missing probe implementation");
         for (const scenario of ["crowded", "exhausted", "replace", "full", "stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
           console.log(name, scenario);
           await probe(browser, scenario, origin, token, api, cwd);
@@ -1592,9 +1602,9 @@ async function runEngine(name, engine) {
 }
 // Do not carry outstanding fake turns or browser state between engines.
 async function run() {
-  if (process.argv.includes("--response")) return runEngine("chrome", chromium);
-  if (process.argv.includes("--outbox")) return runEngine();
-  for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) if ((process.env.ENGINE ?? name) === name) await runEngine(name, engine);
+  console.log("Recovery probe", mode || "default", engines.join(", "));
+  if (mode === "--outbox") return runEngine();
+  for (const name of engines) await runEngine(name, browsers[name]);
 }
 
 run().catch(error => {

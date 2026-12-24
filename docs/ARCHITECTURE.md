@@ -114,7 +114,9 @@ done
 All five probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebKit. Check all three results per file.
 
 ### Windows response timing
-<!-- covers: tests/response.cjs, tests/withdraw-recovery.test.cjs -->
+<!-- covers: tests/response.cjs, tests/withdraw-recovery.test.cjs, tests/recovery-options.cjs, tests/recovery-options.test.cjs, tools/measure-window.ps1 -->
+
+Run the withdrawal runner without arguments for ordinary recovery, or with exactly one documented flag. It prints the selected probe and engines. Leave ENGINE unset for all three engines or choose chrome, webkit or firefox. Response timing uses Chrome only. Invalid modes, incompatible engines and invalid round counts for --revision or --close exit with code 2 before opening ports. Run `node --test tests/recovery-options.test.cjs` to check selection. The separate Windows sampler in tools/measure-window.ps1 supports a default run, -Day, -Baseline or -Compare.
 
 With the built app, debug server and fake agent, installed Chrome, playwright-core on NODE_PATH and permission for two temporary loopback ports, run `node tests/withdraw-recovery.test.cjs --response`. This uses a fresh profile and test data. Let it finish so both listeners close. It prints the ports, browser version, individual samples, median and maximum in milliseconds.
 
