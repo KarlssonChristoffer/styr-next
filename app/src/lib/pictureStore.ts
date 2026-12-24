@@ -95,6 +95,7 @@ async function restorePins(scope: string) {
     const pin = pinOf(raw);
     if (!raw || !pin) continue;
     const ids = JSON.stringify(references(raw));
+    owner ??= entryOwner();
     const checkpoint = JSON.parse(raw);
     // For older records only resume ownership on reload or history traversal.
     const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
@@ -194,6 +195,8 @@ export function unpack(raw: string, allowMissing = false) {
 }
 
 function cache(id: string, data: string) {
+  // Establish ownership before pagehide, only for staged picture bytes.
+  owner ??= entryOwner();
   byData.set(data, id);
   byId.set(id, data);
 }
@@ -222,7 +225,6 @@ export async function stagePicture(data: string) {
 export async function openPictures(scope: string) {
   pinPrefix = "thread-draft:" + scope + ":picture-pin:";
   if (typeof navigator === "undefined" || !navigator.locks) return;
-  owner = entryOwner();
   let collect = true;
   try {
     await restorePins(scope);
