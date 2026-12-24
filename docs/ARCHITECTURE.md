@@ -64,7 +64,13 @@ Remember the port that acknowledged a stop. A changed port can indicate a replac
 
 Each request requires a fresh unauthenticated `/health` response with HTTP 200 and a nonempty `styr` version string in JSON. Recheck both locks and the port before sending the key. These checks do not authenticate the process. A program imitating Styr on an old port could receive the key. A Styr server with another data folder rejects it and keeps running.
 
-`--quit` cannot see a server that has not taken the lock within that half second, or version 0.2.0, which has no lock. `installer.nsh` runs the installed program, so an upgrade uses the previous version's `--quit`. It ignores the exit code and continues after a failure.
+`--quit` cannot see a server that has not taken the lock within that half second, or version 0.2.0, which has no lock. The installer covers both cases by checking the program file.
+
+Tauri calls `installer.nsh` before copying files in the install section or deleting files in the uninstall section. If you choose to uninstall the previous version first, Tauri runs that version’s uninstaller before the new install section. It may already have removed program files. The new hook cannot undo that.
+
+The hook runs the installed `styr.exe --quit` and stops on any answer other than 0, including when the program cannot start or takes over a minute. An upgrade uses the previous version's `--quit`, which can say 0 too early. The hook therefore also opens `styrd.exe` for writing, which Windows refuses while it runs, and asks again up to ten times. Without this, a silent install skips the locked server file and leaves two versions mixed. A clean install has neither file and goes straight on.
+
+A person can choose to try again. Silent (`/S`) and passive (`/P`) runs abort without a question. The hook uses `WriteErrorToConsole` and `$PassiveMode` from Tauri's template, so check it when upgrading the Tauri CLI. A renamed macro fails the build. WebView2 may already have been installed when the hook stops. `tests/package.test.mjs` checks the source of the hook, not its behavior on Windows.
 
 Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The ordinary tests use private data folders without listening on ports. The two-process startup test above is opt-in.
 

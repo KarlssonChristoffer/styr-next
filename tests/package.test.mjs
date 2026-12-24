@@ -36,3 +36,28 @@ test("the Windows installer uses English", () => {
   const nsis = json("shell/tauri.conf.json").bundle.windows.nsis;
   assert.deepEqual(nsis.languages, ["English"]);
 });
+
+test("the installer stops if it cannot confirm the server has stopped", () => {
+  const code = readFileSync("shell/installer.nsh", "utf8").replace(/\r\n/g, "\n").replace(/^\s*;.*$/gm, "");
+  const macro = name => code.match(new RegExp(`!macro ${name}\\n([\\s\\S]*?)!macroend`))?.[1] ?? "";
+  // Installing and uninstalling go through the same check, and nothing else runs the program.
+  for (const hook of ["NSIS_HOOK_PREINSTALL", "NSIS_HOOK_PREUNINSTALL"]) {
+    assert.equal(macro(hook).trim(), "!insertmacro STOP_STYR_SERVER", hook);
+  }
+  assert.equal(code.match(/nsExec::/g).length, 1);
+  const stop = macro("STOP_STYR_SERVER");
+  // A clean install has no program to ask. Otherwise the answer is read, also when it is "error" or "timeout".
+  assert.match(
+    stop,
+    /StrCpy \$0 0\s+\$\{If\} \$\{FileExists\} "\$INSTDIR\\styr\.exe"\s+nsExec::Exec \/TIMEOUT=\d+ '"\$INSTDIR\\styr\.exe" --quit'\s+Pop \$0\s+\$\{EndIf\}/,
+  );
+  // Older versions say 0 too early, so the server's file is tried as well before going on.
+  assert.match(stop, /\$\{If\} \$0 == 0\s+\$\{AndIf\} \$\{FileExists\} "\$INSTDIR\\styrd\.exe"\s+ClearErrors\s+FileOpen \$0 "\$INSTDIR\\styrd\.exe" a/);
+  assert.equal(stop.match(/\$\{ExitDo\}/g).length, 1);
+  assert.match(stop, /\$\{If\} \$0 == 0\s+\$\{ExitDo\}/);
+  // Only a person is asked. Silent and passive runs stop by themselves.
+  assert.match(stop, /\$\{If\} \$\{Silent\}[\s\S]*?Abort\s+\$\{ElseIf\} \$PassiveMode = 1\s+Abort [\s\S]*?\$\{ElseIfNot\} \$\{Cmd\} `MessageBox MB_RETRYCANCEL/);
+  const message = code.match(/^!define STYR_NOT_STOPPED "([^"]+)"/m)?.[1] ?? "";
+  assert.doesNotMatch(message, /left as they are|unchanged|untouched/i);
+  assert.match(message, /^Could not confirm that the Styr server has stopped\. Close Styr, wait a moment and try again\./);
+});
