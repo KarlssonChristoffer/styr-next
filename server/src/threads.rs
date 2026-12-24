@@ -2305,8 +2305,10 @@ impl Threads {
                 }
                 close(b, if matches!(result, "stopped" | "interrupted") { "stopped" } else { "gone" });
             });
+            // One that was read in this turn stays where it was read.
+            let read = |item: &Item| matches!(&item.body, Body::User { status, .. } if status == "read");
             if waiting.contains(&id) && id != live.first {
-                live.left.extend(closed);
+                live.left.extend(closed.filter(|item| !read(item)));
             }
         }
         if !engine {
