@@ -110,6 +110,10 @@ impl Live {
 
 const UNREADABLE: &str = "Styr cannot read the thread history. The thread is still here. Restore its history before continuing.";
 
+/// Said to the agent, which is the one that can tell the user: a note about it could not be saved either.
+const UNSAVED_REQUEST: &str = "Styr could not save this request, so it was refused without asking the user. \
+                               Do not try it another way. Tell the user that Styr could not save it.";
+
 pub struct Threads {
     pub store: Store,
     lives: StdMutex<HashMap<String, Arc<Mutex<Live>>>>,
@@ -1163,7 +1167,16 @@ impl Threads {
             status: "open".into(),
             answer: None,
         };
-        let item = self.add(live, body);
+        let mut item = Item { id: 0, ts: now(), body };
+        if let Err(e) = self.store.add_item(&live.thread.id, &mut item) {
+            // Without a number of its own it would take the place of another request, and a yes to one could run the other.
+            saved(Err(e));
+            if let Some(proc) = &live.proc {
+                proc.send(claude::answer(request, json!({ "behavior": "deny", "message": UNSAVED_REQUEST })));
+            }
+            return;
+        }
+        self.announce(live, &item);
         live.asks.insert(request.into(), item.id);
         live.open.insert(item.id, item);
         live.asked_at.get_or_insert(now());
