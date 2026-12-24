@@ -131,8 +131,8 @@ async fn nothing_starts_once_shutdown_has_begun() -> Result<()> {
     let folder = dir.path().to_string_lossy();
     let failed = uuid::Uuid::now_v7().to_string();
     let store = Store::open(&db)?;
-    store.trust(&folder)?;
     let hub = Threads::new(store)?;
+    hub.trust(&folder)?;
     let busy = hub.create(&folder, None, None, false, "busy").await?.id;
     let idle = hub.create(&folder, None, None, false, "idle").await?.id;
     let body = Body::User { uuid: failed.clone(), text: "never read".into(), images: vec![], status: "failed".into() };
