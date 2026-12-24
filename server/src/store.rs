@@ -144,3 +144,150 @@ impl Store {
         Ok(self.db().query_row("SELECT media, bytes FROM images WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const SIZES: [usize; 4] = [100, 1_000, 10_000, 50_000];
+    const READS: usize = 30;
+    const WRITES: usize = 500;
+
+    /// A made-up turn of ten items: one message, six tool calls, two answers and the end of the turn.
+    fn item(n: usize) -> Item {
+        let body = match n % 10 {
+            0 => Body::User { uuid: format!("bench-{n}"), text: "Å fix this. ".repeat(16), images: vec![], status: "read".into() },
+            1..=6 => Body::Tool {
+                tool_id: format!("tool-{n}"),
+                name: "Bash".into(),
+                input: json!({ "command": "cargo test -p styrd", "description": "Run the tests" }),
+                output: "test result: ok. 16 passed\n".repeat(74),
+                status: "ok".into(),
+                ended: Some(1),
+                inside: None,
+                steps: 0,
+                images: vec![],
+            },
+            7 | 8 => Body::Text { text: "A synthetic answer. ".repeat(50), done: true },
+            _ => Body::Turn { ms: 1_000, result: "done".into(), error: None },
+        };
+        Item { id: 0, ts: n as i64, body }
+    }
+
+    /// Milliseconds each run took, fastest first.
+    fn time<T>(runs: usize, mut run: impl FnMut() -> T) -> Vec<f64> {
+        let mut took: Vec<f64> = (0..runs)
+            .map(|_| {
+                let start = Instant::now();
+                let out = black_box(run());
+                let ms = start.elapsed().as_secs_f64() * 1e3;
+                drop(out);
+                ms
+            })
+            .collect();
+        took.sort_by(f64::total_cmp);
+        took
+    }
+
+    fn report(size: usize, what: &str, took: &[f64]) {
+        let at = |share: f64| took[((took.len() - 1) as f64 * share).round() as usize];
+        println!("{size:>6}  {what:<22} median {:>9.3}  p95 {:>9.3}  max {:>9.3} ms", at(0.5), at(0.95), at(1.0));
+    }
+
+    fn rows(store: &Store, thread: &str) -> Vec<(i64, String)> {
+        let db = store.db();
+        let mut q = db.prepare_cached("SELECT id, data FROM items WHERE thread = ?1 ORDER BY id").unwrap();
+        q.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
+    /// Writes only to a temporary folder. Times are warm unless they say otherwise; "reopened" still has the system's file cache.
+    ///
+    /// cargo test --release --locked -p styrd --lib history_speed -- --ignored --nocapture
+    #[test]
+    #[ignore = "benchmark: prints timings and checks no limit"]
+    fn history_speed() -> Result<()> {
+        for size in SIZES {
+            let folder = tempfile::tempdir()?;
+            let path = folder.path().join("bench.db");
+            let store = Store::open(&path)?;
+            {
+                let mut db = store.db();
+                let all = db.transaction()?;
+                // Other threads share the table, their items in between the measured ones.
+                for n in 0..size.max(2_000) {
+                    if n < size {
+                        Store::insert_item(&all, "measured", &mut item(n))?;
+                    }
+                    if n < 2_000 {
+                        Store::insert_item(&all, &format!("other-{}", n % 20), &mut item(n))?;
+                    }
+                }
+                all.commit()?;
+            }
+            store.db().query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            drop(store);
+            println!("{size:>6}  database {:.1} MB", std::fs::metadata(&path)?.len() as f64 / 1e6);
+
+            let cold = time(READS, || Store::open(&path).unwrap().items("measured").unwrap());
+            report(size, "open + read, reopened", &cold);
+
+            let store = Store::open(&path)?;
+            let items = store.items("measured")?;
+            assert_eq!(items.len(), size);
+            assert!(items.windows(2).all(|two| two[0].id < two[1].id && two[0].ts < two[1].ts));
+            report(size, "items()", &time(READS, || store.items("measured").unwrap()));
+
+            // The parts of a read, and what api.rs does with it next: a copy of the handler's two steps, not the handler.
+            report(size, "  SQL, rows only", &time(READS, || rows(&store, "measured")));
+            let raw = rows(&store, "measured");
+            let parse = || raw.iter().map(|(_, data)| serde_json::from_str(data).unwrap()).collect::<Vec<Item>>();
+            report(size, "  JSON into Item", &time(READS, parse));
+            let into_value = || json!({ "rev": 0, "items": &items });
+            report(size, "reply: items to Value", &time(READS, into_value));
+            let value: Value = into_value();
+            report(size, "reply: Value to bytes", &time(READS, || serde_json::to_vec(&value).unwrap()));
+            println!("{size:>6}  reply {:.1} MB", serde_json::to_vec(&value)?.len() as f64 / 1e6);
+
+            report(size, "unsent()", &time(READS, || store.unsent("measured").unwrap()));
+
+            // Each new row is taken away again, untimed, so the history keeps its length.
+            for (what, n) in [("add_item(), text", 7), ("add_item(), tool", 1)] {
+                let mut took = vec![];
+                for _ in 0..WRITES {
+                    let mut new = item(n);
+                    took.extend(time(1, || store.add_item("measured", &mut new).unwrap()));
+                    store.delete_item(new.id)?;
+                }
+                took.sort_by(f64::total_cmp);
+                report(size, what, &took);
+            }
+            let mut took = vec![];
+            for n in 0..WRITES {
+                let mut new = item(0);
+                let Body::User { uuid, .. } = &mut new.body else { unreachable!() };
+                *uuid = format!("sent-{n}");
+                took.extend(time(1, || assert!(store.take_message("measured", &mut new, &[]).unwrap())));
+                store.delete_item(new.id)?;
+            }
+            took.sort_by(f64::total_cmp);
+            report(size, "take_message()", &took);
+
+            // What streaming does about once a second: rewrite the open answer.
+            // The answer grows each time: SQLite may skip a write that changes nothing.
+            let mut open = items.iter().rev().find(|i| matches!(i.body, Body::Text { .. })).unwrap().clone();
+            let mut took = vec![];
+            for _ in 0..WRITES {
+                let Body::Text { text, .. } = &mut open.body else { unreachable!() };
+                text.push_str("more ");
+                took.extend(time(1, || store.save_item(&open).unwrap()));
+            }
+            took.sort_by(f64::total_cmp);
+            report(size, "save_item(), text", &took);
+            assert_eq!(store.items("measured")?.len(), size);
+        }
+        Ok(())
+    }
+}
