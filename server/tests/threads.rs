@@ -134,6 +134,197 @@ async fn the_same_message_twice_is_sent_once() {
     assert_eq!(of(&items, "user").len(), 2);
 }
 
+const USED: &str = "This message ID already belongs to another message. Nothing was sent. Send it as a new message.";
+
+fn picture(media: &str, bytes: &str) -> Value {
+    use base64::Engine;
+    json!({ "media": media, "data": base64::engine::general_purpose::STANDARD.encode(bytes) })
+}
+
+/// Rows in the tables a message can end up in, read past the server.
+fn kept(dir: &TempDir) -> Vec<i64> {
+    let db = rusqlite::Connection::open(dir.path().join("styr.db")).unwrap();
+    let count = |table| db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+    ["items", "images", "sent", "withdrawn"].map(count).into()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_used_message_id_never_passes_for_another_message() {
+    let dir = TempDir::new().unwrap();
+    let mut styr = Styr::start(&dir).await;
+    let (t, other) = (styr.begin("hej").await, styr.begin("hej").await);
+    styr.done(&t).await;
+    styr.done(&other).await;
+    let (one, two) = (picture("image/png", "one"), picture("image/png", "two"));
+    let pictured = json!({ "uuid": id(), "text": "Å ", "images": [one, two] });
+    let plain = json!({ "uuid": id(), "text": "bara text" });
+    let to = |thread: &str| format!("/api/threads/{thread}/send");
+    for (turns, message) in [(2, &pictured), (3, &plain)] {
+        assert_eq!(styr.post(&to(&t), message.clone()).await, (200, json!({})));
+        styr.until(&t, "read", |t, i| t["state"] == "idle" && of(i, "turn").len() == turns).await;
+    }
+
+    let but = |message: &Value, key: &str, value: Value| {
+        let mut changed = message.clone();
+        changed[key] = value;
+        changed
+    };
+    let wrong = [
+        ("another text", &t, but(&pictured, "text", json!("B "))),
+        ("a trimmed text", &t, but(&pictured, "text", json!("Å"))),
+        ("no text", &t, but(&pictured, "text", json!(""))),
+        ("no pictures", &t, but(&pictured, "images", json!([]))),
+        ("a picture less", &t, but(&pictured, "images", json!([one]))),
+        ("a picture more", &t, but(&pictured, "images", json!([one, two, two]))),
+        ("another order", &t, but(&pictured, "images", json!([two, one]))),
+        ("another picture", &t, but(&pictured, "images", json!([one, picture("image/png", "tvo")]))),
+        ("another image type", &t, but(&pictured, "images", json!([one, picture("image/gif", "two")]))),
+        ("a first picture", &t, but(&plain, "images", json!([one]))),
+        ("another thread", &other, pictured.clone()),
+        ("another thread and text", &other, but(&plain, "text", json!("B"))),
+    ];
+    for restarted in [false, true] {
+        if restarted {
+            styr.server.abort();
+            styr.threads.shut_down().await;
+            styr = Styr::start(&dir).await;
+        }
+        let before = (kept(&dir), styr.items(&t).await, styr.items(&other).await);
+        let mut news = styr.threads.listen();
+        let mut accepted = vec![];
+        for (what, thread, message) in &wrong {
+            let answer = styr.post(&to(thread), message.clone()).await;
+            if answer != (400, json!({ "error": USED })) {
+                accepted.push((what, answer));
+            }
+        }
+        assert!(accepted.is_empty(), "restarted: {restarted}, not refused: {accepted:?}");
+        for message in [&pictured, &plain] {
+            assert_eq!(styr.post(&to(&t), message.clone()).await, (200, json!({})), "restarted: {restarted}");
+        }
+        assert!(news.try_recv().is_err(), "a repeated ID was announced");
+        assert_eq!((kept(&dir), styr.items(&t).await, styr.items(&other).await), before);
+        assert!(
+            !restarted || !styr.threads.has_engine(&t).await && !styr.threads.has_engine(&other).await,
+            "a repeated ID started an agent"
+        );
+    }
+}
+
+/// Whichever comes first owns the ID. Its own retries succeed and all others are told that theirs was not sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn different_messages_with_one_id_at_once_leave_one_winner() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let threads = [styr.begin("hej").await, styr.begin("hej").await];
+    for t in &threads {
+        styr.done(t).await;
+    }
+    for round in 0..10 {
+        let uuid = id();
+        let bodies: Vec<_> = (0..12)
+            .map(|n| {
+                let images = json!([picture("image/png", if n % 3 == 0 { "one" } else { "two" })]);
+                (&threads[n % 2], json!({ "uuid": uuid, "text": format!("text {}", n % 3 / 2), "images": images }))
+            })
+            .collect();
+        let sends = bodies.iter().map(async |(t, body)| styr.post(&format!("/api/threads/{t}/send"), body.clone()).await);
+        let answers = futures::future::join_all(sends).await;
+        let mut saved = vec![];
+        for t in &threads {
+            saved.extend(styr.items(t).await.into_iter().filter(|i| i["uuid"] == uuid.as_str()).map(|i| (t, i)));
+        }
+        let [(thread, item)] = &saved[..] else { panic!("round {round}: {saved:?}") };
+        let shown = styr.http.get(format!("{}/api/images/{}", styr.base, item["images"][0])).bearer_auth(TOKEN).send().await.unwrap();
+        let shown = picture("image/png", &shown.text().await.unwrap());
+        for ((to, body), (status, answer)) in bodies.iter().zip(&answers) {
+            let same = to == thread && body["text"] == item["text"] && body["images"][0] == shown;
+            assert_eq!(*status, if same { 200 } else { 400 }, "round {round}: {body} {answer}");
+        }
+    }
+    assert_eq!(kept(&dir)[1], 10, "a refused message left its picture");
+}
+
+/// An ID outlives its message. What was taken back or sent again under a new ID never returns, also when its content can no
+/// longer be compared: then only the thread is known, and a retry there is still answered as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_never_brings_back_what_was_taken_back_or_sent_again() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let other = styr.begin("hej").await;
+    styr.done(&other).await;
+    let t = styr.begin("långsamt").await;
+    styr.until(&t, "tool runs", |t, _| t["activity"]["tool"]["input"].is_object()).await;
+    let to = |thread: &str| format!("/api/threads/{thread}/send");
+    let with = |uuid: &str, text: &str| json!({ "uuid": uuid, "text": text });
+    let (back, again) = (id(), id());
+    styr.post(&to(&t), with(&back, "ångrat")).await;
+    styr.post(&to(&t), with(&again, "igen")).await;
+    let waits = |status: &'static str| move |_: &Value, i: &[Value]| i.iter().filter(|x| x["status"] == status).count() == 2;
+    for status in ["queued", "failed"] {
+        if status == "failed" {
+            styr.post(&format!("/api/threads/{t}/stop"), json!({})).await;
+        }
+        styr.until(&t, status, waits(status)).await;
+        assert_eq!(styr.post(&to(&t), with(&back, "ångrat")).await, (200, json!({})), "{status}");
+        assert_eq!(styr.post(&to(&t), with(&back, "annat")).await, (400, json!({ "error": USED })), "{status}");
+    }
+    styr.until(&t, "stopped", |t, _| t["state"] == "idle").await;
+    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": back })).await.0, 200);
+    assert_eq!(styr.post(&format!("/api/threads/{t}/again"), json!({ "uuid": again })).await.0, 200);
+    styr.until(&t, "sent again", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
+
+    let before = (kept(&dir), styr.items(&t).await, styr.items(&other).await);
+    for (uuid, text) in [(&back, "ångrat"), (&again, "igen")] {
+        assert_eq!(styr.post(&to(&t), with(uuid, text)).await, (200, json!({})));
+        assert_eq!(styr.post(&to(&other), with(uuid, text)).await, (400, json!({ "error": USED })));
+        // Not provable: the content is gone, so this is indistinguishable from a retry.
+        assert_eq!(styr.post(&to(&t), with(uuid, "annat")).await, (200, json!({})));
+    }
+    assert_eq!((kept(&dir), styr.items(&t).await, styr.items(&other).await), before);
+    let receipt = styr.get(&format!("/api/threads/{t}/withdraw?uuid={back}")).await;
+    assert_eq!(receipt["withdrawn"], true);
+
+    // Nor when the stored picture or the message itself is damaged.
+    let pictured = json!({ "uuid": id(), "text": "bild", "images": [picture("image/png", "one")] });
+    assert_eq!(styr.post(&to(&other), pictured.clone()).await.0, 200);
+    styr.until(&other, "read", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
+    let db = rusqlite::Connection::open(dir.path().join("styr.db")).unwrap();
+    db.execute("DELETE FROM images", []).unwrap();
+    assert_eq!(styr.post(&to(&other), pictured.clone()).await, (200, json!({})));
+    let mut changed = pictured.clone();
+    changed["text"] = "annat".into();
+    assert_eq!(styr.post(&to(&other), changed).await, (400, json!({ "error": USED })), "the text is still known");
+    db.execute("UPDATE items SET data = '{' WHERE data ->> 'uuid' = ?1", [pictured["uuid"].as_str()]).unwrap();
+    assert_eq!(styr.post(&to(&other), pictured).await, (200, json!({})));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_used_message_id_is_not_judged_while_the_server_closes() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("hej").await;
+    styr.done(&t).await;
+    let sent = json!({ "uuid": id(), "text": "en gång" });
+    let changed = json!({ "uuid": sent["uuid"], "text": "annat" });
+    let to = format!("/api/threads/{t}/send");
+    assert_eq!(styr.post(&to, sent.clone()).await.0, 200);
+    styr.until(&t, "read", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
+    styr.threads.shut_down().await;
+    for message in [&sent, &changed] {
+        let (status, body) = styr.post(&to, message.clone()).await;
+        assert_eq!(status, 400);
+        assert!(body["error"].as_str().unwrap().starts_with("Styr is closing"), "{body}");
+    }
+    styr.server.abort();
+    let styr = Styr::start(&dir).await;
+    let items = styr.items(&t).await;
+    assert_eq!(styr.post(&to, sent).await, (200, json!({})));
+    assert_eq!(styr.post(&to, changed).await, (400, json!({ "error": USED })));
+    assert_eq!(styr.items(&t).await, items);
+    assert!(!styr.threads.has_engine(&t).await);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tools_show_what_they_did() {
     let dir = TempDir::new().unwrap();
