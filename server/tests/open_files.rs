@@ -344,3 +344,45 @@ async fn a_pipe_or_a_socket_neither_opens_nor_hangs() -> Result<()> {
     }
     Ok(())
 }
+
+/// The same with what Windows has instead: junctions, which need no special right to make, and other ways to write a name.
+#[cfg(windows)]
+#[tokio::test]
+async fn junctions_streams_and_devices_never_lead_out() -> Result<()> {
+    let styr = Styr::start().await?;
+    let (project, up) = (&styr.project, styr.project.parent().context("a folder")?);
+    let junction = |name: &str, to: &std::path::Path| -> Result<()> {
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(project.join(name)).arg(to).output()?;
+        ensure!(made.status.success(), "mklink: {}", String::from_utf8_lossy(&made.stderr));
+        Ok(())
+    };
+    junction("notes", &project.join("docs"))?;
+    junction("out", &up.join("beside"))?;
+    junction("two", &up.join("project-two"))?;
+    junction("up", up)?;
+    std::fs::write(project.join("docs").join("plan.md:hidden"), "in a stream of its own")?;
+    let whole = project.join("docs").join("plan.md").to_string_lossy().into_owned();
+    let good = [r"docs\plan.md", "DOCS/PLAN.MD", r"notes\plan.md", &whole, &whole.to_uppercase()];
+    assert_eq!(styr.found(&good).await?, good);
+    for name in good {
+        assert_eq!(styr.open(name).await?.1["text"], "# Plan\n", "{name}");
+    }
+    let stream = format!("{whole}:hidden");
+    let bad = [
+        r"out\secret.txt",
+        "two/secret.txt",
+        r"up\secret.txt",
+        "docs/plan.md:hidden",
+        "docs/plan.md::$DATA",
+        &stream,
+        "NUL",
+        "docs/con",
+        "docs/plan.md.",
+    ];
+    assert_eq!(styr.found(&bad).await?, [""; 0]);
+    for name in bad {
+        let (status, said) = styr.open(name).await?;
+        assert!(status == 400 && !outside(&said), "{name}: {status} {said}");
+    }
+    Ok(())
+}
