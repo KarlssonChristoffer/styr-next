@@ -232,7 +232,8 @@ impl Store {
         let mut moved = item.clone();
         let mut db = self.db();
         let all = db.transaction()?;
-        all.prepare_cached("DELETE FROM items WHERE id = ?1")?.execute([item.id])?;
+        let removed = all.prepare_cached("DELETE FROM items WHERE id = ?1")?.execute([item.id])?;
+        anyhow::ensure!(removed == 1, "Styr did not move the message.");
         self.insert_item(&all, thread, &mut moved)?;
         all.commit()?;
         Ok(moved)
@@ -540,6 +541,17 @@ mod tests {
         let db = store.db();
         let mut q = db.prepare_cached("SELECT id, data FROM items WHERE thread = ?1 ORDER BY id").unwrap();
         q.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
+    #[test]
+    fn a_message_that_cannot_leave_its_place_is_not_there_twice() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let mut only = item(7);
+        store.add_item("a", &mut only)?;
+        store.db().execute_batch("CREATE TRIGGER stays BEFORE DELETE ON items BEGIN SELECT RAISE(IGNORE); END;")?;
+        assert!(store.move_last("a", &only).is_err());
+        assert_eq!(store.items("a")?.iter().map(|i| i.id).collect::<Vec<_>>(), [only.id]);
+        Ok(())
     }
 
     #[test]
