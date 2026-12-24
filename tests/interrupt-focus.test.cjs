@@ -130,6 +130,110 @@ for (const before of [true, false]) for (const key of ["Enter", "Space"]) {
   }];
 }
 
+const deciding = { first: "shared tool: +echo hi;@decide;?echo hi" };
+const openAsk = async t => (await t.items()).find(i => i.kind === "ask");
+/** The agent asks, and the window shows it. */
+async function decide(t) {
+  fs.writeFileSync(path.join(t.cwd, "decide"), "");
+  await until("the decision", () => openAsk(t), i => i?.status === "open");
+  await t.page.getByRole("button", { name: /^Deny/ }).waitFor();
+  await t.settle();
+}
+/** Every write the window makes, also those no key should cause. */
+function watch(t) {
+  const writes = [];
+  t.page.on("request", r => { if (r.method() === "POST") writes.push(new URL(r.url()).pathname.split("/").pop()); });
+  return writes;
+}
+async function untouched(t, check, writes) {
+  await sleep(300);
+  check("requests", writes, []);
+  check("composer", await t.box.inputValue(), "");
+  check("decision", (await openAsk(t)).status, "open");
+}
+for (const key of ["Enter", "Space"]) {
+  decisionCases[`the user's own focus survives a decision, and only a second ${key} interrupts`] = [deciding, async (t, check) => {
+    const writes = watch(t);
+    await decide(t);
+    check("focus", await t.focus(), command);
+    for (let i = 0; i < 3; i++) await t.page.keyboard.down(key);
+    await t.page.keyboard.up(key);
+    await untouched(t, check, writes);
+    await t.page.getByText("Press again to interrupt").waitFor();
+    check("focus after one press", await t.focus(), command);
+    await t.page.keyboard.press(key);
+    await readAll(t, check, ["Alpha"]);
+    check("decision after two", (await openAsk(t)).status, "denied");
+  }];
+  decisionCases[`${key} interrupts at once when the button was chosen after the decision`] = [deciding, async (t, check) => {
+    await t.queue("Beta");
+    await decide(t);
+    await t.tabTo(command);
+    await t.page.keyboard.press(key);
+    await readAll(t, check, ["Alpha", "Beta"]);
+  }];
+  decisionCases[`Deny still denies with ${key} after focus was let go`] = [deciding, async (t, check) => {
+    await t.queue("Beta");
+    await decide(t);
+    await sleep(450); // The card ignores presses meant for the one before it.
+    await t.tabTo(await t.page.getByRole("button", { name: /^Deny/ }).innerText().then(x => x.trim()));
+    await t.page.keyboard.press(key);
+    await until("the answer", () => openAsk(t), i => i.status === "denied");
+    check("requests", t.acts.map(([what]) => what), ["answer"]);
+  }];
+}
+for (const followed of [true, false]) {
+  decisionCases[`Space held while a decision arrives, focus ${followed ? "followed" : "chosen"}`] = [deciding, async (t, check) => {
+    if (followed) await t.queue("Beta");
+    const writes = watch(t);
+    await t.page.keyboard.down("Space");
+    await decide(t);
+    for (let i = 0; i < 3; i++) await t.page.keyboard.down("Space");
+    await t.page.keyboard.up("Space");
+    await untouched(t, check, writes);
+  }];
+}
+Object.assign(decisionCases, {
+  "a mouse click interrupts a decision at once": [deciding, async (t, check) => {
+    await decide(t);
+    await t.button().click();
+    await readAll(t, check, ["Alpha"]);
+  }],
+  "returning to the window does not renew focus on the button": [deciding, async (t, check) => {
+    const writes = watch(t);
+    await decide(t);
+    // What a browser sends when its window gets focus back.
+    await t.page.evaluate(() => document.activeElement.dispatchEvent(new FocusEvent("focusin", { bubbles: true })));
+    await t.page.keyboard.press("Enter");
+    await untouched(t, check, writes);
+  }],
+  "a decision leaves focus in the composer": [deciding, async (t, check) => {
+    await t.queue("Beta");
+    await t.box.focus();
+    await decide(t);
+    check("focus", await t.focus(), "TEXTAREA");
+    await t.page.keyboard.type("my own words");
+    check("composer", await t.box.inputValue(), "my own words");
+    check("requests", t.acts, []);
+  }],
+  "typing reaches the composer after focus was let go": [deciding, async (t, check) => {
+    await t.queue("Beta");
+    await decide(t);
+    await t.page.keyboard.press("Space");
+    await t.page.keyboard.type("no thanks");
+    check("composer", await t.box.inputValue(), "no thanks");
+  }],
+});
+const spaceIsQuiet = async (t, check) => {
+  const writes = watch(t);
+  check("focus", await t.focus(), "BODY");
+  for (let i = 0; i < 3; i++) await t.page.keyboard.down("Space");
+  await t.page.keyboard.up("Space");
+  await sleep(300);
+  check("requests after Space", writes, []);
+  check("composer", await t.box.inputValue(), "");
+};
+
 const cases = {
   "one queued message, Enter": [{}, async (t, check) => {
     await t.page.keyboard.press("Enter");
@@ -190,11 +294,13 @@ const cases = {
     check("focus", await t.focus(), "BODY");
     check("requests after Enter", await t.quiet(), []);
     check("Alpha", (await t.find("Alpha")).status, "queued");
+    await spaceIsQuiet(t, check);
   }],
   "an emptied queue does not pass focus to the next message": [{}, async (t, check) => {
     await t.withdraw("Alpha");
     check("controls", await t.button().count(), 0);
     check("requests after Enter", await t.quiet(), []);
+    await spaceIsQuiet(t, check);
     await t.queue("Beta");
     check("focus", await t.focus(), "BODY");
     check("requests after Enter again", await t.quiet(), []);
@@ -210,6 +316,7 @@ const cases = {
     check("focus", await t.focus(), "BODY");
     await t.queue("Gamma");
     check("focus after another message", await t.focus(), "BODY");
+    await spaceIsQuiet(t, check);
     check("requests after Enter", await t.quiet(), []);
     check("requests", t.acts, [stop]);
   }],
@@ -233,6 +340,8 @@ const cases = {
     await t.queue("Beta");
     check("focus", await t.focus(), "BODY");
     check("requests after Enter", await t.quiet(), []);
+    await t.page.keyboard.type(" as before");
+    check("composer", await t.box.inputValue(), " as before");
   }],
   "another thread does not get focus": [{}, async (t, check) => {
     await t.api("threads", { cwd: t.cwd, text: "Elsewhere", images: [], uuid: crypto.randomUUID() });
