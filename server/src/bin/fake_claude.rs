@@ -16,7 +16,19 @@ use std::time::Duration;
 /// What it answers when a person looks on.
 const SAMPLE: &str = "Knappen i kassan heter nu **Betala** i stället för *Fortsätt*. Den låg på två ställen:\n\n- `src/kassa/Knapp.svelte`, som syns på webben\n- `src/kassa/kvitto.ts`, där texten återanvänds i mejlet\n\nTesterna går igenom. Jag ändrade inte engelskan, eftersom den redan säger *Pay*.\n\n```ts\nexport const etikett = (språk: string) => (språk === \"sv\" ? \"Betala\" : \"Pay\");\n```\n\nVill du att jag byter i orderhistoriken också?";
 
+/// Only local_retry sets this folder. Count a queued message separately from a completed turn.
+fn retry_note(file: &str, message: &Value) {
+    let Some(dir) = std::env::var_os("FAKE_RETRY_NOTES") else { return };
+    let path = std::path::PathBuf::from(dir).join(file);
+    let mut notes = std::fs::File::options().create(true).append(true).open(path).expect("retry notes");
+    writeln!(notes, "{message}").expect("record retry");
+}
+
 fn say(v: Value) {
+    static SILENT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FAKE_RETRY").as_deref() == Ok("unheard"));
+    if *SILENT {
+        return;
+    }
     let mut out = std::io::stdout().lock();
     writeln!(out, "{v}").and_then(|()| out.flush()).unwrap_or_else(|_| std::process::exit(0));
 }
@@ -540,6 +552,9 @@ fn start_worker(copy: &std::path::Path) {
 }
 
 fn main() {
+    if std::env::var("FAKE_RETRY").as_deref() == Ok("broken") {
+        std::process::exit(3);
+    }
     #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some("--copy-worker") {
         let began = std::time::Instant::now();
@@ -569,6 +584,9 @@ fn main() {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             let read: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            if read["type"] == "user" {
+                retry_note("sent", &read);
+            }
             if BUSY.load(Ordering::Relaxed) && read["type"] == "control_response" {
                 // What got through to it, whatever it then does with it.
                 let mut file = std::fs::File::options().create(true).append(true).open("answered").expect("a file");
@@ -658,7 +676,10 @@ fn main() {
             Ok(()) if failed => {
                 say(json!({"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 529 overloaded"}))
             }
-            Ok(()) => say(json!({"type":"result","subtype":"success","is_error":false,"result":"ok"})),
+            Ok(()) => {
+                retry_note("done", &m);
+                say(json!({"type":"result","subtype":"success","is_error":false,"result":"ok"}));
+            }
             Err(Interrupted) => say(json!({"type":"result","subtype":"error_during_execution","is_error":true})),
         }
         say(json!({"type":"command_lifecycle","command_uuid":m["uuid"],"state":"completed"}));
