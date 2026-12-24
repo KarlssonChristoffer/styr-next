@@ -119,9 +119,11 @@ async fn nothing_is_left(test: &str, end: impl FnOnce(&Path, u32) -> Result<()>,
         found = until("the owner is ready", ready) => Process::find(found?).context("the server has ended")?,
         status = owner.wait() => anyhow::bail!("the owner ended too early: {}", status?),
     };
+    // Owned signals surviving processes on drop, including when a later assertion fails.
+    ensure!(server.parent == pid, "test process {pid} is not the owner of {server:?}");
     let agents = server.children()?;
-    let owned = Owned([vec![server], agents.clone()].concat());
-    ensure!(server.parent == pid && !agents.is_empty(), "nothing to lose: {:?}", owned.0);
+    ensure!(!agents.is_empty(), "no fake agent under {server:?}");
+    let owned = Owned([vec![server], agents].concat());
 
     end(dir, pid)?;
     let status = tokio::time::timeout(Duration::from_secs(15), owner.wait()).await.context("the owner goes on")??;
