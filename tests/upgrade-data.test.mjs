@@ -248,7 +248,7 @@ describe("an upgrade that goes wrong", { concurrency: 4 }, () => {
     const ids = await fill(server, place.project, { turns: 2 });
     const before = await shown(server);
     const same = await start(t, NEW, place, { env: { STYR_PORT: String(server.port) } });
-    assert.match(same.refused, /^Port \d+ is already in use/);
+    assert.match(same.refused, /^Another Styr server is using /);
     const other = await start(t, NEW, place);
     assert.match(other.refused, /^Another Styr server is using /);
     for (const old of Object.keys(OLD)) {

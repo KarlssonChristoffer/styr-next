@@ -69,7 +69,7 @@ if (!process.env.STYR_OWN_MOUNTS) {
     const file = path.join(place.home, "styr.db"), bytes = fs.readFileSync(file);
     mount(t, file, "--bind", file, file);
     execFileSync("mount", ["-o", "remount,ro,bind", file]);
-    assert.match((await start(t, NEW, place)).refused, /readonly database/);
+    assert.match((await start(t, NEW, place)).refused, /styr\.db.*(readonly database|Read-only file system)/);
     assert.ok(fs.readFileSync(file).equals(bytes));
   });
 }

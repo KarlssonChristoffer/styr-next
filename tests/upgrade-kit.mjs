@@ -302,6 +302,9 @@ export function rows(home, query, ...given) {
 }
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** Earlier versions saved what the agent wrote about its error, which can hold keys. The first start takes that away, and nothing else. */
+const forgotten = (error, now) => typeof error === "string" && /^Claude Code (stängdes oväntat|exited unexpectedly): fake crash$/.test(error) &&
+  now === error.replace("fake crash", "Styr no longer keeps what it wrote about the error, since that can hold private details.");
 /** Not the user's data: when it last moved, what it does this moment, and how it asks for attention. */
 const PASSING = new Set(["activity", "unread", "wants", "updated"]);
 
@@ -317,7 +320,7 @@ export function changes(before, after, cut = [], older = false) {
     if (!now) { found.push(name + "the thread is gone"); continue; }
     const wasCut = cut.includes(id);
     for (const key of Object.keys(thread)) {
-      if (PASSING.has(key) || same(thread[key], now.thread[key])) continue;
+      if (PASSING.has(key) || same(thread[key], now.thread[key]) || (key === "error" && forgotten(thread[key], now.thread[key]))) continue;
       if (older && now.thread[key] === undefined) continue;
       if (wasCut && (["state", "error", "unsent"].includes(key))) continue;
       found.push(`${name}${key} was ${JSON.stringify(thread[key])}, is ${JSON.stringify(now.thread[key])}`);
@@ -328,6 +331,7 @@ export function changes(before, after, cut = [], older = false) {
       if (!later) { found.push(what + "is gone"); continue; }
       for (const key of Object.keys(item)) {
         if (same(item[key], later[key]) || (wasCut && settled(item, later, key))) continue;
+        if (item.kind === "turn" && key === "error" && forgotten(item[key], later[key])) continue;
         // No earlier version has a word for uncertain. It offers the message again as one that failed.
         if (older && item.kind === "user" && key === "status" && item.status === "uncertain" && later.status === "failed") continue;
         found.push(`${what}${key} was ${JSON.stringify(item[key])}, is ${JSON.stringify(later[key])}`);
