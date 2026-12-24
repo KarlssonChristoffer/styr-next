@@ -5,7 +5,9 @@
 # Each cycle includes twenty idle readings before and after the two twelve-sample streams.
 # Group by Time for client totals, then compare samples in time order. Day mode reuses sample numbers.
 # CPU is percent of one logical core. Add private MiB across the shell and its WebView2 children, not working sets.
-param([Parameter(Mandatory)][string]$Bin, [switch]$Day)
+# -Baseline leaves the startup view untouched, without accessibility automation.
+param([Parameter(Mandatory)][string]$Bin, [switch]$Day, [switch]$Baseline)
+if ($Baseline -and $Day) { throw 'Baseline is a separate short run' }
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $Bin = (Resolve-Path -LiteralPath $Bin).Path
@@ -19,7 +21,7 @@ $env:STYR_PORT = '0'
 $env:STYR_CLAUDE = "$Bin\fake_claude.exe"
 $env:STYR_DEV_ORIGIN = $null
 $env:WEBVIEW2_USER_DATA_FOLDER = "$root\profile"
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--force-renderer-accessibility'
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = if (!$Baseline) { '--force-renderer-accessibility' }
 $env:FAKE_PACE = '32'
 $env:HOME = $env:USERPROFILE = $root
 $env:LOCALAPPDATA = $env:APPDATA = "$root\appdata"
@@ -120,6 +122,12 @@ function Invoke-Measurement {
     if (!$server.WaitForExit(10000) -or $server.ExitCode -ne 0) { throw 'Seed server did not stop' }
     Start-ProbeServer
     $script:client = Start-Process "$Bin\styr.exe" -WorkingDirectory $root -WindowStyle Hidden -PassThru
+    if ($Baseline) {
+        Start-Sleep -Seconds 15
+        if (!(Test-Resting) -or !(Test-Path $env:WEBVIEW2_USER_DATA_FOLDER)) { throw 'No isolated baseline' }
+        Measure-Phase idle 35 1000
+        return
+    }
     # The process main handle can point to Tao's event window instead of the app.
     $pidFilter = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$client.Id)
     $classFilter = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ClassNameProperty,'StyrIsolatedWindow')
