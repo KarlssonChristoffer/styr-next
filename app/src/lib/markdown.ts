@@ -2,7 +2,7 @@ import DOMPurify from "dompurify";
 import hljs from "highlight.js/lib/common";
 import { Marked, marked } from "marked";
 import { address, destination } from "./links";
-import { split } from "./shown";
+import { split, type Room } from "./shown";
 
 /** Splits a text into its paragraphs, lists and code blocks, so a growing answer only redraws its last one. With `exact` as in `html`. */
 export function blocks(text: string, exact = false): string[] {
@@ -33,20 +33,24 @@ const raw = ({ raw }: { raw: string }) => escaped(raw);
 /** For a text the user says yes to: what markdown would leave out is shown as it is written. */
 const whole = new Marked({ renderer: { html: raw, def: raw, image: raw } });
 
-/** Safe HTML for one block. `colour` waits until the code is all there. `exact` shows every character, also those that would not show. */
-export function html(block: string, colour: boolean, exact = false): string {
+/** Safe HTML for one block. `colour` waits until the code is all there. `exact` shows every character, also those that would not show, and `whole` is what may be marked in all of the text. */
+export function html(block: string, colour: boolean, exact = false, whole?: Room): string {
   const page = drawn(block, colour, exact);
-  if (exact) reveal(page);
+  if (exact) reveal(page, whole);
   const box = document.createElement("div");
   box.append(page);
   return box.innerHTML;
 }
 
-/** Whether drawing a text leaves out any of its words, such as where a link leads. The number of a list item is drawn, and so is code in a known language. */
+/** Marks beside a slash. In a path they match files, and markdown would take them for emphasis or drop a backslash. */
+const inPath = (s: string) => s.match(/[\\/][*_~]|[*_~][\\/]/g)?.length ?? 0;
+
+/** Whether drawing a text leaves out any of its words, such as where a link leads, or a mark in a path. The number of a list item is drawn, and so is code in a known language. */
 export function leavesOut(text: string): boolean {
   const words = (s: string) => s.replace(/[^\p{L}\p{N}]+/gu, "");
   const source = text.replace(/^[ \t>]*\d{1,9}[.)](?=\s)/gm, "").replace(/^([ \t>]*(?:`{3,}|~{3,}))([\w+#-]+)[ \t]*$/gm, (all, fence, lang) => (hljs.getLanguage(lang) ? fence : all));
-  return words(source) !== words(blocks(text, true).map((b) => drawn(b, false, true).textContent).join(""));
+  const seen = blocks(text, true).map((b) => drawn(b, false, true).textContent).join("\n");
+  return words(source) !== words(seen) || inPath(source) > inPath(seen);
 }
 
 function drawn(block: string, colour: boolean, exact: boolean): DocumentFragment {
@@ -70,11 +74,11 @@ function drawn(block: string, colour: boolean, exact: boolean): DocumentFragment
   return page;
 }
 
-function reveal(page: DocumentFragment) {
+function reveal(page: DocumentFragment, whole?: Room) {
   const walk = document.createTreeWalker(page, NodeFilter.SHOW_TEXT);
   const texts: Text[] = [];
   while (walk.nextNode()) texts.push(walk.currentNode as Text);
-  const all = split(texts.map((t) => t.data));
+  const all = split(texts.map((t) => t.data), false, whole);
   texts.forEach((text, i) => {
     if (!all[i].some((p) => p.code)) return;
     text.replaceWith(...all[i].map((p) => {

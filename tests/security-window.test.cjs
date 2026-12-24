@@ -317,3 +317,78 @@ test("an answer goes only to a question that has been shown", async () => {
   await page.close();
   assert(second || !sent, "both were answered and only one was shown");
 });
+
+test("a plan has nothing out of sight beside deep quotes, lists or tables", async () => {
+  const quote = "> ".repeat(70);
+  const plans = {
+    "a deep quote": `# Tidy up\n\nRun the tests.\n\n${quote}\n${quote}marker\n\nThen report.`,
+    "a deep list": Array.from({ length: 60 }, (_, i) => "  ".repeat(i) + "- " + (i === 59 ? "marker" : "a")).join("\n"),
+    "a wide table": `|${"   |".repeat(60)} a |\n|${"-|".repeat(61)}\n|${"   |".repeat(60)} marker |`,
+  };
+  const missed = [];
+  for (const [name, plan] of Object.entries(plans)) {
+    const page = await card("ExitPlanMode", { plan }, "plan");
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    const inView = await page.locator(".ask .details").evaluate(box => {
+      const edge = box.getBoundingClientRect();
+      const walk = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+      while (walk.nextNode()) {
+        const at = walk.currentNode.data.indexOf("marker");
+        // The closed source has a place on the page too.
+        if (at < 0 || walk.currentNode.parentElement.closest("details:not([open])")) continue;
+        const range = document.createRange();
+        range.setStart(walk.currentNode, at);
+        range.setEnd(walk.currentNode, at + 6);
+        const r = range.getBoundingClientRect();
+        if (r.width && r.left >= edge.left && r.right <= edge.right) return true;
+      }
+      return false;
+    });
+    if (!inView) missed.push(name);
+    await page.close();
+  }
+  assert.deepEqual(missed, []);
+});
+
+test("a plan tells when marks in a path have been taken for markdown", async () => {
+  const page = await card("ExitPlanMode", { plan: "Run rm -rf build/*tmp* now" }, "plan");
+  assert.equal(await page.locator(".ask details").evaluate(el => el.open), true);
+  await page.close();
+});
+
+test("hidden characters spread over a whole request do not hold up the window", async () => {
+  const hidden = "v\u200b".repeat(200);
+  const requests = {
+    fields: ["mcp__demo__run", Object.fromEntries(Array.from({ length: 1000 }, (_, i) => ["f" + i, hidden]))],
+    edits: ["MultiEdit", { file_path: "/tmp/project/a.ts", edits: Array.from({ length: 300 }, () => ({ old_string: "a", new_string: hidden })) }],
+    paragraphs: ["ExitPlanMode", { plan: Array(300).fill(hidden).join("\n\n") }, "plan"],
+    choices: ["AskUserQuestion", { questions: [{ question: "Which?", options: Array.from({ length: 500 }, (_, i) => ({ label: i + hidden, description: hidden })) }] }, "question"],
+  };
+  const many = [];
+  for (const [name, request] of Object.entries(requests)) {
+    const page = await card(...request);
+    const marks = await page.locator(".ask mark").count();
+    // Every text still says that it has some.
+    if (marks > 6000) many.push(`${name}: ${marks}`);
+    if (name === "fields") assert.equal(await page.locator(".ask .field:not(:has(mark))").count(), 0);
+    await page.close();
+  }
+  assert.deepEqual(many, []);
+});
+
+test("a very long link does not hold up the window or keep the thread from showing", async () => {
+  for (const long of ["a".repeat(100_000), "a-".repeat(50_000), "a.md ".repeat(20_000)]) {
+    const from = Date.now();
+    const { page } = await open(reply(`[${long}](https://outside.example/)`));
+    await page.locator(".reply a").waitFor({ timeout: 20_000 });
+    const took = Date.now() - from;
+    await page.close();
+    assert(took < 3000, `the window stood still for ${took} ms`);
+  }
+});
+
+test("a question named like something every object has is still asked", async () => {
+  const page = await card("AskUserQuestion", { questions: [{ question: "toString", options: [{ label: "Yes" }] }, { question: "Next?", options: [{ label: "No" }] }] }, "question");
+  assert.equal(await page.locator(".ask h2").innerText(), "toString");
+  await page.close();
+});

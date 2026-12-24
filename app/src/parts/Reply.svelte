@@ -2,12 +2,18 @@
 <script lang="ts">
   import { blocks, html, settled } from "../lib/markdown";
   import { openUrl } from "../lib/native";
+  import { room } from "../lib/shown";
 
   let { text, done = true, exact = false }: { text: string; done?: boolean; /** Leaves nothing out, for a text the user says yes to. */ exact?: boolean } = $props();
   // A replacement item can carry the same text and state. These stop an unchanged reply from being drawn again.
   const said = $derived(text);
   const ended = $derived(done);
   const parts = $derived(blocks(said, exact));
+  /** The blocks of an exact text share what may be marked in it, so they are drawn together. It is never still being written. */
+  const whole = $derived.by(() => {
+    const left = room();
+    return exact ? parts.map((part) => html(part, true, true, left)) : [];
+  });
 
   async function click(e: MouseEvent) {
     const el = e.target as HTMLElement;
@@ -32,7 +38,7 @@
 <div class={["reply", { writing: !done }]} onclick={click}>
   {#each parts as part, i (i)}
     <!-- eslint-disable-next-line svelte/no-at-html-tags -- html() has made it safe -->
-    <div class="block">{@html html(ended || i < parts.length - 1 ? part : settled(part), ended || i < parts.length - 1, exact)}</div>
+    <div class="block">{@html exact ? whole[i] : html(ended || i < parts.length - 1 ? part : settled(part), ended || i < parts.length - 1)}</div>
   {/each}
 </div>
 

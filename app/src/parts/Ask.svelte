@@ -10,7 +10,7 @@
   import { answersTo, claimAnswer, drafts, keepAnswer, returnAnswer } from "../lib/drafts.svelte";
   import { leavesOut } from "../lib/markdown";
   import { parts, questions as readQuestions, told } from "../lib/request";
-  import { pieces, type Piece } from "../lib/shown";
+  import { pieces, room, type Piece } from "../lib/shown";
   import { styr } from "../lib/styr.svelte";
   import type { AskItem } from "../lib/types";
   import { base, project, rule } from "../lib/words";
@@ -61,9 +61,33 @@
       if (view) panel.scrollIntoView({ block: q || panel.offsetHeight <= view.clientHeight ? "start" : "end" });
     });
   });
-  const at = $derived(questions.findIndex((q) => !(q.key in given)));
+  const at = $derived(questions.findIndex((q) => !Object.hasOwn(given, q.key)));
   const q = $derived(questions[Math.max(0, at)]);
-  const shown = $derived(ask.what === "question" ? [] : parts(ask));
+  /** The words and descriptions of the options, which share what may be marked in them. */
+  const choices = $derived.by(() => {
+    const left = room();
+    return (q?.options ?? []).map((o) => ({ label: pieces(o.label, false, left), description: pieces(o.description, false, left) }));
+  });
+  const whole = $derived.by(() => {
+    if (ask.what === "question") return [];
+    const left = room();
+    // A plan is marked by Reply, and its source on its own.
+    return parts(ask, left).map((part) => ({
+      part,
+      name: part.kind === "field" ? pieces(part.name, true, left) : [],
+      text: part.kind === "change" ? [] : pieces(part.text, part.kind === "file", part.kind === "plan" ? room() : left),
+    }));
+  });
+  const shown = $derived(whole.map((w) => w.part));
+  /** The drawn plan goes on to the side, out of sight, as deep quotes and wide tables do. */
+  let wide = $state(false);
+  function fits(box: HTMLElement) {
+    const look = () => (wide = [...box.querySelectorAll(".block")].some((b) => b.scrollWidth > b.clientWidth + 1));
+    look();
+    const watch = new ResizeObserver(look);
+    watch.observe(box);
+    return () => watch.disconnect();
+  }
   const command = $derived(shown.some((p) => p.kind === "command"));
   const file = $derived(shown.find((p) => p.kind === "file")?.text);
   /** The buttons under a permission or a plan, in the order their digits have. */
@@ -88,7 +112,7 @@
   function resume() {
     const kept = { ...answersTo(thread, ask.request)?.given };
     const last = questions.at(-1)?.key;
-    if (last !== undefined && questions.every((x) => x.key in kept)) {
+    if (last !== undefined && questions.every((x) => Object.hasOwn(kept, x.key))) {
       // They were sent, but nothing says that they arrived. Never send them again unasked.
       delete kept[last];
       if (!flying[ask.request] && !ask.answer) void returnAnswer(thread, ask.request, last);
@@ -110,9 +134,9 @@
     if (sending || performance.now() - born < 400) return Promise.resolve(false);
     const to = q.key;
     const next = { ...$state.snapshot(given), [to]: text };
-    const whole = questions.every((x) => x.key in next);
+    const whole = questions.every((x) => Object.hasOwn(next, x.key));
     const { request } = ask;
-    const said = { request, given: next, own: [...inWords.filter((x) => x !== to && x in next), ...(own ? [to] : [])] };
+    const said = { request, given: next, own: [...inWords.filter((x) => x !== to && Object.hasOwn(next, x)), ...(own ? [to] : [])] };
     if (own && !claimAnswer(thread, said)) return false;
     if (!own && !whole) void keepAnswer(thread, said);
     given = next;
@@ -296,7 +320,7 @@
         <button onclick={() => click(i)} disabled={sending}
           onfocus={(e) => e.currentTarget.matches(":focus-visible") && (mark = i)} onblur={() => (mark = -1)} class={{ marked: mark === i }} aria-pressed={q.multiSelect ? picked.includes(i) : undefined}>
           <kbd>{#if picked.includes(i)}<Icon name="check" size={12} />{:else}{i + 1}{/if}</kbd>
-          <span><b>{@render exact(o.label)}</b>{#if o.description}<small>{@render exact(o.description)}</small>{/if}</span>
+          <span><b>{@render draw(choices[i].label)}</b>{#if o.description}<small>{@render draw(choices[i].description)}</small>{/if}</span>
           {#if mark === i}<em>Enter to select</em>{/if}
         </button>
       {/each}
@@ -312,17 +336,17 @@
     <div class="what" role="region" aria-label="Request details" bind:clientHeight={visibleHeight}
       onscroll={(e) => (scrolled = e.currentTarget.scrollTop)} tabindex={contentHeight > visibleHeight ? 0 : undefined}>
       <div class="details" bind:clientHeight={contentHeight}>
-        {#each shown as p, i (i)}
-          {#if p.kind === "plan"}<Reply text={p.text} exact />
-            <!-- Open from the start when the drawn plan leaves out something that the agent reads. -->
-            <details open={leavesOut(p.text)}><summary>Plan as written</summary><div class="source">{@render exact(p.text)}</div></details>
-          {:else if p.kind === "why"}<p class="why">{@render exact(p.text)}</p>
-          {:else if p.kind === "command"}<pre>{@render exact(p.text)}</pre>
-          {:else if p.kind === "file"}<p>{@render exact(p.text, true)}</p>
+        {#each whole as { part: p, name, text }, i (i)}
+          {#if p.kind === "plan"}<div {@attach fits}><Reply text={p.text} exact /></div>
+            <!-- Open from the start when the drawn plan leaves out something that the agent reads, or has it out of sight. -->
+            <details open={wide || leavesOut(p.text)}><summary>Plan as written</summary><div class="source">{@render draw(text)}</div></details>
+          {:else if p.kind === "why"}<p class="why">{@render draw(text)}</p>
+          {:else if p.kind === "command"}<pre>{@render draw(text)}</pre>
+          {:else if p.kind === "file"}<p>{@render draw(text)}</p>
           {:else if p.kind === "change"}
             {#each p.notes as note (note)}<p class="all">{note}</p>{/each}
             <pre class="diff">{#each p.lines as l, i (i)}<span class={l.sign === "+" ? "plus" : l.sign === "-" ? "minus" : ""}>{l.sign} {@render draw(l.text)}{"\n"}</span>{/each}</pre>
-          {:else}<div class="field"><b>{@render exact(p.name, true)}</b><pre>{@render exact(p.text)}</pre></div>{/if}
+          {:else}<div class="field"><b>{@render draw(name)}</b><pre>{@render draw(text)}</pre></div>{/if}
         {/each}
         {#if ask.reason && !/requires approval/i.test(ask.reason)}<p>{@render exact(ask.reason)}</p>{/if}
         {#if ask.what === "permission" && ask.rules.length}<p class="covers">What “Allow in this thread” would permit<br />{@render exact(covers || "Styr cannot tell. The rule that came with the request is empty.")}</p>{/if}
@@ -365,7 +389,8 @@
   .what .why { overflow-wrap: anywhere; margin: 0 0 8px; font-size: 14px; color: var(--text-2); }
   .what p { white-space: pre-wrap; }
   .what p:not(.why) { margin: 8px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-  /* A plan has no line that goes on out of sight to the side. */
+  /* No line of a plan goes on out of sight to the side. What still does makes its block wider, which `fits` looks for. */
+  .what :global(.reply pre) { overflow-x: visible; }
   .what :global(.reply pre), .source { white-space: break-spaces; overflow-wrap: anywhere; }
   .what details { margin: 12px 0 8px; font-size: 13px; }
   .what summary { color: var(--text-2); cursor: pointer; }

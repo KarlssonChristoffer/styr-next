@@ -33,3 +33,12 @@ test("a long address keeps its host", () => {
   expect(told).toMatch(/^outside\.example\/a+…$/);
   expect(told.length).toBe(81);
 });
+
+test("a name of any length is looked through once, and still found at its end", () => {
+  for (const long of ["a".repeat(200_000), "a-".repeat(100_000), "a.md ".repeat(40_000)]) {
+    const from = performance.now();
+    destination(long, "https://evil.example/");
+    expect(destination(`${long} github.com`, "https://evil.example/")).toBe("evil.example");
+    expect(performance.now() - from).toBeLessThan(1500);
+  }
+});

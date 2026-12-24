@@ -40,7 +40,7 @@ Inget är tillagt. Ett nytt verktyg i arbetsflödet är Christoffers beslut. I d
 - En begäran visar allt som ett ja godkänner, även osynliga tecken, och säger till när det finns mer att läsa.
 - En länk som ser ut som en annan adress visar vart den leder. Ett svar kan inte rita rutor över fönstret eller hämta bilder utifrån.
 
-Reglerna och det som återstår står i [arkitekturen](ARCHITECTURE.md#what-the-window-may-trust). Proven är körda i Chromium på Linux med påhittade data. Firefox, WebKit, det installerade Windows-fönstret och viloläge på en riktig dator återstår.
+Reglerna och det som återstår står i [arkitekturen](ARCHITECTURE.md#what-the-window-may-trust). Proven är körda i Chromium, Firefox och WebKit på Linux med påhittade data. Det installerade Windows-fönstret och viloläge på en riktig dator återstår.
 
 ## Återställningsprov
 

@@ -1,5 +1,5 @@
 import { diff, type Line } from "./diff";
-import { split, windows, type Piece } from "./shown";
+import { room, split, windows, type Piece, type Room } from "./shown";
 import type { AskItem, Json } from "./types";
 
 /** One part of what a yes approves. Each is drawn in a box of its own, so no text can pass for the next part. */
@@ -20,28 +20,28 @@ const isEdit = (e: Json) => isText(e?.old_string) && isText(e?.new_string);
 /** Whatever is left of an object once the parts that name `told` have been made. Never left out: it can be what matters. */
 const rest = (of: Json, ...told: string[]): Part[] =>
   Object.entries(of).filter(([k]) => !told.includes(k)).map(([name, v]) => ({ kind: "field", name, text: written(v) }));
-function change(before: string, after: string, notes: string[]): Part {
+function change(before: string, after: string, notes: string[], whole: Room): Part {
   // Told once and not on every line, but only when both sides agree. Otherwise the line endings are what changes.
   if (windows(before + "\r\n" + after) && /\r\n/.test(before + after)) {
     [before, after] = [before.replaceAll("\r\n", "\n"), after.replaceAll("\r\n", "\n")];
     notes = [...notes, "Windows line endings"];
   }
   const lines = diff(before, after);
-  const text = split(lines.map((l) => l.text));
+  const text = split(lines.map((l) => l.text), false, whole);
   return { kind: "change", lines: lines.map(({ sign }, i) => ({ sign, text: text[i] })), notes };
 }
 /** One edit. `false` is what `replace_all` is anyway, so only a change made everywhere is told. */
-const edit = (e: Json, ...told: string[]): Part[] => [
+const edit = (e: Json, whole: Room, ...told: string[]): Part[] => [
   change(e.old_string, e.new_string, [
     ...(e.replace_all === true ? ["Replaces every match in the file"] : []),
     // The lines are drawn without their breaks, and one that goes makes two lines into one.
     ...(e.old_string.endsWith("\n") === e.new_string.endsWith("\n") ? [] : [e.new_string.endsWith("\n") ? "Adds a line break at the end" : "Removes the line break at the end"]),
-  ]),
+  ], whole),
   ...rest(e, "old_string", "new_string", ...(typeof e.replace_all === "boolean" ? ["replace_all"] : []), ...told),
 ];
 
-/** Everything a yes approves, in the order to read it. A request in an unknown form is all fields. */
-export function parts({ what, tool, input }: Pick<AskItem, "what" | "tool" | "input">): Part[] {
+/** Everything a yes approves, in the order to read it. A request in an unknown form is all fields. `whole` is what may be marked in all of it. */
+export function parts({ what, tool, input }: Pick<AskItem, "what" | "tool" | "input">, whole: Room = room()): Part[] {
   const of: Json = input ?? {};
   if (what === "plan" && isText(of.plan)) {
     const asks = of.allowedPrompts;
@@ -59,11 +59,11 @@ export function parts({ what, tool, input }: Pick<AskItem, "what" | "tool" | "in
   }
   if (isText(of.file_path)) {
     const file: Part = { kind: "file", text: of.file_path };
-    if (tool === "Edit" && isEdit(of)) return [file, ...edit(of, "file_path")];
+    if (tool === "Edit" && isEdit(of)) return [file, ...edit(of, whole, "file_path")];
     if (tool === "MultiEdit" && Array.isArray(of.edits) && of.edits.length && of.edits.every(isEdit)) {
-      return [file, ...of.edits.flatMap((e: Json) => edit(e)), ...rest(of, "file_path", "edits")];
+      return [file, ...of.edits.flatMap((e: Json) => edit(e, whole)), ...rest(of, "file_path", "edits")];
     }
-    if (tool === "Write" && isText(of.content)) return [file, change("", of.content, ["Replaces the whole file if there is one"]), ...rest(of, "file_path", "content")];
+    if (tool === "Write" && isText(of.content)) return [file, change("", of.content, ["Replaces the whole file if there is one"], whole), ...rest(of, "file_path", "content")];
   }
   return rest(of);
 }
@@ -96,11 +96,11 @@ export function questions(input: Json): Question[] {
 
 /** The answers by key, as the agent gets them: by the words of the question. Questions with the same words share one answer that names each. */
 export function told(list: Question[], given: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out = new Map<string, string>();
   for (const { question } of list) {
-    const same = list.flatMap((q, i) => (q.question === question && q.key in given ? [{ at: i + 1, said: given[q.key] }] : []));
+    const same = list.flatMap((q, i) => (q.question === question && Object.hasOwn(given, q.key) ? [{ at: i + 1, said: given[q.key] }] : []));
     const alone = list.filter((q) => q.question === question).length === 1;
-    if (same.length) out[question] = alone ? same[0].said : same.map((s) => `Question ${s.at}: ${s.said}`).join("\n");
+    if (same.length) out.set(question, alone ? same[0].said : same.map((s) => `Question ${s.at}: ${s.said}`).join("\n"));
   }
-  return out;
+  return Object.fromEntries(out);
 }
