@@ -695,7 +695,7 @@ async fn a_stop_ends_what_runs_in_the_background() -> Result<()> {
         ensure!(talk.turns(1).await? == "done");
         talk.until("the first tick", async || Ok(trial.has("ticks"))).await?;
         ensure!(talk.thread().await?["background"].as_array().is_some_and(|b| b.len() == 1), "{step} is not shown");
-        talk.act("stop", json!({})).await?;
+        talk.act("stop", json!({ "background": true })).await?;
         talk.until("the end of it", async || Ok(talk.thread().await?["background"].is_null())).await?;
         ensure!(!still_ticks(&trial).await?, "{step} goes on after a stop");
         let thread = talk.thread().await?;
@@ -718,7 +718,7 @@ async fn a_stop_during_a_turn_leaves_the_command_for_the_next_stop() -> Result<(
     talk.act("stop", json!({})).await?;
     ensure!(talk.turns(1).await? == "stopped");
     ensure!(still_ticks(&trial).await? && talk.thread().await?["background"].as_array().is_some_and(|b| b.len() == 1));
-    talk.act("stop", json!({})).await?;
+    talk.act("stop", json!({ "background": true })).await?;
     talk.until("the end of it", async || Ok(talk.thread().await?["background"].is_null())).await?;
     ensure!(!still_ticks(&trial).await? && talk.turns(1).await? == "stopped");
     trial.nothing_new()
@@ -727,15 +727,52 @@ async fn a_stop_during_a_turn_leaves_the_command_for_the_next_stop() -> Result<(
 #[tokio::test]
 #[ignore = "needs Claude Code on this computer"]
 async fn archiving_ends_what_runs_in_the_background() -> Result<()> {
-    let trial = Trial::new().await?;
-    let talk = trial.open("default", &[&format!("Bash in the background: {TICKS}"), "Reply: STARTED"]).await?;
-    talk.allow().await?;
-    ensure!(talk.turns(1).await? == "done");
-    talk.until("the first tick", async || Ok(trial.has("ticks"))).await?;
-    trial.change(&talk.id, json!({ "archived": true })).await?;
-    talk.until("the end of it", async || Ok(!still_ticks(&trial).await?)).await?;
-    ensure!(talk.thread().await?["background"].is_null() && std::fs::metadata(trial.project().join("ticks"))?.len() < 200);
-    trial.nothing_new()
+    for asks in [false, true] {
+        let trial = Trial::new().await?;
+        let next = if asks { "Bash: git config trial.other yes" } else { "Reply: STARTED" };
+        let talk = trial.open("default", &[&format!("Bash in the background: {TICKS}"), next]).await?;
+        talk.allow().await?;
+        talk.until("the first tick", async || Ok(trial.has("ticks"))).await?;
+        if asks {
+            talk.ask("permission").await?;
+        } else {
+            ensure!(talk.turns(1).await? == "done");
+        }
+        trial.change(&talk.id, json!({ "archived": true })).await?;
+        talk.until("the end of it", async || Ok(!still_ticks(&trial).await?)).await?;
+        ensure!(talk.thread().await?["background"].is_null() && std::fs::metadata(trial.project().join("ticks"))?.len() < 200);
+        trial.nothing_new()?;
+    }
+    Ok(())
+}
+
+/// One of two commands ends and wakes the agent, while the user stops everything. Whoever is first, it does not go on.
+#[tokio::test]
+#[ignore = "needs Claude Code on this computer"]
+async fn a_stop_as_the_agent_wakes_is_a_stop() -> Result<()> {
+    for round in 0..8 {
+        let trial = Trial::new().await?;
+        let both = [&format!("Bash in the background: {UNTIL_GO}"), &format!("Bash in the background: {TICKS}"), "Count: 2000"];
+        let talk = trial.open("default", &both).await?;
+        talk.allow().await?;
+        talk.until("the first to run", async || Ok(talk.thread().await?["background"].is_array())).await?;
+        talk.allow().await?;
+        talk.until("both", async || Ok(talk.thread().await?["background"].as_array().is_some_and(|b| b.len() == 2))).await?;
+        talk.act("stop", json!({})).await?;
+        let before = talk.all("turn").await?.len().max(1);
+        talk.turns(before).await?;
+        std::fs::write(trial.project().join("go"), "")?;
+        while talk.thread().await?["background"].as_array().is_some_and(|b| b.len() == 2) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(round % 4)).await;
+        talk.act("stop", json!({ "background": true })).await?;
+        talk.until("rest", async || Ok(talk.thread().await?["background"].is_null() && talk.thread().await?["state"] == "idle")).await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (thread, turns) = (talk.thread().await?, talk.all("turn").await?);
+        ensure!(thread["state"] == "idle" && turns.iter().all(|t| t["result"] != "failed"), "round {round}: {thread} {turns:?}");
+    }
+    Ok(())
 }
 
 #[tokio::test]

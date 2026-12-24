@@ -22,6 +22,12 @@
   const asks = $derived(thread.state === "needs_you");
   /** The turn is done. Esc is for the agent, so it does not end these. */
   const between = $derived(!asks && thread.state !== "working");
+  /** This takes the place of "Stop agent", so the second half of a double click must not count. */
+  let shown = 0;
+  $effect.pre(() => {
+    if (between) shown = performance.now();
+  });
+  const stopBackground = () => performance.now() - shown > 600 && styr.stopBackground(thread.id);
   const said = $derived(asks ? { text: "Waiting for your reply", what: "", code: false } : a ? doing(a) : between ? { ...leftRunning(thread), code: false } : { text: "Working", what: "", code: false });
   const since = $derived(a ? now - a.since : 0);
 </script>
@@ -40,7 +46,7 @@
   {#if a?.phase === "starting" && since > 15_000}<span class="time slow">Taking longer than usual</span>{/if}
   {#if left && !between}<button class="steps" onclick={() => (open = !open)} aria-expanded={open} title={at?.text ?? "Agent tasks"}>Step {Math.min(list.length - left + 1, list.length)} of {list.length}</button>{/if}
   {#if between}
-    <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} aria-label="Stop background work" title="Stop what runs in the background">Stop</button>
+    <button class="stop" onclick={stopBackground} disabled={a?.phase === "stopping"} aria-label="Stop background work" title="Stop what runs in the background">Stop</button>
   {:else}
     <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} aria-label="Stop agent" title="Stop agent (Esc)">Stop<span>{" "}agent <kbd>Esc</kbd></span></button>
   {/if}

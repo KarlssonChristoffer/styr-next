@@ -37,7 +37,20 @@ impl Styr {
     }
 
     async fn stop(&self) -> Result<()> {
-        self.threads.stop(&self.id, false, None, None).await
+        self.threads.stop_background(&self.id).await
+    }
+
+    /// What the agent has read of the stops, in order.
+    async fn stops(&self, expected: &str) -> Result<()> {
+        let since = Instant::now();
+        loop {
+            let read = std::fs::read_to_string(self.dir.path().join("project").join("stops")).unwrap_or_default();
+            if read.lines().collect::<Vec<_>>().join(" ") == expected {
+                return Ok(());
+            }
+            ensure!(since.elapsed() < Duration::from_secs(5), "it read {read:?}, not {expected}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn until(&self, what: &str, within: u64, ok: impl Fn(&Thread, &[Item]) -> bool) -> Result<Thread> {
@@ -69,6 +82,7 @@ async fn what_it_leaves_running_is_shown_and_a_stop_ends_all_of_it() -> Result<(
     styr.stop().await?;
     let thread = styr.until("the end of them", 5, |t, i| t.background.is_empty() && turns(i) == ["done"] && notes(i) == 0).await?;
     assert_eq!((thread.state, thread.activity.is_none()), (State::Idle, true));
+    styr.stops("interrupt npm run dev ambient review").await?;
     // The same agent goes on.
     styr.send("hello").await?;
     styr.until("the next turn", 5, |t, i| t.state == State::Idle && turns(i) == ["done", "done"]).await?;
@@ -85,13 +99,48 @@ async fn an_older_agent_is_understood_too() -> Result<()> {
     Ok(())
 }
 
+/// It is for the turn, also when it comes just after the end of it, as from the second half of a double click.
+#[tokio::test]
+async fn a_plain_stop_leaves_them() -> Result<()> {
+    let styr = Styr::with("npm run dev").await?;
+    styr.threads.stop(&styr.id, false, None, None).await?;
+    styr.send("hello").await?;
+    let thread = styr.until("the next turn", 5, |t, i| t.state == State::Idle && turns(i) == ["done", "done"]).await?;
+    assert_eq!(thread.background, ["npm run dev"]);
+    Ok(())
+}
+
+/// A helper stopped by its ID wakes the agent, which then goes on by itself.
+#[tokio::test]
+async fn a_stopped_helper_does_not_wake_the_agent() -> Result<()> {
+    let styr = Styr::with("helper,npm run dev").await?;
+    styr.stop().await?;
+    styr.until("the end of them", 5, |t, _| t.background.is_empty()).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    styr.until("rest", 1, |t, i| t.state == State::Idle && turns(i) == ["done"]).await?;
+    Ok(())
+}
+
+/// Something ended just before the stop, so the agent begins a turn of its own just after it.
+#[tokio::test]
+async fn an_agent_that_wakes_right_after_the_stop_is_stopped_too() -> Result<()> {
+    let styr = Styr::with("late").await?;
+    styr.stop().await?;
+    styr.until("the end of its own turn", 5, |t, i| t.state == State::Idle && turns(i) == ["done", "stopped"]).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_task_that_does_not_stop_goes_with_its_agent() -> Result<()> {
     let styr = Styr::with("stuck").await?;
     styr.stop().await?;
     styr.until("the stop to show", 5, |t, _| t.activity.as_ref().is_some_and(|a| a.phase == "stopping") && t.background == ["stuck"])
         .await?;
-    styr.until("the end of it", 15, |t, _| t.background.is_empty() && t.activity.is_none() && t.state == State::Idle).await?;
+    styr.until("the end of it", 15, |t, i| {
+        // It may still run, and nothing in Styr can stop it any more.
+        t.background.is_empty() && t.activity.is_none() && t.state == State::Idle && notes(i) == 1
+    })
+    .await?;
     ensure!(!styr.threads.has_engine(&styr.id).await, "the agent that would not stop it still runs");
     Ok(())
 }
@@ -116,6 +165,29 @@ async fn archiving_stops_it_and_lets_the_agent_go() -> Result<()> {
     styr.threads.patch(&styr.id, &json!({ "archived": true })).await?;
     let thread = styr.until("the archive", 1, |t, _| t.archived).await?;
     ensure!(thread.background.is_empty() && !styr.threads.has_engine(&styr.id).await);
+    styr.stops("interrupt npm run dev").await
+}
+
+/// The agent waits for an answer that will not come, so archiving ends the turn too.
+#[tokio::test]
+async fn archiving_with_an_open_question_stops_it_too() -> Result<()> {
+    let styr = Styr::with("npm run dev").await?;
+    styr.send("lov").await?;
+    styr.until("the question", 5, |t, _| t.state == State::NeedsYou).await?;
+    styr.threads.patch(&styr.id, &json!({ "archived": true })).await?;
+    let thread = styr.until("the archive", 1, |t, i| t.archived && notes(i) == 0).await?;
+    ensure!(thread.background.is_empty() && !styr.threads.has_engine(&styr.id).await);
+    styr.stops("interrupt npm run dev").await
+}
+
+/// The agent hears no stop in the next turn, so it is ended, and what ran with it.
+#[tokio::test]
+async fn work_lost_with_an_agent_that_does_not_stop_is_told() -> Result<()> {
+    let styr = Styr::with("npm run dev").await?;
+    styr.send("döv").await?;
+    styr.until("work", 5, |t, _| t.state == State::Working).await?;
+    styr.threads.stop(&styr.id, false, None, None).await?;
+    styr.until("the end of it", 15, |t, i| t.background.is_empty() && turns(i) == ["done", "stopped"] && notes(i) == 1).await?;
     Ok(())
 }
 
@@ -125,6 +197,8 @@ async fn work_lost_in_a_restart_is_told() -> Result<()> {
     let styr = Styr::with("npm run dev").await?;
     styr.until("the task", 5, |t, _| t.background == ["npm run dev"]).await?;
     styr.threads.shut_down().await;
+    // A window can still say something before the server has closed.
+    styr.threads.patch(&styr.id, &json!({ "seen": true })).await?;
     let again = Threads::new(Store::open(&styr.dir.path().join("styr.db"))?)?;
     let thread = again.list().await.pop().context("no thread")?;
     assert_eq!((thread.state, thread.background.len(), thread.unread), (State::Failed, 0, true));

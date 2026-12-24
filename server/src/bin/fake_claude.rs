@@ -7,7 +7,8 @@
 //! when there is a file named `cancel` in its folder, and never asks again. "hold half" does the same with a question so long that
 //! only the beginning of a yes gets through. "reuse request" asks twice with that ID. "too much: " and "deep", "long", "wide", "endless",
 //! "open" or "errors" says more than Styr can take in. "background: " starts one task for each name after it, separated by commas, and
-//! ends its turn. One named "stuck" does not hear a stop, "ambient" is no work, and with "old" first it says so the way older versions do.
+//! ends its turn. One named "stuck" does not hear a stop, "ambient" is no work, an interrupt ends "helper", stopping "helper" or "late" by ID wakes the
+//! agent until an interrupt, and with "old" first it says so the way older versions do.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -49,6 +50,8 @@ struct Fake {
     cwd: String,
     /// What it runs in the background.
     tasks: Vec<String>,
+    /// In a turn that one of those began.
+    woken: bool,
     n: u32,
     /// Slows everything down to a human pace, for looking at the window.
     pace: u64,
@@ -117,10 +120,20 @@ impl Fake {
                     say(json!({"type":"command_lifecycle","command_uuid":uuid,"state":"cancelled"}));
                 }
             }
-            (Some("control_request"), Some("interrupt")) => return Err(Interrupted),
+            (Some("control_request"), Some("interrupt")) => {
+                self.note_stop("interrupt");
+                if self.tasks.iter().any(|t| t == "helper") {
+                    self.tasks.retain(|t| t != "helper");
+                    self.tell_tasks();
+                }
+                if std::mem::take(&mut self.woken) {
+                    say(json!({"type":"result","subtype":"error_during_execution","is_error":true}));
+                }
+                return Err(Interrupted);
+            }
             (Some("control_request"), Some("stop_task")) => {
                 let task = v["request"]["task_id"].as_str().unwrap_or("");
-                receipt(&format!("stop {task}"));
+                self.note_stop(task);
                 let runs = self.tasks.iter().any(|t| t == task);
                 let answer = if runs { "success" } else { "error" };
                 say(json!({"type":"control_response","response":{"subtype":answer,"request_id":v["request_id"],"error":"No such task"}}));
@@ -128,6 +141,12 @@ impl Fake {
                     self.tasks.retain(|t| t != task);
                     say(json!({"type":"system","subtype":"task_notification","task_id":task,"status":"stopped"}));
                     self.tell_tasks();
+                    if matches!(task, "helper" | "late") {
+                        self.woken = true;
+                        say(
+                            json!({"type":"system","subtype":"init","session_id":self.session,"model":"claude-fake","permissionMode":self.mode}),
+                        );
+                    }
                 }
             }
             (Some("control_request"), Some("set_permission_mode")) => {
@@ -137,6 +156,14 @@ impl Fake {
             _ => {}
         }
         Ok(())
+    }
+
+    /// What a test needs to see of the stops: they are listed in `stops` in its folder while something runs in the background.
+    fn note_stop(&self, what: &str) {
+        if !self.tasks.is_empty() {
+            let mut file = std::fs::File::options().create(true).append(true).open("stops").expect("a file");
+            writeln!(file, "{what}").expect("a line");
+        }
     }
 
     fn tell_tasks(&self) {
@@ -731,6 +758,7 @@ fn main() {
         mode: after("--permission-mode").unwrap_or_else(|| "auto".into()),
         cwd,
         tasks: vec![],
+        woken: false,
         n: 0,
         pace,
         deaf: false,

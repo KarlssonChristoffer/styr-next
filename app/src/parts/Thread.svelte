@@ -26,7 +26,9 @@
   /** Asks once before putting away something that is not done. */
   let sure = $state(false);
   const background = $derived(thread.background?.length ?? 0);
-  const loose = $derived(ask ? "The question will go unanswered." : thread.unsent ? "Check messages that need review before archiving." : background ? "This stops what runs in the background." : "");
+  const loose = $derived(
+    [ask ? "The question will go unanswered." : thread.unsent ? "Check messages that need review before archiving." : "", background ? "This stops what runs in the background." : ""].filter(Boolean).join(" "),
+  );
   // The yes was about what was open then. Anything else has to be asked about again.
   const about = $derived(loose && [...asks.map((a) => a.id), thread.unsent ?? 0, background].join());
   $effect.pre(() => {

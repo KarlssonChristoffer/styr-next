@@ -25,6 +25,7 @@ const STOP_GRACE: Duration = Duration::from_secs(8);
 const RETIRE_GRACE: Duration = Duration::from_secs(2);
 /// How long an answer keeps the thread to itself. Getting it to the engine takes far less, unless the engine is not reading.
 const ANSWER_HOLD: Duration = Duration::from_millis(250);
+const BACKGROUND_LOST: &str = "The agent ended while it had work running in the background. Commands it started may still be running.";
 const REFUSED: &str = "The user said no to this. Do not try it another way; ask what they want instead.";
 const UNCONFIRMED: &str = "Styr could not confirm delivery of your answer.";
 /// Kinds of pictures that go both ways.
@@ -167,6 +168,10 @@ pub struct Live {
     /// Messages for the next engine, since this one had to be ended before it read them. A stop empties this.
     next: VecDeque<String>,
     background: Background,
+    /// A turn the agent begins by itself before this is stopped at once: the user has just stopped all it had running.
+    quiet_until: i64,
+    /// An engine let go of, for as long as it may take to end what it runs. Dropping this ends it now.
+    retiring: Option<oneshot::Sender<()>>,
     /// The last thing Claude Code wanted the user to know. It can say the same at every attempt.
     told: String,
     turn: Option<i64>,
@@ -385,6 +390,8 @@ impl Live {
             interrupt_later: false,
             next: VecDeque::new(),
             background: Background::default(),
+            quiet_until: 0,
+            retiring: None,
             told: String::new(),
             turn: None,
             engine_started: false,
@@ -1071,6 +1078,7 @@ impl Threads {
         let (hub, id) = (Arc::downgrade(self), t.id.clone());
         let start =
             Start { cwd: &t.cwd, model: t.model.as_deref(), mode: t.mode.as_deref(), resume: t.session.as_deref(), copy: copy.as_deref() };
+        live.retiring = None;
         let proc = claude::start(&start, move |out| {
             let (hub, id) = (hub.clone(), id.clone());
             Box::pin(async move {
@@ -1319,6 +1327,10 @@ impl Threads {
         if decisions.is_some_and(|seen| seen != live.asks.values().copied().collect()) {
             bail!("The agent's questions have changed. Check what it waits for before you interrupt.");
         }
+        self.stop_in(&mut live, read, one)
+    }
+
+    fn stop_in(self: &Arc<Self>, live: &mut Live, read: bool, one: Option<&str>) -> Result<()> {
         if !read {
             // An engine was just replaced to read these, and has not got them yet.
             live.next.retain(|uuid| Some(uuid.as_str()) == one);
@@ -1328,42 +1340,36 @@ impl Threads {
                 // An answer is stuck on its way and could still arrive after a no. Ending the engine takes a moment, in which
                 // it could read again.
                 live.stopping = true;
-                self.stop_engine(&mut live, "stopped", None);
+                self.stop_engine(live, "stopped", None);
                 return Ok(());
             }
             // Something it left running asked. There is no turn to stop, only a question to say no to.
-            self.refuse_asks(&mut live, "stopped");
-            self.after_ask(&mut live);
+            self.refuse_asks(live, "stopped");
+            self.after_ask(live);
             if !read {
-                self.halt_waiting(&mut live, one);
-            }
-            if !read && one.is_none() {
-                self.stop_background(&mut live);
+                self.halt_waiting(live, one);
             }
             return Ok(());
         }
         if live.turn.is_none() || live.stopping {
             // Already interrupted to read what waits, or about to begin with it. This stop came later, so it counts.
             if !read && (live.turn.is_none() || std::mem::take(&mut live.read_now)) {
-                self.halt_waiting(&mut live, one);
-            }
-            if !read && one.is_none() && live.turn.is_none() {
-                self.stop_background(&mut live);
+                self.halt_waiting(live, one);
             }
             return Ok(());
         }
-        self.begin_stop(&mut live);
+        self.begin_stop(live);
         live.read_now = read && !live.sent.is_empty();
         // The engine reads in order, so a yes still in line would run before it hears the stop.
         if live.take_back_answers() {
-            self.replace_engine(&mut live);
-            tokio::spawn(self.clone().read_next(id.into()));
+            self.replace_engine(live);
+            tokio::spawn(self.clone().read_next(live.thread.id.clone()));
             return Ok(());
         }
         for (uuid, item) in &live.sent {
             let waits = !matches!(live.open.get(item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
             if waits && !read && Some(uuid.as_str()) != one {
-                cancel(&live, uuid);
+                cancel(live, uuid);
             }
         }
         if let Some(proc) = &live.proc {
@@ -1372,29 +1378,46 @@ impl Threads {
         Ok(())
     }
 
-    /// Ends what is left when no turn is running. A stop during a turn only ends that turn, as in Claude Code itself: what then
-    /// goes on in the background still shows, with a stop of its own.
-    fn stop_background(self: &Arc<Self>, live: &mut Live) {
-        let Some(proc) = live.proc.as_ref().filter(|_| !live.background.is_empty()) else { return };
+    /// Ends what the agent left running, and the turn if it has begun one since. Only a window that shows the background work asks
+    /// for this. A plain stop is about the turn and leaves commands running, as in Claude Code itself.
+    pub async fn stop_background(self: &Arc<Self>, id: &str) -> Result<()> {
+        let live = self.get(id)?;
+        let mut live = live.lock().await;
+        self.stop_in(&mut live, false, None)?;
+        // One that has just ended can wake the agent, which has then not heard of any turn to stop.
+        live.quiet_until = now() + STOP_GRACE.as_millis() as i64;
+        let Some(proc) = live.proc.as_ref().filter(|_| !live.background.is_empty()) else { return Ok(()) };
         let asked: Vec<String> = live.background.ids().cloned().collect();
         live.background.stop().for_each(|m| proc.send(m));
-        live.thread.activity = Some(Activity { phase: "stopping".into(), since: now(), tool: None });
-        self.changed(live);
-        // A turn begun since then is not ended for this. What did not stop still shows after it.
-        self.replace_unless_done(live, move |live| live.turn.is_none() && live.background.ids().any(|id| asked.contains(id)));
+        if live.turn.is_none() {
+            live.thread.activity = Some(Activity { phase: "stopping".into(), since: now(), tool: None });
+            self.changed(&mut live);
+        }
+        // A message the user sent since then is not stopped for this. What did not stop still shows after it.
+        self.replace_unless_done(&live, move |live| live.turn.is_none() && live.background.ids().any(|id| asked.contains(id)));
+        Ok(())
     }
 
     /// Ends an engine that nobody waits for. What it runs in the background is not in its process group on every system, so it
-    /// is asked to end that first.
+    /// is asked to end that first. The next engine of the thread does not wait for it.
     fn retire_engine(&self, live: &mut Live) {
-        let ask = !live.background.is_empty() && live.sent.is_empty() && !live.take_back_answers();
-        if let Some(proc) = if ask { live.proc.take() } else { None } {
-            live.background.stop().for_each(|m| proc.send(m));
-            tokio::spawn(async move {
-                tokio::time::sleep(RETIRE_GRACE).await;
-                proc.kill();
-            });
+        if !live.background.is_empty() && !live.take_back_answers() {
+            let read = |item: &i64| matches!(live.open.get(item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
+            for (uuid, _) in live.sent.iter().filter(|(_, item)| !read(item)) {
+                cancel(live, uuid);
+            }
+            if let Some(proc) = live.proc.take() {
+                live.background.stop().for_each(|m| proc.send(m));
+                let (keep, let_go) = oneshot::channel::<()>();
+                live.retiring = Some(keep);
+                tokio::spawn(async move {
+                    tokio::time::timeout(RETIRE_GRACE, let_go).await.ok();
+                    proc.kill();
+                });
+            }
         }
+        // The user asked for it, so there is nothing to tell.
+        live.forget_background();
         self.drop_engine(live);
     }
 
@@ -1496,15 +1519,23 @@ impl Threads {
         }
     }
 
-    /// Ends the engine now. What it still says is ignored.
+    /// Ends the engine now. What it still says is ignored. Work it had left running is not lost without a word.
     fn drop_engine(&self, live: &mut Live) {
+        self.end_engine(live);
+        if live.forget_background() && !live.spare {
+            self.add(live, Body::Note { text: BACKGROUND_LOST.into() });
+        }
+    }
+
+    /// The same, but the thread still says what ran, so the next start of the server can tell.
+    fn end_engine(&self, live: &mut Live) {
         // Retire queued decisions before the writer can resume while the process exits.
         live.take_back_answers();
         if let Some(proc) = live.proc.take() {
             proc.kill();
         }
         live.run = 0;
-        live.forget_background();
+        live.background = Background::default();
         live.halted.clear();
     }
 
@@ -1705,7 +1736,7 @@ impl Threads {
                     bail!("The agent is working. Stop it first.");
                 }
                 // It only waits for an answer that will not come.
-                self.drop_engine(&mut live);
+                self.retire_engine(&mut live);
                 self.end_turn(&mut live, "stopped", None);
             }
             live.thread.archived = archived;
@@ -1790,8 +1821,8 @@ impl Threads {
         for live in all {
             let mut live = live.lock().await;
             // Under the same lock, so nothing more can be shown after the save.
-            self.drop_engine(&mut live);
-            // drop_engine kept only complete writes. A late settle can save the choice, but no longer owns this run.
+            self.end_engine(&mut live);
+            // end_engine kept only complete writes. A late settle can save the choice, but no longer owns this run.
             if live.asks.values().any(|id| live.answering.contains_key(id)) && !self.mark_answer_unconfirmed(&mut live) {
                 // Leave the saved choice open for recovery. A late settle must not report success.
                 live.answering.clear();
@@ -1950,11 +1981,11 @@ impl Threads {
         }
     }
 
-    fn on_system(&self, live: &mut Live, m: &Value) {
+    fn on_system(self: &Arc<Self>, live: &mut Live, m: &Value) {
         if live.background.hear(m) {
             return self.show_background(live);
         }
-        if let Some(text) = claude::told(m) {
+        if let Some(text) = claude::told(m).filter(|_| !live.spare) {
             let text = clip_str(text, LONG_OUTPUT);
             if let Some(model) = claude::fallback(m).filter(|t| t.len() <= LONG_NAME) {
                 live.thread.model_now = Some(model.into());
@@ -1980,10 +2011,17 @@ impl Threads {
                     live.thread.project = None;
                 }
                 // The engine can start a turn of its own, when something it left running is done.
+                let by_itself = live.turn.is_none();
                 live.turn.get_or_insert(now());
                 live.engine_started = true;
                 live.thread.activity = None;
                 self.doing(live, "waiting", None);
+                if by_itself && now() < live.quiet_until {
+                    self.begin_stop(live);
+                    if let Some(proc) = &live.proc {
+                        proc.send(claude::control("stop", json!({ "subtype": "interrupt" })));
+                    }
+                }
             }
             "status" => {
                 if let Some(mode) = m["permissionMode"].as_str().filter(|t| t.len() <= LONG_NAME) {
@@ -2441,7 +2479,7 @@ impl Threads {
         live.proc = None;
         live.run = 0;
         if live.forget_background() {
-            self.add(live, Body::Note { text: "The agent ended while it had work running in the background.".into() });
+            self.add(live, Body::Note { text: BACKGROUND_LOST.into() });
             self.changed(live);
         }
         live.halted.clear();

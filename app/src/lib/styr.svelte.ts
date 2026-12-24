@@ -591,6 +591,8 @@ class Styr {
   /** With `read` the agent goes on at once with the messages that wait. Without, they are given back. */
   /** Interrupt and send names the decisions the user could see, so the server denies no other. A plain stop is about them all. */
   stop = (id: string, read = false, decisions?: number[]) => this.#ask("POST", `/api/threads/${id}/stop`, { read, decisions });
+  /** Also what the agent left running when its turn was done. */
+  stopBackground = (id: string) => this.#ask("POST", `/api/threads/${id}/stop`, { background: true });
   async withdraw(id: string, message: UserItem) {
     const { uuid, text } = message;
     if (this.#withdrawing.has(uuid)) return;

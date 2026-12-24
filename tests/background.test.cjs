@@ -62,10 +62,26 @@ async function check(browser, { windowOrigin, origin, token, api }, home) {
   assert.equal((await thread(id)).background, undefined);
   assert.equal(await row.locator(".signal.working").count(), 0);
 
+  // A double click on "Stop agent" ends the turn. What then takes its place under the pointer must not count as the target.
+  await api(`threads/${id}/send`, { text: "background: npm run dev", images: [], uuid: crypto.randomUUID() });
+  await bar.filter({ hasText: "Running in the background: npm run dev" }).waitFor();
+  await api(`threads/${id}/send`, { text: "långsamt", images: [], uuid: crypto.randomUUID() });
+  const agent = page.getByRole("button", { name: "Stop agent" });
+  await agent.waitFor();
+  const at = await agent.boundingBox();
+  await page.mouse.click(at.x + at.width - 12, at.y + at.height / 2);
+  await page.getByRole("button", { name: "Stop background work" }).waitFor();
+  await page.mouse.click(at.x + at.width - 12, at.y + at.height / 2);
+  await sleep(700);
+  assert.deepEqual((await thread(id)).background, ["npm run dev"], "a double click stopped more than the agent");
+  await page.mouse.click(at.x + at.width - 12, at.y + at.height / 2);
+  await bar.waitFor({ state: "detached" });
+
   // One that does not stop at once.
   await api(`threads/${id}/send`, { text: "background: stuck", images: [], uuid: crypto.randomUUID() });
   await bar.filter({ hasText: "Running in the background: stuck" }).waitFor();
   const stop = page.getByRole("button", { name: "Stop background work" });
+  await sleep(700);
   await stop.click();
   await bar.filter({ hasText: "Stopping" }).waitFor();
   assert.equal(await stop.isDisabled(), true);

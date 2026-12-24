@@ -312,9 +312,13 @@ async fn a_restart_while_rows_wait() -> Result<()> {
         let styr = Styr::start().await?;
         let read = styr.says("hej").await?;
         styr.breaks()?;
-        std::fs::rename(styr.at(""), styr.dir.path().join("away"))?;
-        // Its agent has to start anew, which it cannot.
+        // Its agent has to start anew, which it cannot. Windows does not move the folder until the old one has left it.
         styr.threads.stop_idle(-1).await;
+        let since = Instant::now();
+        while let Err(e) = std::fs::rename(styr.at(""), styr.dir.path().join("away")) {
+            ensure!(since.elapsed() < Duration::from_secs(10), "the folder is still in use: {e}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let message = styr.send("keep me").await?;
         let shown = styr.items().await?;
         assert_eq!((status(&shown, &message), styr.thread().await?.unsent), (Some("failed"), 1));

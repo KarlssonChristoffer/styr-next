@@ -331,6 +331,9 @@ struct Stop {
     /// windows and for a plain stop, whatever waits is denied.
     #[serde(default)]
     decisions: Option<HashSet<i64>>,
+    /// Also what the agent left running when its turn was done.
+    #[serde(default)]
+    background: bool,
 }
 
 // compat-until: 2027-01-23. Earlier windows chose one UUID, newer ones choose all or none.
@@ -342,6 +345,10 @@ enum ReadNow {
 }
 
 async fn stop(State(app): State<App>, Path(id): Path<String>, Json(s): Json<Stop>) -> Answer {
+    if s.background {
+        app.threads.stop_background(&id).await?;
+        return Ok(Json(json!({})));
+    }
     let (all, one) = match s.read {
         Some(ReadNow::All(all)) => (all, None),
         Some(ReadNow::One(ref uuid)) => (false, Some(uuid.as_str())),
