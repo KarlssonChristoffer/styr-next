@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { duringTest } from "./test-window";
 
 const b = { uuid: "b", text: "B", images: [{ media: "image/png", data: "Yg==" }] };
 const c = [{ media: "image/gif", data: "Yw==" }];
@@ -21,8 +22,8 @@ afterEach(() => vi.unstubAllGlobals());
 
 async function boot(token = "test-server") {
   vi.resetModules();
-  const d = await import("./drafts.svelte");
-  await d.openDrafts(token);
+  const d = await duringTest(import("./drafts.svelte"));
+  await duringTest(d.openDrafts(token));
   return d;
 }
 
@@ -94,7 +95,7 @@ test("a full store keeps an interrupted first message until the draft can be sav
 });
 test("a second click after losing both receipt and history cannot discard the pending copy", async () => {
   const d = await boot();
-  const { styr } = await import("./styr.svelte");
+  const { styr } = await duringTest(import("./styr.svelte"));
   vi.stubGlobal("window", { setTimeout: () => 0 });
   const row = { ...b, id: 1, ts: 1, images: [], kind: "user", status: "queued" } as const;
   const fetch = vi.fn()
@@ -113,7 +114,7 @@ test("a second click after losing both receipt and history cannot discard the pe
 });
 test("an older server without receipts cannot receive a destructive request", async () => {
   const d = await boot();
-  const { styr } = await import("./styr.svelte");
+  const { styr } = await duringTest(import("./styr.svelte"));
   vi.stubGlobal("window", { setTimeout: () => 0 });
   const fetch = vi.fn(async (_url: string, _init: RequestInit) => Response.json({}, { status: 405 }));
   vi.stubGlobal("fetch", fetch);
@@ -157,7 +158,7 @@ test("unknown legacy ownership is never guessed, migrated or cleared", async () 
 });
 test("a second first send cannot replace an in-flight creation, and edits during handoff survive", async () => {
   const d = await boot();
-  const { styr } = await import("./styr.svelte");
+  const { styr } = await duringTest(import("./styr.svelte"));
   vi.stubGlobal("window", { setTimeout: () => 0 });
   let release!: () => void;
   const gate = new Promise<void>(resolve => release = resolve);
@@ -197,7 +198,7 @@ async function secondWindow() {
   await first.keep("a", "C", c);
   await first.prepareWithdrawal("a", b);
   const d = await boot();
-  const { styr } = await import("./styr.svelte");
+  const { styr } = await duringTest(import("./styr.svelte"));
   vi.stubGlobal("window", { setTimeout: () => 0 });
   const reads: ((body: object) => void)[] = [];
   const receipt = vi.fn(() => ({ withdrawn: false }));

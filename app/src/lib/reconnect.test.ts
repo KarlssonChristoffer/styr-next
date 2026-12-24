@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { duringTest } from "./test-window";
 import type { Item, News } from "./types";
 
 vi.mock("./native", () => ({ server: async () => ({ port: 1, token: "test-server" }), notify: async () => {} }));
@@ -73,8 +74,8 @@ const permission = (id: number): Item => ({
 const item = (rev: number, item: Item, thread = "a"): News => ({ t: "item", thread, rev, item });
 
 async function start() {
-  const { styr } = await import("./styr.svelte");
-  await styr.start();
+  const { styr } = await duringTest(import("./styr.svelte"));
+  await duringTest(styr.start());
   Line.all[0].say({ t: "hello" });
   await states()[0].reply(state("first", ["a", "b"]));
   return styr;
@@ -145,8 +146,8 @@ test.each(["answer", "failure"])("a stale %s does not end the newer read or spea
 });
 
 test("a state asked for before the disconnect does not open the line before hello", async () => {
-  const { styr } = await import("./styr.svelte");
-  await styr.start();
+  const { styr } = await duringTest(import("./styr.svelte"));
+  await duringTest(styr.start());
   Line.all[0].say({ t: "hello" });
   hangUp();
   await states()[0].reply(state("old"));
@@ -164,8 +165,8 @@ test("a state asked for before the disconnect does not open the line before hell
 });
 
 test.each(["before", "after"])("an older state answered %s the new one changes nothing", async (when) => {
-  const { styr } = await import("./styr.svelte");
-  await styr.start();
+  const { styr } = await duringTest(import("./styr.svelte"));
+  await duringTest(styr.start());
   Line.all[0].say({ t: "hello" });
   hangUp();
   const line = await dial();
@@ -291,7 +292,7 @@ test("creating a thread does not add reads after a second gap", async () => {
 
 test("a saved withdrawal is settled by the new history, not by a stale one", async () => {
   const styr = await start();
-  const d = await import("./drafts.svelte");
+  const d = await duringTest(import("./drafts.svelte"));
   await d.prepareWithdrawal("a", { uuid: "u", text: "mine", images: [] });
   const row = (id: number): Item => ({ id, ts: 0, kind: "user", uuid: "u", text: "mine", images: [], status: "queued" });
   styr.open("a");

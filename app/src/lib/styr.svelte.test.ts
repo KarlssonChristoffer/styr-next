@@ -1,4 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
+import { duringTest } from "./test-window";
 import { styr } from "./styr.svelte";
 import { openDrafts } from "./drafts.svelte";
 import { restore } from "./outbox";
@@ -65,14 +66,14 @@ test("an unacknowledged text survives window reload with its original id and is 
   const uuid = styr.outbox.reload[0].uuid;
   await vi.waitFor(() => expect(styr.outbox.reload[0].error).toBe("offline"));
   vi.resetModules();
-  const next = (await import("./styr.svelte")).styr;
+  const next = (await duringTest(import("./styr.svelte"))).styr;
   expect(next.outbox).toEqual({});
-  next.outbox = (await import("./outbox")).restore("fixture");
+  next.outbox = (await duringTest(import("./outbox"))).restore("fixture");
   expect(next.outbox.reload?.[0]).toMatchObject({ uuid, text: "behåll mig" });
   expect(fetch).toHaveBeenCalledOnce();
   next.forget("reload", uuid);
   vi.resetModules();
-  expect((await import("./outbox")).restore("fixture").reload).toBeUndefined();
+  expect((await duringTest(import("./outbox"))).restore("fixture").reload).toBeUndefined();
 });
 
 test("the first text remains recoverable until thread creation is confirmed", async () => {

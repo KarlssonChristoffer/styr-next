@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { duringTest } from "./test-window";
 import { forgetSaved, remember, restore } from "./outbox";
 import type { Outgoing } from "./styr.svelte";
 
@@ -24,9 +25,9 @@ function storage() {
 /** The window as it is after a reload: new modules, the same storage. */
 async function reload() {
   vi.resetModules();
-  const { styr } = await import("./styr.svelte");
+  const { styr } = await duringTest(import("./styr.svelte"));
   expect(styr.outbox).toEqual({});
-  const { restore } = await import("./outbox");
+  const { restore } = await duringTest(import("./outbox"));
   styr.outbox = restore(scope);
   return { styr };
 }
@@ -35,7 +36,7 @@ async function reload() {
  * this takes the same runtime as `$state` in the compiled `styr`. The name is a variable because it has no types. */
 async function watch(look: () => void): Promise<() => void> {
   const runtime = "svelte/internal/client";
-  const { effect_root, render_effect } = await import(/* @vite-ignore */ runtime);
+  const { effect_root, render_effect } = await duringTest(import(/* @vite-ignore */ runtime));
   return effect_root(() => render_effect(look));
 }
 
@@ -92,7 +93,7 @@ test("what is written after a reload comes last, also when the clock has gone ba
   const now = vi.spyOn(Date, "now").mockReturnValue(2000);
   remember("t", said("b"));
   vi.resetModules();
-  const next = await import("./outbox");
+  const next = await duringTest(import("./outbox"));
   next.restore(scope);
   now.mockReturnValue(1000);
   next.remember("t", said("a"));
