@@ -27,3 +27,11 @@ test("the installer job tests the Windows shell between the build and the upload
   // A failed step stops the job only while nothing tells it to carry on.
   assert.doesNotMatch(settings + steps.slice(build).join(""), /^\s*(if|continue-on-error):/m);
 });
+
+test("the startup probe copies the target-specific server used by the installer", () => {
+  const { bundle } = JSON.parse(readFileSync("shell/tauri.conf.json", "utf8"));
+  assert.ok(bundle.externalBin.includes("bin/styrd"));
+  const probe = readFileSync("shell/src/startup_test.rs", "utf8");
+  assert.ok(probe.includes('concat!("bin/styrd-", env!("TAURI_ENV_TARGET_TRIPLE"), ".exe")'), "Use the packaged sidecar");
+  assert.doesNotMatch(probe, /bin\.join\("styrd\.exe"\)/);
+});

@@ -1,6 +1,7 @@
 //! Run the real server command from a private copy of this test executable next to styrd.exe.
 use super::{home, quit, running, server};
 use std::net::TcpListener;
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,28 +28,33 @@ fn simultaneous_starts() {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
     let dir = std::env::temp_dir().join(format!("hub-styr-start-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&dir).expect("private test directory");
-    let probe = dir.join("startup-probe.exe");
-    let bin = exe.parent().and_then(|d| d.parent()).expect("Cargo profile directory");
-    std::fs::copy(bin.join("styrd.exe"), dir.join("styrd.exe")).expect("build styrd first");
-    std::fs::copy(exe, &probe).expect("copy test executable");
-    let port = TcpListener::bind(("127.0.0.1", 0)).expect("test port").local_addr().expect("local address").port();
-    let result = Command::new(probe)
-        .args(["--ignored", "--exact", "startup_test::simultaneous_starts", "--nocapture"])
-        .env("STYR_HOME", &dir)
-        .env("STYR_PORT", port.to_string())
-        .env("STYR_CLAUDE", dir.join("unused.exe"))
-        .env_remove("STYR_DEV_ORIGIN")
-        .env_remove("STYR_TEST_CALLER")
-        .current_dir(&dir)
-        .status();
-    let passed = dir.join("passed").is_file();
+    let result = run_probe(&dir, &exe);
     // Windows may still have the executable mapped briefly after shutdown.
     let began = Instant::now();
     while let Err(e) = std::fs::remove_dir_all(&dir) {
         assert!(began.elapsed() < Duration::from_secs(10), "clean up private server files: {e}");
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(result.expect("start probe").success() && passed);
+    assert!(result.expect("run startup probe with the packaged server"));
+}
+
+fn run_probe(dir: &Path, exe: &Path) -> std::io::Result<bool> {
+    // Tauri packages the target-specific sidecar. Use that file even if Cargo's profile directory also contains styrd.exe.
+    let server = Path::new(env!("CARGO_MANIFEST_DIR")).join(concat!("bin/styrd-", env!("TAURI_ENV_TARGET_TRIPLE"), ".exe"));
+    let probe = dir.join("startup-probe.exe");
+    std::fs::copy(server, dir.join("styrd.exe"))?;
+    std::fs::copy(exe, &probe)?;
+    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    let result = Command::new(probe)
+        .args(["--ignored", "--exact", "startup_test::simultaneous_starts", "--nocapture"])
+        .env("STYR_HOME", dir)
+        .env("STYR_PORT", port.to_string())
+        .env("STYR_CLAUDE", dir.join("unused.exe"))
+        .env_remove("STYR_DEV_ORIGIN")
+        .env_remove("STYR_TEST_CALLER")
+        .current_dir(dir)
+        .status()?;
+    Ok(result.success() && dir.join("passed").is_file())
 }
 
 fn wait_for(ready: impl Fn() -> bool) {
