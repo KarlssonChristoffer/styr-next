@@ -4,10 +4,44 @@
 
 <a name="beroenden-i-styr-på-windows"></a>
 
-## Current totals after moving futures to the tests
+## Current totals after leaving out Tauri's asset compression
 
-**The programs now have 190 ordinary external Rust package versions on Windows x64, down from 194.** Another 89 are added only for
-building and 10 only for testing. The total is still 289, because the tests keep using `futures`. The npm side is unchanged at 71
+**The programs now have 186 ordinary external Rust package versions on Windows x64, down from 190.** Another 89 are added only for
+building and 10 only for testing. The total is 285, down from 289. The npm side is unchanged at 71 package versions for Windows x64.
+
+The table compares [8ef657fa](https://github.com/KarlssonChristoffer/styr-next/tree/8ef657fa61f207cdf695390c7827944f6947916b) (before)
+with [3939250c](https://github.com/KarlssonChristoffer/styr-next/tree/3939250ca768c0ee5b8e5c7d701500f93420ff7a) (after), both from
+24 December 2026.
+
+| External Rust packages, Windows x64 | Before | After |
+|---|---:|---:|
+| Ordinary | 190 | 186 |
+| Added for building | 89 | 89 |
+| Added for testing | 10 | 10 |
+| **Total** | **289** | **285** |
+| Shell alone, ordinary | 141 | 137 |
+| External entries in Cargo.lock | 485 | 481 |
+
+Tauri's default feature `compression` packs the window's files with Brotli inside the program and unpacks them when they are read.
+`shell/Cargo.toml` now lists Tauri's other default features by name and leaves that one out. `brotli`, `brotli-decompressor`,
+`alloc-stdlib` and `alloc-no-stdlib` are gone from the program, the build and the lockfile, also on macOS and Linux. No version changed.
+Because the list is explicit, check it against Tauri's defaults when Tauri is updated.
+
+**The cost is a slightly larger program.** The window's files are about 0.6 MB. The Linux release build of `styr` grew from 11,135,144 to
+11,260,456 bytes, about 1 percent. Compressed with xz it shrank from 2,871,236 to 2,778,604 bytes. The Windows installer was not measured.
+
+The real window was run on Linux before and after with a pretend agent, and looked the same. For Windows x64 with MSVC the shell was only
+type-checked, from Linux. The installer has not been built and the window has not been run on Windows or macOS.
+
+The count was made on Linux, where the build row comes out as 86. `vswhom`, `vswhom-sys` and `winreg` are added when the build runs on
+Windows and are included in the table.
+
+<a name="current-totals-after-moving-futures-to-the-tests"></a>
+
+## Earlier result: futures moved to the tests, aac14d72
+
+**At aac14d72, the programs had 190 ordinary external Rust package versions on Windows x64, down from 194.** Another 89 were added only for
+building and 10 only for testing. The total was still 289, because the tests kept using `futures`. The npm side was unchanged at 71
 package versions for Windows x64.
 
 The table compares [9951ba0e](https://github.com/KarlssonChristoffer/styr-next/tree/9951ba0e4f624af75b95a5a63e576c34b5550033) (before)
@@ -68,7 +102,7 @@ The installer delivers Styr's window and server. Users do not install the build 
 
 | Group | Role | Part of the installed product? |
 |---|---|---|
-| 190 ordinary Rust packages | Compiled as dependencies of the server and the window's native shell | Yes, for the code the linker keeps |
+| 186 ordinary Rust packages | Compiled as dependencies of the server and the window's native shell | Yes, for the code the linker keeps |
 | 89 Rust packages added for building, including procedural macros | Run or used while the programs are compiled | Not as separate packages, though they can generate code or resources that are |
 | 10 Rust packages added for testing | Used only by the server tests | No |
 | 71 npm packages | Build and check the window | Only what Vite puts in the finished window |
@@ -195,7 +229,7 @@ built and listed here, not run.
 
 ### 2. Reduce the server's use of futures (done)
 
-See [the current totals](#current-totals-after-moving-futures-to-the-tests). The text below describes 09c2ad22.
+See [the result](#current-totals-after-moving-futures-to-the-tests). The text below describes 09c2ad22.
 
 The only direct use in the product code is the return type `BoxFuture` in
 [`server/src/claude.rs:81`](https://github.com/KarlssonChristoffer/styr-next/blob/09c2ad22c706939c0001123ae805112ece4fd8e1/server/src/claude.rs#L81).
@@ -231,7 +265,7 @@ cargo tree --locked --target x86_64-pc-windows-msvc --workspace --prefix none -e
 
 Count unique pairs of the first two words on each package line after removing the workspace's own packages. The differences between the sets
 give the packages added for building and testing. Compare the last set with the external entries in Cargo.lock. On a host other than Windows,
-the build set lacks the three packages named in [the current totals](#current-totals-after-moving-futures-to-the-tests).
+the build set lacks the three packages named in [the current totals](#current-totals-after-leaving-out-tauris-asset-compression).
 
 For npm, read `packages` in `app/package-lock.json`, skip the root, select entries that allow win32 and x64 according to os and cpu, split by dev,
 and count unique package names after the last node_modules/ together with their version. Compatible optional entries are included. This is an
