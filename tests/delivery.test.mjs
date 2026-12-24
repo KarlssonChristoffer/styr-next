@@ -16,9 +16,14 @@ test("the installer job tests the Windows shell between the build and the upload
   const at = step => steps.findIndex(s => s.trimEnd() === step);
   const build = at("run: bash build.sh");
   const shellTest = at("run: cargo test --release --locked -p styr");
+  const startup = at(`run: |
+          set -o pipefail
+          cargo test --release --locked -p styr --bin styr startup_test::simultaneous_starts -- --ignored --exact --format pretty | tee target/startup.log
+          grep -F 'test result: ok. 1 passed;' target/startup.log`);
   const upload = steps.findIndex(s => s.startsWith("uses: actions/upload-artifact@"));
   assert.ok(build >= 0 && shellTest === build + 1, "Test the shell right after the build");
-  assert.ok(upload === shellTest + 1, "Upload only after the shell test");
+  assert.equal(startup, shellTest + 1, "Run the ignored startup test and require one pass");
+  assert.equal(upload, startup + 1, "Upload only after the startup test");
   // A failed step stops the job only while nothing tells it to carry on.
   assert.doesNotMatch(settings + steps.slice(build).join(""), /^\s*(if|continue-on-error):/m);
 });
