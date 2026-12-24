@@ -32,15 +32,23 @@ pub(crate) fn check_folder(cwd: &str) -> Result<()> {
 }
 
 // OpenSSH sends a single string to the login shell. Quote each word, including model and resume id.
-fn quote(word: &str) -> String {
+pub(crate) fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
-impl Remote<'_> {
+impl<'a> Remote<'a> {
     /// Starts Claude Code there. What comes back tells how that went.
     pub(crate) fn agent(self, args: &[&str]) -> Result<(Command, Launch)> {
         let launch = Launch(uuid::Uuid::new_v4().simple().to_string());
         Ok((self.shell("claude", args, Some(&launch))?, launch))
+    }
+
+    /// The host, and what its shell runs to carry on a conversation in a terminal. Without any double quote: the PowerShell that
+    /// comes with Windows drops them on the way to a program.
+    pub(crate) fn in_terminal(self, claude: &str) -> (&'a str, String) {
+        let plain = |text: String| text.replace('"', "'$(printf '\\042')'");
+        let (folder, claude) = (plain(quote(self.path)), plain(claude.into()));
+        (self.host, format!("cd {folder} && PATH=$HOME/.local/bin:$PATH && exec {claude}"))
     }
 
     pub(crate) fn command(self, program: &str, args: &[&str]) -> Result<Command> {

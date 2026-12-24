@@ -3,6 +3,7 @@
 //!
 //! What Claude Code tells: https://code.claude.com/docs/en/agent-sdk/typescript (`SDKRateLimitEvent`, `SDKAssistantMessageError`). The
 //! time is only taken from `resetsAt`. The clock time in its error text has no day.
+use super::handover::For;
 use super::{Live, Threads, held, saved, sending, set_status};
 use crate::model::{Body, Image, Item, State, Thread, now};
 use anyhow::{Context, Result, bail, ensure};
@@ -175,10 +176,17 @@ impl Threads {
         }
         due.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         for (_, id, thread) in due {
-            let mut live = thread.lock().await;
-            if self.still_open().is_err() {
-                return None;
-            }
+            // Somebody who is at it already sends something.
+            let Ok(Ok(_door)) = self.door(&id).map(|door| door.try_lock_owned()) else { continue };
+            // As for any message: never beside a terminal that has the conversation.
+            let mut live = match self.catch_up(&id, For::Message { closed: false }).await {
+                Ok(live) => live,
+                Err(_) if self.still_open().is_err() => return None,
+                Err(e) => {
+                    self.stay(&mut *thread.lock().await, now, &e);
+                    continue;
+                }
+            };
             // The user may have taken it back, or another look at the clock been faster.
             if live.due(now).is_none() {
                 continue;
@@ -189,6 +197,19 @@ impl Threads {
             }
         }
         None
+    }
+
+    /// Styr could not go on, so that is up to the user. What was written during the wait is shown as not sent.
+    fn stay(&self, live: &mut Live, now: i64, why: &anyhow::Error) {
+        if live.due(now).is_none() {
+            return;
+        }
+        if let Some(limit) = &mut live.thread.limit {
+            limit.wait = false;
+        }
+        live.thread.unread = true;
+        self.add(live, Body::Note { text: format!("The usage limit has opened, but Styr did not go on. {why:#}") });
+        self.changed(live);
     }
 
     /// The choice is used up in the same save as the messages are written. After that nothing starts it again, so a crash leaves

@@ -181,6 +181,40 @@ pub struct Proc {
     input: mpsc::UnboundedSender<Outgoing>,
     /// True once it has answered its start, and closed when it has ended.
     pub ready: watch::Receiver<bool>,
+    ended: watch::Receiver<bool>,
+}
+
+/// One that has been told to end, by a closed input or a kill, and may still be doing so.
+#[derive(Clone)]
+pub struct Ending {
+    pid: Option<u32>,
+    #[cfg(windows)]
+    copy_job: Option<Arc<crate::copy_job::CopyJob>>,
+    ended: watch::Receiver<bool>,
+}
+
+impl Ending {
+    pub fn is_over(&self) -> bool {
+        // Without a sender nobody can tell any more, as when the wait for it failed.
+        *self.ended.borrow() || self.ended.has_changed().is_err()
+    }
+
+    /// Whether it ends in this time.
+    pub async fn within(&mut self, time: std::time::Duration) -> bool {
+        tokio::time::timeout(time, self.ended.wait_for(|ended| *ended)).await.is_ok()
+    }
+
+    /// Ends it and everything it started.
+    pub fn kill(&self) {
+        if self.is_over() {
+            // Its number can belong to another program by now.
+            return;
+        }
+        #[cfg(windows)]
+        end_now(self.pid, self.copy_job.as_deref());
+        #[cfg(not(windows))]
+        end_now(self.pid);
+    }
 }
 
 impl Proc {
@@ -212,6 +246,7 @@ impl Proc {
             pid: None,
             input,
             ready: watch::channel(false).1,
+            ended: watch::channel(true).1,
             #[cfg(windows)]
             copy_job: None,
         };
@@ -221,12 +256,29 @@ impl Proc {
     /// Ends it and everything it started.
     pub fn kill(&self) {
         #[cfg(windows)]
-        if let Some(job) = &self.copy_job {
-            job.stop();
-            return;
-        }
-        kill(self.pid);
+        end_now(self.pid, self.copy_job.as_deref());
+        #[cfg(not(windows))]
+        end_now(self.pid);
     }
+
+    /// Closes its input, which ends it when it has read what is there.
+    pub fn close(self) -> Ending {
+        Ending {
+            pid: self.pid,
+            #[cfg(windows)]
+            copy_job: self.copy_job,
+            ended: self.ended,
+        }
+    }
+}
+
+fn end_now(pid: Option<u32>, #[cfg(windows)] job: Option<&crate::copy_job::CopyJob>) {
+    #[cfg(windows)]
+    if let Some(job) = job {
+        job.stop();
+        return;
+    }
+    kill(pid);
 }
 
 fn kill(pid: Option<u32>) {
@@ -315,6 +367,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     quiet(&mut cmd);
     let (ending, mut ended) = watch::channel(false);
+    let end = ended.clone();
     let via_ssh = remote.is_some();
     let failure =
         if via_ssh { "SSH could not start. Check that OpenSSH is installed on this computer." } else { "Claude Code could not start." };
@@ -462,6 +515,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         pid,
         input,
         ready,
+        ended: end,
         #[cfg(windows)]
         copy_job,
     };
@@ -636,6 +690,7 @@ mod tests {
         let (stdin, engine) = tokio::io::duplex(room(length));
         let (input, queue) = mpsc::unbounded_channel();
         let proc = Proc {
+            ended: watch::channel(true).1,
             pid: None,
             input,
             ready: watch::channel(false).1,

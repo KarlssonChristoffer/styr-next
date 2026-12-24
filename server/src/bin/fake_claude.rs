@@ -1,6 +1,7 @@
 //! Pretends to be Claude Code, for tests and for trying the window without spending anything. It answers to words in the
 //! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar", "döv", "abandoned", "busy",
 //! "skriv filer", which really writes in its folder.
+//! "bakgrund" (leaves something running).
 //! Everything else is echoed. `FAKE_COPY` cuts off its start in a separate copy: "none" before it is made, "partial" halfway, "held"
 //! after, and "outlive" also when the server has gone.
 //! At the usual pace, the tool in "långsamt" runs until a file named `go` is in the agent's folder. With a pace above 1, for a while.
@@ -448,6 +449,9 @@ impl Fake {
             self.tool("Write", json!({"file_path":path,"content":text}), "File created successfully", 5)?;
             return self.text(&format!("I wrote {name}, and nothing in missing/{name}. See line 3 in `{name}:3`."));
         }
+        if has("bakgrund") {
+            say(json!({"type":"system","subtype":"task_started","task_id":"server","is_backgrounded":true}));
+        }
         if has("kvar") {
             // Something left in the background asks, and nobody waits for it before the turn is done.
             self.n += 1;
@@ -701,6 +705,12 @@ fn main() {
         return;
     }
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "agents") {
+        // `claude agents --json`: who has a conversation now, as the test wrote it in `FAKE_AGENTS`.
+        let open = std::env::var_os("FAKE_AGENTS").and_then(|file| std::fs::read_to_string(file).ok());
+        println!("{}", open.unwrap_or_else(|| "[]".into()));
+        return;
+    }
     if args.iter().any(|a| a == "--left-behind") {
         // Asks when its parent has had the time to end, so the test knows that nobody can hear the answer.
         std::thread::sleep(Duration::from_millis(700));

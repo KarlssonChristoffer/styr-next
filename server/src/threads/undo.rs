@@ -153,6 +153,7 @@ impl Threads {
             bail!("The agent is working. Wait until it is done, or stop it first.");
         }
         ensure!(live.asks.is_empty(), "The agent waits for your answer. Answer it first.");
+        ensure!(live.leaving.iter().all(|agent| agent.is_over()), "The agent has not ended yet. Wait a moment, then try again.");
         ensure!(live.background.is_empty(), "The agent has something running in the background. Wait until it is done, or stop it first.");
         copy::stays_inside(&t.cwd, false)?;
         ensure!(self.trusts(&t.cwd)?, "Approve the folder in New thread before continuing.");

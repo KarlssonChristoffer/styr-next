@@ -11,6 +11,7 @@ When you start a thread, open the folder menu, select **SSH folder** and enter a
 - Files on the remote machine cannot be opened in the window yet.
 - Files, the Git branch and Claude’s conversation stay on the remote machine. Styr stores the thread history locally. Keep using the same SSH name for the same machine. After a restart, the next message uses the same conversation ID.
 - If the connection drops, Styr does not reconnect by itself. Your next message, or sending an earlier one again, does. Messages the agent did not confirm reading are marked **Delivery uncertain**, because it may have read them anyway. Check what ran, then choose **Review retry** and **Send again anyway**. This also applies when SSH reports a refused connection or sign-in, because Styr cannot tell who wrote that. **Send now** remains when the remote folder or Claude Code is missing. If you answered a question after the turn was done and the connection or Styr then ended, the thread says that your answer may be lost. Styr does not send it again. A forced stop closes SSH and may leave remote programs running.
+- To go on in a terminal, choose **Continue in a terminal** in the thread. The command signs in with your own SSH settings. Styr cannot see whether the conversation is still open there, so close it before you write in Styr again.
 
 <a name="prova"></a>
 

@@ -1,7 +1,7 @@
 import { forgetSaved, isSaved, remember, restart, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
-import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
+import type { Conversation, Engine, Item, Json, News, Thread, UserItem } from "./types";
 import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft, settleAnswers } from "./drafts.svelte";
 import { Undo } from "./undo.svelte";
 import { brief } from "./limit";
@@ -26,7 +26,10 @@ const AWAY = "Styr is not responding";
 const WAITING_TO_ARCHIVE = "A message is waiting. Take it back or wait until the agent has read it.";
 type InThread = Extract<News, { thread: string }>;
 
-class Rejected extends Error {}
+class Rejected extends Error {
+  /** Set when the server could not find out if a terminal has the conversation, and the user has to say. */
+  unchecked = false;
+}
 
 // A malformed user row must never look like a missing message.
 function withdrawalSnapshot(talk: Talk): Item[] {
@@ -51,6 +54,10 @@ class Styr {
   /** An older server cannot tell what a thread changed. */
   changesKnown = $state(false);
   undo = new Undo((method, path, body) => this.call(method, path, body));
+  /** Whether this server can move conversations to and from a terminal. */
+  canMove = $state(false);
+  /** Messages the user can send by saying that no terminal has the conversation, by uuid. */
+  unchecked = $state<Record<string, boolean>>({});
   link = $state<"connecting" | "on" | "lost">("connecting");
   problem = $state<string | null>(null);
   /** Why the program cannot find the server right now, in its own words. */
@@ -192,6 +199,7 @@ class Styr {
     this.decisionIds = s.decision_ids === 1;
     this.changesKnown = s.changes === 1;
     this.undo.start(s.undo === 1);
+    this.canMove = s.terminal === 1;
     // Kept on the screen until it is read again. No message follows on -1, so none is taken for old or added to it.
     const kept = this.current && this.talks[this.current];
     this.talks = this.current && kept ? { [this.current]: { rev: -1, items: kept.items } } : {};
@@ -224,7 +232,9 @@ class Styr {
     if (!r.ok) {
       // Older servers identify this queue warning by its Swedish text.
       const legacy = "Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.";
-      throw new Rejected(said.error === legacy ? WAITING_TO_ARCHIVE : (said.error ?? `Styr returned ${r.status}`));
+      const no = new Rejected(said.error === legacy ? WAITING_TO_ARCHIVE : (said.error ?? `Styr returned ${r.status}`));
+      no.unchecked = said.unchecked === "terminal";
+      throw no;
     }
     return said;
   }
@@ -501,6 +511,14 @@ class Styr {
   folder = (cwd: string): Promise<{ trusted: boolean; git: boolean } | null> => this.call("GET", `/api/trust?${new URLSearchParams({ cwd })}`).catch(() => null);
   trust = (cwd: string) => this.#ask("POST", "/api/trust", { cwd });
 
+  /** Conversations the user has had in an approved folder outside Styr, latest first. */
+  async earlier(cwd: string): Promise<{ conversations: Conversation[]; more: boolean }> {
+    const none = { conversations: [], more: false };
+    return this.canMove ? this.call("GET", `/api/conversations?${new URLSearchParams({ cwd })}`).catch(() => none) : none;
+  }
+  /** Makes Styr's agent let go of the conversation, and gives the commands that carry it on in a terminal. */
+  terminal = (id: string): Promise<{ commands: { shell: string; command: string }[] }> => this.call("POST", `/api/threads/${id}/terminal`, {});
+
   /** Starts Claude Code while the user is still writing, so the answer comes sooner. */
   warm(id: string) {
     void this.call("POST", `/api/threads/${id}/warm`, {}).catch(() => {});
@@ -511,7 +529,7 @@ class Styr {
     void this.call("POST", "/api/prepare", { cwd, model, mode }).catch(() => {});
   }
 
-  async create(cwd: string, text: string, images: Picture[], model: string | null, mode: string | null, copy = false): Promise<boolean> {
+  async create(cwd: string, text: string, images: Picture[], model: string | null, mode: string | null, copy = false, conversation: string | null = null): Promise<boolean> {
     if (this.#creating) {
       this.say("Wait for the first thread to open before starting another.");
       return false;
@@ -520,12 +538,16 @@ class Styr {
     if (this.#warned) endCreation(true);
     this.#warned = false;
     try {
-      const first = await beginCreation(text, images, [cwd, model, mode, copy]);
+      const first = await beginCreation(text, images, [cwd, model, mode, copy, ...(conversation ? [conversation] : [])]);
       if (!first) {
         this.say("Could not save your message. Check other windows and available space.");
         return false;
       }
-      const receipt = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, copy, uuid: first.uuid });
+      const message = { cwd, text, images, model, mode, copy, uuid: first.uuid };
+      // An older server would leave out a field it does not know and begin without the conversation. It does not have this address.
+      const receipt = conversation
+        ? await this.call("POST", "/api/conversations", { ...message, conversation })
+        : await this.call("POST", "/api/threads", message);
       const id = receipt?.id;
       const uncertain = "Styr could not confirm delivery. Check the thread list before sending again.";
       if (typeof id !== "string" || !id.trim()) throw new Error(uncertain);
@@ -612,13 +634,14 @@ class Styr {
     }
   }
 
-  async deliver(id: string, uuid: string) {
+  async deliver(id: string, uuid: string, closed = false) {
     const out = this.outbox[id]?.find((o) => o.uuid === uuid);
     if (!out || out.takenBack) return;
     const retry = !!out.error;
     out.error = null;
+    delete this.unchecked[uuid];
     try {
-      await this.call("POST", `/api/threads/${id}/send`, { uuid, text: out.text, images: out.images });
+      await this.call("POST", `/api/threads/${id}/send`, { uuid, text: out.text, images: out.images, ...(closed ? { closed } : {}) });
       if (this.outbox[id]?.some((m) => m.uuid === uuid)) {
         // A duplicate POST succeeds without a new socket event. Read after the receipt.
         if (this.#loading.has(id)) this.#refresh.add(id);
@@ -630,6 +653,7 @@ class Styr {
       }
     } catch (e) {
       out.error = (e as Error).message;
+      if (e instanceof Rejected && e.unchecked) this.unchecked[uuid] = true;
       if (retry && e instanceof Rejected) await this.#confirmedRow(id, [], uuid, out);
     }
   }
@@ -695,8 +719,17 @@ class Styr {
   }
   /** Continue when the usage limit opens, or no longer. `at` is the time the user saw. */
   waitForLimit = (id: string, wait: boolean, at: number | null) => this.#ask("POST", `/api/threads/${id}/limit`, { wait, at });
-  again = (id: string, uuid: string, confirmUncertain = false) =>
-    this.#ask("POST", `/api/threads/${id}/again`, confirmUncertain ? { uuid, confirm_uncertain: true } : { uuid });
+  async again(id: string, uuid: string, confirmUncertain = false, closed = false) {
+    delete this.unchecked[uuid];
+    try {
+      await this.call("POST", `/api/threads/${id}/again`, { uuid, ...(confirmUncertain ? { confirm_uncertain: true } : {}), ...(closed ? { closed } : {}) });
+      return true;
+    } catch (e) {
+      if (e instanceof Rejected && e.unchecked) this.unchecked[uuid] = true;
+      this.say((e as Error).message);
+      return false;
+    }
+  }
   answer(id: string, body: { request: string; choice: string; message?: string; answers?: Record<string, string> }) {
     if (!this.decisionIds || !this.historyReady(id) || !this.talks[id].items.some(i => i.kind === "ask" && i.status === "open" && i.request === body.request)) {
       return Promise.resolve(false);

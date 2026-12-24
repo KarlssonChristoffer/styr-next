@@ -12,6 +12,7 @@
   import Icon from "./Icon.svelte";
   import Limit from "./Limit.svelte";
   import Now from "./Now.svelte";
+  import Terminal from "./Terminal.svelte";
   import Transcript from "./Transcript.svelte";
   import Undo from "./Undo.svelte";
 
@@ -20,6 +21,9 @@
   let composer: Composer;
   let card = $state<Ask>();
   let naming = $state(false);
+  let leaving = $state(false);
+  let leave = $state<HTMLButtonElement>();
+  const atWork = $derived(thread.state === "working" || thread.state === "needs_you");
 
   const folderLabel = $derived(project(thread.cwd) + (inCopy(thread.cwd) ? `, ${SEPARATE_COPY}` : ""));
   const asks = $derived((styr.talks[thread.id]?.items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.status === "open"));
@@ -118,6 +122,8 @@
       {#if thread.pr}<button onclick={() => openUrl(thread.pr!.url)} title={thread.pr.title}>Pull request {thread.pr.number ?? thread.pr.url.split("/").pop()}{thread.pr.state === "MERGED" ? ", merged" : thread.pr.state === "CLOSED" ? ", closed" : thread.pr.isDraft ? ", draft" : ""}</button>
         {#if thread.pr.state === "OPEN" && thread.pr.checks}<span class={thread.pr.checks}>{TESTS[thread.pr.checks]}</span>{/if}{/if}
       {#if noUndo}<button class="no-undo" onclick={() => styr.say(noUndo)} title={noUndo}>No undo</button>{/if}
+      {#if styr.canMove && thread.session && !atWork}<button bind:this={leave} aria-expanded={leaving} onclick={() => (leaving = !leaving)}>Continue in a terminal</button>{/if}
+      {#if thread.background && !atWork}<button onclick={() => styr.stop(thread.id)}>Stop background work</button>{/if}
     </p>
   </div>
   {#if thread.archived}
@@ -127,6 +133,7 @@
   {/if}
 </header>
 
+{#if leaving && !atWork}<Terminal thread={thread.id} onclose={() => ((leaving = false), leave?.focus())} />{/if}
 <div class="talk" inert={!readyToSend}><Transcript {thread} ontakeback={takeBack} bind:this={transcript} /></div>
 {#if needsUpdate}
   <p class="decision update" role="status">Update the Styr server and reopen this window to answer safely.</p>

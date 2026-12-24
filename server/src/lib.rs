@@ -3,6 +3,7 @@
 pub mod api;
 mod changes;
 pub mod claude;
+pub mod conversations;
 pub mod copy;
 #[cfg(windows)]
 mod copy_job;
@@ -14,5 +15,6 @@ mod repository;
 mod snapshot;
 mod ssh;
 pub mod store;
+pub mod terminal;
 pub mod threads;
 pub mod trust;

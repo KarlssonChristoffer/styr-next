@@ -411,6 +411,7 @@
                     {#if m.status !== "queued"}<span>{later(m) ? "Will be sent when the usage limit opens" : receipts[m.status]}</span>{:else if row === lastQueued}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
                     {#if m.status === "queued" && row === lastQueued}<button class="interrupt" bind:this={interrupt} onkeydown={(e) => e.repeat && e.key === "Enter" && e.preventDefault()} onpointerdown={() => (pressed = asked)} onclick={interruptNow} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
                     {#if m.status === "failed" && !later(m)}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
+                    {#if styr.unchecked[m.uuid]}<button onclick={() => styr.again(thread.id, m.uuid, m.status === "uncertain", true)}>I closed it, send</button>{/if}
                     {#if m.status === "uncertain" && reviewing === m}
                       <button onclick={() => reviewing = null}>Cancel retry</button>
                       <button onclick={() => { reviewing = null; void styr.again(thread.id, m.uuid, true); }}>Send again anyway</button>
@@ -457,6 +458,7 @@
                   <button onclick={() => styr.resend(thread.id, o.uuid)}>Send again</button>
                 {:else}
                   <span class="bad">Delivery unconfirmed. {o.error}</span>
+                  {#if styr.unchecked[o.uuid]}<button onclick={() => styr.deliver(thread.id, o.uuid, true)}>I closed it, send</button>{/if}
                   <button onclick={() => styr.deliver(thread.id, o.uuid)}>Try again</button>
                 {/if}
                 <button onclick={() => styr.forget(thread.id, o.uuid)}>Remove</button>

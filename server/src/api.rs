@@ -42,6 +42,8 @@ pub fn router(app: App) -> Router {
     let closed = Router::new()
         .route("/api/state", get(state))
         .route("/api/threads", post(create))
+        .route("/api/conversations", get(earlier).post(carry_on))
+        .route("/api/threads/{id}/terminal", post(terminal))
         .route("/api/prepare", post(prepare))
         .route("/api/trust", get(trusts).post(trust))
         .route("/api/threads/{id}", get(read).patch(change))
@@ -111,7 +113,12 @@ impl<E: Into<anyhow::Error>> From<E> for Failed {
 }
 impl IntoResponse for Failed {
     fn into_response(self) -> Response {
-        (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("{:#}", self.0) }))).into_response()
+        let mut said = json!({ "error": format!("{:#}", self.0) });
+        if self.0.is::<threads::Unchecked>() {
+            // The window can offer to send with `closed`.
+            said["unchecked"] = json!("terminal");
+        }
+        (StatusCode::BAD_REQUEST, Json(said)).into_response()
     }
 }
 type Answer = Result<Json<Value>, Failed>;
@@ -127,6 +134,8 @@ async fn state(State(app): State<App>) -> Json<Value> {
         "decision_ids": 1,
         "changes": 1,
         "undo": 1,
+        // Can move conversations to and from a terminal.
+        "terminal": 1,
         "folders": folders,
         "engine": engine,
         "limit": limit,
@@ -193,6 +202,9 @@ struct Sent {
     text: String,
     #[serde(default)]
     images: Vec<SentImage>,
+    /// The user says that no terminal has the conversation, after Styr could not find out.
+    #[serde(default)]
+    closed: bool,
 }
 #[derive(Deserialize)]
 struct SentImage {
@@ -230,7 +242,7 @@ async fn to_the_end<T: Send + 'static>(work: impl Future<Output = anyhow::Result
 
 /// Runs slow reading where it holds up nothing else. The work can ask if anyone still waits for it. Nobody does once the
 /// window has hung up or the server is closing, because this is then dropped.
-async fn while_wanted<T: Send + 'static>(work: impl FnOnce(&dyn Fn() -> bool) -> Result<T> + Send + 'static) -> Result<T> {
+pub(crate) async fn while_wanted<T: Send + 'static>(work: impl FnOnce(&dyn Fn() -> bool) -> Result<T> + Send + 'static) -> Result<T> {
     struct Leaving(Arc<AtomicBool>);
     impl Drop for Leaving {
         fn drop(&mut self) {
@@ -250,6 +262,35 @@ async fn create(State(app): State<App>, Json(new): Json<New>) -> Answer {
     let begin = async move { threads.begin(&new.cwd, new.model, new.mode, new.copy, &first.uuid, &first.text, pictures).await };
     let id = to_the_end(begin).await?;
     receipt(&app, &id, &uuid, json!({ "id": id }))
+}
+
+/// On its own address, so an older server refuses it instead of starting without the conversation.
+#[derive(Deserialize)]
+struct CarryOn {
+    conversation: String,
+    #[serde(flatten)]
+    new: New,
+}
+
+async fn carry_on(State(app): State<App>, Json(CarryOn { conversation, new }): Json<CarryOn>) -> Answer {
+    let first = new.first;
+    let pictures = images(first.images)?;
+    let threads = app.threads.clone();
+    let uuid = first.uuid.clone();
+    let begin = async move {
+        threads.begin_from(&new.cwd, new.model, new.mode, new.copy, &first.uuid, &first.text, pictures, Some(conversation)).await
+    };
+    let id = to_the_end(begin).await?;
+    receipt(&app, &id, &uuid, json!({ "id": id }))
+}
+
+/// Conversations had in a folder outside Styr. Nothing of them is kept.
+async fn earlier(State(app): State<App>, Query(f): Query<Folder>) -> Answer {
+    Ok(Json(app.threads.earlier(&f.cwd).await?))
+}
+
+async fn terminal(State(app): State<App>, Path(id): Path<String>) -> Answer {
+    Ok(Json(json!({ "commands": to_the_end(async move { app.threads.hand_over(&id).await }).await? })))
 }
 
 #[derive(Deserialize)]
@@ -325,7 +366,7 @@ async fn send(State(app): State<App>, Path(id): Path<String>, Json(m): Json<Sent
     let threads = app.threads.clone();
     let thread = id.clone();
     let uuid = m.uuid.clone();
-    to_the_end(async move { threads.send(&thread, &m.uuid, &m.text, pictures).await }).await?;
+    to_the_end(async move { threads.send_when(&thread, &m.uuid, &m.text, pictures, m.closed).await }).await?;
     receipt(&app, &id, &uuid, json!({}))
 }
 
@@ -388,10 +429,13 @@ struct Retry {
     uuid: String,
     #[serde(default)]
     confirm_uncertain: bool,
+    /// As in `Sent`.
+    #[serde(default)]
+    closed: bool,
 }
 
 async fn again(State(app): State<App>, Path(id): Path<String>, Json(w): Json<Retry>) -> Answer {
-    to_the_end(async move { app.threads.retry(&id, &w.uuid, w.confirm_uncertain).await }).await?;
+    to_the_end(async move { app.threads.retry_when(&id, &w.uuid, w.confirm_uncertain, w.closed).await }).await?;
     Ok(Json(json!({})))
 }
 

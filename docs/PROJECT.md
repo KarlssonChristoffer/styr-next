@@ -25,6 +25,7 @@ This repository contains only the new Styr. The old Hub remains in the public re
 - [ ] Continue a thread when the usage limit opens, if I ask for it. Never with paid extra usage.
 - [ ] A real task goes from prompt to pull request on Windows.
 - [ ] Threads on another machine over regular SSH. Nothing about a particular machine or network is written into the code.
+- [ ] Move a conversation between the terminal and Styr, one place at a time.
 - [ ] Dictation.
 
 **Left out on purpose:** self-updating, sharing keys between machines, custom background agents, statistics, themes, the phone app.
