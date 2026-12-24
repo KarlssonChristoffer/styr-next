@@ -157,15 +157,38 @@ export function sum(all: ToolItem[]): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+/** Only confirmed decisions belong beside the tool. */
+export function leave(ask: AskItem) {
+  if (ask.status === "open") return "waiting for you";
+  // A gone request can retain an attempted choice. Answered explains it separately.
+  if (ask.status === "gone") return "";
+  if (ask.status === "allowed") return ask.answer?.choice === "allow_thread" ? "you allowed in this thread" : "you allowed";
+  return ask.status === "denied" && ask.answer ? "you denied" : "";
+}
+
+function attempted(a: AskItem): string {
+  if (!a.answer) return "";
+  const { message, choice } = a.answer;
+  if (message) return ` You wrote “${message}”`;
+  if (a.what === "question") return ""; // The card already shows the individual answers.
+  if (choice === "allow") return a.what === "plan" ? " You chose “Run plan”." : " You chose “Allow once”.";
+  if (choice === "deny") return a.what === "plan" ? " You chose “Reject plan”." : " You chose “Deny”.";
+  return choice === "allow_thread" ? " You chose “Allow in this thread”." : "";
+}
+
 /** What an answered question left behind, in one line. */
 export function answered(a: AskItem): string {
   if (a.status === "gone") {
     const subject = a.what === "permission" ? tool(a.tool, a.input).what || a.tool : "";
-    if (a.answer) return (subject ? subject + " — " : "") + "Delivery of your answer could not be confirmed.";
+    if (a.answer) return (subject ? subject + " — " : "") + "Delivery of your answer could not be confirmed." + attempted(a);
     return "The agent no longer needs an answer" + (subject ? " about " + subject : "");
   }
   const stopped = a.status === "denied" && !a.answer;
-  if (a.what === "question") return stopped ? "You stopped before answering" : "";
+  if (a.what === "question") {
+    if (stopped) return "You stopped before answering";
+    if (a.status !== "denied") return "";
+    return a.answer?.message ? `You replied: ${a.answer.message}` : "You declined to answer";
+  }
   if (a.what === "plan") {
     if (a.status === "allowed") return "You approved the plan";
     if (stopped) return "You stopped before answering";

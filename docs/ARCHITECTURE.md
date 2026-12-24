@@ -46,7 +46,7 @@ At server startup an indexed SQLite update marks user items still sending or que
 
 The optional SQLite benchmark uses synthetic data. Run `cargo test --release --locked -p styrd --lib history_speed -- --ignored --nocapture`. It excludes HTTP, the webview and rendering.
 
-When an ask is gone, a saved answer records an attempt only. The history shows unconfirmed delivery and omits the decision on the tool row. Without an answer the question simply expired. A denied request without an answer still represents Stop. See tests/approval-style.test.cjs.
+When an ask is gone, a saved answer records an attempt only. Show the choice or original reply with unconfirmed delivery and omit the decision on the tool row. Without an answer the question simply expired. A denied request without an answer still represents Stop. For a question explicitly declined through the API, show the supplied message verbatim or indicate that the user declined to answer. See app/src/lib/words.test.ts and tests/approval-style.test.cjs.
 
 ## Reading the window
 <!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/take-back.test.cjs -->

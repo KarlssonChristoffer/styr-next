@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
-import type { Thread, ToolItem } from "./types";
-import { inCopy, outcome, project, answered, byNeed, inside, limit, plain, rule, status, shelf, sum, took, tool, when } from "./words";
+import type { AskItem, Thread, ToolItem } from "./types";
+import { inCopy, outcome, project, answered, byNeed, inside, leave, limit, plain, rule, status, shelf, sum, took, tool, when } from "./words";
 
 const ran = (name: string, input: object) => ({ kind: "tool", name, input, status: "ok" }) as unknown as ToolItem;
 
@@ -31,12 +31,74 @@ test("the list knows whose turn it is", () => {
   expect(t({ archived: true, unread: true })).toBe("done");
 });
 
-test("rules and answers are told in words", () => {
+test("rules are told in words", () => {
   expect(rule([{ type: "addRules", rules: [{ toolName: "Bash", ruleContent: "git push:*" }] }])).toBe("all commands starting with git push");
   const one = (toolName: string, ruleContent: string) => rule([{ type: "addRules", rules: [{ toolName, ruleContent }] }]);
   expect(one("Read", "//c/Users/x/**")).toBe("read c:/Users/x/**");
   expect(one("WebFetch", "domain:svt.se")).toBe("read pages on svt.se");
-  expect(answered({ what: "permission", tool: "Bash", input: { command: "ls" }, status: "denied", answer: { choice: "deny", message: "nej" } } as any)).toBe("You replied: nej");
+});
+
+function request(what: AskItem["what"], status: AskItem["status"], answer: AskItem["answer"] = null): AskItem {
+  return { id: 1, ts: 0, kind: "ask", request: "one", tool_id: null, what, status, answer, reason: null, rules: [],
+    tool: what === "permission" ? "Bash" : what === "plan" ? "ExitPlanMode" : "AskUserQuestion", input: { command: "ls" } };
+}
+
+const deny = { choice: "deny", message: null, answers: null };
+const allow = { ...deny, choice: "allow" };
+const reply = { ...deny, message: "Nej, behåll ÅÄÖ!" };
+
+test.each(["permission", "question", "plan"] as const)("%s distinguishes expiry from unconfirmed delivery", what => {
+  const subject = what === "permission" ? " about ls" : "";
+  expect(answered(request(what, "gone"))).toBe("The agent no longer needs an answer" + subject);
+  const attempted = what === "question" ? { ...allow, answers: { Colour: "Blå" } } : allow;
+  for (const answer of [attempted, deny]) {
+    expect(answered(request(what, "gone", answer))).toContain("Delivery of your answer could not be confirmed.");
+  }
+});
+
+test("a stopped question, a refusal and a written reply have distinct histories", () => {
+  expect(answered(request("question", "denied"))).toBe("You stopped before answering");
+  expect(answered(request("question", "denied", deny))).toBe("You declined to answer");
+  expect(answered(request("question", "denied", reply))).toBe("You replied: Nej, behåll ÅÄÖ!");
+  // Answered.svelte already prints each individual answer.
+  expect(answered(request("question", "answered", { ...allow, answers: { Colour: "Blå" } }))).toBe("");
+});
+
+test("plan history distinguishes Stop, rejection, changes and approval", () => {
+  expect(answered(request("plan", "denied"))).toBe("You stopped before answering");
+  expect(answered(request("plan", "denied", deny))).toBe("You rejected the plan");
+  expect(answered(request("plan", "denied", reply))).toBe("You requested changes: Nej, behåll ÅÄÖ!");
+  expect(answered(request("plan", "allowed", allow))).toBe("You approved the plan");
+});
+
+test("the tool row never assigns a decision to an expired or stopped request", () => {
+  const thread = { ...allow, choice: "allow_thread" };
+  for (const answer of [null, deny, allow, thread]) expect(leave(request("permission", "gone", answer))).toBe("");
+  expect(leave(request("permission", "denied"))).toBe("");
+  expect(leave(request("permission", "denied", deny))).toBe("you denied");
+  expect(leave(request("permission", "allowed", allow))).toBe("you allowed");
+  expect(leave(request("permission", "allowed", thread))).toBe("you allowed in this thread");
+  expect(leave(request("permission", "open"))).toBe("waiting for you");
+});
+
+test("permission history reports only confirmed decisions", () => {
+  const thread = { ...allow, choice: "allow_thread" };
+  expect(answered(request("permission", "denied"))).toBe("You stopped before answering about ls");
+  expect(answered(request("permission", "denied", deny))).toBe("You denied ls");
+  expect(answered(request("permission", "denied", reply))).toBe("You replied: Nej, behåll ÅÄÖ!");
+  expect(answered(request("permission", "allowed", allow))).toBe("You allowed ls");
+  expect(answered(request("permission", "allowed", thread))).toBe("You allowed ls for this thread");
+  expect(answered(request("permission", "gone", thread))).toContain("Allow in this thread");
+});
+
+test("unconfirmed delivery preserves the attempted choice or the original words", () => {
+  expect(answered(request("permission", "gone", allow))).toContain("Allow once");
+  expect(answered(request("permission", "gone", deny))).toContain("Deny");
+  expect(answered(request("plan", "gone", allow))).toContain("Run plan");
+  expect(answered(request("plan", "gone", deny))).toContain("Reject plan");
+  for (const what of ["question", "plan", "permission"] as const) {
+    expect(answered(request(what, "gone", reply))).toContain(reply.message);
+  }
 });
 
 test("the list says what is wanted, most urgent first", () => {

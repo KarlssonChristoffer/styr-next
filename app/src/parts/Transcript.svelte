@@ -4,7 +4,7 @@
   import { styr } from "../lib/styr.svelte";
   import type { AskItem, Item, Thread, ToolItem, UserItem } from "../lib/types";
   import { keepsList } from "../lib/steps";
-  import { ago, GO_ON, plain, took } from "../lib/words";
+  import { ago, GO_ON, leave as decisionLabel, plain, took } from "../lib/words";
   import Answered from "./Answered.svelte";
   import Icon from "./Icon.svelte";
   import Mine from "./Mine.svelte";
@@ -36,13 +36,6 @@
     }
     return [...all, ...waiting];
   });
-  function decisionLabel(ask: AskItem) {
-    if (ask.status === "open") return "waiting for you";
-    // A gone request can retain an attempted choice. Answered explains it separately.
-    if (ask.status === "gone") return "";
-    if (ask.status === "allowed") return ask.answer?.choice === "allow_thread" ? "you allowed in this thread" : "you allowed";
-    return ask.status === "denied" && ask.answer ? "you denied" : "";
-  }
   const leave = $derived(new Map((items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.what === "permission").map((a) => [a.tool_id ?? "", decisionLabel(a)])));
   const shown = $derived(rows.slice(-most));
   const waiting = $derived((items ?? []).filter((i) => i.kind === "user" && i.status === "queued").length);
