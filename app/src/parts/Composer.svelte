@@ -1,6 +1,7 @@
 <!-- The message box: text, pasted pictures, Claude Code's own commands after `/`, and the folder's files after `@`. -->
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from "svelte";
+  import { innerHeight, innerWidth } from "svelte/reactivity/window";
   import { drafts, keep, pictures, receiveDraft, returnDraft } from "../lib/drafts.svelte";
   import { styr, type Picture } from "../lib/styr.svelte";
   import { base } from "../lib/words";
@@ -65,9 +66,12 @@
 
   $effect(() => {
     void text;
+    void innerWidth.current;
+    const height = innerHeight.current ?? window.innerHeight;
     box.style.height = "0";
     // Whole lines only, so a long draft is never cut through its letters.
-    box.style.height = `${Math.min(box.scrollHeight, Math.floor((innerHeight * 0.4) / 24) * 24)}px`;
+    const lines = Math.max(1, Math.floor(height * (height < 480 ? 0.2 : 0.4) / 24));
+    box.style.height = `${Math.min(box.scrollHeight, lines * 24)}px`;
   });
   $effect(() => keep(name, text));
   $effect(() => void (pictures[name] = $state.snapshot(images)));
@@ -196,29 +200,40 @@
 </div>
 
 <style>
-  .composer { position: relative; border-radius: 20px; background: var(--surface); border: 1px solid var(--line-strong); transition: border-color 120ms; }
-  .composer:focus-within { border-color: rgb(255 255 255 / 28%); }
+  .composer { position: relative; border-radius: 16px; background: var(--surface); border: 1px solid var(--line-strong); transition: border-color 120ms; }
+  .composer:focus-within { border-color: var(--muted); }
   .composer.over { border-color: var(--accent); background: var(--accent-bg); }
-  textarea { display: block; width: calc(100% - 32px); min-height: 24px; margin: 16px; padding: 0; background: none; border: 0; resize: none; font-size: clamp(16px, 1.1vw, 19px); line-height: 24px; }
+  textarea { display: block; width: calc(100% - 32px); min-height: 24px; margin: 14px 16px 10px; padding: 0; background: none; border: 0; resize: none; font-size: clamp(16px, 1.1vw, 19px); line-height: 24px; }
   textarea::placeholder { color: var(--muted); }
-  .row { display: flex; align-items: center; gap: 4px; padding: 4px 12px 10px; font-size: 14px; }
+  .row { container-type: inline-size; display: flex; align-items: center; gap: 4px; padding: 2px 10px 10px; font-size: 13px; }
+  .row button { flex: none; }
   .gap { flex: 1; }
   .send { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--text); color: var(--side); transition: background 120ms; }
   .send:disabled { background: var(--raised); color: var(--muted); opacity: 1; }
   .row .icon-btn { order: -1; color: var(--text-2); }
   .row :global(.pick) { min-width: 0; }
+  @container (max-width: 420px) {
+    .row :global(.pick:first-child) { flex-shrink: 0; }
+  }
   .row :global(.trigger span) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .images { display: flex; gap: 8px; padding: 12px 16px 0; flex-wrap: wrap; }
+  .images { display: flex; gap: 8px; padding: 12px 16px 4px; overflow-x: auto; }
   .images div { position: relative; }
-  .images img { height: 64px; border-radius: var(--r-s); display: block; }
+  .images img { height: min(64px, 12vh); max-width: 45vw; object-fit: contain; border-radius: var(--r-s); display: block; }
   .images button { position: absolute; top: -6px; right: -6px; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--accent); color: var(--side); }
-  .commands { position: absolute; left: 0; right: 0; bottom: calc(100% + 8px); z-index: 10; max-height: 296px; overflow-y: auto; padding: 4px; background: var(--raised); border: 1px solid var(--line-strong); border-radius: var(--r-l); box-shadow: 0 12px 32px rgb(0 0 0 / 40%); }
+  .commands { position: absolute; left: 0; right: 0; bottom: calc(100% + 8px); z-index: 10; max-height: min(296px, 36vh); overflow-y: auto; padding: 4px; background: var(--raised); border: 1px solid var(--line-strong); border-radius: var(--r-l); box-shadow: 0 12px 32px rgb(0 0 0 / 40%); }
   .commands button { display: flex; gap: 12px; width: 100%; padding: 8px 12px; border-radius: var(--r-m); }
   .commands button.at { background: var(--hover); }
-  .commands b { flex: none; font: 500 13px/20px var(--mono); }
+  .commands b { flex: none; max-width: 70%; overflow-wrap: anywhere; font: 500 13px/20px var(--mono); }
   .commands span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @media (max-height: 640px) {
     textarea { margin: 8px 12px; width: calc(100% - 24px); }
-    .row { padding: 4px 8px; font-size: 13px; }
+    .row { padding: 2px 8px 6px; }
+  }
+  @media (max-width: 480px) {
+    .row { gap: 2px; padding-inline: 6px; }
+  }
+  @media (max-height: 360px) {
+    textarea { margin-block: 2px; }
+    .row { padding-block: 1px; }
   }
 </style>

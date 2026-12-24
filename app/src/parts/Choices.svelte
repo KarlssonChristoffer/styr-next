@@ -23,13 +23,13 @@
   const models = $derived([usual(modelNow && !model ? short(modelNow) : ""), // The older ones, listed by their full name, would only make the choice longer.
     ...listed.filter((m) => m.value !== "default" && (!m.value.startsWith("claude-") || m.value === model)).map((m) => ({ value: m.value as string | null, name: m.displayName, about: m.description }))]);
   const modes = $derived([usual(MODES[(mode ? null : modeNow) ?? styr.engine?.mode ?? ""]?.name ?? ""), ...Object.entries(MODES).map(([value, m]) => ({ value: value as string | null, ...m }))]);
-  const modelName = $derived(model ? (listed.find((m) => m.value === model)?.displayName ?? short(model)) : modelNow ? short(modelNow) : (/(Opus|Sonnet|Haiku|Fable)( \d[\d.]*)?/.exec(listed.find((m) => m.value === "default")?.description ?? "")?.[0] ?? "Standardmodell"));
-  const modeName = $derived(MODES[modeNow ?? mode ?? styr.engine?.mode ?? ""]?.name ?? "Claude Codes behörigheter");
+  const modelName = $derived(model ? (listed.find((m) => m.value === model)?.displayName ?? short(model)) : modelNow ? short(modelNow) : (/(Opus|Sonnet|Haiku|Fable)( \d[\d.]*)?/.exec(listed.find((m) => m.value === "default")?.description ?? "")?.[0] ?? null));
+  const modeName = $derived(MODES[modeNow ?? mode ?? styr.engine?.mode ?? ""]?.name ?? null);
 </script>
 
-<Pick up label="Hur fritt agenten arbetar" value={mode} options={modes} onpick={onmode}>
-  {#snippet button()}<span>{modeName}</span>{/snippet}
+<Pick up label="Hur fritt agenten arbetar" current={modeName ?? "Claude Codes behörigheter"} value={mode} options={modes} onpick={onmode}>
+  {#snippet button()}<span>{modeName ?? "Behörighet"}</span>{/snippet}
 </Pick>
-<Pick up label="Modell" value={model} options={models} onpick={onmodel}>
-  {#snippet button()}<span>{modelName}</span>{/snippet}
+<Pick up label="Modell" current={modelName ?? "Standardmodell"} value={model} options={models} onpick={onmodel}>
+  {#snippet button()}<span>{modelName ?? "Modell"}</span>{/snippet}
 </Pick>

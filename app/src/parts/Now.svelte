@@ -32,21 +32,21 @@
   </ol>
 {/if}
 <div class="now" role="status">
-  {#if !asks}<Mark state="working" />{/if}
+  <Mark state={asks ? "you" : "working"} />
   <span class="text">{said.text} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
   {#if since > 2000}<span class="time">{took(since)}</span>{/if}
-  {#if a?.phase === "starting" && since > 15_000}<span class="time">Det tar längre än vanligt</span>{/if}
+  {#if a?.phase === "starting" && since > 15_000}<span class="time slow">Det tar längre än vanligt</span>{/if}
   {#if left}<button class="steps" onclick={() => (open = !open)} aria-expanded={open} title={at?.text ?? "Agentens lista"}>Steg {Math.min(list.length - left + 1, list.length)} av {list.length}</button>{/if}
-  <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} title="Stoppa agenten (Esc)">Stoppa agenten <kbd>Esc</kbd></button>
+  <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} aria-label="Stoppa agenten" title="Stoppa agenten (Esc)">Stoppa<span> agenten <kbd>Esc</kbd></span></button>
 </div>
 
 <style>
-  .now { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0; color: var(--text-2); font-size: 13px; }
+  .now { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 4px; color: var(--text-2); font-size: 13px; }
   .text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .code { font-family: var(--mono); font-size: 12px; }
   .time { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
-  ol { margin: 0; padding: 12px 16px 8px; list-style: none; max-height: 40vh; overflow-y: auto; }
-  li { display: flex; gap: 12px; padding: 4px 0; font-size: 13px; color: var(--muted); }
+  ol { margin: 0; padding: 12px 16px 8px; list-style: none; max-height: min(240px, 24vh); overflow-y: auto; }
+  li { overflow-wrap: anywhere; display: flex; gap: 12px; padding: 4px 0; font-size: 13px; color: var(--muted); }
   li span { display: grid; place-items: center; width: 13px; height: 20px; flex: none; }
   li i { width: 5px; height: 5px; border-radius: 50%; border: 1px solid currentColor; }
   .in_progress { color: var(--text); }
@@ -56,8 +56,14 @@
   button { flex: none; height: 32px; padding: 0 12px; border-radius: var(--r-m); color: var(--muted); font-weight: 500; }
   button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
   kbd { margin-left: 4px; font-size: 11px; opacity: 0.7; }
-  @media (max-height: 640px) {
-    .now { height: 32px; padding: 0; gap: 8px; }
+  @media (max-width: 480px) {
+    .stop span { display: none; }
+    .now { gap: 6px; font-size: 12px; }
+    .now:has(.slow) { height: auto; min-height: 32px; flex-wrap: wrap; row-gap: 0; }
+    .slow { order: 1; width: 100%; }
+  }
+  @media (max-height: 640px), (max-width: 480px) {
+    .now { height: 32px; padding: 0; }
     button { padding: 0 4px; }
     .stop { margin-right: -4px; }
   }

@@ -22,7 +22,5 @@ body #app{height:calc(100% - 44px)}
  #app main>header{padding-block:2px}
  #app .names{display:flex;align-items:center;gap:12px}
  #app .decision :is(header,footer){padding-block:4px}
- #app .composer textarea{margin-block:2px}
- #app .composer .row{padding-block:1px}
  #app .foot{padding-bottom:4px}
 }
