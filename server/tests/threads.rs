@@ -774,6 +774,16 @@ async fn block_input(styr: &Styr, t: &str, fill: bool) -> Option<String> {
     request
 }
 
+async fn let_agent_read_answer(dir: &TempDir, choice: &str) {
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    within(10, "agent reads full line", async {
+        while !std::fs::read_to_string(dir.path().join("answered")).is_ok_and(|s| s.trim() == format!("\"{choice}\"")) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
 /// Queue cancellation ahead of settle on the thread lock, then let the agent read the whole
 /// line before either can run. Styr can no longer prevent that read, but must flag the reuse.
 #[tokio::test(flavor = "current_thread")]
@@ -791,13 +801,7 @@ async fn cancellation_sees_written_before_settle() {
     in_hand(&live, 3, "list, test and pending receipt").await;
     std::fs::write(dir.path().join("cancel"), "").unwrap();
     in_hand(&live, 4, "cancellation waiting for the thread").await;
-    std::fs::write(dir.path().join("go"), "").unwrap();
-    within(10, "agent reads full line", async {
-        while !std::fs::read_to_string(dir.path().join("answered")).is_ok_and(|s| s.trim() == "\"allow\"") {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
+    let_agent_read_answer(&dir, "allow").await;
     drop(held);
 
     assert_eq!(within(10, "first answer settled", first).await.unwrap().0, 200);
@@ -1136,15 +1140,73 @@ async fn messages_go_to_the_next_agent_when_half_an_answer_was_written() {
     stopped_with_half_an_answer_written(true).await;
 }
 
+async fn background_question(styr: &Styr, prompt: &str) -> (String, Option<String>) {
+    let t = styr.begin(prompt).await;
+    let request = open_ask(&styr.until(&t, "asks", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 1).await);
+    styr.send(&t, "last one read").await;
+    styr.until(&t, "nothing runs", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 2).await;
+    (t, request)
+}
+
+/// Queue Stop before settle, then let the agent read the entire answer before either can take the lock.
+async fn stop_after_background_write(choice: &str, status: &str, reason: Option<String>) {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let (t, request) = background_question(&styr, "kvar busy large request").await;
+    let body = json!({"request":request,"choice":choice,"message":reason});
+    let call = styr.http.post(format!("{}/api/threads/{t}/answer", styr.base)).bearer_auth(TOKEN).json(&body);
+    let first = tokio::spawn(async move { call.send().await.unwrap().status().as_u16() });
+    within(10, "choice saved", async {
+        while on_disk(&dir).1.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    on_its_way(&styr, &t, &request).await;
+
+    let live = styr.threads.get(&t).unwrap();
+    let held = live.lock().await;
+    in_hand(&live, 3, "pending receipt").await;
+    let call = styr.http.post(format!("{}/api/threads/{t}/stop", styr.base)).bearer_auth(TOKEN).json(&json!({}));
+    let stop = tokio::spawn(async move { call.send().await.unwrap().status().as_u16() });
+    in_hand(&live, 4, "stop before settle").await;
+    let_agent_read_answer(&dir, choice).await;
+    drop(held);
+    assert_eq!(within(10, "stop", stop).await.unwrap(), 200);
+    let response = within(10, "answer", first).await.unwrap();
+    let check = |items: &[Value]| {
+        let asks = of(items, "ask");
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0]["status"], status);
+        assert_eq!(asks[0]["answer"]["choice"], choice);
+        assert!(asks[0]["answer"]["message"] == body["message"]);
+    };
+    check(&styr.items(&t).await);
+    assert_eq!(response, 200);
+    assert!(styr.thread(&t).await["wants"].is_null());
+    styr.server.abort();
+    styr.threads.shut_down().await;
+    let restarted = Styr::start(&dir).await;
+    check(&restarted.items(&t).await);
+    assert_eq!(restarted.post(&format!("/api/threads/{t}/answer"), body).await.0, 400);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_between_turns_keeps_a_written_approval() {
+    stop_after_background_write("allow", "allowed", None).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_between_turns_keeps_a_written_denial_and_reason() {
+    stop_after_background_write("deny", "denied", Some("Do not change this. ".repeat(100_000))).await;
+}
+
 /// Something in the background asked, no turn is running, and the answer itself is too long to get through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_between_turns_ends_an_answer_that_never_got_through() {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
-    let t = styr.begin("kvar busy").await;
-    let request = open_ask(&styr.until(&t, "asks", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 1).await);
-    styr.send(&t, "last one read").await;
-    styr.until(&t, "nothing runs", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 2).await;
+    let (t, request) = background_question(&styr, "kvar busy").await;
     let long = json!({ "request": request, "choice": "deny", "message": "x".repeat(2_000_000) });
     let call = styr.http.post(format!("{}/api/threads/{t}/answer", styr.base)).bearer_auth(TOKEN).json(&long);
     let first = tokio::spawn(async move { call.send().await.unwrap().status().as_u16() });

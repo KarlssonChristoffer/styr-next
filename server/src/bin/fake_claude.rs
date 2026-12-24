@@ -190,7 +190,8 @@ impl Fake {
         if has("kvar") {
             // Something left in the background asks, and nobody waits for it before the turn is done.
             self.n += 1;
-            let request = json!({"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git fetch"}});
+            let command = if has("large request") { "x".repeat(2_000_000) } else { "git fetch".into() };
+            let request = json!({"subtype":"can_use_tool","tool_name":"Bash","input":{"command":command}});
             say(json!({"type":"control_request","request_id":format!("ask-{}-{}", std::process::id(), self.n),"request":request}));
             self.wait(10)?;
         }
