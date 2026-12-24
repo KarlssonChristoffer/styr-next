@@ -7,7 +7,9 @@ type Content = { text: string; images: Picture[] };
 type Withdrawal = Content & { uuid: string };
 /** The last first message that was sent without a confirmation. The digest tells whether a new try is the same request. */
 type Attempt = { uuid: string; digest: string };
-type Saved = Content & { revision?: string; pending: Withdrawal[]; creating?: Content; attempt?: Attempt };
+/** Answers to one request that are not confirmed yet. `own` names the questions answered in the user's own words. */
+export type Begun = { request: string; given: Record<string, string>; own: string[] };
+type Saved = Content & { revision?: string; pending: Withdrawal[]; creating?: Content; attempt?: Attempt; answers?: Begun[] };
 
 export const pictures: Record<string, Picture[]> = Object.create(null);
 export const drafts = $state<Record<string, string>>({});
@@ -23,11 +25,17 @@ const resumed = new Map<string, string>();
 const edited = new Set<string>();
 const stored = new Map<string, { raw: string; revision: string }>();
 const pending = new Map<string, Withdrawal[]>();
+const begun = new Map<string, Begun[]>();
 const receivers = new Map<string, (text: string, images: Picture[]) => void>();
 
 function valid(content: Content) {
   return typeof content?.text === "string" && Array.isArray(content.images) &&
     content.images.every(p => typeof p?.media === "string" && typeof p.data === "string");
+}
+
+function validAnswer(b: Begun) {
+  return typeof b?.request === "string" && !!b.given && Object.values(b.given).every(v => typeof v === "string") &&
+    Array.isArray(b.own) && b.own.every(q => typeof b.given[q] === "string");
 }
 
 function current(id: string): Content {
@@ -311,6 +319,7 @@ export async function openDrafts(token: string) {
       if (id === "new" && typeof data.attempt?.uuid === "string" && typeof data.attempt.digest === "string") attempt = data.attempt;
       update(id, data.creating ? prepend(data.creating, data) : data);
       if (data.pending.length) pending.set(id, data.pending);
+      if (Array.isArray(data.answers) && data.answers.every(validAnswer)) begun.set(id, data.answers);
     } catch (error) {
       if (error instanceof MissingPicture && raw) {
         const data = JSON.parse(raw);
@@ -358,12 +367,12 @@ async function write(id: string, change: (waiting: Withdrawal[]) => boolean, pub
   }
 }
 
-// Draft, images, interrupted creation and pending UUIDs change in one storage operation.
-function save(id: string, content: Content, waiting: Withdrawal[]) {
+// Draft, images, interrupted creation, pending UUIDs and unconfirmed answers change in one storage operation.
+function save(id: string, content: Content, waiting: Withdrawal[], answers = begun.get(id) ?? []) {
   const first = id === "new" ? creating : undefined;
-  if (content.text || content.images.length || waiting.length || first) {
+  if (content.text || content.images.length || waiting.length || first || answers.length) {
     const previous = stored.get(id);
-    const data = { ...content, pending: waiting, creating: first, attempt: id === "new" ? attempt : undefined };
+    const data = { ...content, pending: waiting, creating: first, attempt: id === "new" ? attempt : undefined, answers: answers.length ? answers : undefined };
     if (!previous || pack({ ...data, revision: previous.revision }) !== previous.raw) {
       const revision = crypto.randomUUID();
       const raw = pack({ ...data, revision });
@@ -389,6 +398,8 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
   if (!Object.hasOwn(incomplete, id)) markEdit(id, "styrImages", false);
   if (waiting.length) pending.set(id, waiting);
   else pending.delete(id);
+  if (answers.length) begun.set(id, answers);
+  else begun.delete(id);
   return true;
 }
 
@@ -553,6 +564,71 @@ export async function reconcileWithdrawals(id: string, items: Item[], receipt: (
     if (!await settleWithdrawal(id, uuid, removed, entry)) return false;
   }
   return true;
+}
+
+export const answersTo = (id: string, request: string) => begun.get(id)?.find(b => b.request === request);
+const otherAnswers = (id: string, request: string) => (begun.get(id) ?? []).filter(b => b.request !== request);
+
+/**
+ * Turns the draft into an answer in one storage operation. Only for the dispatch of `claimDraft`, which holds the lock.
+ * False leaves the draft and the earlier answers as they were.
+ */
+export function claimAnswer(id: string, answer: Begun) {
+  try {
+    return save(id, { text: "", images: [] }, pending.get(id) ?? [], [...otherAnswers(id, answer.request), answer]);
+  } catch {
+    return false;
+  }
+}
+
+/** Keeps a chosen option. This window remembers it even if it cannot be saved. */
+export function keepAnswer(id: string, answer: Begun) {
+  begun.set(id, [...otherAnswers(id, answer.request), answer]);
+  return write(id, waiting => save(id, current(id), waiting));
+}
+
+/** Drops answers and gives the user's own words among them back to the draft, in one storage operation. */
+function giveBack(id: string, words: string[], waiting: Withdrawal[], answers: Begun[]) {
+  const draft = prepend({ text: words.join("\n"), images: [] }, current(id));
+  save(id, draft, waiting, answers);
+  if (words.length) {
+    update(id, draft);
+    receivers.get(id)?.(draft.text, draft.images);
+  }
+  return true;
+}
+
+/** The answer to one question was not taken. The answers before it stay. */
+export function returnAnswer(id: string, request: string, question: string) {
+  return write(id, waiting => {
+    const answer = answersTo(id, request);
+    // Settled already, when the request closed.
+    if (!answer || !Object.hasOwn(answer.given, question)) return true;
+    const { [question]: words, ...given } = answer.given;
+    const left = { request, given, own: answer.own.filter(q => q !== question) };
+    return giveBack(id, answer.own.includes(question) ? [words] : [], waiting,
+      [...otherAnswers(id, request), ...(Object.keys(given).length ? [left] : [])]);
+  });
+}
+
+/**
+ * Lets go of answers whose request has closed. Words the thread does not show with the request go back to the draft.
+ * With `whole`, `items` is the full history and a request missing from it has closed too. False when words remain to be saved.
+ */
+export async function settleAnswers(id: string, items: Item[], whole = false) {
+  let all = true;
+  for (const { request } of begun.get(id) ?? []) {
+    const ask = items.find(i => i.kind === "ask" && i.request === request);
+    if (ask?.kind === "ask" ? ask.status === "open" : !whole) continue;
+    const shown: Record<string, string> = (ask?.kind === "ask" && ask.answer?.answers) || {};
+    const lost = () => {
+      const answer = answersTo(id, request);
+      return answer ? answer.own.filter(q => shown[q] !== answer.given[q]).map(q => answer.given[q]) : [];
+    };
+    const saved = await write(id, waiting => !answersTo(id, request) || giveBack(id, lost(), waiting, otherAnswers(id, request)));
+    if (!saved && lost().length) all = false;
+  }
+  return all;
 }
 
 export function receiveDraft(id: string, receive: (text: string, images: Picture[]) => void) {

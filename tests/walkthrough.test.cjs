@@ -139,6 +139,30 @@ const cases = {
     await sleep(500);
     await kept({ ...t, asked });
   },
+  "the last of several answers comes back once in the user's own words when it could not be sent": async t => {
+    await asks(t, "fråga");
+    for (let n = 0; n < 2; n++) {
+      await t.page.locator(".ask .options button").first().click();
+      await sleep(500);
+    }
+    await t.page.route("**/v1/answer", route => route.abort());
+    await t.box.fill(OWN);
+    await t.box.press("Enter");
+    await until("the words are back", async () => await t.box.inputValue() === OWN);
+    assert.equal(t.decisions()[0].status, "open");
+    await t.page.reload();
+    await t.page.locator(".ask").waitFor();
+    await sleep(500);
+    assert.equal(await heading(t.page), "Tell everyone?", "the answers before it are still there");
+    assert.equal(await t.box.inputValue(), OWN);
+    assert.equal(t.decisions()[0].status, "open", "nothing is sent without the user");
+    await t.page.unroute("**/v1/answer");
+    await t.box.press("Enter");
+    await until("the answers are saved", () => t.decisions()[0].status === "answered");
+    assert.deepEqual(Object.values(t.decisions()[0].answer.answers), ["Yes", "Yes", OWN]);
+    await sleep(300);
+    assert.equal(await t.box.inputValue(), "");
+  },
   // A permission already ignores a held key.
   "a held Enter answers one question, not those after it": async t => {
     await asks(t, "fråga");

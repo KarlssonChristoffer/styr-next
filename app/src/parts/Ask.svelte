@@ -1,14 +1,14 @@
 <!-- The agent waits for the user: a question, a plan, or leave to do something. Sits above the message box, so it is
      never scrolled away. Writing in the box below answers it in the user's own words. -->
 <script lang="ts" module>
-  /** Answers to the first of several questions, kept while the user looks at another thread. */
-  const begun: Record<string, Record<string, string>> = {};
+  /** Requests with an answer on its way to the server, also while the user looks at another thread. */
+  const flying = $state<Record<string, boolean>>({});
 </script>
 
 <script lang="ts">
   import { untrack } from "svelte";
   import { changes } from "../lib/diff";
-  import { drafts } from "../lib/drafts.svelte";
+  import { answersTo, claimAnswer, drafts, keepAnswer, returnAnswer } from "../lib/drafts.svelte";
   import { styr } from "../lib/styr.svelte";
   import type { AskItem } from "../lib/types";
   import { base, project, rule } from "../lib/words";
@@ -32,11 +32,11 @@
     options: { label: string; description?: string }[];
   }
   const questions = $derived<Question[]>(ask.what === "question" ? (ask.input.questions ?? []) : []);
-  let given = $state<Record<string, string>>(untrack(() => begun[ask.request] ?? {}));
+  let given = $state<Record<string, string>>(untrack(resume));
   /** A click meant for the card before this one must not answer it. */
   let born = performance.now();
   let picked = $state<string[]>([]);
-  let sending = $state(false);
+  const sending = $derived(!!flying[ask.request]);
   /** The option a digit or an arrow points at. Enter takes it. */
   let mark = $state(-1);
   let panel: HTMLElement;
@@ -69,50 +69,66 @@
     ask.what === "plan" ? "Proposed plan" : command ? "Allow this command?" : lines ? `Allow edits to ${base(file ?? "")}?` : ask.tool === "WebFetch" ? "Allow the agent to read this page?" : `Allow the agent to use ${ask.tool}?`,
   );
 
+  /** The answers from before the user left the thread or the window was reloaded. */
+  function resume() {
+    const kept = { ...answersTo(thread, ask.request)?.given };
+    const last = questions.at(-1)?.question;
+    if (last !== undefined && questions.every((x) => x.question in kept)) {
+      // They were sent, but nothing says that they arrived. Never send them again unasked.
+      delete kept[last];
+      if (!flying[ask.request] && !ask.answer) void returnAnswer(thread, ask.request, last);
+    }
+    return kept;
+  }
   async function answer(choice: string, message?: string, answers?: Record<string, string>): Promise<boolean> {
-    if (performance.now() - born < 400) return false;
-    sending = true;
+    if (sending || performance.now() - born < 400) return false;
     // Once it is answered the card is on its way out, and `ask` with it.
     const { request } = ask;
+    flying[request] = true;
     const ok = await styr.answer(thread, { request, choice, message, answers });
-    sending = false;
-    if (ok) delete begun[request];
+    delete flying[request];
     focusComposer();
     return ok;
   }
-  async function reply(text: string): Promise<boolean> {
-    if (performance.now() - born < 400) return false;
+  /** Saved before the next question shows. False when the user's own words could not be, and then nothing has changed. */
+  function reply(text: string, own = false): false | Promise<boolean> {
+    if (sending || performance.now() - born < 400) return Promise.resolve(false);
     const to = q.question;
-    given[to] = text;
+    const next = { ...$state.snapshot(given), [to]: text };
+    const whole = questions.every((x) => x.question in next);
     const { request } = ask;
-    begun[request] = $state.snapshot(given);
+    const said = { request, given: next, own: [...(answersTo(thread, request)?.own ?? []).filter((x) => x !== to), ...(own ? [to] : [])] };
+    if (own && !claimAnswer(thread, said)) return false;
+    if (!own && !whole) void keepAnswer(thread, said);
+    given = next;
     picked = [];
     mark = -1;
     typed = "";
-    if (!questions.every((x) => x.question in given)) {
+    if (!whole) {
       // The next question takes this one's place, so the same goes for it.
       born = performance.now();
       // An option with the same words would keep focus from the last question without being chosen in this one.
       // Enter in the message box would send a draft, so with one there nothing gets the focus.
       const from = document.activeElement;
       if (from instanceof HTMLElement && panel.contains(from)) typing ? from.blur() : focusComposer();
-      return true;
+      return Promise.resolve(true);
     }
-    const ok = await answer("allow", undefined, $state.snapshot(given));
-    if (!ok) {
-      delete given[to];
-      begun[request] = $state.snapshot(given);
-    }
-    return ok;
+    return send(thread, request, next, to, own);
+  }
+  async function send(id: string, request: string, answers: Record<string, string>, to: string, own: boolean): Promise<boolean> {
+    if (await answer("allow", undefined, answers)) return true;
+    delete given[to];
+    // Its words go back to the message box here, together with the record of the answers. The box must not add them again.
+    return own && returnAnswer(id, request, to);
   }
   /** What the user wrote in the message box, taken as the answer. */
-  export function words(text: string): Promise<boolean> {
+  export function words(text: string): false | Promise<boolean> {
     // A digit alone may be meant for a button. Give it back rather than guess.
     if (/^\d$/.test(text) && (!q || (text > "0" && Number(text) <= q.options.length))) {
       styr.say(q ? "Empty the message box to choose by number, or answer in words." : "Empty the message box to choose by number, or reply in words.");
       return Promise.resolve(false);
     }
-    return ask.what === "question" ? reply(text) : answer("deny", text);
+    return ask.what === "question" ? reply(text, true) : answer("deny", text);
   }
   // On a very short screen even the choices may need to scroll.
   function reveal(button: HTMLElement) {

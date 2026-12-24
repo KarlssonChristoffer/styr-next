@@ -2,7 +2,7 @@ import { forgetSaved, isSaved, remember, restart, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
-import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft } from "./drafts.svelte";
+import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft, settleAnswers } from "./drafts.svelte";
 import { byNeed, shelf, TESTS, wants } from "./words";
 
 export interface Picture {
@@ -267,6 +267,7 @@ class Styr {
     if (!talk) return;
     if (take(talk, news) === "gap") void this.#read(news.thread);
     if (news.t === "item" && news.item.kind === "user") void this.#arrived(news.thread, [news.item]);
+    if (news.t === "item" && news.item.kind === "ask") void this.#settle(news.thread, [news.item]);
   }
 
   #changed(t: Thread) {
@@ -317,6 +318,7 @@ class Styr {
       delete this.historyIssue[id];
       // Image checks can take a network round trip. Let new socket events apply meanwhile.
       if (snapshot) void this.#recover(id, snapshot);
+      void this.#settle(id, talk.items, true);
       // Return the promise so finally releases the history buffer before image IO finishes.
       return this.#arrived(id, talk.items, true);
     } catch (e) {
@@ -359,6 +361,10 @@ class Styr {
     if (receipt?.withdrawn === false && typeof receipt.replacement === "string" && receipt.replacement.trim()) {
       return find(receipt.replacement);
     }
+  }
+
+  async #settle(id: string, items: Item[], whole = false) {
+    if (!await settleAnswers(id, items, whole)) this.say("Check other windows and available space, then reopen Styr to restore your answer.");
   }
 
   async #recover(id: string, items: Item[]) {
