@@ -109,6 +109,17 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await capture("ask");
  assert(start.y < 200,"Short conversation starts near the thread header");
  assert.equal(await page.locator("nav [aria-current=true] .project").innerText(),"studio · drift");
+ await page.setViewportSize({width:760,height:480});
+ for (const selector of ["main .ask","main textarea","button.send","main .stop"]) {
+   const rect = await page.locator(selector).boundingBox();
+   assert(rect.y >= 0 && rect.y + rect.height <= 480 && rect.x + rect.width <= 760,selector);
+ }
+ await page.keyboard.press("Control+k");
+ await page.keyboard.type("drift");
+ assert.equal(await page.locator("nav .thread").count(),1);
+ await page.keyboard.press("Escape");
+ assert.equal(await page.locator("nav .thread").count(),4);
+ console.log(name,"conversation, next question, small window and search passed");
  assert.equal(errors.length,0);
  } catch(e){console.log(name,e.name,String(e.message).split("\n")[0].slice(0,125)); process.exitCode=1}
  finally {await browser?.close()}

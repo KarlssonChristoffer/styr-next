@@ -34,11 +34,11 @@
 </div>
 
 <style>
-  .reply { font-size: 15px; line-height: 24px; color: var(--text); overflow-wrap: anywhere; }
+  .reply { font-size: 16px; line-height: 26px; color: var(--text); overflow-wrap: anywhere; }
   .block + .block { margin-top: 12px; }
   .reply :global(:is(h1, h2, h3, h4)) { font-size: 16px; line-height: 24px; font-weight: 600; margin: 20px 0 0; }
   .block:first-child :global(:is(h1, h2, h3, h4)) { margin-top: 0; }
-  .reply :global(p + p), .reply :global(li > p + *) { margin-top: 8px; }
+  .reply :global(p + p), .reply :global(li > p + *) { margin-top: 12px; }
   .reply :global(:is(ul, ol)) { padding-left: 24px; }
   .reply :global(li + li) { margin-top: 4px; }
   .reply :global(li::marker) { color: var(--muted); }

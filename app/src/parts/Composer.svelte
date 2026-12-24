@@ -197,18 +197,18 @@
 
 <style>
   .composer { position: relative; border-radius: var(--r-l); background: var(--surface); border: 1px solid var(--line-strong); transition: border-color 120ms; }
-  .composer:focus-within { border-color: rgb(165 171 238 / 55%); }
+  .composer:focus-within { border-color: rgb(165 171 238 / 70%); }
   .composer.over { border-color: var(--accent); background: var(--accent-bg); }
-  textarea { display: block; width: calc(100% - 32px); min-height: 24px; margin: 12px 16px; padding: 0; background: none; border: 0; resize: none; font-size: 15px; line-height: 24px; }
+  textarea { display: block; width: calc(100% - 32px); min-height: 24px; margin: 16px; padding: 0; background: none; border: 0; resize: none; font-size: 15px; line-height: 24px; }
   textarea::placeholder { color: var(--muted); }
-  .row { display: flex; align-items: center; gap: 4px; padding: 0 8px 8px; }
+  .row { display: flex; align-items: center; gap: 4px; border-top: 1px solid var(--line); padding: 8px; font-size: 13px; }
   .gap { flex: 1; }
-  .send { display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r-m); background: var(--text); color: #1a1918; transition: background 120ms; }
+  .send { display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r-m); background: var(--accent); color: var(--side); transition: background 120ms; }
   .send:disabled { background: var(--raised); color: var(--muted); opacity: 1; }
   .images { display: flex; gap: 8px; padding: 12px 16px 0; flex-wrap: wrap; }
   .images div { position: relative; }
   .images img { height: 64px; border-radius: var(--r-s); display: block; }
-  .images button { position: absolute; top: -6px; right: -6px; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--text); color: #1a1918; }
+  .images button { position: absolute; top: -6px; right: -6px; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--accent); color: var(--side); }
   .commands { position: absolute; left: 0; right: 0; bottom: calc(100% + 8px); z-index: 10; max-height: 296px; overflow-y: auto; padding: 4px; background: var(--raised); border: 1px solid var(--line-strong); border-radius: var(--r-l); box-shadow: 0 12px 32px rgb(0 0 0 / 40%); }
   .commands button { display: flex; gap: 12px; width: 100%; padding: 8px 12px; border-radius: var(--r-m); }
   .commands button.at { background: var(--hover); }

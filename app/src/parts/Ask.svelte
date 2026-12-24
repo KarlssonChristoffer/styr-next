@@ -193,9 +193,9 @@
 </section>
 
 <style>
-  .ask { border-bottom: 1px solid var(--line); }
+  .ask { background: rgb(243 188 112 / 5%); border-radius: var(--r-l) var(--r-l) 0 0; border-bottom: 1px solid var(--line-strong); }
   header { display: flex; align-items: flex-start; gap: 12px; padding: 16px 16px 12px; }
-  h2 { flex: 1; font-size: 15px; line-height: 20px; font-weight: 500; }
+  h2 { flex: 1; color: var(--amber); font-size: 16px; line-height: 20px; font-weight: 500; }
   header span { color: var(--muted); font-size: 12px; }
   .options { display: grid; gap: 4px; padding: 0 8px 12px; }
   .options button { display: flex; gap: 12px; padding: 8px; border-radius: var(--r-m); }

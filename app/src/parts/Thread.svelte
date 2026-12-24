@@ -108,16 +108,17 @@
 </div>
 
 <style>
-  header { display: flex; align-items: center; gap: 16px; padding: 12px 16px 12px 24px; border-bottom: 1px solid var(--line); }
+  header { display: flex; align-items: center; gap: 16px; padding: 17px 26px; border-bottom: 1px solid var(--line); }
   .names { flex: 1; min-width: 0; }
   .title { display: block; max-width: 100%; height: 24px; margin-left: -6px; padding: 0 6px; border-radius: var(--r-s); }
   button.title:hover { background: var(--hover); }
   input.title { width: 100%; background: var(--raised); border: 0; font-weight: 500; font-size: 15px; }
-  h1 { font-size: 15px; line-height: 24px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  header p { display: flex; gap: 16px; font-size: 12px; line-height: 16px; color: var(--muted); white-space: nowrap; overflow: hidden; }
+  h1 { font-size: 19px; line-height: 24px; letter-spacing: -0.4px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header .btn { border: 1px solid var(--line-strong); }
+  header p { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; line-height: 16px; color: var(--muted); white-space: nowrap; overflow: hidden; }
   header p button { color: var(--accent); }
   header p button:hover { text-decoration: underline; }
-  header p .folder { color: inherit; }
+  header p > :first-child { color: var(--text-2); font-weight: 550; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .branch { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
   .passed { color: var(--green); }
   .failed { color: var(--red); }

@@ -173,7 +173,9 @@
             {:else}<Mine text={m.text} images={m.images} />{/if}
           </div>
         {:else if row.item.kind === "text"}
-          <div class="row" data-key={row.key}><Reply text={row.item.text} done={row.item.done} /></div>
+          <div class="row answer" data-key={row.key}>
+            <div class="author">Agenten</div>
+            <Reply text={row.item.text} done={row.item.done} /></div>
         {:else if row.item.kind === "ask"}
           <div class="row"><Answered ask={row.item} /></div>
         {:else if row.item.kind === "note"}
@@ -208,12 +210,13 @@
 
 <style>
   .view { height: 100%; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable both-edges; }
-  /* A short thread rests on the message box, where the eyes are. */
-  .inner { display: flex; flex-direction: column; justify-content: flex-end; min-height: 100%; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 24px 24px 32px; }
+  .inner { display: flex; flex-direction: column; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 32px 24px; }
   .loading { padding: 32px; text-align: center; color: var(--muted); animation: late 0.4s 0.3s both; }
   @keyframes late { from { opacity: 0; } }
   .older { display: flex; margin: 0 auto 16px; }
-  .row { margin-top: 16px; }
+  .row { margin-top: 20px; }
+  .author { display: none; }
+  .mine + .answer .author, .answer:first-child .author { display: block; font-size: 13px; font-weight: 600; color: var(--accent); margin-bottom: 6px; }
   .row:first-child { margin-top: 0; }
   .tools { margin-top: 8px; }
   .tools + .row { margin-top: 12px; }

@@ -127,10 +127,10 @@
 <style>
   .new { height: 100%; display: grid; align-content: center; padding: 24px 24px 12vh; }
   .inner { width: 100%; max-width: var(--column); margin: 0 auto; }
-  .where { display: flex; align-items: center; gap: 4px; margin-bottom: 12px; }
-  h1 { font-size: 20px; line-height: 32px; font-weight: 500; }
+  .where { display: flex; align-items: center; gap: 4px; margin-bottom: 20px; }
+  h1 { font-size: 23px; letter-spacing: -0.5px; line-height: 32px; font-weight: 500; }
   .where :global(.trigger) { height: 40px; color: var(--accent); }
-  .folder { display: inline-flex; align-items: center; gap: 8px; font-size: 20px; font-weight: 500; }
+  .folder { display: inline-flex; align-items: center; gap: 8px; font-size: 23px; letter-spacing: -0.5px; font-weight: 500; }
   .folder :global(svg:last-child) { rotate: 90deg; }
   p { margin-top: 12px; padding: 0 16px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
   form { margin-bottom: 16px; }
@@ -143,7 +143,7 @@
   .trust h2 { font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
   .trust p { margin: 4px 0 12px; padding: 0; font-size: 14px; line-height: 20px; color: var(--text-2); }
   .recent { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 12px; padding: 0 4px; }
-  .recent button { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: var(--r-m); color: var(--text-2); }
+  .recent button { border: 1px solid var(--line-strong); display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: var(--r-m); color: var(--text-2); }
   .recent button:hover { background: var(--hover); color: var(--text); }
   .bad { color: var(--red); font-size: 14px; }
 </style>

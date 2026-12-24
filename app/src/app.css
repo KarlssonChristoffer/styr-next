@@ -1,27 +1,27 @@
-/* The look, kept from the old Styr: warm dark surfaces, Geist, one lavender accent. Colour otherwise only means state. */
+/* Graphite surfaces, Geist, one lavender accent. Colour otherwise only means state. */
 :root {
-  --bg: #1a1918;
-  --side: #151413;
-  --surface: #211f1e;
-  --raised: #282523;
-  --hover: #2d2a28;
-  --line: rgb(236 232 226 / 8%);
-  --line-strong: rgb(236 232 226 / 16%);
-  --text: #ece8e2;
-  --text-2: #c9c4bc;
-  --muted: #9a948c;
-  --accent: #a5abee;
+  --bg: #14151a;
+  --side: #101116;
+  --surface: #1d1f27;
+  --raised: #282b35;
+  --hover: #252832;
+  --line: rgb(212 219 255 / 8%);
+  --line-strong: rgb(212 219 255 / 16%);
+  --text: #f1f2f7;
+  --text-2: #d6d8e2;
+  --muted: #a1a6b8;
+  --accent: #b2baff;
   --accent-bg: rgb(165 171 238 / 15%);
   --green: #84c29a;
   --green-bg: rgb(132 194 154 / 11%);
-  --amber: #ddaa5e;
+  --amber: #f3bc70;
   --amber-bg: rgb(221 170 94 / 13%);
   --red: #e5806f;
   --red-bg: rgb(229 128 111 / 12%);
   --r-s: 6px;
   --r-m: 8px;
-  --r-l: 12px;
-  --column: 760px;
+  --r-l: 16px;
+  --column: 748px;
   --font: "Geist Variable", system-ui, sans-serif;
   --mono: "Geist Mono Variable", ui-monospace, Consolas, monospace;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -46,7 +46,7 @@ p, h1, h2, h3, ul, ol { margin: 0; }
 textarea:focus-visible, input:focus-visible { outline: none; }
 ::highlight(hit) { background: rgb(221 170 94 / 45%); }
 ::selection { background: rgb(165 171 238 / 32%); }
-* { scrollbar-width: thin; scrollbar-color: rgb(236 232 226 / 18%) transparent; }
+* { scrollbar-width: thin; scrollbar-color: rgb(212 219 255 / 18%) transparent; }
 code, pre, kbd { font-family: var(--mono); font-size: 0.92em; }
 
 /* The three buttons there are. */
@@ -63,8 +63,8 @@ code, pre, kbd { font-family: var(--mono); font-size: 0.92em; }
   white-space: nowrap;
   transition: background 120ms;
 }
-.btn:hover:not(:disabled) { background: #35312e; }
-.btn.main { background: var(--text); color: #1a1918; }
+.btn:hover:not(:disabled) { background: #343746; }
+.btn.main { background: var(--text); color: #14151a; }
 .btn.main:hover:not(:disabled) { background: #fff; }
 .btn.quiet { background: none; color: var(--muted); }
 .btn.quiet:hover:not(:disabled) { background: var(--hover); color: var(--text); }
