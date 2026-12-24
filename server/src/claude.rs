@@ -504,6 +504,77 @@ fn without_half_characters(json: &str) -> String {
     whole
 }
 
+/// What Claude Code told of one of the plan's limits, in a `rate_limit_event`.
+///
+/// It is described as `SDKRateLimitEvent` at https://code.claude.com/docs/en/agent-sdk/typescript and `RateLimitInfo` at
+/// https://code.claude.com/docs/en/agent-sdk/python. `isUsingOverage` and `overageInUse` are on no page. They are only in the types of the
+/// npm package `@anthropic-ai/claude-agent-sdk` (`SDKRateLimitInfo`, 0.3.358), without a word on what they mean.
+#[derive(Clone)]
+pub(crate) struct PlanLimit {
+    /// Such as `five_hour`. Empty when it was not told.
+    pub name: String,
+    pub refused: bool,
+    /// When it opens, in milliseconds, however unlikely.
+    pub resets: Option<f64>,
+    /// Going on uses more than the plan, by any of the ways Claude Code has of saying so.
+    pub paid: bool,
+    /// Claude Code has said that paid extra usage is not used. Silence is no answer.
+    pub free: bool,
+}
+
+impl PlanLimit {
+    pub(crate) fn of(info: &Value) -> Self {
+        let refused = info["status"] == "rejected";
+        let paid = info["isUsingOverage"] == true
+            || info["overageInUse"] == true
+            || info["rateLimitType"] == "overage"
+            || info["errorCode"] == "credits_required"
+            || refused && (info["overageStatus"] == "allowed" || info["overageStatus"] == "allowed_warning");
+        let no = ["isUsingOverage", "overageInUse", "overageEnabled"].iter().any(|field| info[field] == false);
+        Self {
+            name: info["rateLimitType"].as_str().unwrap_or("").into(),
+            refused,
+            resets: info["resetsAt"].as_f64().map(|at| at * 1000.0),
+            paid,
+            free: !paid && (no || info["overageStatus"] == "rejected"),
+        }
+    }
+}
+
+/// Whether a reply was refused because of a limit, by `SDKAssistantMessageError`.
+pub(crate) fn refused_by_limit(message: &Value) -> bool {
+    message["error"] == "rate_limit"
+}
+
+/// The HTTP status and text of the result a turn ended with. The clock time in the text has no day, so it is never read.
+pub(crate) struct TurnError(Option<u64>, String);
+
+impl TurnError {
+    pub(crate) fn of(result: &Value) -> Self {
+        Self(result["api_error_status"].as_u64(), result["result"].as_str().unwrap_or("").into())
+    }
+
+    pub(crate) fn can_be_limit(&self) -> bool {
+        self.0.is_none_or(|code| code == 429)
+    }
+
+    pub(crate) fn refused(&self) -> bool {
+        self.0 == Some(429)
+    }
+
+    pub(crate) fn names_limit(&self) -> bool {
+        ["You've hit your", "You've reached your"].iter().any(|start| self.1.starts_with(start))
+    }
+
+    /// Whether the text names another limit than this one. Only used to be less sure.
+    pub(crate) fn names_another(&self, limit: &str) -> bool {
+        let text = self.1.to_lowercase();
+        [("session", "five_hour"), ("weekly", "seven_day"), ("opus", "opus"), ("sonnet", "sonnet")]
+            .iter()
+            .any(|(word, name)| text.contains(word) && !limit.contains(name))
+    }
+}
+
 /// About how many values a line of JSON has.
 fn values(line: &[u8]) -> usize {
     let (mut count, mut text, mut escaped) = (0, false, false);

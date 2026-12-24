@@ -1,6 +1,6 @@
 //! Runs the threads. One lock per thread: everything that changes a thread happens under it, is saved, and goes to the
 //! window as a numbered message, so a window that missed one notices and reads the thread again.
-use crate::claude::{self, Answer, Out, Proc, Stage, Start, Why};
+use crate::claude::{self, Answer, Out, PlanLimit, Proc, Stage, Start, TurnError, Why};
 use crate::copy::{self, Copying};
 use crate::identity;
 use crate::model::{Activity, Body, Image, Item, State, Thread, clip, clip_str, last_question, now, title_of};
@@ -1822,7 +1822,7 @@ impl Threads {
             "system" => self.on_system(live, m),
             "stream_event" => self.on_stream(live, &m["event"]),
             "assistant" => {
-                Self::hear_refusal(live, m);
+                Self::hear_refusal(live, claude::refused_by_limit(m));
                 self.on_assistant(live, &m["message"]);
             }
             "user" => self.on_results(live, &m["message"]["content"]),
@@ -1831,10 +1831,10 @@ impl Threads {
             "rate_limit_event" => {
                 *held(&self.limit) = m["rate_limit_info"].clone();
                 self.say(json!({ "t": "limit", "data": m["rate_limit_info"] }));
-                self.hear_limit(live, &m["rate_limit_info"]);
+                self.hear_limit(live, PlanLimit::of(&m["rate_limit_info"]));
             }
             "result" => {
-                Self::hear_result(live, m);
+                Self::hear_result(live, TurnError::of(m));
                 let stopped = live.stopping;
                 let failed = m["is_error"] == true || m["subtype"].as_str().is_some_and(|s| s.starts_with("error"));
                 let error = m["result"].as_str().map(String::from).or_else(|| {

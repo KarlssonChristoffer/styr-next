@@ -1,16 +1,12 @@
 //! A thread stopped by the plan's usage limit, and going on with it when the limit opens. Only when the user has asked for it, for that
 //! thread, and never with anything but the plan: Styr changes no account, model or setting, and stops where paid usage would begin.
 //!
-//! What Claude Code tells is in `SDKRateLimitEvent` and `SDKAssistantMessageError` at
-//! https://code.claude.com/docs/en/agent-sdk/typescript and `RateLimitInfo` at https://code.claude.com/docs/en/agent-sdk/python.
-//! `isUsingOverage` and `overageInUse` are on no page. They are only in the types of the npm package `@anthropic-ai/claude-agent-sdk`
-//! (`SDKRateLimitInfo`, 0.3.358), without a word on what they mean. The time is only taken from `resetsAt`. The clock time in the error
-//! text has no day.
+//! How the agent tells of its limits is in `claude.rs`.
 use super::{Live, Threads, held, last_question, saved, sending, set_status};
+use crate::claude::{PlanLimit, TurnError};
 use crate::model::{Body, Image, Item, State, Thread, now};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +20,8 @@ const MARGIN: i64 = 30_000;
 const ROUNDS: u32 = 3;
 /// The longest limit known is a week. A time further away than this is not a time in seconds.
 const LONGEST: i64 = 32 * 24 * 3_600_000;
-/// How many limits are kept apart, and how long a name may be. The names come from the agent. The rest share one.
+/// How many limits are kept apart, and how long a name may be. The names come from the agent. The rest share one, which is never
+/// taken for the same limit twice.
 const NAMES: usize = 32;
 const NAME: usize = 100;
 const OTHER: &str = "other";
@@ -57,85 +54,45 @@ pub struct Limit {
 /// What the engine has said about the limits.
 #[derive(Default)]
 pub(super) struct Heard {
-    /// The latest `rate_limit_info` for each limit, by its name. It is only told when it changes, so it also counts in later turns.
-    told: BTreeMap<String, Value>,
+    /// The latest about each limit, by its name. It is only told when it changes, so it also counts in later turns.
+    told: BTreeMap<String, PlanLimit>,
     /// In this turn: the limit that last said no and has not taken it back, whether the last reply was refused, whether the turn uses
-    /// paid usage, and the result with its HTTP status and text.
+    /// paid usage, and the error it ended with.
     no: Option<String>,
     refused: bool,
     paid: bool,
-    result: Option<(Option<u64>, String)>,
+    error: Option<TurnError>,
     /// Which time in a row Styr has gone on by itself, while that work runs, and the limit the user said yes for. Otherwise 0.
     round: u32,
     chosen: Option<String>,
 }
 
-fn is(value: &Value, any: &[&str]) -> bool {
-    value.as_str().is_some_and(|s| any.contains(&s))
-}
-
-fn opens(info: &Value, now: i64) -> Option<i64> {
-    let at = info["resetsAt"].as_f64()? * 1000.0;
+fn opens(told: &PlanLimit, now: i64) -> Option<i64> {
+    let at = told.resets?;
     (at > now as f64 && at <= (now + LONGEST) as f64).then_some(at as i64)
 }
 
-fn which(info: &Value) -> &str {
-    info["rateLimitType"].as_str().map_or("", |name| if name.len() > NAME { OTHER } else { name })
-}
-
-/// Only what is used here, since it is kept for as long as the agent runs.
-fn short(info: &Value) -> Value {
-    let used = ["status", "resetsAt", "rateLimitType", "errorCode", "isUsingOverage", "overageInUse", "overageStatus", "overageEnabled"];
-    let small = |value: &Value| value.is_boolean() || value.is_number() || value.as_str().is_some_and(|s| s.len() <= NAME);
-    used.iter().filter(|field| small(&info[**field])).map(|field| (field.to_string(), info[*field].clone())).collect()
-}
-
-/// Whether going on uses more than the plan, by any of the ways Claude Code has of saying so.
-fn paid(info: &Value) -> bool {
-    info["isUsingOverage"] == true
-        || info["overageInUse"] == true
-        || info["rateLimitType"] == "overage"
-        || info["errorCode"] == "credits_required"
-        || info["status"] == "rejected" && is(&info["overageStatus"], &["allowed", "allowed_warning"])
-}
-
-/// Whether Claude Code has said that paid extra usage is not used. Silence is no answer.
-fn free(info: &Value) -> bool {
-    let no = ["isUsingOverage", "overageInUse", "overageEnabled"].iter().any(|field| info[field] == false);
-    !paid(info) && (no || info["overageStatus"] == "rejected")
-}
-
 /// Whether a limit said no and is not known to have opened since.
-fn closed(info: &Value, now: i64) -> bool {
-    info["status"] == "rejected" && info["resetsAt"].as_f64().is_none_or(|at| at * 1000.0 > now as f64)
-}
-
-/// Whether the error text names another limit than this one. Only used to be less sure.
-fn names_another(text: &str, which: &str) -> bool {
-    let text = text.to_lowercase();
-    [("session", "five_hour"), ("weekly", "seven_day"), ("opus", "opus"), ("sonnet", "sonnet")]
-        .iter()
-        .any(|(word, name)| text.contains(word) && !which.contains(name))
+fn closed(told: &PlanLimit, now: i64) -> bool {
+    told.refused && told.resets.is_none_or(|at| at > now as f64)
 }
 
 impl Heard {
-    /// Whether the plan's limit ended the turn. Other errors can have the same HTTP status, as when the service is busy.
+    /// Whether the plan's limit ended the turn. Other errors can look much the same, as when the service is busy.
     fn hit(&self, now: i64) -> bool {
-        let Some((code, text)) = &self.result else { return false };
-        let refused = self.refused || *code == Some(429);
-        let named = ["You've hit your", "You've reached your"].iter().any(|start| text.starts_with(start));
-        let shut = self.told.values().any(|info| closed(info, now));
-        code.is_none_or(|code| code == 429) && (self.no.is_some() || refused && (shut || named))
+        let Some(error) = &self.error else { return false };
+        let shut = self.told.values().any(|told| closed(told, now));
+        error.can_be_limit() && (self.no.is_some() || (self.refused || error.refused()) && (shut || error.names_limit()))
     }
 
     /// The limit that ended the turn: the one that said no in it, or else the only one it can be.
-    fn by(&self, now: i64) -> Option<&Value> {
+    fn by(&self, now: i64) -> Option<&PlanLimit> {
         if let Some(no) = &self.no {
             return self.told.get(no);
         }
-        let text = self.result.as_ref().map_or("", |(_, text)| text);
-        let mut can = self.told.iter().filter(|(which, info)| closed(info, now) && !names_another(text, which));
-        can.next().filter(|_| can.next().is_none()).map(|(_, info)| info)
+        let another = |which: &str| self.error.as_ref().is_some_and(|error| error.names_another(which));
+        let mut can = self.told.iter().filter(|(which, told)| closed(told, now) && !another(which));
+        can.next().filter(|_| can.next().is_none()).map(|(_, told)| told)
     }
 }
 
@@ -342,19 +299,20 @@ impl Threads {
         }
     }
 
-    pub(super) fn hear_limit(self: &Arc<Self>, live: &mut Live, info: &Value) {
-        let mut which = which(info).to_string();
-        if !live.limits.told.contains_key(&which) && live.limits.told.len() >= NAMES {
-            which = OTHER.into();
+    pub(super) fn hear_limit(self: &Arc<Self>, live: &mut Live, mut told: PlanLimit) {
+        if told.name.len() > NAME || !live.limits.told.contains_key(&told.name) && live.limits.told.len() >= NAMES {
+            told.name = OTHER.into();
         }
-        if info["status"] == "rejected" {
+        let (which, paid) = (told.name.clone(), told.paid);
+        if told.refused {
             live.limits.no = Some(which.clone());
         } else if live.limits.no.as_ref() == Some(&which) {
             live.limits.no = None;
         }
-        live.limits.told.insert(which.clone(), short(info));
-        self.hear_paid(which, paid(info).then(|| opens(info, now()).map_or((now() + LONGEST, false), |at| (at, true))));
-        if live.limits.round == 0 || live.turn.is_none() || live.stopping || !paid(info) {
+        let until = paid.then(|| opens(&told, now()).map_or((now() + LONGEST, false), |at| (at, true)));
+        live.limits.told.insert(which.clone(), told);
+        self.hear_paid(which, until);
+        if live.limits.round == 0 || live.turn.is_none() || live.stopping || !paid {
             return;
         }
         // Nobody has said yes to that. Messages it has not read are given back.
@@ -398,12 +356,12 @@ impl Threads {
         }
     }
 
-    pub(super) fn hear_refusal(live: &mut Live, message: &Value) {
-        live.limits.refused = message["error"] == "rate_limit";
+    pub(super) fn hear_refusal(live: &mut Live, refused: bool) {
+        live.limits.refused = refused;
     }
 
-    pub(super) fn hear_result(live: &mut Live, m: &Value) {
-        live.limits.result = Some((m["api_error_status"].as_u64(), m["result"].as_str().unwrap_or("").into()));
+    pub(super) fn hear_result(live: &mut Live, error: TurnError) {
+        live.limits.error = Some(error);
     }
 
     /// At the end of every turn: whether the limit was why, and if Styr is to wait for it once more. Saved with the end of the turn.
@@ -436,15 +394,14 @@ impl Threads {
         let before = live.thread.limit.take();
         let waited = before.as_ref().map_or(heard.round > 0, |l| l.wait);
         let chosen = before.as_ref().map_or(heard.chosen.clone(), |l| l.which.clone());
-        let nothing = Value::Null;
-        let by = heard.by(now()).unwrap_or(&nothing);
-        let at = opens(by, now());
+        let by = heard.by(now());
+        let at = by.and_then(|told| opens(told, now()));
         let known = self.paid_after(at.unwrap_or_default().max(now()));
         let mut limit = Limit {
             at,
-            which: by["rateLimitType"].as_str().map(String::from),
-            paid: heard.paid || paid(by) || known.is_some(),
-            unsure: !free(by),
+            which: by.map(|told| told.name.clone()).filter(|name| !name.is_empty() && name != OTHER),
+            paid: heard.paid || by.is_some_and(|told| told.paid) || known.is_some(),
+            unsure: !by.is_some_and(|told| told.free),
             question: question || !new && before.as_ref().is_some_and(|l| l.question),
             wait: false,
             rounds: heard.round.max(before.as_ref().map_or(0, |l| l.rounds)),
@@ -486,7 +443,7 @@ mod tests {
     use super::*;
     use crate::claude::Proc;
     use crate::store::Store;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     const HOUR: i64 = 3_600_000;
 
@@ -515,7 +472,7 @@ mod tests {
     fn a_time_counts_only_when_it_is_ahead_and_near() {
         // The last hour of daylight saving in Stockholm, which is two hours long on the wall and one moment here.
         let now = 1_792_889_400_000;
-        let at = |resets: Value| opens(&json!({ "resetsAt": resets }), now);
+        let at = |resets: Value| opens(&PlanLimit::of(&json!({ "resetsAt": resets })), now);
         assert_eq!(at(json!(1_792_893_000)), Some(now + HOUR));
         assert_eq!(at(json!(1_792_893_000.5)), Some(now + HOUR + 500));
         for bad in [json!(now / 1000), json!(now), json!(1e300), json!("1792893000"), json!(null), json!(true)] {
@@ -978,7 +935,7 @@ mod tests {
                 "resetsAt": week, "more": "x".repeat(10_000) });
             hub.on_line(&mut live, &event(&info));
         }
-        let told: usize = live.limits.told.iter().map(|(name, info)| name.len() + info.to_string().len()).sum();
+        let told: usize = live.limits.told.iter().map(|(name, told)| name.len() + told.name.len()).sum();
         assert!(told < 20_000, "{told}");
         assert!(held(&hub.paid).len() < 50 && hub.store.paid_usage()?.len() < 50);
         for n in 0..200 {
