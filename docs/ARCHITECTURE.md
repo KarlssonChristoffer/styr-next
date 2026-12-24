@@ -336,7 +336,7 @@ The names of the limits come from the agent. Only what is used here is kept, for
 
 Stop ends a turn, not the choice. With no turn running, or in a turn the agent took by itself, the thread goes on waiting. A turn that Styr continued has used up the choice, so nothing goes on after Stop there, nor when its message is taken back before the agent began.
 
-**Versions.** Waiting messages are saved as not sent, so older windows show them with Send now. An older server drops `limit` when it saves the thread, so the wait ends and the messages stay. It leaves `paid_usage` alone. An older window shows a waiting thread as failed.
+**Versions.** Waiting messages are saved as not sent, so older windows show them with Send now. An older server drops `limit` when it saves the thread, so the wait ends and the messages stay. One that only opens it leaves the choice, which then holds in this version again. It leaves `paid_usage` alone, and what it hears itself about paid usage is not kept. An older window shows a waiting thread as failed.
 
 Run `node tests/limit.test.cjs` with the built app, the debug server and playwright-core on `NODE_PATH`. It uses the keyboard, two windows, narrow windows and a hard kill, with time passing while nothing runs. Give it a folder to get pictures. The tests use `fake_claude`. A real limit has not been tried.
 

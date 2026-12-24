@@ -85,9 +85,15 @@ impl Paid {
     }
 
     fn save(&mut self, store: &Store) {
+        let mut all = false;
         self.unsaved.retain(|which| {
+            if all {
+                return true;
+            }
             let result = store.save_paid_usage(which, self.until.get(which).copied());
             let refused = result.is_err();
+            // A disk that refuses everything is asked once.
+            all = result.as_ref().is_err_and(|e| !Store::refused_only_this(e));
             saved(result);
             refused
         });
@@ -392,7 +398,8 @@ impl Threads {
 
     /// A question from the agent closed and it got no answer. "Continue" could be read as a yes to it.
     pub(super) fn left_unanswered(&self, live: &mut Live) {
-        live.limits.unanswered |= live.turn.is_some();
+        // Between two turns there is a round only while a message of it is still to be read.
+        live.limits.unanswered |= live.turn.is_some() || live.limits.round > 0;
         let Some(limit) = &mut live.thread.limit else { return };
         limit.question = true;
         if std::mem::take(&mut limit.wait) {
@@ -1241,6 +1248,38 @@ mod tests {
             _ => None,
         });
         assert_eq!(one.as_deref(), Some("uncertain"));
+        Ok(())
+    }
+
+    /// The round goes on with a message written before the question was asked, so that is no answer to it.
+    #[tokio::test]
+    async fn a_question_from_an_earlier_turn_of_the_round_ends_the_wait() -> Result<()> {
+        let state = |uuid: &str, state: &str| json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": state });
+        for how in ["error", "between"] {
+            let (hub, handle, at, _line) = waiting().await?;
+            let mut live = handle.lock().await;
+            live.thread.limit = None;
+            let a = user(&mut live, &hub, "a")?;
+            let b = user(&mut live, &hub, "b")?;
+            (live.turn, live.limits.round, live.limits.chosen) = (Some(now()), 1, Some("five_hour".into()));
+            hub.on_line(&mut live, &state(&a, "started"));
+            let asked = json!({ "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {} });
+            hub.on_line(&mut live, &json!({ "type": "control_request", "request_id": "one", "request": asked }));
+            hub.on_line(&mut live, &state(&a, "completed"));
+            if how == "error" {
+                hub.on_line(&mut live, &json!({ "type": "result", "is_error": true, "api_error_status": 529, "result": "overloaded" }));
+            } else {
+                hub.on_line(&mut live, &json!({ "type": "result", "subtype": "success" }));
+                hub.on_line(&mut live, &json!({ "type": "control_cancel_request", "request_id": "one" }));
+            }
+            assert!(live.asks.is_empty());
+            hub.on_line(&mut live, &state(&b, "started"));
+            hub.on_line(&mut live, &event(&json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": at / 1000 + 3600 })));
+            hub.on_line(&mut live, &state(&b, "completed"));
+            hub.on_line(&mut live, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": "limit" }));
+            drop(live);
+            assert_eq!(hub.carry_on(at + 9 * HOUR).await, None, "{how}");
+        }
         Ok(())
     }
 }
