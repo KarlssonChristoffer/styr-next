@@ -25,14 +25,17 @@
 
   $effect(() => composer.focus());
   let trusted = $state<boolean | null>(null);
+  /** The server gave no answer about the folder, so nothing can start there. */
+  let unchecked = $state(false);
   let git = $state(false);
   let copy = $state(localStorage.copy === "yes");
   $effect(() => {
     trusted = null;
+    unchecked = false;
     git = false;
     if (!folder || styr.link !== "on") return;
     let old = false;
-    void styr.folder(folder).then((f) => old || ((trusted = f?.trusted ?? null), (git = !!f?.git)));
+    void styr.folder(folder).then((f) => old || ((trusted = f?.trusted ?? null), (unchecked = trusted === null), (git = !!f?.git)));
     return () => (old = true);
   });
   async function trust() {
@@ -117,6 +120,11 @@
         {/if}
       {/snippet}
     </Composer>
+    {#if !editing && unchecked}
+      <p class="bad" role="status">{styr.otherVersion
+        ? `The Styr server is version ${styr.otherVersion} and cannot start threads from this window. Update the server and reopen this window.`
+        : "The Styr server could not check this folder. Choose it again, or choose another folder."}</p>
+    {/if}
     {#if folder && !editing && trusted !== false}<p title={folder}>{folder}</p>{/if}
     {#if !editing && recent.length}
       <div class="recent">

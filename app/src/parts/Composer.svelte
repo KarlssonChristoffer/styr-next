@@ -4,6 +4,7 @@
   import { innerHeight, innerWidth } from "svelte/reactivity/window";
   import { claimDraft, dismissCopy, dismissIncomplete, draftChanged, drafts, incomplete, keep, localCopies, interrupted, isUnsaved, unavailable,
     pictures, preserveConflict, protectCopies, receiveDraft, returnDraft } from "../lib/drafts.svelte";
+  import { decide, found, type Found } from "../lib/earlier.svelte";
   import { styr, type Picture } from "../lib/styr.svelte";
   import { stagePicture } from "../lib/pictureStore";
   import { base } from "../lib/words";
@@ -95,6 +96,13 @@
         copyFailed = !preserveConflict(name);
       }
     });
+  }
+  let deciding = $state(false);
+  async function choose(item: Found, use: boolean) {
+    deciding = true;
+    if (!await decide(name, item, use)) styr.say("Could not save this text here, so it stays where it was. Check other windows and available space.");
+    deciding = false;
+    if (use) box?.focus();
   }
   /** Another window may have made room, or an older one removed a pin. */
   function retry(removed = false) {
@@ -303,6 +311,22 @@
     </div>
   {/if}
   {/each}
+  {#each found[name] ?? [] as item (item.key)}
+    <div class="recovery" role="status">
+      <strong>{item.sent ? "Message from earlier" : "Draft from earlier"}</strong>
+      <p>{name === "new" ? "Styr cannot tell which thread or server this belongs to." : "This thread has a newer draft, or Styr could not move this one."}
+        {#if item.sent}It may have been sent. Check your threads before sending it again.{/if}
+        {#if item.missing}An image is no longer available.{/if}</p>
+      {#if item.text}<pre>{item.text}</pre>{/if}
+      {#each item.images as p, i (i)}
+        {#if /^image\/(png|jpeg|gif|webp)$/.test(p.media)}<img width="64" src="data:{p.media};base64,{p.data}" alt={"Image " + (i + 1)} />{/if}
+      {/each}
+      <div class="choose">
+        <button class="btn" disabled={deciding} onclick={() => choose(item, true)}>Add to message</button>
+        <button class="btn quiet" disabled={deciding} onclick={() => choose(item, false)}>Delete</button>
+      </div>
+    </div>
+  {/each}
   {#if recovery !== undefined}
     <div class="recovery" role="alert">
       <strong>Latest draft not saved</strong>
@@ -336,6 +360,7 @@
   .recovery { margin: 12px 16px; max-height: 28vh; overflow: auto; font-size: 14px; line-height: 1.4; }
   .recovery p { margin: 4px 0 8px; color: var(--text-2); }
   .recovery pre { margin: 8px 0; padding: 8px; background: var(--raised); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+  .choose { display: flex; gap: 6px; }
   .composer { position: relative; border-radius: 16px; background: var(--surface); border: 1px solid var(--line-strong); transition: border-color 120ms; }
   .composer:focus-within { border-color: #828282; }
   .composer.over { border-color: var(--accent); background: var(--accent-bg); }

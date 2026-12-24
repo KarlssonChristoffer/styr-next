@@ -3,7 +3,9 @@ import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
 import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft, settleAnswers } from "./drafts.svelte";
+import { found, recover } from "./earlier.svelte";
 import { byNeed, shelf, TESTS, wants } from "./words";
+import { version } from "../../package.json";
 
 export interface Picture {
   media: string;
@@ -46,6 +48,8 @@ class Styr {
   limit = $state<Json>(null);
   hasClaude = $state(true);
   decisionIds = $state(false);
+  /** The server's own version, when it is not the window's. One of them was replaced without the other. */
+  otherVersion = $state<string | null>(null);
   link = $state<"connecting" | "on" | "lost">("connecting");
   problem = $state<string | null>(null);
   /** The open thread. Null is the page for a new one. */
@@ -72,6 +76,8 @@ class Styr {
   list = $derived(Object.values(this.threads).sort((a, b) => b.updated - a.updated));
 
   #server = { port: 0, token: "" };
+  #scope = "";
+  #recovered = false;
   #creating = false;
   /** The user was just told that the first message may be in its old thread. The next send is a new message. */
   #warned = false;
@@ -92,6 +98,7 @@ class Styr {
     try {
       this.#server = await native.server();
       const scope = await openDrafts(this.#server.token);
+      this.#scope = scope;
       this.outbox = restore(scope);
       // Not waited for: another window can hold a draft. Until it is cleared, `send` recognizes the message.
       for (const [id, out] of Object.entries(this.outbox)) for (const o of out) void retireSent(id, o.uuid, o);
@@ -158,16 +165,47 @@ class Styr {
     this.limit = s.limit;
     this.hasClaude = s.claude;
     this.decisionIds = s.decision_ids === 1;
+    this.otherVersion = typeof s.version === "string" && s.version !== version ? s.version : null;
     // Kept on the screen until it is read again. No message follows on -1, so none is taken for old or added to it.
     const kept = this.current && this.talks[this.current];
     this.talks = this.current && kept ? { [this.current]: { rev: -1, items: kept.items } } : {};
     this.historyIssue = {};
     this.#ready = true;
     this.link = "on";
+    // Not waited for. What comes back goes to the message box also when it is open.
+    void this.#recoverEarlier(s.new_key === true);
     for (const news of this.#queue.splice(0)) this.hear(news);
     if (this.current) await this.#read(this.current);
     else if (!this.#opened && this.threads[localStorage.open] && !this.threads[localStorage.open].archived) this.open(localStorage.open);
     this.#opened = true;
+  }
+
+  /** Text and messages that an earlier version, or this one under a lost key, saved out of sight. Once per window. */
+  async #recoverEarlier(newKey: boolean) {
+    if (this.#recovered || !this.#scope) return;
+    this.#recovered = true;
+    const { box, first } = await recover(this.#scope, (id) => Object.hasOwn(this.threads, id), newKey);
+    for (const [id, messages] of Object.entries(box)) {
+      this.outbox[id] = [...messages, ...(this.outbox[id] ?? [])];
+      // Its history may have been read before they came back.
+      if (this.talks[id]?.rev >= 0) void this.#arrived(id, this.talks[id].items, true);
+    }
+    const lost = newKey && !this.#toldOfKey();
+    if (lost) this.say("Styr had lost its key and made a new one. Check your drafts. Any that Styr cannot place are under New thread.");
+    else if (found.new) this.say("Styr found unsent text from earlier. Open New thread to choose what to do with it.");
+    else if (first) this.say("Draft restored. Check whether the thread already exists before sending again.");
+  }
+
+  /** Whether this browser profile has been told about the server's new key. Remembers that it now has. */
+  #toldOfKey(): boolean {
+    try {
+      const key = "styr-new-key:" + this.#scope;
+      if (localStorage.getItem(key)) return true;
+      localStorage.setItem(key, "told");
+    } catch {
+      // Told again next time.
+    }
+    return false;
   }
 
   async call(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<any> {

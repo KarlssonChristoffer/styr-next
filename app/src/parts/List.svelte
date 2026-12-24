@@ -2,7 +2,9 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { drafts } from "../lib/drafts.svelte";
+  import { found as earlier } from "../lib/earlier.svelte";
   import { styr } from "../lib/styr.svelte";
+  import { version } from "../../package.json";
   import type { Thread } from "../lib/types";
   import { byNeed, limit, project, shelf, sshFolder, status, when } from "../lib/words";
   import Icon from "./Icon.svelte";
@@ -103,7 +105,7 @@
   <div class="edge" onpointerdown={drag} ondblclick={() => { width = 0; localStorage.removeItem("list"); }} title="Drag to resize"></div>
   <div class="bar">
     <strong><Mark state="brand" />Styr</strong>
-    <button class={["new", { here: !styr.current }]} onclick={() => (styr.open(null), onchat())} title="New thread (Ctrl+N)"><Icon name="plus" />New thread</button>
+    <button class={["new", { here: !styr.current }]} onclick={() => (styr.open(null), onchat())} title="New thread (Ctrl+N)"><Icon name="plus" />New thread{#if earlier.new?.length}<span class="draft">Draft</span>{/if}</button>
   </div>
   <label class="search" title="Search titles and messages (Ctrl+K)"><Icon name="search" /><input bind:this={field} bind:value={query} placeholder="Search threads" aria-label="Search threads" onkeydown={key} /><kbd>Ctrl K</kbd></label>
   <div class="scroll">
@@ -147,6 +149,7 @@
     <div class="toast" role="status"><span>{styr.toast.text}</span>{#if styr.toast.undo}<button onclick={() => (styr.toast?.undo?.(), (styr.toast = null))}>Undo</button>{/if}</div>
   {/if}
   {#if limit(styr.limit, now)}<p class="limit">{limit(styr.limit, now)}</p>{/if}
+  {#if styr.otherVersion}<p class="versions" role="status">This window is version {version} and the server is {styr.otherVersion}. Update Styr and restart the server.</p>{/if}
 </nav>
 
 <style>
@@ -195,6 +198,7 @@
   .waiting .meta { max-width: 100%; display: -webkit-box; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; -webkit-line-clamp: 2; line-clamp: 2; }
   .details { grid-area: 2 / 1 / 3 / -1; font-size: 13px; line-height: 18px; display: flex; gap: 0 8px; min-width: 0; align-items: baseline; }
   .draft { font-size: 12px; color: var(--text-2); }
+  .versions { padding: 8px 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--amber); }
   @media (min-width: 1540px) { .title { font-size: 16px; } .details { font-size: 14px; line-height: 20px; } }
   .meta:empty { display: none; }
   time { grid-area: 1 / 2; justify-self: end; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
