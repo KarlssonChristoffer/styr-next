@@ -5,8 +5,8 @@ import type { Item } from "./types";
 type Content = { text: string; images: Picture[] };
 type Withdrawal = Content & { uuid: string };
 /** The last first message that was sent without a confirmation. The digest tells whether a new try is the same request. */
-type Attempt = { uuid: string; digest: string };
-type Saved = Content & { revision?: string; pending: Withdrawal[]; creating?: Content; attempt?: Attempt };
+type Attempt = { uuid: string; digest: string; content?: string };
+type Saved = Content & { revision?: string; pending: Withdrawal[]; returned?: string[]; creating?: Content; attempt?: Attempt };
 
 export const pictures: Record<string, Picture[]> = Object.create(null);
 export const drafts = $state<Record<string, string>>({});
@@ -18,7 +18,7 @@ let attempt: Attempt | undefined;
 const unsaved = new Set<string>();
 // A successful write can still lose a race with a different browser process.
 const edited = new Set<string>();
-const stored = new Map<string, { raw: string; revision: string }>();
+const stored = new Map<string, { raw: string; revision: string; returned?: string[] }>();
 const pending = new Map<string, Withdrawal[]>();
 const receivers = new Map<string, (text: string, images: Picture[]) => void>();
 
@@ -245,7 +245,7 @@ export async function openDrafts(token: string) {
       // Older records lack a revision. Identify them without rewriting another window's draft.
       const revision = typeof data.revision === "string" ? data.revision :
         Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw)))).join(".");
-      stored.set(id, { raw, revision });
+      stored.set(id, { raw, revision, returned: data.returned });
       if (data.creating) recoveredFirst = true;
       if (id === "new" && typeof data.attempt?.uuid === "string" && typeof data.attempt.digest === "string") attempt = data.attempt;
       update(id, data.creating ? prepend(data.creating, data) : data);
@@ -294,16 +294,19 @@ async function write(id: string, change: (waiting: Withdrawal[]) => boolean, pub
 }
 
 // Draft, images, interrupted creation and pending UUIDs change in one storage operation.
-function save(id: string, content: Content, waiting: Withdrawal[]) {
+function save(id: string, content: Content, waiting: Withdrawal[], takenBack?: string) {
   const first = id === "new" ? creating : undefined;
   if (content.text || content.images.length || waiting.length || first) {
     const previous = stored.get(id);
-    const data = { ...content, pending: waiting, creating: first, attempt: id === "new" ? attempt : undefined };
+    // Keep the receipt with the draft across edits, including edits made in another window.
+    const prior = previous?.returned;
+    const returned = takenBack ? [...(prior ?? []), takenBack] : prior;
+    const data = { ...content, pending: waiting, returned, creating: first, attempt: id === "new" ? attempt : undefined };
     if (!previous || pack({ ...data, revision: previous.revision }) !== previous.raw) {
       const revision = crypto.randomUUID();
       const raw = pack({ ...data, revision });
       localStorage.setItem(prefix + id, raw);
-      stored.set(id, { raw, revision });
+      stored.set(id, { raw, revision, returned });
     }
   } else {
     localStorage.removeItem(prefix + id);
@@ -379,8 +382,8 @@ async function digestOf(uuid: string, { text, images }: Content, settings: unkno
 }
 
 /**
- * Saves the first message before it is sent and gives its UUID, or null when it could not be saved. The very same request
- * as the last unconfirmed one keeps that UUID, so the server can give back the thread it already made.
+ * Keep the last unconfirmed message ID when the text and ordered images still match,
+ * even if another window changed the defaults. Older attempts only have the full digest.
  */
 export async function beginCreation(text: string, images: Picture[], settings: unknown[]) {
   // At once. What is written while the digest is made is the next draft.
@@ -388,7 +391,11 @@ export async function beginCreation(text: string, images: Picture[], settings: u
   update("new", { text: "", images: [] });
   const before = attempt;
   const revision = savedId("new", creating);
-  const known = !!before && before.digest === await digestOf(before.uuid, creating, settings);
+  const exact = !!before && before.digest === await digestOf(before.uuid, creating, settings);
+  if (!exact && before && !before.content && /^[a-f0-9]{64}$/.test(before.digest)) {
+    throw new Error("Cannot verify this older draft. Restore the original settings or check the thread before clearing the draft to start over.");
+  }
+  const known = !!before && (exact || (!!before.content && before.content === await digestOf(before.uuid, creating, [])));
   // New threads also have a destination, model and permission mode. Bind the attempt
   // to those settings so simultaneous starts in different folders cannot share an ID.
   let uuid: string = crypto.randomUUID();
@@ -397,9 +404,11 @@ export async function beginCreation(text: string, images: Picture[], settings: u
     const hex = await digestOf(revision, { text, images }, settings);
     uuid = [hex.slice(0, 8), hex.slice(8, 12), "8" + hex.slice(13, 16), "a" + hex.slice(17, 20), hex.slice(20, 32)].join("-");
   }
-  attempt = known ? before : { uuid, digest: await digestOf(uuid, { text, images }, settings) };
+  attempt = known ? before : {
+    uuid, digest: await digestOf(uuid, creating, settings), content: await digestOf(uuid, creating, []),
+  };
   const draft = current("new");
-  if (await keep("new", draft.text, draft.images)) return { uuid, known };
+  if (await keep("new", draft.text, draft.images)) return { uuid, known, settingsChanged: known && !exact };
   // Not sent, so the one before it is still the last.
   attempt = before;
   return null;
@@ -409,6 +418,27 @@ export async function beginCreation(text: string, images: Picture[], settings: u
 export function endCreation(settled = false) {
   creating = undefined;
   if (settled) attempt = undefined;
+}
+
+// A take-back in another window can own the message even if its text was edited since.
+export async function retireReturnedFirst(id: string, uuid: string) {
+  const owns = await navigator.locks.request(prefix + id, () => {
+    const raw = localStorage.getItem(prefix + id);
+    if (!raw) return false;
+    const draft: Saved = JSON.parse(raw);
+    return (Array.isArray(draft.returned) && draft.returned.includes(uuid)) || draft.pending.some(entry => entry.uuid === uuid);
+  });
+  if (!owns) return false;
+  const before = attempt;
+  const saved = await write("new", waiting => {
+    endCreation(true);
+    return save("new", current("new"), waiting);
+  }, true);
+  if (!saved) {
+    attempt = before;
+    throw new Error("Check New thread and the original thread. The draft could not be updated.");
+  }
+  return true;
 }
 
 // Read the latest text and pictures inside the destination lock. A keystroke can arrive
@@ -449,7 +479,7 @@ export function settleWithdrawal(id: string, uuid: string, removed: boolean, exp
     const entry = waiting.find(w => w.uuid === uuid);
     if (!entry || (expected && entry !== expected)) return true;
     const draft = removed ? prepend(entry, current(id)) : current(id);
-    save(id, draft, waiting.filter(w => w.uuid !== uuid));
+    save(id, draft, waiting.filter(w => w.uuid !== uuid), removed ? uuid : undefined);
     if (removed) {
       update(id, draft);
       receivers.get(id)?.(draft.text, draft.images);

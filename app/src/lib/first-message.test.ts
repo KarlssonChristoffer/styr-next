@@ -150,11 +150,7 @@ test.each<[string, Partial<Request>]>([
   ["one more picture", { images: [gif, png] }],
   ["no picture", { images: [] }],
   ["picture type", { images: [{ ...gif, media: "image/png" }] }],
-  ["folder", { cwd: "/tmp/other" }],
-  ["model", { model: null }],
-  ["mode", { mode: null }],
-  ["working copy", { copy: true }],
-])("a first message with a changed %s is a new one, also after a restart", async (_, change) => {
+])("a first message with changed %s is new after restart", async (_, change) => {
   answer = "lost";
   await (await boot()).submit();
   const w = await boot();
@@ -163,6 +159,40 @@ test.each<[string, Partial<Request>]>([
   expect(ids()[1]).not.toBe(ids()[0]);
   expect(threads.size).toBe(2);
   expect(posts[1]).toMatchObject({ ...request, ...change });
+});
+
+test.each<[string, Partial<Request>]>([
+  ["folder", { cwd: "/tmp/other" }],
+  ["model", { model: null }],
+  ["mode", { mode: null }],
+  ["working copy", { copy: true }],
+])("an unchanged first message keeps its ID after a changed %s", async (_, change) => {
+  answer = "lost";
+  await (await boot()).submit();
+  const w = await boot();
+  answer = "ok";
+  expect(await w.submit(change)).toBe(true);
+  expect(ids()[1]).toBe(ids()[0]);
+  expect(threads.size).toBe(1);
+  expect(w.styr.toast?.text).toContain("settings");
+});
+
+test("a legacy attempt cannot silently start a second thread under new defaults", async () => {
+  answer = "lost";
+  await (await boot()).submit();
+  const key = Object.keys(localStorage).find(k => k.endsWith(":new"))!;
+  const saved = JSON.parse(record()!);
+  delete saved.attempt.content;
+  localStorage.setItem(key, JSON.stringify(saved));
+  const w = await boot();
+  answer = "ok";
+  expect(await w.submit({ model: "sonnet" })).toBe(false);
+  expect(posts).toHaveLength(1);
+  expect(w.styr.toast?.text).toContain("older draft");
+  expect(w.drafts.new).toBe(request.text);
+  expect(w.pictures.new).toEqual([gif]);
+  expect(await w.submit()).toBe(true);
+  expect(ids()[1]).toBe(ids()[0]);
 });
 
 test("a draft edited before a restart is a new message, and an edit that was undone is not", async () => {
@@ -272,6 +302,44 @@ test("a first message that was taken back is not mistaken for sent", async () =>
   const after = await boot();
   expect(await after.submit()).toBe(true);
   expect(ids()[2]).not.toBe(ids()[0]);
+});
+
+test("a confirmed take-back keeps the other window's edits and typing during the retry", async () => {
+  answer = "lost";
+  await (await boot()).submit();
+  const a = await boot();
+  const b = await boot();
+  const uuid = ids()[0];
+  await b.prepareWithdrawal("thread-0", { text: request.text, images: [gif], uuid });
+  await b.settleWithdrawal("thread-0", uuid, true);
+  await b.keep("thread-0", "edited in B", [png]);
+  withdrawn = true;
+  answer = "ok";
+  const retry = a.submit();
+  await a.keep("new", "next in A", [gif]);
+  expect(await retry).toBe(true);
+  const reopened = await boot();
+  expect(reopened.drafts.new).toBe("next in A");
+  expect(reopened.pictures.new).toEqual([gif]);
+  expect(reopened.drafts["thread-0"]).toBe("edited in B");
+  expect(reopened.pictures["thread-0"]).toEqual([png]);
+  expect(JSON.parse(record()!).attempt).toBeUndefined();
+  expect(ids()).toEqual([uuid, uuid]);
+});
+
+test("identical content belonging to another withdrawal cannot retire the first message", async () => {
+  answer = "lost";
+  await (await boot()).submit();
+  const b = await boot();
+  const uuid = crypto.randomUUID();
+  await b.prepareWithdrawal("thread-0", { text: request.text, images: [gif], uuid });
+  await b.settleWithdrawal("thread-0", uuid, true);
+  answer = "ok";
+  withdrawn = true;
+  const w = await boot();
+  expect(await w.submit()).toBe(false);
+  expect(w.drafts.new).toBe(request.text);
+  expect(w.pictures.new).toEqual([gif]);
 });
 
 test("an unreadable replacement receipt keeps one retryable draft until the server confirms the take-back", async () => {

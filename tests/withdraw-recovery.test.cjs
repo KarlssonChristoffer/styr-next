@@ -409,7 +409,7 @@ async function compareServers(home, a, cwd) {
 }
 
 // The server takes the first message, but its answer never arrives. Then the window is reloaded, or both start again.
-async function firstMessage(browser, home, cwd, { restart = false, change, withdraw = false, concurrent = false }) {
+async function firstMessage(browser, home, cwd, { restart = false, change, withdraw = false, concurrent = false, owner, defaults }) {
   // "egen tur" queues the first message until another client takes it back.
   const text = withdraw ? "egen tur" : "first message";
   let original, other;
@@ -480,7 +480,7 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
     await page.locator("main button.send:enabled").click();
     await page.locator("nav .toast").filter({ hasText: "not responding" }).waitFor();
     await checkMessage(server, original, posts[0].uuid, text);
-    if (withdraw === "replacement") return; // Closing the server leaves the original unread.
+    if (owner || withdraw === "replacement") return; // Closing the server leaves the original unread.
     if (withdraw) {
       const thread = "threads/" + original;
       const { uuid } = posts[0];
@@ -507,6 +507,15 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
       await server.api(thread + "/withdraw", { uuid: replacement });
       assert.equal((await messages(server, original)).length, 0);
     }
+    if (defaults) {
+      const folder = path.join(cwd, "other");
+      fs.mkdirSync(folder, { recursive: true });
+      await server.api("trust", { cwd: folder });
+      await page.evaluate(({ folder, defaults }) => {
+        if (defaults === "folder") localStorage.folder = folder;
+        else localStorage.model = "sonnet";
+      }, { folder, defaults });
+    }
     if (restart) await open(page, server);
     else await page.reload();
     await page.waitForFunction(value => document.querySelector("main .composer textarea")?.value === value, text);
@@ -515,6 +524,41 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
     await sleep(300);
     assert.equal(posts.length, 1, "Nothing is sent again by itself");
     lose = false;
+    if (owner) {
+      other = await context.newPage();
+      other.setDefaultTimeout(9000);
+      await open(other, server);
+      await other.locator("nav button.thread").first().click();
+      const action = name => other.getByRole("button", { name, exact: true });
+      const thread = "threads/" + original;
+      if (owner === "twice") {
+        await action("Send now").click();
+        await action("Send now").waitFor({ state: "hidden" });
+        await server.api(thread + "/stop", { read: false });
+        await action("Send now").click();
+        await action("Send now").waitFor({ state: "hidden" });
+      }
+      await action("Take back").click();
+      const target = other.locator("main .composer textarea");
+      await other.waitForFunction(t => document.querySelector("main .composer textarea")?.value === t, text);
+      if (owner === "edited") await editOther("changed after take-back");
+      await page.locator("main button.send:enabled").click();
+      await page.locator("nav .toast").filter({ hasText: "took this message back" }).waitFor();
+      assert.equal(await box.inputValue(), "");
+      assert.equal(await picture.count(), 0);
+      await other.reload();
+      assert.equal(await target.inputValue(), owner === "edited" ? "changed after take-back" : text);
+      assert.equal(await other.locator("main .composer img").getAttribute("src"), "data:image/gif;base64," + b);
+      await page.reload();
+      await page.locator("nav button.new").click();
+      assert.equal(await box.inputValue(), "");
+      assert.equal(await picture.count(), 0);
+      assert.equal(posts.length, 2);
+      assert.equal(posts[1].uuid, posts[0].uuid);
+      assert.equal((await messages(server, original)).length, 0);
+      assert.equal((await server.api("state")).threads.length, 1);
+      return;
+    }
     if (change) await box.fill(change);
     if (concurrent) {
       // Hold the real receipt until a second, independent draft is complete.
@@ -551,6 +595,11 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
     assert.equal(posts.length, withdraw ? 3 : 2);
     const fresh = !!change || withdraw;
     const current = await page.evaluate(() => localStorage.open);
+    if (defaults) {
+      const field = defaults === "folder" ? "cwd" : "model";
+      assert.notEqual(posts[0][field], posts[1][field]);
+      await page.locator("nav .toast").filter({ hasText: "Settings changed" }).waitFor();
+    }
     assert.equal(posts[0].uuid === posts.at(-1).uuid, !fresh, "Only an unchanged retry keeps its message ID");
     assert.equal(current === original, !fresh);
     if (!withdraw) await answered(server.api, change ? 2 : 1);
@@ -1391,6 +1440,10 @@ async function runEngine(name, engine) {
         }
         if (process.argv.includes("--first")) {
           for (const [what, how] of Object.entries({
+            twice: { restart: true, withdraw: true, owner: "twice" },
+            direct: { restart: true, withdraw: true, owner: "direct" },
+            editedOwner: { restart: true, withdraw: true, owner: "edited" },
+            folder: { restart: true, defaults: "folder" }, model: { restart: true, defaults: "model" },
             replacement: { restart: true, withdraw: "replacement" },
             live: { concurrent: "live" }, concurrent: { restart: true, concurrent: true }, reload: {}, withdrawn: { withdraw: true },
             restart: { restart: true }, edited: { change: "edited message" }, "edited after restart": { restart: true, change: "edited message" },

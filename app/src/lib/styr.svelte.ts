@@ -2,7 +2,7 @@ import { forgetSaved, isSaved, remember, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
-import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft } from "./drafts.svelte";
+import { beginCreation, endCreation, retireReturnedFirst, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft } from "./drafts.svelte";
 import { byNeed, shelf, TESTS, wants } from "./words";
 
 export interface Picture {
@@ -422,8 +422,8 @@ class Styr {
   // Send now links each old ID directly to the latest one. Only its own receipt proves a take-back.
   async #firstWithdrawn(id: string, uuid: string) {
     const { withdrawn, replacement } = await this.#receipt(id, uuid);
-    if (withdrawn) return true;
-    return typeof replacement === "string" && !!replacement.trim() && await this.#withdrawn(id, replacement);
+    if (withdrawn) return uuid;
+    if (typeof replacement === "string" && replacement.trim() && await this.#withdrawn(id, replacement)) return replacement;
   }
 
   async create(cwd: string, text: string, images: Picture[], model: string | null, mode: string | null, copy = false): Promise<boolean> {
@@ -443,8 +443,14 @@ class Styr {
       const uncertain = "Styr could not confirm delivery. Check the original thread and its drafts before starting over. An unchanged retry uses the same ID.";
       if (typeof id !== "string" || !id.trim()) throw new Error(uncertain);
       // The thread can be there without the message, when the user has taken it back in the meantime.
-      if ((first.known || receipt.replacement || receipt.withdrawn) &&
-          await this.#firstWithdrawn(id, first.uuid).catch(() => { throw new Error(uncertain); })) {
+      const returned = first.known || receipt.replacement || receipt.withdrawn
+        ? await this.#firstWithdrawn(id, first.uuid).catch(() => { throw new Error(uncertain); })
+        : undefined;
+      if (returned) {
+        if (await retireReturnedFirst(id, returned)) {
+          this.say("You took this message back in the original thread. Continue there. Nothing was sent.");
+          return true;
+        }
         endCreation(true);
         this.say("You already took this message back. Send it again to start a new thread.");
         return false;
@@ -461,6 +467,7 @@ class Styr {
       this.held = id;
       endCreation(true);
       const transfer = await transferNewDraft(id);
+      if (first.settingsChanged) this.say("Settings changed. Styr used the original message ID to avoid sending twice. Check the thread settings.");
       if (transfer === "separate") this.say("Your next draft was saved separately under New thread.");
       if (transfer === "unsaved") this.say("Message sent. Check New thread and keep this window open. The draft could not be saved.");
       this.fresh = null;
