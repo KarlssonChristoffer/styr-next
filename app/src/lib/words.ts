@@ -227,20 +227,21 @@ export function answered(a: AskItem, alone = false): string {
   if (a.status === "gone") {
     const subject = a.what === "permission" ? tool(a.tool, a.input).what || a.tool : "";
     if (a.answer) return (subject ? subject + " — " : "") + "Delivery of your answer could not be confirmed." + attempted(a);
-    return "The agent no longer needs an answer" + (subject ? " about " + subject : "");
+    return "Closed without a confirmed answer" + (subject ? " about " + subject : "");
   }
+  // A stop also takes back an answer on its way, so the user may have tried to answer.
   const stopped = a.status === "denied" && !a.answer;
   if (a.what === "question") {
-    if (stopped) return "You stopped before answering";
+    if (stopped) return "Stopped without a confirmed answer";
     if (a.status !== "denied") return "";
     return a.answer?.message ? `You replied: ${a.answer.message}` : "You declined to answer";
   }
   if (a.what === "plan") {
     if (a.status === "allowed") return "You approved the plan";
-    if (stopped) return "You stopped before answering";
+    if (stopped) return "Stopped without a confirmed answer";
     return a.answer?.message ? `You requested changes: ${a.answer.message}` : "You rejected the plan";
   }
-  if (stopped) return `You stopped before answering about ${tool(a.tool, a.input).what || a.tool}`;
+  if (stopped) return `Stopped without a confirmed answer about ${tool(a.tool, a.input).what || a.tool}`;
   const t = tool(a.tool, a.input);
   const what = t.what || a.tool;
   if (a.status === "allowed") return a.answer?.choice === "allow_thread" ? `You allowed ${what} for this thread` : `You allowed ${what}`;
@@ -248,7 +249,7 @@ export function answered(a: AskItem, alone = false): string {
     if (!a.answer?.message) return `You denied ${what}`;
     return alone ? `You denied ${what} and replied: ${a.answer.message}` : `You replied: ${a.answer.message}`;
   }
-  return `The agent no longer needs an answer about ${what}`;
+  return `No confirmed answer about ${what}`;
 }
 
 /** What "allow in this thread" would let through, as Claude Code itself puts it. */

@@ -50,8 +50,8 @@ const labels = (() => {
   const say = text => (ts += 20000) && add({ kind: "text", done: true, text });
   const tool = (tool_id, status, name, input, output = "") => add({ kind: "tool", tool_id, status, name, input, output,
     images: [], inside: null, steps: 0, ended: status === "running" ? null : ts + 8000 });
-  const ask = (tool_id, status, answer, command = "npm test") => add({ kind: "ask", request: "r" + all.length, tool_id, status, what: "permission", tool: "Bash",
-    input: { command }, rules: [], reason: null, answer: answer && { message: null, answers: null, ...answer } });
+  const ask = (tool_id, status, answer, command = "npm test", over = {}) => add({ kind: "ask", request: "r" + all.length, tool_id, status, what: "permission", tool: "Bash",
+    input: { command }, rules: [], reason: null, answer: answer && { message: null, answers: null, ...answer }, ...over });
   const run = { command: "npm test" }, edit = { file_path: "/tmp/styr-next/app.ts", old_string: "a", new_string: "b" };
   say("Denied command"); tool("t1", "failed", "Bash", run); ask("t1", "denied", { choice: "deny" });
   say("Denied edit"); tool("t2", "failed", "Edit", edit); ask("t2", "denied", { choice: "deny" });
@@ -63,6 +63,13 @@ const labels = (() => {
   say("Unfinished group"); tool("t9", "failed", "Edit", edit); ask("t9", "denied", { choice: "deny" }); tool("t10", "stopped", "Bash", run);
   say("Refusal alone"); ask(null, "denied", { choice: "deny", message: "Nej, vänta" }, "git fetch");
   say("Refusal with its tool"); tool("t11", "failed", "Bash", run); ask("t11", "denied", { choice: "deny", message: "Inte nu" });
+  const question = { what: "question", tool: "AskUserQuestion", input: { questions: [{ question: "Which colour?" }] } };
+  const plan = { what: "plan", tool: "ExitPlanMode", input: { plan: "Tidy up" } };
+  for (const [title, status] of [["Stopped", "denied"], ["Closed", "gone"]]) {
+    say(title + " permission"); ask(null, status, null);
+    say(title + " question"); ask(null, status, null, "", question);
+    say(title + " plan"); ask(null, status, null, "", plan);
+  }
   say("Finished command"); tool("t12", "ok", "Bash", run);
   say("Pending command"); tool("t13", "running", "Bash", run); ask("t13", "open", null);
   return all;
@@ -107,6 +114,12 @@ async function toolLabels(page) {
     "Unfinished group, opened": `Edit app.ts ${size} · you denied Run npm test · stopped`,
     "Refusal alone": "You denied git fetch and replied: Nej, vänta",
     "Refusal with its tool": "Run npm test · you denied", "Refusal with its tool, opened": "npm test Not run",
+    "Stopped permission": "Stopped without a confirmed answer about npm test",
+    "Stopped question": "Which colour? Stopped without a confirmed answer",
+    "Stopped plan": "Tidy up Stopped without a confirmed answer",
+    "Closed permission": "Closed without a confirmed answer about npm test",
+    "Closed question": "Which colour? Closed without a confirmed answer",
+    "Closed plan": "Tidy up Closed without a confirmed answer",
     "Finished command": "Ran npm test · 8 s", "Finished command, opened": "npm test Done. No output.",
     "Pending command": "Run npm test · waiting for you", "Pending command, opened": "npm test",
   });

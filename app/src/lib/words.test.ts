@@ -108,9 +108,19 @@ const deny = { choice: "deny", message: null, answers: null };
 const allow = { ...deny, choice: "allow" };
 const reply = { ...deny, message: "Nej, behåll ÅÄÖ!" };
 
-test.each(["permission", "question", "plan"] as const)("%s distinguishes expiry from unconfirmed delivery", what => {
+test.each(["permission", "question", "plan"] as const)("%s closed without a saved answer says neither who nor why", what => {
   const subject = what === "permission" ? " about ls" : "";
-  expect(answered(request(what, "gone"))).toBe("The agent no longer needs an answer" + subject);
+  // The agent may have ended while it waited, or while an answer was on its way.
+  expect(answered(request(what, "gone"))).toBe("Closed without a confirmed answer" + subject);
+  // A stop takes back an answer that has not arrived, so the user may have chosen something.
+  expect(answered(request(what, "denied"))).toBe("Stopped without a confirmed answer" + subject);
+  for (const status of ["gone", "denied"] as const) {
+    expect(answered(request(what, status), true)).not.toMatch(/\byou\b|\bagent\b/i);
+  }
+});
+
+test.each(["permission", "question", "plan"] as const)("%s distinguishes expiry from unconfirmed delivery", what => {
+  expect(answered(request(what, "gone"))).not.toContain("Delivery");
   const attempted = what === "question" ? { ...allow, answers: { Colour: "Blå" } } : allow;
   for (const answer of [attempted, deny]) {
     expect(answered(request(what, "gone", answer))).toContain("Delivery of your answer could not be confirmed.");
@@ -118,7 +128,7 @@ test.each(["permission", "question", "plan"] as const)("%s distinguishes expiry 
 });
 
 test("a stopped question, a refusal and a written reply have distinct histories", () => {
-  expect(answered(request("question", "denied"))).toBe("You stopped before answering");
+  expect(answered(request("question", "denied"))).toBe("Stopped without a confirmed answer");
   expect(answered(request("question", "denied", deny))).toBe("You declined to answer");
   expect(answered(request("question", "denied", reply))).toBe("You replied: Nej, behåll ÅÄÖ!");
   // Answered.svelte already prints each individual answer.
@@ -126,7 +136,7 @@ test("a stopped question, a refusal and a written reply have distinct histories"
 });
 
 test("plan history distinguishes Stop, rejection, changes and approval", () => {
-  expect(answered(request("plan", "denied"))).toBe("You stopped before answering");
+  expect(answered(request("plan", "denied"))).toBe("Stopped without a confirmed answer");
   expect(answered(request("plan", "denied", deny))).toBe("You rejected the plan");
   expect(answered(request("plan", "denied", reply))).toBe("You requested changes: Nej, behåll ÅÄÖ!");
   expect(answered(request("plan", "allowed", allow))).toBe("You approved the plan");
@@ -144,7 +154,7 @@ test("the tool row never assigns a decision to an expired or stopped request", (
 
 test("permission history reports only confirmed decisions", () => {
   const thread = { ...allow, choice: "allow_thread" };
-  expect(answered(request("permission", "denied"))).toBe("You stopped before answering about ls");
+  expect(answered(request("permission", "denied"))).toBe("Stopped without a confirmed answer about ls");
   expect(answered(request("permission", "denied", deny))).toBe("You denied ls");
   expect(answered(request("permission", "denied", reply))).toBe("You replied: Nej, behåll ÅÄÖ!");
   expect(answered(request("permission", "allowed", allow))).toBe("You allowed ls");
