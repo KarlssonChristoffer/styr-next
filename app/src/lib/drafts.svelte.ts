@@ -682,12 +682,15 @@ function giveBack(id: string, words: string[], waiting: Withdrawal[], answers: B
   return true;
 }
 
-/** Takes back the answer to one question, or one that was not taken. Its words are in the message box afterwards. The others stay. */
-export async function returnAnswer(id: string, request: string, question: string) {
+/**
+ * Takes back the answer to one question, or one that was not taken. Its words are in the message box afterwards. The others stay.
+ * `attempt` is the sent set it was in, if any. Nothing happens when another window has sent a set since: the server can have it.
+ */
+export async function returnAnswer(id: string, request: string, question: string, attempt?: string) {
   const without = () => {
     const answer = answersTo(id, request);
-    // Settled already, when the request closed.
-    if (!answer || !Object.hasOwn(answer.given, question)) return;
+    // Settled already, when the request closed, or on its way in another set.
+    if (!answer || answer.attempt !== attempt || !Object.hasOwn(answer.given, question)) return;
     const { [question]: words, ...given } = answer.given;
     const own = answer.own.includes(question);
     const left: Begun = { request, given, own: answer.own.filter(q => q !== question) };

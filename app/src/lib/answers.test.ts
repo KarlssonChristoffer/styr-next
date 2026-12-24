@@ -219,3 +219,16 @@ test("words that came back leave the box again when the server turns out to have
     expect((await open()).box.text).toBe(left);
   }
 });
+
+test("Change in a window that has not seen the set go off takes nothing back", async () => {
+  const a = await open();
+  await a.say("one", "words one");
+  const b = await open();
+  // The first window sends the whole set. This one still shows the second question, with Change beside the first.
+  expect(await a.d.keepAnswer("a", { request: "r", given: { one: "words one", two: "Yes" }, own: ["one"], sent: "two", attempt: "x" })).toBe(true);
+  await b.d.returnAnswer("a", "r", "one");
+  expect(b.box.text).toBe("");
+  expect(b.d.answersTo("a", "r")!.sent).toBe("two");
+  await b.d.settleAnswers("a", ask("answered", { one: "words one", two: "Yes" }));
+  expect((await open()).box.text).toBe("");
+});

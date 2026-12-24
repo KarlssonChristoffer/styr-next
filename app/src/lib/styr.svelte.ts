@@ -447,7 +447,7 @@ class Styr {
         const ask = items.find((i): i is AskItem => i.kind === "ask" && i.request === request);
         // Open with an answer means that it is on its way to the agent. The thread tells when it is there.
         if (ask?.status === "open") {
-          if (!ask.answer && waits()) await returnAnswer(id, request, sent!);
+          if (!ask.answer && waits()) await returnAnswer(id, request, sent!, attempt);
         } else await this.#settle(id, items, [], true);
       });
     } catch {
