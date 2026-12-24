@@ -63,7 +63,9 @@ impl Pinned {
         }
         // SAFETY: the successful call returned a new descriptor owned only here.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        ensure!(process.parent == parent && Process::find(process.pid) == Some(process), "unverified child {process:?} of {parent}");
+        let live = Process::find(process.pid).context("child disappeared during verification")?;
+        ensure!(live.parent == parent && process.parent == parent, "wrong parent for child {}", process.pid);
+        ensure!(live.began == process.began, "wrong start time for child {}", process.pid);
         Ok(Self { process, fd })
     }
 
@@ -226,9 +228,11 @@ async fn wrong_parent_or_start_cannot_arm_cleanup() -> Result<()> {
     let mut child = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn()?;
     let server = Process::find(child.id().context("pid")?).context("missing child")?;
     let unexpected = |_: &Process| -> Result<Vec<Process>> { panic!("ownership must be checked first") };
-    ensure!(Owned::watch(server, server.pid, unexpected).is_err());
+    let wrong_parent = Owned::watch(server, server.pid, unexpected).err().context("accepted wrong parent")?;
+    assert_eq!(wrong_parent.to_string(), format!("wrong parent for child {}", server.pid));
     let stale = Process { began: server.began + 1, ..server };
-    ensure!(Owned::watch(stale, std::process::id(), unexpected).is_err());
+    let wrong_start = Owned::watch(stale, std::process::id(), unexpected).err().context("accepted wrong start time")?;
+    assert_eq!(wrong_start.to_string(), format!("wrong start time for child {}", server.pid));
     ensure!(server.runs());
     child.kill().await?;
     Ok(())
