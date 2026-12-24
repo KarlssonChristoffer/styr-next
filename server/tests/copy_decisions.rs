@@ -218,9 +218,11 @@ async fn replaced(recover_by_restart: bool, left: Left, end: End) -> Result<()> 
     in_only_copy(&styr, dir).await?;
     ensure!(styr.thread().await?["copying"].is_null());
 
-    // Read by the agent, which then reads nothing more.
-    styr.post(&format!("/api/threads/{id}/send"), json!({ "uuid": uuid::Uuid::new_v4().to_string(), "text": "reuse request" })).await?;
-    let queued = |i: &[Value]| of(i, "user").iter().any(|u| u["text"] == "reuse request" && u["status"] == "queued").then_some(());
+    // The replacement agent will use the same request and tool IDs as the old one.
+    let follow_up = "one id: ask FIRST, read";
+    let send = format!("/api/threads/{id}/send");
+    styr.post(&send, json!({ "uuid": uuid::Uuid::new_v4().to_string(), "text": follow_up })).await?;
+    let queued = |i: &[Value]| of(i, "user").iter().any(|u| u["text"] == follow_up && u["status"] == "queued").then_some(());
     styr.see(&id, "the message in line", queued).await?;
     let mut half = None;
     match left {
@@ -249,7 +251,7 @@ async fn replaced(recover_by_restart: bool, left: Left, end: End) -> Result<()> 
         End::Died => std::fs::write(copy.join("die"), "")?,
     }
     if end != End::StopToRead {
-        styr.retry(&id, "reuse request", end == End::Restart).await?;
+        styr.retry(&id, follow_up, end == End::Restart).await?;
     }
     if let Some(half) = half {
         ensure!(!half.await?, "an answer that never got through was told as given");
@@ -263,7 +265,7 @@ async fn replaced(recover_by_restart: bool, left: Left, end: End) -> Result<()> 
     let items = styr.items(&id).await?;
     ensure!(open(&items) == Some(new.clone()), "the fresh question did not stay open");
     let asks = of(&items, "ask");
-    ensure!(asks.len() == 2 && asks[1]["input"]["command"] == "echo FIRST" && asks[1]["answer"].is_null(), "{}", asks[1]);
+    ensure!(asks.len() == 2 && asks[1]["input"]["command"] == "FIRST" && asks[1]["answer"].is_null(), "{}", asks[1]);
     ensure!(asks[0]["request"] == old.as_str());
     let was = (asks[0]["status"].as_str().context("status")?, asks[0]["answer"]["choice"].as_str());
     let expected = match (left, end) {
@@ -277,19 +279,23 @@ async fn replaced(recover_by_restart: bool, left: Left, end: End) -> Result<()> 
     ensure!(thread["state"] == "needs_you" && thread["error"].is_null() && thread["unsent"] == 0, "{thread}");
 
     styr.choose(&id, &new, "deny").await?;
+    // A tool result is not proof of receipt. Let the same agent read a later message before it reuses the ID.
+    until("first denial read", async || (styr.thread().await.ok()?["state"] == "idle").then_some(())).await?;
+    let uuid = uuid::Uuid::new_v4().to_string();
+    styr.post(&send, json!({ "uuid": uuid, "text": "one id: ask SECOND, read" })).await?;
     let last = styr.see(&id, "the second question", |i| open(i).filter(|_| of(i, "ask").len() == 3)).await?;
     ensure!(last != new && last != old);
     ensure!(styr.choose(&id, &old, "allow").await.is_err() && styr.choose(&id, &new, "allow").await.is_err());
     styr.choose(&id, &last, "deny").await?;
-    let ends = |i: &[Value]| of(i, "text").last().filter(|t| t["done"] == true)?["text"].as_str().map(String::from);
-    let said = styr.see(&id, "the end", |i| ends(i).filter(|t| t.starts_with("second"))).await?;
-    ensure!(said == "second denied", "an earlier yes reached the next agent");
     until("rest", async || (styr.thread().await.ok()?["state"] == "idle").then_some(())).await?;
 
     ensure!(in_only_copy(&styr, dir).await? == copy);
     ensure!(std::fs::read_to_string(copy.join("work.txt"))? == "mine");
     ensure!(git(&copy, &["rev-parse", "HEAD"])? == git(&project(dir), &["rev-parse", "HEAD"])?);
     let before = styr.items(&id).await?;
+    ensure!(of(&before, "user").iter().any(|u| u["uuid"] == uuid && u["status"] == "read"));
+    let replies: Vec<_> = of(&before, "text").into_iter().filter(|t| t["done"] == true).filter_map(|t| t["text"].as_str()).collect();
+    ensure!(replies.ends_with(&["[deny]", "[deny]"]), "the agent must read both new denials");
     styr.quit().await?;
     let styr = Styr::start(dir, "").await?;
     ensure!(styr.items(&id).await? == before, "the history changed with a restart");
