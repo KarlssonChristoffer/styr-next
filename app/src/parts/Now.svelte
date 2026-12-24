@@ -19,7 +19,8 @@
     return () => clearInterval(beat);
   });
   const a = $derived(thread.activity);
-  const said = $derived(a ? doing(a) : { text: "Arbetar", what: "", code: false });
+  const asks = $derived(thread.state === "needs_you");
+  const said = $derived(asks ? { text: "Väntar på ditt svar", what: "", code: false } : a ? doing(a) : { text: "Arbetar", what: "", code: false });
   const since = $derived(a ? now - a.since : 0);
 </script>
 
@@ -31,7 +32,7 @@
   </ol>
 {/if}
 <div class="now" role="status">
-  <Mark state="working" />
+  <Mark state={asks ? "you" : "working"} />
   <span class="text">{said.text} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
   {#if since > 2000}<span class="time">{took(since)}</span>{/if}
   {#if a?.phase === "starting" && since > 15_000}<span class="time">Det tar längre än vanligt</span>{/if}

@@ -25,6 +25,16 @@ test("a message that did not get through stays, says why, and can be sent again 
   expect(sent.uuid).toBe(styr.outbox.b[0].uuid);
 });
 
+test("the next waiting thread is every one of them in turn", () => {
+  const t = (id: string, over: object) => ({ id, title: id, state: "idle", archived: false, unread: false, updated: 1, ...over }) as any;
+  styr.threads = { q: t("q", { state: "needs_you" }), f: t("f", { state: "failed" }), u: t("u", { unread: true }), r: t("r", {}) };
+  styr.talks = { q: { rev: 0, items: [] }, f: { rev: 0, items: [] }, u: { rev: 0, items: [] }, r: { rev: 0, items: [] } };
+  vi.stubGlobal("fetch", answer(true));
+  vi.stubGlobal("document", { hasFocus: () => true });
+  const seen = [1, 2, 3, 4].map(() => (styr.nextWaiting(), styr.current));
+  expect(seen).toEqual(["q", "f", "u", "q"]);
+});
+
 test("every kind of news about a thread is taken in", async () => {
   const text = (id: number) => ({ id, ts: 0, kind: "note", text: "x" }) as const;
   vi.stubGlobal("fetch", answer(true, { threads: [], folders: [], limit: null, claude: true, rev: 0, items: [] }));
@@ -36,6 +46,7 @@ test("every kind of news about a thread is taken in", async () => {
 
 test("an unacknowledged text survives window reload with its original id and is never resent automatically", async () => {
   vi.stubGlobal("localStorage", {
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
     setItem(key: string, value: string) { Object.assign(this, { [key]: value }); },
     removeItem(key: string) { Reflect.deleteProperty(this, key); },
   });

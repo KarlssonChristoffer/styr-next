@@ -6,7 +6,7 @@ export default <Environment>{
   viteEnvironment: "client",
   setup(global) {
     const kept = new Map<string, string>();
-    global.localStorage = { setItem: (k: string, v: string) => kept.set(k, v), removeItem: (k: string) => kept.delete(k) };
+    global.localStorage = { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => kept.set(k, v), removeItem: (k: string) => kept.delete(k) };
     return { teardown() {} };
   },
 };

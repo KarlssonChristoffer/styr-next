@@ -22,7 +22,8 @@ type InThread = Extract<News, { thread: string }>;
 class Styr {
   threads = $state<Record<string, Thread>>({});
   folders = $state<string[]>([]);
-  engine = $state<Engine | null>(null);
+  /** Kept between starts, so names and commands are there before Claude Code has said them again. */
+  engine = $state<Engine | null>(JSON.parse(localStorage.getItem("engine") ?? "null"));
   limit = $state<Json>(null);
   hasClaude = $state(true);
   link = $state<"connecting" | "on" | "lost">("connecting");
@@ -37,6 +38,8 @@ class Styr {
   fresh: string | null = null;
   /** Where the user was in each thread they left; nothing means at the end. */
   places = new Map<string, number>();
+  /** Words to go to in the thread that opens, after a search. */
+  seek = $state("");
   toast = $state<{ text: string; undo?: () => void } | null>(null);
 
   thread = $derived(this.current ? this.threads[this.current] : undefined);
@@ -108,6 +111,8 @@ class Styr {
       method,
       headers: { authorization: `Bearer ${this.#server.token}`, ...(body ? { "content-type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
+    }).catch(() => {
+      throw new Error("Styrs server svarar inte just nu");
     });
     const said = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(said.error ?? `Styr svarade ${r.status}`);
@@ -120,7 +125,7 @@ class Styr {
       await this.call(method, path, body ?? {});
       return true;
     } catch (e) {
-      this.say(e instanceof TypeError ? "Styrs server svarar inte. Försök igen om en stund." : (e as Error).message);
+      this.say((e as Error).message);
       return false;
     }
   }
@@ -152,7 +157,10 @@ class Styr {
       return;
     }
     this.#flush();
-    if (news.t === "engine") this.engine = news.data;
+    if (news.t === "engine") {
+      this.engine = news.data;
+      localStorage.setItem("engine", JSON.stringify(news.data));
+    }
     else if (news.t === "limit") this.limit = news.data;
     else if (news.t === "thread" || news.t === "item" || news.t === "drop") {
       if (news.t === "thread") this.#changed(news.data);
@@ -276,7 +284,7 @@ class Styr {
       await this.call("POST", `/api/threads/${id}/send`, { uuid, text: out.text, images: out.images });
       forgetSaved(uuid);
     } catch (e) {
-      out.error = e instanceof TypeError ? "Styrs server svarar inte" : (e as Error).message;
+      out.error = (e as Error).message;
     }
   }
 
@@ -285,8 +293,8 @@ class Styr {
     this.outbox[id] = (this.outbox[id] ?? []).filter((o) => o.uuid !== uuid);
   }
 
-  /** `read` is a waiting message the agent should go on with at once. The others are given back. */
-  stop = (id: string, read?: string) => this.#ask("POST", `/api/threads/${id}/stop`, { read });
+  /** With `read` the agent goes on at once with the messages that wait. Without, they are given back. */
+  stop = (id: string, read = false) => this.#ask("POST", `/api/threads/${id}/stop`, { read });
   withdraw = (id: string, uuid: string) => this.#ask("POST", `/api/threads/${id}/withdraw`, { uuid });
   again = (id: string, uuid: string) => this.#ask("POST", `/api/threads/${id}/again`, { uuid });
   answer(id: string, body: { request: string; choice: string; message?: string; answers?: Record<string, string> }) {
@@ -297,16 +305,21 @@ class Styr {
 
   async finish(id: string) {
     if (!(await this.change(id, { archived: true }))) return;
-    if (this.current === id) this.open(this.list.find((t) => t.id !== id && shelf(t) === "you")?.id ?? null);
+    if (this.current === id) this.open(this.waiting().find((t) => t.id !== id && !t.archived)?.id ?? null);
     this.say(`"${this.threads[id].title}" är avslutad`, async () => {
       if (await this.change(id, { archived: false })) this.open(id);
     });
   }
 
-  /** The next thread that waits for the user, after the open one. */
+  /** Threads that wait for the user, in the order the list shows them. */
+  waiting = () => this.list.filter((t) => shelf(t) === "you" || t.id === this.held).sort(byNeed);
+
+  /** The next one after the open one, round and round. */
   nextWaiting() {
-    const all = this.list.filter((t) => shelf(t) === "you" && t.id !== this.current).sort(byNeed);
-    if (all.length) this.open(all[0].id);
+    const all = this.waiting();
+    const at = all.findIndex((t) => t.id === this.current);
+    const next = all[(at + 1) % all.length];
+    if (next && next.id !== this.current) this.open(next.id);
     else this.say("Ingen annan tråd väntar på dig");
   }
 

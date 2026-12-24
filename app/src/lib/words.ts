@@ -18,6 +18,13 @@ export function base(path: string) {
   if (remote) return remote[1] + " · " + (remote[2].split("/").filter(Boolean).pop() ?? "/");
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
+
+/** A path as seen from the thread's folder. */
+export function inside(path: string, cwd: string): string {
+  const at = cwd.replace(/[\\/]+$/, "");
+  return at && path.toLowerCase().startsWith(`${at.toLowerCase()}`) && /[\\/]/.test(path[at.length] ?? "") ? path.slice(at.length + 1) : path;
+}
+
 const line = (s: unknown) => String(s ?? "").trim().split("\n")[0];
 
 /** A command's first line, without the walk to its folder that agents begin with. */
@@ -149,7 +156,10 @@ export function answered(a: AskItem): string {
 /** What "tillåt i den här tråden" would let through, as Claude Code itself puts it. */
 export function rule(rules: Json[]): string {
   const parts = rules.flatMap((r) => {
-    if (r.type === "addRules") return (r.rules ?? []).map((x: Json) => (x.ruleContent ? String(x.ruleContent) : `allt med ${x.toolName}`));
+    if (r.type === "addRules") return (r.rules ?? []).map((x: Json) => {
+      const c = x.ruleContent && String(x.ruleContent);
+      return !c ? `allt med ${x.toolName}` : /:?\*$/.test(c) ? `alla kommandon som börjar med ${c.replace(/\s*:?\*$/, "")}` : c;
+    });
     if (r.type === "addDirectories") return (r.directories ?? []).map((d: string) => `mappen ${d}`);
     if (r.type === "setMode") return ["alla filändringar"];
     return [];
@@ -167,13 +177,13 @@ export const MODES: Record<string, { name: string; about: string }> = {
 /** Where a thread belongs in the list. */
 export function shelf(t: Thread): "you" | "working" | "rest" | "done" {
   if (t.archived) return "done";
-  if (t.state === "needs_you" || t.state === "failed" || (t.state === "idle" && t.unread)) return "you";
+  if (t.state === "needs_you" || t.state === "failed" || (t.state === "idle" && (t.unread || t.question || t.unsent))) return "you";
   return t.state === "working" ? "working" : "rest";
 }
 
 /** Those that cannot go on without an answer first, then what broke, then what is only to be read. */
 export function byNeed(a: Thread, b: Thread): number {
-  const need = (t: Thread) => (t.state === "needs_you" ? 0 : t.state === "failed" ? 1 : 2);
+  const need = (t: Thread) => (t.state === "needs_you" || t.unsent ? 0 : t.state === "failed" ? 1 : t.question ? 2 : 3);
   return need(a) - need(b) || b.updated - a.updated;
 }
 
@@ -184,7 +194,8 @@ export function status(t: Thread): string {
     const d = t.activity ? doing(t.activity) : { text: "Arbetar", what: "" };
     return `${d.text} ${d.what}`.trim();
   }
-  if (t.asked && !t.archived) return "Frågade dig något";
+  if (t.unsent) return t.unsent > 1 ? `${t.unsent} meddelanden inte skickade` : "Ett meddelande inte skickat";
+  if (t.question && !t.archived) return t.question;
   return t.unread ? "Svar att läsa" : "";
 }
 
@@ -232,6 +243,12 @@ export function took(ms: number): string {
   if (s < 60) return `${s} s`;
   const m = Math.floor(s / 60);
   return m < 60 ? `${m} min ${s % 60} s` : `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+/** "för 5 min sedan", "nu", "i går 16:00" */
+export function ago(ts: number, now = Date.now()): string {
+  const w = when(ts, now);
+  return / min$/.test(w) ? `för ${w} sedan` : w;
 }
 
 export function when(ts: number, now = Date.now()): string {

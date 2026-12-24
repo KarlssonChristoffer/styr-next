@@ -6,7 +6,6 @@
   import type { AskItem } from "../lib/types";
   import { base, rule } from "../lib/words";
   import Icon from "./Icon.svelte";
-  import Mark from "./Mark.svelte";
   import Reply from "./Reply.svelte";
 
   let { ask, thread, more, type, onanswer }: {
@@ -33,6 +32,16 @@
   let typed = "";
   const at = $derived(questions.findIndex((q) => !(q.question in given)));
   const q = $derived(questions[Math.max(0, at)]);
+  /** The buttons under a permission or a plan, in the order their digits have. */
+  const acts = $derived(
+    ask.what === "question"
+      ? []
+      : [
+          { name: ask.what === "plan" ? "Kör planen" : "Tillåt", run: () => answer("allow") },
+          ...(ask.what === "permission" && ask.rules.length ? [{ name: "Tillåt i hela tråden", run: () => answer("allow_thread") }] : []),
+          { name: ask.what === "plan" ? "Inte så" : "Neka", run: () => answer("deny") },
+        ],
+  );
 
   const covers = $derived(rule(ask.rules));
   const command = $derived(ask.input.command as string | undefined);
@@ -63,20 +72,27 @@
   function key(e: KeyboardEvent) {
     const el = e.target as HTMLElement;
     if (e.ctrlKey || e.altKey || e.metaKey || sending || ((el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) && el.value)) return;
-    if (ask.what !== "question" || !q) return;
-    const n = q.options.length;
-    if (q.options[Number(e.key) - 1]) {
+    if (e.key === "Escape" && (mark >= 0 || picked.length)) {
+      // The first Esc lets go of the choice. The next one stops the agent.
+      e.preventDefault();
+      e.stopPropagation();
+      [mark, typed, picked] = [-1, "", []];
+      return;
+    }
+    const n = q ? q.options.length : acts.length;
+    if (Number(e.key) >= 1 && Number(e.key) <= n) {
       mark = Number(e.key) - 1;
       typed += e.key;
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       mark = mark < 0 ? (e.key === "ArrowDown" ? 0 : n - 1) : (mark + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
       typed = "";
     } else if (e.key === "Enter" && !(el instanceof HTMLButtonElement)) {
-      if (mark >= 0) choose(q.options[mark].label);
+      if (mark >= 0 && !q) acts[mark].run();
+      else if (mark >= 0) choose(q.options[mark].label);
       else if (picked.length) reply(picked.join(", "));
       else return;
       typed = "";
-      if (q.multiSelect) mark = -1;
+      if (q?.multiSelect) mark = -1;
     } else {
       // "2 av dem borde vara blå": the digit was the start of an answer in the user's own words.
       if (typed && e.key.length === 1) type(typed);
@@ -101,7 +117,6 @@
 <section class="ask" aria-label="Agenten väntar på dig">
   {#if ask.what === "question" && q}
     <header>
-      <Mark state="you" />
       <h2>{q.question}</h2>
       {#if questions.length > 1}<span>{Math.max(0, at) + 1} av {questions.length}</span>{/if}
     </header>
@@ -117,7 +132,6 @@
     {#if q.multiSelect}<footer><button class="btn main" disabled={!picked.length || sending} onclick={() => reply(picked.join(", "))}>Svara</button></footer>{/if}
   {:else}
     <header>
-      <Mark state="you" />
       <h2>{title}</h2>
       {#if more}<span>{more} till väntar</span>{/if}
     </header>
@@ -125,8 +139,8 @@
       {#if ask.what === "plan"}
         <Reply text={ask.input.plan ?? ""} />
       {:else if command}
+        {#if ask.input.description}<p class="why">{ask.input.description}</p>{/if}
         <pre>{command}</pre>
-        {#if ask.input.description}<p>{ask.input.description}</p>{/if}
       {:else if lines}
         <p>{file}</p>
         <pre class="diff">{#each lines as l, i (i)}<span class={l.sign === "+" ? "plus" : l.sign === "-" ? "minus" : ""}>{l.sign} {l.text}{"\n"}</span>{/each}</pre>
@@ -136,12 +150,11 @@
       {#if ask.reason}<p>{ask.reason}</p>{/if}
     </div>
     <footer>
-      <button class="btn main" disabled={sending} onclick={() => answer("allow")}>{ask.what === "plan" ? "Kör planen" : "Tillåt"}</button>
-      {#if ask.what === "permission" && ask.rules.length}
-        <button class="btn" disabled={sending} onclick={() => answer("allow_thread")} title="Gäller bara den här tråden: {covers}">Tillåt i hela tråden</button>
-      {/if}
-      <button class="btn quiet" disabled={sending} onclick={() => answer("deny")}>{ask.what === "plan" ? "Inte så" : "Neka"}</button>
-      {#if ask.what === "permission" && covers}<span class="covers">Hela tråden: <code>{covers}</code></span>{/if}
+      {#each acts as a, i (a.name)}
+        <button class={["btn", { main: i === 0, quiet: i === acts.length - 1, marked: mark === i }]} disabled={sending} onclick={a.run}>{a.name}<kbd>{i + 1}</kbd></button>
+      {/each}
+      {#if mark >= 0}<span class="covers">Enter väljer</span>{/if}
+      {#if ask.what === "permission" && covers && mark < 0}<span class="covers">Hela tråden: {covers}</span>{/if}
     </footer>
   {/if}
 </section>
@@ -149,7 +162,6 @@
 <style>
   .ask { border-bottom: 1px solid var(--line); }
   header { display: flex; align-items: flex-start; gap: 12px; padding: 16px 16px 12px; }
-  header :global(.mark) { margin-top: 4px; }
   h2 { flex: 1; font-size: 15px; line-height: 20px; font-weight: 500; }
   header span { color: var(--muted); font-size: 12px; }
   .options { display: grid; gap: 4px; padding: 0 8px 12px; }
@@ -160,12 +172,15 @@
   kbd { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 4px; background: var(--raised); color: var(--text-2); font-size: 12px; flex: none; }
   b { display: block; font-weight: 500; }
   small { display: block; margin-top: 2px; font-size: 13px; line-height: 18px; color: var(--muted); }
-  .what { max-height: min(44vh, 480px); overflow-y: auto; margin: 0 16px; padding-left: 25px; }
-  .what p { margin: 8px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  .what { max-height: min(44vh, 480px); overflow-y: auto; margin: 0 16px; }
+  .what .why { overflow-wrap: anywhere; margin: 0 0 8px; font-size: 15px; color: var(--text); }
+  .what p:not(.why) { margin: 8px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
   pre { margin: 0; padding: 12px; border-radius: var(--r-m); background: var(--side); font-size: 13px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; }
   .plus, .minus { display: block; margin: 0 -12px; padding: 0 12px; }
   .plus { background: var(--green-bg); color: var(--green); }
   .minus { background: var(--red-bg); color: var(--red); }
-  footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 16px 41px; }
+  footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 16px; }
+  footer kbd { width: auto; height: auto; background: none; color: inherit; opacity: 0.55; font-size: 11px; }
+  .btn.marked { box-shadow: 0 0 0 2px var(--accent); }
   .covers { margin-left: auto; min-width: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 </style>

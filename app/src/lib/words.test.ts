@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Thread, ToolItem } from "./types";
-import { answered, byNeed, limit, plain, rule, status, shelf, sum, took, tool, when } from "./words";
+import { answered, byNeed, inside, limit, plain, rule, status, shelf, sum, took, tool, when } from "./words";
 
 const ran = (name: string, input: object) => ({ kind: "tool", name, input, status: "ok" }) as unknown as ToolItem;
 
@@ -28,7 +28,7 @@ test("the list knows whose turn it is", () => {
 });
 
 test("rules and answers are told in words", () => {
-  expect(rule([{ type: "addRules", rules: [{ toolName: "Bash", ruleContent: "git push:*" }] }])).toBe("git push:*");
+  expect(rule([{ type: "addRules", rules: [{ toolName: "Bash", ruleContent: "git push:*" }] }])).toBe("alla kommandon som börjar med git push");
   expect(answered({ what: "permission", tool: "Bash", input: { command: "ls" }, status: "denied", answer: { choice: "deny", message: "nej" } } as any)).toBe("Du nekade ls: nej");
 });
 
@@ -36,9 +36,15 @@ test("the list says what is wanted, most urgent first", () => {
   const t = (over: Partial<Thread>) => ({ state: "idle", unread: false, archived: false, updated: 1, ...over }) as Thread;
   expect(status(t({ state: "needs_you", wants: { what: "question", tool: "AskUserQuestion", text: "Vilken färg?" } }))).toBe("Vilken färg?");
   expect(status(t({ state: "needs_you", wants: { what: "permission", tool: "Bash", text: "Skicka grenen" } }))).toBe("Vill köra: Skicka grenen");
-  expect(status(t({ asked: true }))).toBe("Frågade dig något");
+  expect(status(t({ question: "Vill du byta?" }))).toBe("Vill du byta?");
+  expect(shelf(t({ question: "Vill du byta?" }))).toBe("you");
   const all = [t({ unread: true, updated: 9 }), t({ state: "failed" }), t({ state: "needs_you" })].sort(byNeed);
   expect(all.map((x) => x.state)).toEqual(["needs_you", "failed", "idle"]);
+});
+
+test("paths are told from the thread's folder", () => {
+  expect(inside("C:\\proj\\src\\a.ts", "c:\\proj")).toBe("src\\a.ts");
+  expect(inside("C:\\project\\a.ts", "C:\\proj")).toBe("C:\\project\\a.ts");
 });
 
 test("errors are told in plain words", () => {

@@ -1,7 +1,7 @@
 //! Runs the threads. One lock per thread: everything that changes a thread happens under it, is saved, and goes to the
 //! window as a numbered message, so a window that missed one notices and reads the thread again.
 use crate::claude::{self, Out, Proc, Start};
-use crate::model::{Activity, Body, Item, State, Thread, clip, clip_str, now, title_of};
+use crate::model::{Activity, Body, Item, State, Thread, clip, clip_str, last_question, now, title_of};
 use crate::store::Store;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -53,6 +53,8 @@ pub struct Live {
     /// The last whole text it wrote.
     said: String,
     stopping: bool,
+    /// Stopped only to read what the user wrote meanwhile.
+    read_now: bool,
     /// Last sign of use, for `IDLE_STOP`.
     used: i64,
     /// Started ahead of its first message. Nobody sees it and nothing is saved until then.
@@ -81,6 +83,7 @@ impl Live {
             waited: 0,
             said: String::new(),
             stopping: false,
+            read_now: false,
             used: now(),
             spare: false,
         }
@@ -286,7 +289,8 @@ impl Threads {
             archived: false,
             unread: false,
             wants: None,
-            asked: false,
+            question: None,
+            unsent: 0,
             branch: None,
             pr: None,
         }))
@@ -403,6 +407,7 @@ impl Threads {
         let item_id = item.id;
         live.open.insert(item_id, item);
         live.thread.updated = now();
+        live.thread.question = None;
         live.thread.archived = false;
         let cold = live.proc.is_none();
         if let Err(e) = self.ensure(&mut live) {
@@ -440,6 +445,8 @@ impl Threads {
         }
         let (item, _) = self.unread(&live.thread.id, uuid)?;
         self.remove(&mut live, item);
+        live.thread.unsent = live.thread.unsent.saturating_sub(1);
+        self.changed(&mut live);
         Ok(())
     }
 
@@ -456,6 +463,7 @@ impl Threads {
                 pictures.push(Image { media, bytes });
             }
             self.remove(&mut live, item);
+            live.thread.unsent = live.thread.unsent.saturating_sub(1);
             (text, pictures)
         };
         self.send(id, &uuid::Uuid::new_v4().to_string(), &text, images).await
@@ -467,8 +475,8 @@ impl Threads {
         found.map(|i| (i.id, i.body)).context("Agenten har redan läst meddelandet")
     }
 
-    /// Stops the turn. Messages it has not read are given back, except `read`, which it goes on with at once.
-    pub async fn stop(self: &Arc<Self>, id: &str, read: Option<&str>) -> Result<()> {
+    /// Stops the turn. Messages it has not read are given back, or with `read` it goes on with them at once.
+    pub async fn stop(self: &Arc<Self>, id: &str, read: bool) -> Result<()> {
         let live = self.get(id)?;
         let mut live = live.lock().await;
         if live.turn.is_none() || live.stopping {
@@ -476,10 +484,11 @@ impl Threads {
         }
         self.doing(&mut live, "stopping", None);
         live.stopping = true;
+        live.read_now = read && !live.sent.is_empty();
         let run = live.run;
         for (uuid, item) in &live.sent {
             let waits = !matches!(live.open.get(item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
-            if waits && Some(uuid.as_str()) != read {
+            if waits && !read {
                 cancel(&live, uuid);
             }
         }
@@ -955,6 +964,7 @@ impl Threads {
         let waited = std::mem::take(&mut live.waited) + live.asked_at.take().map_or(0, |t| now() - t);
         let ms = live.turn.take().map_or(0, |t| (now() - t - waited).max(0));
         live.stopping = false;
+        let result = if std::mem::take(&mut live.read_now) && result == "stopped" { "interrupted" } else { result };
         live.tools.clear();
         live.asks.clear();
         // Messages it has not read yet start the next turn, or are given back when there is no engine to read them.
@@ -966,7 +976,7 @@ impl Threads {
                 continue;
             }
             self.edit(live, id, false, |b| {
-                close(b, if result == "stopped" { "stopped" } else { "gone" });
+                close(b, if matches!(result, "stopped" | "interrupted") { "stopped" } else { "gone" });
             });
             if waiting.contains(&id) && id != live.first {
                 live.left.extend(self.store.items(&live.thread.id).unwrap_or_default().into_iter().find(|i| i.id == id));
@@ -988,13 +998,16 @@ impl Threads {
             if let (true, Body::User { uuid, .. }) = (waits, &moved.body) {
                 live.sent.insert(uuid.clone(), moved.id);
                 live.open.insert(moved.id, moved);
+            } else {
+                live.thread.unsent += 1;
             }
         }
         live.thread.wants = None;
-        live.thread.asked = result == "done" && std::mem::take(&mut live.said).trim_end_matches(['*', '_', ' ', '\n']).ends_with('?');
+        live.thread.question = last_question(&std::mem::take(&mut live.said)).filter(|_| result == "done");
         live.thread.state = if result == "failed" { State::Failed } else { State::Idle };
         live.thread.activity = None;
-        live.thread.unread = true;
+        // Whoever stopped it knows already.
+        live.thread.unread = !matches!(result, "stopped" | "interrupted");
         live.thread.updated = now();
         self.changed(live);
         // A failed SSH startup must not immediately trigger another connection.

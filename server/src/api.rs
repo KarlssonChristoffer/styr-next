@@ -136,6 +136,8 @@ fn folders(used: &[String]) -> Vec<String> {
 
 fn recent_folders(used: &[String], known: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| "/System".into()).to_lowercase();
+    let own = |p: &String| std::path::Path::new(p).parent().is_some() && !p.to_lowercase().starts_with(&system);
     used.iter()
         .chain(known)
         .filter_map(|p| {
@@ -144,7 +146,8 @@ fn recent_folders(used: &[String], known: &[String]) -> Vec<String> {
             }
             let path = if cfg!(windows) { p.replace('/', "\\") } else { p.clone() };
             // Claude's own app makes a throwaway folder for a talk without one.
-            (!path.contains("worktrees")
+            (own(&path)
+                && !path.contains("worktrees")
                 && !path.contains("\\scratch-20")
                 && !path.contains("/scratch-20")
                 && seen.insert(path.to_lowercase())
@@ -259,12 +262,13 @@ async fn send(State(app): State<App>, Path(id): Path<String>, Json(m): Json<Sent
 
 #[derive(Deserialize)]
 struct Stop {
-    /// A waiting message to read at once. Every other one is given back.
-    read: Option<String>,
+    /// Go on at once with the messages that wait, instead of giving them back.
+    #[serde(default)]
+    read: bool,
 }
 
 async fn stop(State(app): State<App>, Path(id): Path<String>, Json(s): Json<Stop>) -> Answer {
-    app.threads.stop(&id, s.read.as_deref()).await?;
+    app.threads.stop(&id, s.read).await?;
     Ok(Json(json!({})))
 }
 
@@ -295,7 +299,8 @@ async fn search(State(app): State<App>, Query(w): Query<Words>) -> Answer {
         return Ok(Json(json!({})));
     }
     let found = app.threads.store.search(&q)?.into_iter().map(|(thread, text)| {
-        let line = text.lines().find(|l| l.to_lowercase().contains(&q)).unwrap_or(&text).trim();
+        let text = text.replace(['*', '`', '#'], "");
+        let line = text.lines().find(|l| l.to_lowercase().contains(&q)).unwrap_or(&text).trim().trim_start_matches("- ");
         let before = line.to_lowercase().find(&q).map_or(0, |at| line.to_lowercase()[..at].chars().count());
         let cut: String = line.chars().skip(before.saturating_sub(16)).take(120).collect();
         (thread, if before > 16 { format!("…{cut}") } else { cut }.into())

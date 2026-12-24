@@ -177,11 +177,14 @@ async fn stop_gives_back_what_was_not_read() {
     assert_eq!(kinds, ["user", "tool", "turn", "user", "user"]);
     assert!(items[3..].iter().all(|i| i["status"] == "failed"));
 
+    let thread = styr.thread(&t).await;
+    assert_eq!((&thread["unsent"], &thread["unread"]), (&json!(2), &json!(false)));
     let uuid = |i: &Value| json!({ "uuid": i["uuid"] });
     assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), uuid(&items[3])).await.0, 200);
     assert_eq!(styr.post(&format!("/api/threads/{t}/again"), uuid(&items[4])).await.0, 200);
     let items = styr.until(&t, "sent again", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
     assert_eq!(said(&items), "Du skrev: två");
+    assert_eq!(styr.thread(&t).await["unsent"], 0);
     assert!(!items.iter().any(|i| i["text"] == "ett"));
 }
 
@@ -197,9 +200,9 @@ async fn a_waiting_message_can_be_taken_back_or_read_at_once() {
     let uuid = |text: &str| items.iter().find(|i| i["text"] == text).unwrap()["uuid"].clone();
     styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": uuid("ångrat") })).await;
     styr.until(&t, "gone", |_, i| !i.iter().any(|x| x["text"] == "ångrat")).await;
-    styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": uuid("viktigt") })).await;
+    styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await;
     let items = styr.until(&t, "read", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
-    assert_eq!(of(&items, "turn")[0]["result"], "stopped");
+    assert_eq!(of(&items, "turn")[0]["result"], "interrupted");
     assert_eq!(said(&items), "Du skrev: viktigt");
 }
 

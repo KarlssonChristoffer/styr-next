@@ -7,6 +7,7 @@
 
   let { ask }: { ask: AskItem } = $props();
   let open = $state(false);
+  const long = $derived(String(ask.input.plan ?? "").split("\n").length > 10);
   const questions = $derived<{ question: string }[]>(ask.input.questions ?? []);
 </script>
 
@@ -20,8 +21,8 @@
   </div>
 {:else if ask.what === "plan"}
   <div class="card">
-    <button onclick={() => (open = !open)} aria-expanded={open}><span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>Agentens plan</button>
-    <div class={["plan", { open }]}><Reply text={ask.input.plan ?? ""} /></div>
+    {#if long}<button onclick={() => (open = !open)} aria-expanded={open}><span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>Agentens plan</button>{/if}
+    <div class={["plan", { open: open || !long }]}><Reply text={ask.input.plan ?? ""} /></div>
     <p class="said"><span>{answered(ask)}</span></p>
   </div>
 {:else}
@@ -37,6 +38,6 @@
   button { display: flex; align-items: center; gap: 8px; font-weight: 500; }
   .turn { display: grid; color: var(--muted); transition: transform 120ms; }
   .turn.open { transform: rotate(90deg); }
-  .plan { margin: 8px 0; max-height: 120px; overflow: hidden; mask-image: linear-gradient(#000 60%, transparent); }
+  .plan { margin: 8px 0; max-height: 200px; overflow: hidden; mask-image: linear-gradient(#000 60%, transparent); }
   .plan.open { max-height: none; mask-image: none; }
 </style>

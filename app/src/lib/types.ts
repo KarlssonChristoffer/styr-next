@@ -24,8 +24,10 @@ export interface Thread {
   unread: boolean;
   /** What it waits for. */
   wants?: { what: "permission" | "question" | "plan"; tool: string; text: string } | null;
-  /** The last answer ended with a question. */
-  asked?: boolean;
+  /** The question the last answer ended with. */
+  question?: string | null;
+  /** Messages the agent never read. */
+  unsent?: number;
   branch: string | null;
   /** Only `url` until GitHub has been asked. */
   pr: { url: string; number?: number; title?: string; state?: string; isDraft?: boolean } | null;
@@ -78,7 +80,7 @@ export interface NoteItem extends Base {
 export interface TurnItem extends Base {
   kind: "turn";
   ms: number;
-  result: "done" | "stopped" | "failed";
+  result: "done" | "stopped" | "interrupted" | "failed";
   error: string | null;
 }
 export type Item = UserItem | TextItem | ToolItem | AskItem | NoteItem | TurnItem;

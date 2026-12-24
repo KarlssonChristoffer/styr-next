@@ -19,6 +19,9 @@
 
   const asks = $derived((styr.talks[thread.id]?.items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.status === "open"));
   const ask = $derived(asks[0]);
+  /** Asks once before putting away something that is not done. */
+  let sure = $state(false);
+  const loose = $derived(ask ? "Frågan får inget svar." : thread.unsent ? "Ett meddelande är inte skickat." : "");
   const working = $derived(thread.state === "working" || (thread.state === "needs_you" && !ask));
   const placeholder = $derived(
     ask ? (ask.what === "question" ? "Eller svara med egna ord" : ask.what === "plan" ? "Eller skriv vad som ska ändras i planen" : "Eller skriv vad agenten ska göra i stället") : working ? "Styr agenten medan den arbetar" : "Skriv till agenten",
@@ -40,7 +43,11 @@
     if (title && title !== thread.title) void styr.change(thread.id, { title });
   }
   function nameKey(e: KeyboardEvent) {
-    if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+    if (e.key === "Enter") {
+      // The box gets the focus; the key itself must not follow.
+      e.preventDefault();
+      (e.target as HTMLInputElement).blur();
+    }
     if (e.key === "Escape") {
       e.stopPropagation();
       (e.target as HTMLInputElement).value = thread.title;
@@ -50,7 +57,13 @@
   const ready = (el: HTMLInputElement) => el.select();
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && !e.defaultPrevented && thread.state !== "idle" && thread.state !== "failed" && styr.stop(thread.id)} />
+<svelte:window onkeydowncapture={(e) => {
+    const page = { PageUp: -1, PageDown: 1 }[e.key];
+    const edge = (e.target as HTMLTextAreaElement).value ? undefined : { Home: -1, End: 1 }[e.key];
+    if (!page && !(edge && e.ctrlKey)) return;
+    e.preventDefault();
+    transcript.scroll(page ?? 0, edge ?? 0);
+  }} onkeydown={(e) => e.key === "Escape" && !e.defaultPrevented && thread.state !== "idle" && thread.state !== "failed" && styr.stop(thread.id)} />
 
 <header>
   <div class="names">
@@ -65,14 +78,14 @@
   {#if thread.archived}
     <button class="btn quiet" onclick={() => styr.change(thread.id, { archived: false })}>Avslutad<span class="back">Ta tillbaka</span></button>
   {:else}
-    <button class="btn quiet" disabled={thread.state === "working"} onclick={() => styr.finish(thread.id)} title={thread.state === "working" ? "Stoppa agenten först, så går tråden att avsluta" : "Lägg undan tråden. Den finns kvar under Avslutade."}><Icon name="check" />Avsluta</button>
+    <button class="btn quiet" disabled={thread.state === "working"} onclick={() => (loose && !sure ? (sure = true) : styr.finish(thread.id))} onblur={() => (sure = false)} title={thread.state === "working" ? "Stoppa agenten först, så går tråden att avsluta" : "Lägg undan tråden. Den finns kvar under Avslutade."}>{#if sure && loose}<span class="loose">{loose}</span>Avsluta ändå{:else}<Icon name="check" />Avsluta{/if}</button>
   {/if}
 </header>
 
 <div class="talk"><Transcript {thread} bind:this={transcript} /></div>
 
 <div class="foot">
-  {#if working}<Now {thread} />{/if}
+  {#if working || ask}<Now {thread} />{/if}
   <Composer name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
     {#snippet top()}{#if ask}{#key ask.id}<Ask {ask} thread={thread.id} more={asks.length - 1} type={(t) => composer.type(t)} onanswer={() => composer?.focus()} bind:this={card} />{/key}{/if}{/snippet}
     {#snippet choices()}
@@ -92,6 +105,7 @@
   header p button { color: var(--accent); }
   header p button:hover { text-decoration: underline; }
   .branch { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
+  .loose { color: var(--amber); }
   .back { color: var(--accent); }
   .talk { position: relative; flex: 1; min-height: 0; }
   .foot { width: 100%; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 0 24px 20px; }

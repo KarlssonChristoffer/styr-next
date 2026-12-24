@@ -8,10 +8,10 @@
 
   let { items, live, leave }: { items: ToolItem[]; live: boolean; leave: Map<string, string> } = $props();
   let open = $state(false);
-  const failed = $derived(items.filter((i) => i.status === "failed").length);
+  const failed = $derived(items.filter((i) => i.status === "failed" && leave.get(i.tool_id) !== "du nekade").length);
   // While it works the last few steps show; the rest are a click away.
   const hidden = $derived(open ? 0 : live ? Math.max(0, items.length - 4) : items.length);
-  const allowed = $derived(items.filter((i) => leave.has(i.tool_id)).length);
+  const allowed = $derived(items.filter((i) => leave.get(i.tool_id)?.startsWith("du tillät")).length);
   const pictures = $derived(items.flatMap((i) => i.images ?? []));
   const single = $derived(items.length === 1);
 </script>
@@ -21,8 +21,8 @@
     <button class="sum" onclick={() => (open = !open)} aria-expanded={open}>
       <span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>
       <span class="text">{live && !open ? `${hidden} steg till` : sum(items)}</span>
-      {#if allowed && !live}<span class="yes">du tillät {allowed}</span>{/if}
-      {#if failed && !live}<span class="bad">{failed} gick inte</span>{/if}
+      {#if allowed && !live}<span class="yes">· du tillät {allowed}</span>{/if}
+      {#if failed && !live}<span class="bad">· {failed} gick inte</span>{/if}
     </button>
   {/if}
   <div class={{ inset: open && !single }}>

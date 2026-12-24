@@ -51,9 +51,12 @@ pub struct Thread {
     /// What it waits for: `what` as in `Body::Ask`, and `text` in the agent's words.
     #[serde(default)]
     pub wants: Option<Value>,
-    /// The last answer ended with a question.
+    /// The question the last answer ended with. Gone when the user writes.
     #[serde(default)]
-    pub asked: bool,
+    pub question: Option<String>,
+    /// Messages the agent never read, which the user has not sent again or taken back.
+    #[serde(default)]
+    pub unsent: usize,
     pub branch: Option<String>,
     pub pr: Option<Value>,
 }
@@ -110,7 +113,7 @@ pub enum Body {
     Note {
         text: String,
     },
-    /// `result`: done, stopped, failed. `ms`: the agent's own time, without what it waited for the user.
+    /// `result`: done, stopped, interrupted (to read a waiting message at once), failed. `ms`: the agent's own time, without what it waited for the user.
     Turn {
         ms: i64,
         result: String,
@@ -137,6 +140,17 @@ pub fn clip_str(s: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}\n… ({} tecken till)", &s[..end], s[end..].chars().count())
+}
+
+/// The question a text ends with, if it does.
+pub fn last_question(text: &str) -> Option<String> {
+    let plain = text.replace(['*', '`'], "");
+    let last = plain.trim().lines().last()?.trim();
+    if !last.ends_with('?') {
+        return None;
+    }
+    let start = last[..last.len() - 1].rfind(['.', '!', '?', ':']).map_or(0, |i| i + 1);
+    Some(clip_str(last[start..].trim_start_matches([' ', '-', '_']), 200))
 }
 
 /// The first line of a message, short enough for the list.
@@ -166,6 +180,13 @@ mod tests {
     fn clips_on_a_whole_letter() {
         assert!(clip_str("åäöåäö", 3).starts_with("å\n…"));
         assert_eq!(clip_str("kort", 10), "kort");
+    }
+
+    #[test]
+    fn finds_the_question_at_the_end() {
+        assert_eq!(last_question("Klart.\n\nTesterna går igenom. Vill du **byta** färg?").as_deref(), Some("Vill du byta färg?"));
+        assert_eq!(last_question("Vad är det? Jo, en knapp."), None);
+        assert_eq!(last_question(""), None);
     }
 
     #[test]

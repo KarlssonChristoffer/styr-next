@@ -23,7 +23,7 @@
   const models = $derived([{ value: null as string | null, name: usual(modelNow && !model ? short(modelNow) : ""), about: "Det du har valt i dina egna inställningar" }, // The older ones, listed by their full name, would only make the choice longer.
     ...listed.filter((m) => m.value !== "default" && (!m.value.startsWith("claude-") || m.value === model)).map((m) => ({ value: m.value as string | null, name: m.displayName, about: m.description }))]);
   const modes = $derived([{ value: null as string | null, name: usual(MODES[(mode ? null : modeNow) ?? styr.engine?.mode ?? ""]?.name ?? ""), about: "Det du har valt i dina egna inställningar" }, ...Object.entries(MODES).map(([value, m]) => ({ value: value as string | null, ...m }))]);
-  const modelName = $derived(model ? (listed.find((m) => m.value === model)?.displayName ?? short(model)) : modelNow ? short(modelNow) : "Modell");
+  const modelName = $derived(model ? (listed.find((m) => m.value === model)?.displayName ?? short(model)) : modelNow ? short(modelNow) : (/(Opus|Sonnet|Haiku|Fable)( \d[\d.]*)?/.exec(listed.find((m) => m.value === "default")?.description ?? "")?.[0] ?? "Standardmodell"));
   const modeName = $derived(MODES[modeNow ?? mode ?? styr.engine?.mode ?? ""]?.name ?? "Som i Claude Code");
 </script>
 
