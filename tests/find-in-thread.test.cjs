@@ -91,7 +91,7 @@ async function open(browser, server, id, { width = 1100, height = 720, scale = 1
   t.view = page.locator("main .view");
   t.dialog = page.getByRole("dialog", { name: "Find in thread" });
   t.field = t.dialog.getByRole("textbox", { name: "Find in thread" });
-  t.count = () => t.dialog.locator(".count").innerText();
+  t.count = () => t.dialog.locator("[data-count]").innerText();
   t.counts = text => until(`count ${text}`, t.count, got => got === text);
   t.told = () => t.dialog.getByRole("status").innerText();
   t.settle = () => page.evaluate(() => new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok))));
