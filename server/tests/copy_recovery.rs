@@ -136,7 +136,12 @@ fn project(dir: &Path) -> PathBuf {
 }
 
 fn git(at: &Path, args: &[&str]) -> Result<String> {
-    let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(at).output()?;
+    // Finish Git's own writes before all_in snapshots every file, including the contents of .git.
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "maintenance.autoDetach=false"])
+        .args(args)
+        .current_dir(at)
+        .output()?;
     ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     Ok(String::from_utf8(out.stdout)?.trim().into())
 }
