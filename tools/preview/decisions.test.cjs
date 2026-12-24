@@ -1,5 +1,5 @@
 // Run against a prepared preview. Serve only local assets and fail on any network escape.
-const { chromium, firefox, webkit } = require("playwright-core");
+const { engines, launch } = require("../../tests/setup.cjs");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const origin = "http://127.0.0.1:1430";
@@ -301,8 +301,8 @@ async function decisions(page) {
 }
 
 (async () => {
-  for (const [name, engine] of Object.entries({ firefox, chrome: chromium, webkit })) {
-    const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+  for (const name of engines()) {
+    const browser = await launch(name);
     try {
       await decisions(await browser.newPage());
       console.log(name, "Allow once, Deny command, invalid and stale decisions, no network");
@@ -310,5 +310,6 @@ async function decisions(page) {
       console.error(name, error.message);
       process.exitCode = 1;
     } finally { await browser.close(); }
+    if (!process.exitCode) require("../../tests/probe-result.cjs")("preview-decisions", name);
   }
 })();

@@ -1,9 +1,8 @@
 // Decisions can come and go on the server before the window hears of it. "Interrupt and send" pressed in between was never
 // about those that wait now, so it must not deny them. Stop agent, and an interruption chosen with the decision in sight, still do.
-// Runs the built window in Chrome against a private loopback styrd and fake_claude for each case, with scratch data only.
+// Runs the built window against a private loopback styrd and fake_claude for each case, with scratch data only.
 // The server's messages are held at the browser's socket, never by a timer, and what happened is read from the database.
 // Needs `cargo build -p styrd`, the built app and playwright-core on NODE_PATH. APP_DIST picks another built window.
-const { chromium } = require("playwright-core");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -11,6 +10,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { DatabaseSync } = require("node:sqlite");
 const { setTimeout: sleep } = require("node:timers/promises");
+const { engines, launch, port } = require("./setup.cjs");
 
 const bin = path.resolve(process.env.CARGO_TARGET_DIR || "target", "debug");
 const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe" : ""));
@@ -77,9 +77,9 @@ async function run(browser, name) {
   const exited = new Promise(resolve => { child.once("exit", resolve); child.once("error", resolve); });
   let api, context, db;
   try {
-    await until("styrd starts", () => fs.existsSync(path.join(home, "port")), Boolean);
+    await until("styrd starts", () => port(home), Boolean);
     const read = file => fs.readFileSync(path.join(home, file), "utf8").trim();
-    const origin = "http://127.0.0.1:" + read("port"), token = read("token");
+    const origin = "http://127.0.0.1:" + port(home), token = read("token");
     api = async (url, data) => {
       const r = await fetch(origin + "/api/" + url, { method: data ? "POST" : "GET",
         headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body: JSON.stringify(data) });
@@ -207,17 +207,20 @@ async function run(browser, name) {
   try {
     await new Promise(resolve => windowServer.listen(0, "127.0.0.1", resolve));
     windowOrigin = "http://127.0.0.1:" + windowServer.address().port;
-    browser = await chromium.launch({ channel: "chrome" });
-    console.log("Chrome", browser.version());
-    const left = Object.keys(cases), failed = [];
-    await Promise.all(Array.from({ length: 3 }, async () => {
-      while (left.length) failed.push(...await run(browser, left.shift()));
-    }));
-    assert.equal(failed.length, 0, "\n" + failed.join("\n"));
+    for (const name of engines()) {
+      browser = await launch(name);
+      console.log(name, browser.version());
+      const left = Object.keys(cases), failed = [];
+      await Promise.all(Array.from({ length: 3 }, async () => {
+        while (left.length) failed.push(...await run(browser, left.shift()));
+      }));
+      assert.equal(failed.length, 0, "\n" + failed.join("\n"));
+      await browser.close();
+      require("./probe-result.cjs")("decision-race", name);
+    }
   } finally {
     await browser?.close();
     windowServer.closeAllConnections();
     await new Promise(resolve => windowServer.close(resolve));
   }
-  require("./probe-result.cjs")("decision-race", "chrome");
 })().catch(e => { console.error(e.message); process.exitCode = 1; });

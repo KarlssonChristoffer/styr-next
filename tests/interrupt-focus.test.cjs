@@ -1,15 +1,15 @@
 // "Interrupt and send" is one command for every waiting message. Another message joining the queue must not take
 // keyboard focus from it: Enter or Space has to work on the control that was focused, without focusing it again.
 // Focus must not follow into another turn, thread or decision, or be taken from where the user went.
-// Runs the built window in Chrome against a private loopback styrd and fake_claude, with scratch data only.
+// Runs the built window against a private loopback styrd and fake_claude, with scratch data only.
 // Needs `cargo build -p styrd`, the built app and playwright-core on NODE_PATH. APP_DIST picks another built window.
-const { chromium } = require("playwright-core");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { setTimeout: sleep } = require("node:timers/promises");
+const { engines, launch, port } = require("./setup.cjs");
 
 const bin = path.resolve(process.env.CARGO_TARGET_DIR || "target", "debug");
 const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe" : ""));
@@ -456,7 +456,7 @@ async function run(browser, server, home, name) {
   return failed;
 }
 
-(async () => {
+async function runEngine(name) {
   assert.ok(fs.existsSync(path.join(dist, "index.html")), "Build the app first.");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "styr-interrupt-focus-"));
   const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
@@ -475,17 +475,17 @@ async function run(browser, server, home, name) {
       STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: "1" } });
     exited = new Promise((resolve, reject) => { child.once("exit", resolve); child.once("error", reject); });
     exited.catch(() => {});
-    await until("styrd starts", () => fs.existsSync(path.join(home, "port")), Boolean);
+    await until("styrd starts", () => port(home), Boolean);
     const read = file => fs.readFileSync(path.join(home, file), "utf8").trim();
-    const origin = "http://127.0.0.1:" + read("port"), token = read("token");
+    const origin = "http://127.0.0.1:" + port(home), token = read("token");
     api = async (url, data) => {
       const r = await fetch(origin + "/api/" + url, { method: data ? "POST" : "GET",
         headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body: JSON.stringify(data) });
       assert.equal(r.status, 200, url.replace(/[0-9a-f-]{20,}/g, "id"));
       return r.json();
     };
-    browser = await chromium.launch({ channel: "chrome" });
-    console.log("Chrome", browser.version());
+    browser = await launch(name);
+    console.log(name, browser.version());
     const left = Object.keys(cases), failed = [];
     // A few at a time, so that a slow machine does not decide the result.
     await Promise.all(Array.from({ length: 4 }, async () => {
@@ -503,5 +503,9 @@ async function run(browser, server, home, name) {
     await new Promise(resolve => windowServer.close(resolve));
     fs.rmSync(home, { recursive: true, force: true });
   }
-  require("./probe-result.cjs")("interrupt-focus", "chrome");
+  require("./probe-result.cjs")("interrupt-focus", name);
+}
+
+(async () => {
+  for (const name of engines()) await runEngine(name);
 })().catch(e => { console.error(e.message); process.exitCode = 1; });

@@ -1,10 +1,9 @@
 // New agent output moves a waiting message down one place. Crossing a group boundary must not rebuild it:
 // that drops keyboard focus from its buttons, the selected text and an expanded message.
 // Run with the built window. All requests are intercepted in the test browser.
-const {chromium, firefox, webkit} = require("playwright-core");
+const {engines, launch} = require("./setup.cjs");
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const engines = {firefox,chrome:chromium,webkit};
 const now = Date.now();
 const text = (id, done=true) => ({id,ts:now,kind:"text",text:`Reply ${id}`,done});
 const tool = id => ({id,ts:now,kind:"tool",tool_id:`t${id}`,name:"Bash",input:{command:"true"},output:"",status:"ok",ended:now,inside:null,steps:0,images:[]});
@@ -34,8 +33,8 @@ async function open(browser, items) {
 }
 
 (async()=>{
-for (const [name, engine] of Object.entries(engines)) {
- const browser = await engine.launch(name==="chrome" ? {channel:"chrome"} : {});
+for (const name of engines()) {
+ const browser = await launch(name);
  const failed = [];
  const check = (what, got, want) => { try { assert.deepEqual(got, want); } catch { failed.push(`${what}: ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`); } };
  try {

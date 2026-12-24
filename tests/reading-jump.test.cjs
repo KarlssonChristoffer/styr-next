@@ -1,13 +1,13 @@
 // Two older images that load late must not move the message being read, however the reader got there.
 // Uses the built window with intercepted HTTP and WebSocket traffic: no server, agent or listener.
-// Run every engine, or name one: node tests/reading-jump.test.cjs chrome
-// Thread switch regression only: node tests/reading-jump.test.cjs firefox --switch
+// Runs every browser, or the one named by ENGINE.
+// Thread switch regression only: node tests/reading-jump.test.cjs --switch
 // Returning to a thread with pictures at or below the reading row, or while it loads: add --return instead.
 // Leaving a thread before the browser reports the scroll away from its end: add --leave instead.
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const zlib = require("node:zlib");
-const { chromium, firefox, webkit } = require("playwright-core");
+const { engines, launch } = require("./setup.cjs");
 
 const ROWS = 140; // The window first shows the last 120.
 const LIMIT = 3; // Pixels the message being read may move.
@@ -131,7 +131,8 @@ async function check(browser, size, way, kind) {
       for (const key of keys) await decoded(key);
       await settled();
       // Edge: the top of the view cuts through a picture. Below: a picture follows the reader near the end.
-      await wheel(kind === "edge" ? await topOf(keys[0]) + 180 : -120);
+      // Firefox scrolls at most a page for each turn of the wheel.
+      for (let left = kind === "edge" ? await topOf(keys[0]) + 180 : -120; Math.abs(left) > 1;) left -= await wheel(Math.max(left, -500));
       const here = await reading();
       assert(await bottom() > 48, "the reader has left the end");
       if (kind === "edge") assert(await topOf(keys[0]) < 0 && +here.key === keys[0] + 1, "the picture crosses the top edge");
@@ -347,12 +348,9 @@ async function check(browser, size, way, kind) {
   const args = process.argv.slice(2);
   const switching = args.at(-1) === "--switch", returning = args.at(-1) === "--return", leaving = args.at(-1) === "--leave";
   if (switching || returning || leaving) args.pop();
-  assert(args.length <= 1, "expected [engine] [--switch | --return | --leave]");
-  const only = args[0];
-  const engines = Object.entries({ firefox, chrome: chromium, webkit }).filter(([name]) => !only || name === only);
-  assert(engines.length, "unknown engine");
-  for (const [name, engine] of engines) {
-    const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+  assert.equal(args.length, 0, "expected [--switch | --return | --leave], and the browser in ENGINE");
+  for (const name of engines()) {
+    const browser = await launch(name);
     const jumps = [];
     try {
       console.log(name, browser.version());
