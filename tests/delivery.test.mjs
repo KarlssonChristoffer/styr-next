@@ -131,8 +131,13 @@ test("both server platforms require Clippy and the full locked suite, with forma
   assert.match(settings, /^    runs-on: \$\{\{ matrix\.os \}\}$/m);
   assert.ok(steps.includes("run: cargo fmt --check -p styrd\n        if: matrix.os == 'ubuntu-latest'"));
   assert.ok(steps.includes("run: cargo clippy --locked -p styrd --all-targets -- -D warnings"));
-  assert.ok(steps.includes("run: bash tools/test-server-windows.test.sh\n        if: matrix.os == 'windows-latest'"));
-  assert.ok(steps.includes("run: bash tools/test-server.sh"));
+  assert.ok(steps.includes(`run: '"$BASH" tools/test-server-windows.test.sh'\n        if: matrix.os == 'windows-latest'`));
+  assert.ok(steps.includes(`run: '"$BASH" tools/test-server.sh'`));
+});
+
+test("the Windows cancellation probe keeps the Git Bash selected by Actions", () => {
+  const probe = readFileSync("tools/test-server-windows.test.sh", "utf8");
+  assert.ok(probe.split(/\r?\n/).includes('    "$BASH" tools/test-server.sh </dev/null >"$scratch/log" 2>&1 &'));
 });
 
 test("the workshop runner requests all five committed probes", () => {
