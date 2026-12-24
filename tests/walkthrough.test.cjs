@@ -1,0 +1,314 @@
+// Faults found by using Styr as its user does. Each case also covers its fix. Name one to run only that.
+// Runs the built window in Chrome against a private loopback styrd and fake_claude for each case, with scratch data only.
+// What happened is read from the database. Needs `cargo build -p styrd`, the built app and playwright-core on NODE_PATH.
+const { chromium } = require("playwright-core");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const { DatabaseSync } = require("node:sqlite");
+const { setTimeout: sleep } = require("node:timers/promises");
+
+const fake = path.resolve(process.env.CARGO_TARGET_DIR || "target", "debug", "fake_claude");
+const styrd = path.join(path.dirname(fake), "styrd");
+const dist = path.resolve("app/dist");
+const OWN = "The page should thank the customer by name";
+let windowOrigin;
+
+// The pretend agent asks one question at a time. The real one can ask several in one request.
+const several = `#!${process.execPath}
+const child = require("node:child_process").spawn(${JSON.stringify(fake)}, process.argv.slice(2), { stdio: ["pipe", "pipe", "inherit"] });
+process.stdin.pipe(child.stdin);
+child.on("exit", code => process.exit(code ?? 1));
+const options = [{ label: "Yes" }, { label: "No" }];
+const questions = ["Publish it today?", "Delete the old page?", "Tell everyone?"].map(question => ({ question, options }));
+require("node:readline").createInterface({ input: child.stdout }).on("line", line => {
+  const m = JSON.parse(line);
+  if (m.request?.tool_name === "AskUserQuestion") m.request.input = { questions };
+  console.log(JSON.stringify(m));
+});
+`;
+
+async function until(what, get) {
+  for (let i = 0; i < 160; i++) {
+    const got = await get();
+    if (got) return got;
+    await sleep(50);
+  }
+  throw Error(`Timed out: ${what}`);
+}
+
+/** Shows a request and waits until its card takes answers: it ignores the first 400 ms. */
+async function asks({ page, box }, text) {
+  await box.fill(text);
+  await box.press("Enter");
+  await page.locator(".ask").waitFor();
+  await sleep(500);
+}
+const heading = page => page.locator(".ask h2").innerText();
+
+/** The user's words must be in the message box, in the thread or on their way to the agent. */
+async function kept({ page, box, asked, decisions }) {
+  if (await page.locator(".ask").count() && await heading(page) !== asked) {
+    // The card remembers the first answer. Finish, and see that it is sent with the others.
+    await page.locator(".ask .options button").first().click();
+    await sleep(500);
+    await page.locator(".ask .options button").first().click();
+    await until("the answers are saved", () => decisions()[0].status === "answered");
+  }
+  const shown = await page.locator("main").innerText() + await box.inputValue() + JSON.stringify(decisions());
+  assert.ok(shown.includes(OWN), "the user's own words are nowhere to be found");
+}
+
+const cases = {
+  // The card shows a digit on each button. After a click in the thread, no field has focus.
+  "1 and Enter after a click in the thread does not deny a command": async t => {
+    await asks(t, "lov");
+    await t.page.locator("main .row.mine").first().click();
+    await t.page.keyboard.press("1");
+    await t.page.keyboard.press("Enter");
+    await sleep(700);
+    const [{ status, answer }] = t.decisions();
+    assert.ok(status !== "denied", `the user chose 1, Allow once. Saved: ${status} ${JSON.stringify(answer)}`);
+  },
+  "2 and Enter after a click in the thread does not answer a question with the digit": async t => {
+    await asks(t, "fråga");
+    await t.page.locator("main .row.mine").first().click();
+    await t.page.keyboard.press("2");
+    await t.page.keyboard.press("Enter");
+    await sleep(700);
+    assert.ok(!Object.values(t.decisions()[0].answer?.answers ?? {}).includes("2"), "the agent got the digit, not option 2");
+  },
+  "1 and Enter allows a command with focus in the thread list or the request details": async t => {
+    for (const [n, selector] of ["nav button.thread", ".ask .what"].entries()) {
+      await asks(t, "lov " + n);
+      await t.page.locator(selector).first().evaluate(el => { el.tabIndex = 0; el.focus(); });
+      await t.page.keyboard.press("1");
+      assert.match(await t.page.locator(".ask .marked").innerText(), /Allow once/);
+      assert.equal(await t.box.inputValue(), "", "the digit is a choice, not a message");
+      await t.page.keyboard.press("Enter");
+      await until("the command is allowed", () => t.decisions()[n].status === "allowed");
+      await until("the turn ends", () => t.thread().state === "idle");
+    }
+  },
+  "a digit does nothing with a menu open": async t => {
+    await asks(t, "lov");
+    await t.page.getByRole("button", { name: "Agent permissions" }).click();
+    await t.page.keyboard.press("2");
+    assert.equal(await t.page.locator(".ask .marked").count(), 0);
+    assert.equal(await t.box.inputValue(), "");
+  },
+  "a message that is only a digit does not deny a command": async t => {
+    await asks(t, "lov");
+    await t.box.fill("1");
+    await t.box.press("Enter");
+    await sleep(500);
+    assert.equal(t.decisions()[0].status, "open");
+    assert.equal(await t.box.inputValue(), "1");
+  },
+  "2 and Enter with several questions answers with option 2 when option 1 has focus": async t => {
+    await asks(t, "fråga");
+    for (let n = 0; n < 3; n++) {
+      await t.page.locator(".ask .options button").first().focus();
+      await t.page.keyboard.press("2");
+      await t.page.keyboard.press("Enter");
+      await sleep(500);
+    }
+    assert.deepEqual(Object.values(t.decisions()[0].answer.answers), ["No", "No", "No"]);
+  },
+  "an answer in the user's own words survives a reload before the last question": async t => {
+    await asks(t, "fråga");
+    const asked = await heading(t.page);
+    await t.box.fill(OWN);
+    await t.box.press("Enter");
+    await until("the next question", async () => await heading(t.page) !== asked);
+    await t.page.reload();
+    await t.page.locator(".ask").waitFor();
+    await sleep(500);
+    await kept({ ...t, asked });
+  },
+  "an answer in the user's own words survives a stop before the last question": async t => {
+    await asks(t, "fråga");
+    const asked = await heading(t.page);
+    await t.box.fill(OWN);
+    await t.box.press("Enter");
+    await until("the next question", async () => await heading(t.page) !== asked);
+    await t.page.getByRole("button", { name: "Stop agent" }).click();
+    await until("the question closes", () => t.decisions()[0].status !== "open");
+    await sleep(500);
+    await kept({ ...t, asked });
+  },
+  "the last of several answers comes back once in the user's own words when it could not be sent": async t => {
+    await asks(t, "fråga");
+    for (let n = 0; n < 2; n++) {
+      await t.page.locator(".ask .options button").first().click();
+      await sleep(500);
+    }
+    await t.page.route("**/v1/answer", route => route.abort());
+    await t.box.fill(OWN);
+    await t.box.press("Enter");
+    await until("the words are back", async () => await t.box.inputValue() === OWN);
+    assert.equal(t.decisions()[0].status, "open");
+    await t.page.reload();
+    await t.page.locator(".ask").waitFor();
+    await sleep(500);
+    assert.equal(await heading(t.page), "Tell everyone?", "the answers before it are still there");
+    assert.equal(await t.box.inputValue(), OWN);
+    assert.equal(t.decisions()[0].status, "open", "nothing is sent without the user");
+    await t.page.unroute("**/v1/answer");
+    await t.box.press("Enter");
+    await until("the answers are saved", () => t.decisions()[0].status === "answered");
+    assert.deepEqual(Object.values(t.decisions()[0].answer.answers), ["Yes", "Yes", OWN]);
+    await sleep(300);
+    assert.equal(await t.box.inputValue(), "");
+  },
+  // A permission already ignores a held key.
+  "a held Enter answers one question, not those after it": async t => {
+    await asks(t, "fråga");
+    await t.page.locator(".ask .options button").first().focus();
+    // As a keyboard repeats: after a while, then about 30 times a second.
+    await t.page.keyboard.down("Enter");
+    await sleep(500);
+    for (let i = 0; i < 25; i++) {
+      await t.page.keyboard.down("Enter");
+      await sleep(33);
+    }
+    await t.page.keyboard.up("Enter");
+    await sleep(300);
+    assert.equal(t.decisions()[0].status, "open", `answered unseen: ${JSON.stringify(t.decisions()[0].answer?.answers)}`);
+    assert.equal(await heading(t.page), "Delete the old page?");
+  },
+  "a held Enter does not send a draft as the answer to one of several questions": async t => {
+    await asks(t, "fråga");
+    await t.box.fill(OWN);
+    await t.page.locator(".ask .options button").first().focus();
+    await t.page.keyboard.down("Enter");
+    for (let i = 0; i < 25; i++) {
+      await t.page.keyboard.down("Enter");
+      await sleep(33);
+    }
+    await t.page.keyboard.up("Enter");
+    await t.page.keyboard.press("Enter");
+    await sleep(300);
+    assert.equal(await heading(t.page), "Delete the old page?");
+    assert.equal(await t.box.inputValue(), OWN);
+    assert.equal(t.decisions()[0].status, "open");
+  },
+  "Ctrl+E asks again before it archives with a later question open": async t => {
+    await asks(t, "lov ett");
+    await t.page.keyboard.press("Control+e");
+    await t.page.getByRole("button", { name: /Archive anyway/ }).waitFor();
+    // The user changes their mind, and answers.
+    await t.page.getByRole("button", { name: /^Allow once/ }).click();
+    await until("the first turn ends", () => t.thread().state === "idle");
+    await asks(t, "lov två");
+    await t.page.keyboard.press("Control+e");
+    await sleep(500);
+    assert.deepEqual([t.thread().archived, t.decisions()[1].status], [false, "open"], "one key press stopped the agent and archived the thread");
+  },
+  "a held Ctrl+E or Enter on Archive only asks": async t => {
+    const { keyboard } = t.page;
+    const hold = async key => { for (let i = 0; i < 4; i++) await keyboard.down(key); await keyboard.up(key); };
+    for (const [n, act] of [
+      async () => { await keyboard.down("Control"); await hold("e"); await keyboard.up("Control"); },
+      async () => { await t.page.getByRole("button", { name: /^Archive/ }).focus(); await hold("Enter"); },
+    ].entries()) {
+      await asks(t, "lov " + n);
+      await act();
+      await t.page.getByRole("button", { name: /Archive anyway/ }).waitFor();
+      await sleep(300);
+      assert.deepEqual([t.thread().archived, t.decisions()[n].status], [false, "open"]);
+      await t.page.getByRole("button", { name: /^Allow once/ }).click();
+      await until("the turn ends", () => t.thread().state === "idle");
+    }
+  },
+  "a search finds and marks words that go across bold and code": async t => {
+    await t.box.fill("The button says **Pay** in `cart.ts` now");
+    await t.box.press("Enter");
+    await t.page.locator("main .row.turn").waitFor();
+    await t.page.keyboard.press("Control+k");
+    await t.page.keyboard.type("says pay in cart");
+    await t.page.locator("nav .thread .meta", { hasText: "says Pay in cart.ts now" }).waitFor();
+    await t.page.keyboard.press("Enter");
+    const marked = () => t.page.evaluate(() => [...CSS.highlights.get("hit") ?? []].map(r => [r.toString(), !!r.startContainer.parentElement.closest(".answer")]));
+    await until("the words are marked", async () => (await marked()).length);
+    assert.deepEqual(await marked(), [["says Pay in cart", true]]);
+  },
+  "Ctrl+E twice archives": async t => {
+    await asks(t, "lov");
+    await t.page.keyboard.press("Control+e");
+    await t.page.getByRole("button", { name: /Archive anyway/ }).waitFor();
+    await t.page.keyboard.press("Control+e");
+    await until("the thread is archived", () => t.thread().archived);
+  },
+};
+
+async function run(browser, name) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "styr-walkthrough-"));
+  const cwd = path.join(home, "project"), agent = path.join(home, "agent");
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(agent, several, { mode: 0o700 });
+  const child = spawn(styrd, [], { stdio: "ignore", env: { ...process.env, HOME: home, STYR_HOME: home, STYR_PORT: "0",
+    STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: /own words|held|several/.test(name) ? agent : fake, FAKE_PACE: "1" } });
+  const exited = new Promise(resolve => { child.once("exit", resolve); child.once("error", resolve); });
+  let context, db, api, failed;
+  try {
+    await until("styrd starts", () => fs.existsSync(path.join(home, "port")) && fs.readFileSync(path.join(home, "port"), "utf8"));
+    const [port, token] = ["port", "token"].map(file => fs.readFileSync(path.join(home, file), "utf8").trim());
+    api = (url, data) => fetch(`http://127.0.0.1:${port}/api/${url}`, { method: "POST",
+      headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body: JSON.stringify(data) });
+    assert.equal((await api("trust", { cwd })).status, 200);
+    db = new DatabaseSync(path.join(home, "styr.db"), { readOnly: true });
+    const rows = table => db.prepare(`SELECT data FROM ${table} ORDER BY id`).all().map(r => JSON.parse(r.data));
+    context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    await page.addInitScript(folder => { localStorage.folder = folder; }, cwd);
+    await page.goto(`${windowOrigin}/#port=${port}&token=${token}`);
+    const box = page.locator("main .composer textarea");
+    await page.getByRole("button", { name: "Choose folder" }).waitFor();
+    await sleep(300);
+    await cases[name]({ page, box, thread: () => rows("threads")[0], decisions: () => rows("items").filter(i => i.kind === "ask") });
+  } catch (e) { failed = `${name}: ${e.message.split("\n")[0]}`; }
+  finally {
+    db?.close();
+    await context?.close();
+    await api?.("quit", {}).catch(() => {});
+    if (await Promise.race([exited, sleep(5000, "timeout")]) === "timeout") child.kill();
+    await exited;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+  console.log(failed ? "FAIL " + failed : "ok   " + name);
+  return failed;
+}
+
+(async () => {
+  assert.ok(fs.existsSync(path.join(dist, "index.html")), "Build the app first.");
+  const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+  const windowServer = require("node:http").createServer((req, res) => {
+    const name = new URL(req.url, "http://127.0.0.1").pathname;
+    const file = path.join(dist, name === "/" ? "index.html" : name);
+    if (!file.startsWith(dist + path.sep) || !fs.existsSync(file)) return res.writeHead(404).end();
+    res.writeHead(200, { "Content-Type": types[path.extname(file)] || "application/octet-stream" });
+    res.end(fs.readFileSync(file));
+  });
+  let browser;
+  try {
+    await new Promise(resolve => windowServer.listen(0, "127.0.0.1", resolve));
+    windowOrigin = "http://127.0.0.1:" + windowServer.address().port;
+    browser = await chromium.launch({ channel: "chrome" });
+    console.log("Chrome", browser.version());
+    const wanted = process.argv.slice(2);
+    for (const name of wanted) assert.ok(cases[name], "Unknown case: " + name);
+    const left = wanted.length ? wanted : Object.keys(cases), failed = [];
+    await Promise.all(Array.from({ length: 3 }, async () => {
+      while (left.length) failed.push(await run(browser, left.shift()));
+    }));
+    assert.equal(failed.filter(Boolean).length, 0, "\n" + failed.filter(Boolean).join("\n"));
+  } finally {
+    await browser?.close();
+    windowServer.closeAllConnections();
+    await new Promise(resolve => windowServer.close(resolve));
+  }
+})().catch(e => { console.error(e.message); process.exitCode = 1; });

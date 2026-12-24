@@ -44,6 +44,40 @@ test("the next waiting thread is every one of them in turn", () => {
   expect(seen).toEqual(["q", "f", "u", "q"]);
 });
 
+test("an answer that ends under the list is read once the chat is back, and only in the same thread", () => {
+  const t = (id: string) => ({ id, title: id, state: "idle", archived: false, unread: true, updated: 1 }) as any;
+  const fetch = answer(true);
+  vi.stubGlobal("fetch", fetch);
+  styr.threads = { a: t("a"), b: t("b") };
+  styr.current = "a";
+  styr.show(true);
+  styr.seen();
+  expect(styr.threads.a.unread).toBe(true);
+  expect(fetch).not.toHaveBeenCalled();
+  styr.current = "b";
+  styr.show(false);
+  expect([styr.threads.a.unread, styr.threads.b.unread]).toEqual([true, true]);
+  styr.show(true);
+  styr.seen();
+  styr.show(false);
+  expect([styr.threads.a.unread, styr.threads.b.unread]).toEqual([true, false]);
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
+test("opening the search in the list does not forget the answer that ended under it", () => {
+  const fetch = answer(true);
+  vi.stubGlobal("fetch", fetch);
+  styr.threads = { a: { id: "a", title: "a", state: "idle", archived: false, unread: true, updated: 1 } as any };
+  styr.current = "a";
+  styr.show(true);
+  styr.seen();
+  // Ctrl+K asks for the list again.
+  styr.show(true);
+  styr.show(false);
+  expect(styr.threads.a.unread).toBe(false);
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
 test("every kind of news about a thread is taken in", async () => {
   const text = (id: number) => ({ id, ts: 0, kind: "note", text: "x" }) as const;
   vi.stubGlobal("fetch", answer(true, { threads: [], folders: [], limit: null, claude: true, rev: 0, items: [] }));

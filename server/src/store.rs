@@ -1,5 +1,5 @@
 //! Threads and what was said in them, in one SQLite file.
-use crate::model::{Body, Image, Item, Thread};
+use crate::model::{Body, Image, Item, Thread, unmarked};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -183,20 +183,26 @@ impl Store {
         Ok(moved)
     }
 
-    /// The newest text in each thread that holds these words, given in small letters, as (thread, text).
+    /// The newest text in each thread that holds these words, given in small letters, as (thread, text). The window shows a
+    /// reply without its marks and a message as it was written. Either form of a reply counts, so its source is found too.
     pub fn search(&self, words: &str) -> Result<Vec<(String, String)>> {
         let db = self.db();
         // Compared here and not by SQLite, which only knows that A and a are the same letter, not Å and å.
         let mut q =
-            db.prepare_cached("SELECT thread, data ->> 'text' FROM items WHERE json_valid(data) AND data ->> 'kind' IN ('user', 'text') AND typeof(data ->> 'text') = 'text' ORDER BY id DESC")?;
+            db.prepare_cached("SELECT thread, data ->> 'text', data ->> 'kind' = 'text' FROM items WHERE json_valid(data) AND data ->> 'kind' IN ('user', 'text') AND typeof(data ->> 'text') = 'text' ORDER BY id DESC")?;
         let mut rows = q.query([])?;
         let mut found = vec![];
         let mut seen = HashSet::new();
         while let Some(row) = rows.next()? {
-            let (thread, text): (String, String) = (row.get(0)?, row.get(1)?);
-            if !seen.contains(&thread) && text.to_lowercase().contains(words) {
+            let (thread, text, reply): (String, String, bool) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            if seen.contains(&thread) {
+                continue;
+            }
+            let small = text.to_lowercase();
+            let shown = reply && small.contains(['*', '`']) && unmarked(&small).contains(words);
+            if shown || small.contains(words) {
                 seen.insert(thread.clone());
-                found.push((thread, text));
+                found.push((thread, if shown { unmarked(&text) } else { text }));
             }
         }
         Ok(found)
@@ -528,6 +534,12 @@ mod tests {
             let value: Value = into_value();
             report(size, "reply: Value to bytes", &time(READS, || serde_json::to_vec(&value).unwrap()));
             println!("{size:>6}  reply {:.1} MB", serde_json::to_vec(&value)?.len() as f64 / 1e6);
+
+            // Nothing matches, so every text is read. Then the same with marks to look past in every reply.
+            report(size, "search()", &time(READS, || assert!(store.search("not there").unwrap().is_empty())));
+            store.db().execute("UPDATE items SET data = replace(data, 'synthetic', '**synthetic**')", [])?;
+            report(size, "search(), marks", &time(READS, || assert!(store.search("not there").unwrap().is_empty())));
+            store.db().execute("UPDATE items SET data = replace(data, '**synthetic**', 'synthetic')", [])?;
 
             report(size, "unsent()", &time(READS, || store.unsent("measured").unwrap()));
 

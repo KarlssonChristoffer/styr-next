@@ -385,8 +385,8 @@ async fn search(State(app): State<App>, Query(w): Query<Words>) -> Answer {
         return Ok(Json(json!({})));
     }
     let found = app.threads.store.search(&q)?.into_iter().map(|(thread, text)| {
-        let text = text.replace(['*', '`', '#'], "");
-        let line = text.lines().find(|l| l.to_lowercase().contains(&q)).unwrap_or(&text).trim().trim_start_matches("- ");
+        let line = text.lines().find(|l| l.to_lowercase().contains(&q)).unwrap_or(&text).trim();
+        let line = line.trim_start_matches('#').strip_prefix(' ').unwrap_or(line).trim_start_matches("- ");
         let before = line.to_lowercase().find(&q).map_or(0, |at| line.to_lowercase()[..at].chars().count());
         let cut: String = line.chars().skip(before.saturating_sub(16)).take(120).collect();
         (thread, if before > 16 { format!("…{cut}") } else { cut }.into())

@@ -8,6 +8,8 @@
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
 
+  // In a narrow window the list and the chat cover each other. `onchat` says that the user is done with the list.
+  let { onchat, covered }: { onchat: () => void; covered: boolean } = $props();
   let done = $state(false);
   let query = $state("");
   let now = $state(Date.now());
@@ -62,10 +64,14 @@
     field.focus();
     field.select();
   }
-  const leave = () => document.querySelector<HTMLElement>("main textarea")?.focus();
+  function leave() {
+    onchat();
+    document.querySelector<HTMLElement>("main textarea")?.focus();
+  }
   function go(t: Thread) {
     styr.seek = lines[t.id] ? query.trim().toLowerCase() : "";
     styr.open(t.id);
+    onchat();
   }
   function key(e: KeyboardEvent) {
     if (e.key === "Escape") {
@@ -85,15 +91,15 @@
   // A read receipt can move the selected row to another group. Keep the viewport on the queue.
   const follow = (t: Thread) => t.id === styr.current && !(t.id === styr.held && shelf(t) === "rest");
   const lost = (t: Thread) => styr.outbox[t.id]?.some((o) => o.error);
-  const mark = (t: Thread) => (t.archived ? "done" : t.state === "needs_you" ? "you" : t.state === "failed" ? "failed" : t.state === "working" ? "working" : t.unsent || t.question ? "you" : t.unread ? "unread" : "rest");
+  const mark = (t: Thread) => (t.archived ? "done" : t.state === "needs_you" ? "you" : t.state === "failed" ? (t.error ? "failed" : "you") : t.state === "working" ? "working" : t.unsent || t.question ? "you" : t.unread ? "unread" : "rest");
 </script>
 
-<nav aria-label="Threads" style:width={width ? width + "px" : undefined}>
+<nav class={{ covered }} aria-label="Threads" style:width={width ? width + "px" : undefined}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="edge" onpointerdown={drag} ondblclick={() => { width = 0; localStorage.removeItem("list"); }} title="Drag to resize"></div>
   <div class="bar">
     <strong><Mark state="brand" />Styr</strong>
-    <button class={["new", { here: !styr.current }]} onclick={() => styr.open(null)} title="New thread (Ctrl+N)"><Icon name="plus" />New thread</button>
+    <button class={["new", { here: !styr.current }]} onclick={() => (styr.open(null), onchat())} title="New thread (Ctrl+N)"><Icon name="plus" />New thread</button>
   </div>
   <label class="search" title="Search titles and messages (Ctrl+K)"><Icon name="search" /><input bind:this={field} bind:value={query} placeholder="Search threads" aria-label="Search threads" onkeydown={key} /><kbd>Ctrl K</kbd></label>
   <div class="scroll">
@@ -206,5 +212,12 @@
     .head { padding: 8px 8px 4px; }
     .thread { padding: 4px 8px; gap: 0 4px; margin: 0; }
     .title, .details { font-size: 13px; line-height: 16px; }
+  }
+  @media (width < 552px) {
+    nav { width: 100% !important; min-height: 0; border: 0; }
+    .edge { display: none; }
+    nav.covered { visibility: hidden; z-index: 1; }
+    /* Notices have their place in the list, but must be seen from the chat too. Over its title, away from the decisions. */
+    nav.covered .toast { visibility: visible; position: absolute; inset: 0 8px auto; margin: 4px 0; padding: 6px 12px; box-shadow: 0 8px 24px rgb(0 0 0 / 35%); }
   }
 </style>

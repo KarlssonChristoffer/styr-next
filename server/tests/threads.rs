@@ -726,6 +726,38 @@ async fn search_finds_what_was_said() {
     assert_eq!(styr.get("/api/search?q=%C3%A4ndra").await.as_object().unwrap().len(), 1, "å, ä and ö have small letters too");
 }
 
+/// The window shows the reply without its marks for bold and code, and that is what the user searches for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_finds_words_as_the_window_shows_them() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("The button says **Pay** in `cart.ts` now").await;
+    styr.done(&t).await;
+    for q in ["says%20Pay%20in", "in%20cart.ts%20now"] {
+        assert!(styr.get(&format!("/api/search?q={q}")).await[&t].is_string(), "{q} is on the screen but was not found");
+    }
+    let line = |said: Value| said[&t].as_str().map(String::from);
+    let found = line(styr.get("/api/search?q=pay%20in").await).unwrap();
+    assert!(found.ends_with("The button says Pay in cart.ts now"), "{found}");
+    // The user's own message is shown as it was written, and the source of a reply can be pasted into the search.
+    assert!(line(styr.get("/api/search?q=**pay**%20in").await).is_some());
+}
+
+/// A message's first sentence names a new thread. A name the user types is theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_the_user_gives_a_thread_is_kept_whole() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("hej").await;
+    styr.done(&t).await;
+    let name = "Checkout page v2. Test the receipt";
+    styr.patch(&t, json!({ "title": name })).await;
+    assert_eq!(styr.thread(&t).await["title"], name);
+    let long = "A name longer than the seventy characters a new thread gets from its first message";
+    styr.patch(&t, json!({ "title": format!("  {long} ") })).await;
+    assert_eq!(styr.thread(&t).await["title"], long);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_question_waits_for_the_answer() {
     let dir = TempDir::new().unwrap();

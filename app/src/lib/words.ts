@@ -339,12 +339,24 @@ export const MODES: Record<string, { name: string; about: string }> = {
   plan: { name: "Plan first", about: "Read files and draft a plan for your approval" },
 };
 
+/** A reply without its marks for bold and code, as `unmarked` in server/src/model.rs. A star used as a sign stays. */
+export function unmarked(text: string): string {
+  const [space, letter] = [/^\s?$/, /[\p{L}\p{N}]/u];
+  return text.replace(/`|\*+/g, (mark, at: number) => {
+    const sides = [text[at - 1] ?? "", text[at + mark.length] ?? ""];
+    return mark !== "`" && (sides.every((s) => space.test(s)) || (mark === "*" && sides.every((s) => letter.test(s)))) ? mark : "";
+  });
+}
+
 /** Where a thread belongs in the list. */
 export function shelf(t: Thread): "you" | "working" | "rest" | "done" {
   if (t.archived) return "done";
   if (t.state === "needs_you" || t.state === "failed" || (t.state === "idle" && (t.unread || t.question || t.unsent))) return "you";
   return t.state === "working" ? "working" : "rest";
 }
+
+/** The amber light in the list: the thread asks something of the user, not only to be read. */
+export const asksUser = (t: Thread): boolean => !t.archived && (t.state === "needs_you" || (t.state === "failed" && !t.error) || (t.state === "idle" && !!(t.unsent || t.question)));
 
 /** Those that cannot go on without an answer first, then what broke, then what is only to be read. */
 export function byNeed(a: Thread, b: Thread): number {
@@ -357,7 +369,8 @@ export const TESTS: Record<string, string> = { running: "Tests running", passed:
 
 export function status(t: Thread): string {
   if (t.state === "needs_you") return wants(t);
-  if (t.state === "failed") return cause(t.error ?? "");
+  // A turn that fails always has an error. Only a restart leaves the thread failed without one.
+  if (t.state === "failed") return t.error ? cause(t.error) : "Interrupted by a restart";
   if (t.state === "working") {
     const d = t.activity ? doing(t.activity) : { text: "Working", what: "" };
     return `${d.text} ${d.what}`.trim();

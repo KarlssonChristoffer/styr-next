@@ -19,7 +19,7 @@ test("each probe selects only the requested mode and engines", () => {
   const select = require("./recovery-options.cjs");
   const names = ["chrome", "webkit", "firefox"];
   for (const mode of ["", "--first", "--close", "--decisions", "--revision", "--drafts",
-    "--outbox", "--withdrawn-id", "--replacement", "--large", "--tab-pictures", "--response"]) {
+    "--outbox", "--withdrawn-id", "--replacement", "--large", "--tab-pictures", "--response", "--narrow"]) {
     const args = mode ? [mode] : [];
     const engines = mode === "--response" ? ["chrome"] : names;
     assert.deepEqual(select(args, {}), { mode, engines });
