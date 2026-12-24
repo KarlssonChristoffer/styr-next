@@ -319,10 +319,16 @@ impl Threads {
         kept
     }
 
+    /// The end of a turn is shown only when it was saved: without a number it is nowhere on disk. The thread itself still
+    /// tells how the turn ended.
     fn add(&self, live: &mut Live, body: Body) -> Item {
         let mut item = Item { id: 0, ts: now(), body };
-        saved(self.store.add_item(&live.thread.id, &mut item));
-        self.announce(live, &item);
+        let result = self.store.add_item(&live.thread.id, &mut item);
+        let kept = result.is_ok();
+        saved(result);
+        if kept || !matches!(item.body, Body::Turn { .. }) {
+            self.announce(live, &item);
+        }
         item
     }
 
