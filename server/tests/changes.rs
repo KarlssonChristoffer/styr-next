@@ -330,12 +330,12 @@ async fn nothing_from_the_repository_runs_and_nothing_in_it_is_written() {
     std::fs::read_dir(&ran).unwrap().for_each(|f| std::fs::remove_file(f.unwrap().path()).unwrap());
     let before = everything(&styr.dir);
     let all = styr.changes(&t).await;
+    let left: Vec<_> = std::fs::read_dir(&ran).unwrap().map(|f| f.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "these ran: {left:?}");
     assert_eq!(paths(&all), ["a.txt", "b.md"], "{all:#}");
     assert_eq!(file(&all, "a.txt")["filtered"], true, "what a filter would make of it is not known");
     assert!(file(&all, "a.txt")["patch"].is_null());
     assert_eq!(file(&all, "b.md")["patch"], "@@ -0,0 +1 @@\n+new\n");
-    let left: Vec<_> = std::fs::read_dir(&ran).unwrap().map(|f| f.unwrap().file_name()).collect();
-    assert!(left.is_empty(), "these ran: {left:?}");
     assert_eq!(everything(&styr.dir), before);
     let scratch = styr._home.path().join("changes");
     assert_eq!(std::fs::read_dir(scratch).unwrap().count(), 0, "Styr cleans up after itself");

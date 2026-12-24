@@ -510,6 +510,12 @@ impl<'a> Repo<'a> {
         found.files = files(&said.out, &new).ok_or(Why::Failed)?;
         found.files.extend(projects.into_iter().map(|n| (n.to_vec(), File { path: lossy(n), kind: "project", ..File::default() })));
         if whole {
+            // Compared with a commit, Git does not say which files wait for somebody to settle a conflict.
+            let said = self.git(&["ls-files", "-z", "-u"], None, NAMES).await?;
+            let open: HashSet<&[u8]> = said.out.split(|b| *b == 0).filter_map(|l| l.splitn(2, |b| *b == b'\t').nth(1)).collect();
+            for (_, file) in found.files.iter_mut().filter(|(name, _)| open.contains(name.as_slice())) {
+                file.kind = "conflict";
+            }
             let cwd = PathBuf::from(&self.cwd);
             let look = tokio::task::spawn_blocking(move || {
                 for (name, file) in found.files.iter_mut().filter(|(_, f)| f.binary) {
@@ -703,7 +709,6 @@ fn files(said: &[u8], new: &HashSet<&[u8]>) -> Option<Vec<(Vec<u8>, File)>> {
             b'A' if new.contains(name) => "untracked",
             b'A' => "new",
             b'D' => "deleted",
-            b'U' => "conflict",
             b'R' => {
                 name = words.next()?;
                 file.old = Some(std::mem::replace(&mut file.path, lossy(name)));
@@ -716,12 +721,6 @@ fn files(said: &[u8], new: &HashSet<&[u8]>) -> Option<Vec<(Vec<u8>, File)>> {
             ("100755", "100644") => Some(false),
             _ => None,
         };
-        // Git tells about a conflict and then about the file in it.
-        if let Some(known) = at.get(name) {
-            let (_, known): &mut (_, File) = &mut all[*known];
-            known.kind = "conflict";
-            continue;
-        }
         at.insert(name, all.len());
         all.push((name.to_vec(), file));
     }
