@@ -22,6 +22,7 @@
   const readyToSend = $derived(styr.historyReady(thread.id));
   const issue = $derived(styr.historyIssue[thread.id]);
   const ask = $derived(readyToSend ? asks[0] : undefined);
+  const needsUpdate = $derived(!!ask && !styr.decisionIds);
   /** Asks once before putting away something that is not done. */
   let sure = $state(false);
   const loose = $derived(ask ? "The question will go unanswered." : thread.unsent ? "One message is unsent." : "");
@@ -95,7 +96,9 @@
 </header>
 
 <div class="talk" inert={!readyToSend}><Transcript {thread} ontakeback={takeBack} bind:this={transcript} /></div>
-{#if ask}
+{#if needsUpdate}
+  <p class="decision update" role="status">Update the Styr server and reopen this window to answer safely.</p>
+{:else if ask}
   <div class="decision">
     {#key ask.id}
       <Ask {ask} thread={thread.id} cwd={thread.cwd} more={asks.length - 1}
@@ -112,7 +115,7 @@
     </div>
   {/if}
   {#if thread.state === "working" || (readyToSend && (working || ask))}<Now {thread} />{/if}
-  <Composer blocked={!readyToSend} name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
+  <Composer blocked={!readyToSend || needsUpdate} name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
     {#snippet choices()}
       <Choices model={thread.model} mode={thread.mode} modelNow={thread.model_now} modeNow={thread.mode_now} onmodel={(model) => styr.change(thread.id, { model })} onmode={(mode) => styr.change(thread.id, { mode })} />
     {/snippet}
@@ -139,6 +142,7 @@
   .talk { position: relative; display: flex; flex-direction: column; min-height: 0; }
   .decision { flex: none; width: min(var(--column), 100% - 48px); margin: 0 auto; max-height: 44vh; overflow-y: auto; border-radius: var(--r-l); border: 1px solid var(--line); }
   @media (max-height: 640px) { .decision { width: min(var(--column), 100% - 32px); } }
+  .update { padding: 12px 16px; color: var(--text-2); }
   .decision + .foot :global(textarea) { max-height: 16vh; }
   .history { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; color: var(--text-2); font-size: 13px; }
   .history button { flex: none; color: var(--accent); }

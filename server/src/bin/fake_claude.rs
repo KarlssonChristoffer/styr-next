@@ -135,6 +135,10 @@ impl Fake {
     fn ask(&mut self, tool: &str, input: Value, more: Value) -> Step<Value> {
         self.n += 1;
         let id = format!("ask-{}-{}", std::process::id(), self.n);
+        self.ask_with_id(&id, tool, input, more)
+    }
+
+    fn ask_with_id(&mut self, id: &str, tool: &str, input: Value, more: Value) -> Step<Value> {
         let mut request = json!({"subtype":"can_use_tool","tool_name":tool,"input":input});
         for (k, v) in more.as_object().into_iter().flatten() {
             request[k] = v.clone();
@@ -168,6 +172,18 @@ impl Fake {
             }
         }
         self.wait(10)?;
+        if said == "reuse request" || said == "overlap requests" {
+            let first = json!({"command":"echo FIRST"});
+            if said == "overlap requests" {
+                say(
+                    json!({"type":"control_request","request_id":"shared","request":{"subtype":"can_use_tool","tool_name":"Bash","input":first}}),
+                );
+            } else {
+                self.ask_with_id("shared", "Bash", first, json!({}))?;
+            }
+            let second = self.ask_with_id("shared", "Bash", json!({"command":"echo SECOND"}), json!({}))?;
+            return self.text(if second["behavior"] == "allow" { "second allowed" } else { "second denied" });
+        }
         if has("kvar") {
             // Something left in the background asks, and nobody waits for it before the turn is done.
             self.n += 1;

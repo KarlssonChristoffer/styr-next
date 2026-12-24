@@ -96,3 +96,20 @@ test("the first text remains recoverable until thread creation is confirmed", as
   expect(pending).toBe("första");
   expect(record()).toBeUndefined();
 });
+
+test("a window never sends decisions to a server without decision IDs", async () => {
+  const state = { threads: [], folders: [], limit: null, claude: true };
+  const fetch = answer(true, state);
+  vi.stubGlobal("fetch", fetch);
+  await styr.load();
+  const ask = { id: 1, ts: 0, kind: "ask", request: "old", tool_id: null, what: "permission", tool: "Bash", input: {}, rules: [], reason: null, status: "open", answer: null } as const;
+  styr.talks.a = { rev: 1, items: [{ ...ask, rules: [] }] };
+  // Nothing but the missing decision IDs may hold the answer back.
+  expect(styr.historyReady("a")).toBe(true);
+  fetch.mockClear();
+  expect(await styr.answer("a", { request: "old", choice: "allow" })).toBe(false);
+  expect(fetch).not.toHaveBeenCalled();
+  styr.decisionIds = true;
+  expect(await styr.answer("a", { request: "old", choice: "allow" })).toBe(true);
+  expect(fetch.mock.calls.map((call) => (call as unknown as [string])[0]).join()).toContain("/api/threads/a/v1/answer");
+});

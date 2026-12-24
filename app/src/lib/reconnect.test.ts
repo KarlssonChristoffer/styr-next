@@ -64,7 +64,7 @@ afterEach(() => {
 });
 
 const state = (title: string, ids = ["a"]) => ({
-  threads: ids.map((id) => ({ id, title, state: "idle", updated: 1, unread: false, archived: false })), folders: [title], limit: null, claude: true,
+  threads: ids.map((id) => ({ id, title, state: "idle", updated: 1, unread: false, archived: false })), folders: [title], limit: null, claude: true, decision_ids: 1,
 });
 const note = (id: number, text = "x"): Item => ({ id, ts: 0, kind: "note", text });
 const permission = (id: number): Item => ({
@@ -323,7 +323,7 @@ test("a failed reconnect cannot answer an old permission and retries stop until 
   await states()[1].reply(state("second"));
   await history()[1].fail();
   void styr.answer("a", { request: "r", choice: "allow" });
-  expect(asks("/api/threads/a/answer")).toHaveLength(0);
+  expect(asks("/api/threads/a/v1/answer")).toHaveLength(0);
   expect(styr.historyReady("a")).toBe(false);
   expect(styr.historyIssue.a).toBe("failed");
   line.say(item(2, note(2)));
@@ -351,7 +351,7 @@ test("after a failed history read only the fresh permission can be answered", as
   void styr.retryHistory("a");
   await history()[2].reply({ rev: 1, items: [{ ...permission(2), request: "fresh" }] });
   void styr.answer("a", { request: "r", choice: "allow" });
-  expect(asks("/api/threads/a/answer")).toHaveLength(0);
+  expect(asks("/api/threads/a/v1/answer")).toHaveLength(0);
   void styr.answer("a", { request: "fresh", choice: "deny" });
-  expect(asks("/api/threads/a/answer")).toHaveLength(1);
+  expect(asks("/api/threads/a/v1/answer")).toHaveLength(1);
 });

@@ -25,7 +25,7 @@ async function denials(page) {
    await answered;
    // Give a second, unwanted answer time to show up.
    await page.waitForTimeout(300);
-   assert.deepEqual(sent, [["POST","/api/threads/review/answer",body]]);
+   assert.deepEqual(sent, [["POST","/api/threads/review/v1/answer",body]]);
    assert.equal(await box.inputValue(), left);
  }
  page.off("request", record);
@@ -75,7 +75,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
    {kind:"ask",id:3,ts:now,what:"permission",tool:"Bash",request:"test",rules:[],status:"open",input:{command:"tail -n 20 backup.log"}}
  ]}});
  if (url.pathname==="/api/trust") return route.fulfill({json:{trusted:false,git:false}});
- if (url.pathname==="/api/state") return route.fulfill({json:{folders:[],threads,claude:true,limit:null}});
+ if (url.pathname==="/api/state") return route.fulfill({json:{folders:[],threads,decision_ids:1,claude:true,limit:null}});
  if (url.pathname==="/api/threads/trial") return route.fulfill({json:{rev:1,items:[item]}});
  if (url.pathname==="/api/threads/trial/withdraw" && route.request().method()==="GET") return route.fulfill({json:{withdrawn:false}});
  if (url.pathname==="/api/threads/trial/withdraw") { await withdrawal; return route.fulfill({json:{}}); }

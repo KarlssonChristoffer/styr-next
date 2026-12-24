@@ -38,7 +38,7 @@ pub struct Live {
     writing: Option<(i64, i64)>,
     /// Items by the engine's tool id.
     tools: HashMap<String, i64>,
-    /// Items by permission request.
+    /// Open item IDs by engine request ID. Only Styr decision IDs go to windows.
     asks: HashMap<String, i64>,
     /// Those of them with an answer on its way to the engine.
     answering: HashSet<i64>,
@@ -74,6 +74,14 @@ pub struct Live {
 }
 
 impl Live {
+    /// Resolve a window decision only among this thread's open requests, under the thread lock.
+    fn decision(&self, decision: &str) -> Option<(String, i64)> {
+        self.asks.iter().find_map(|(engine_id, &id)| {
+            let Body::Ask { request, status, .. } = &self.open.get(&id)?.body else { return None };
+            (request == decision && status == "open").then(|| (engine_id.clone(), id))
+        })
+    }
+
     // A read message may still await its completion event when the turn ends.
     fn first_pending_message(&self) -> Option<i64> {
         self.sent.values().copied().filter(|id| {
@@ -691,7 +699,7 @@ impl Threads {
         answers: Option<Value>,
     ) -> Result<()> {
         let mut live = self.get(id)?.lock_owned().await;
-        let Some(&item_id) = live.asks.get(request) else { bail!("This question is closed.") };
+        let Some((engine_id, item_id)) = live.decision(request) else { bail!("This question is closed.") };
         if live.stopping {
             // The stop went out first, so a yes would be kept for something that never ran. The end of the stop closes it.
             bail!("The agent is stopping. It no longer takes an answer.");
@@ -723,10 +731,10 @@ impl Threads {
         *answer = Some(given.clone());
         // Saved as chosen but still open: whatever happens next, a restart never finds a success that nobody confirmed.
         self.store.save_item(&chosen).context("Styr could not save your answer, so the agent has not got it. Try again.")?;
-        let receipt = proc.deliver(claude::answer(request, response));
+        let receipt = proc.deliver(claude::answer(&engine_id, response));
         live.answering.insert(item_id);
         // On its own, so a window that goes away cannot leave the question half answered.
-        tokio::spawn(self.clone().settle(live, request.into(), item_id, status, given, receipt))
+        tokio::spawn(self.clone().settle(live, engine_id, item_id, status, given, receipt))
             .await
             .context("Styr could not tell whether the agent got your answer.")?
     }
@@ -735,7 +743,7 @@ impl Threads {
     async fn settle(
         self: Arc<Self>,
         mut live: OwnedMutexGuard<Live>,
-        request: String,
+        engine_id: String,
         item: i64,
         status: &'static str,
         given: Value,
@@ -754,10 +762,10 @@ impl Threads {
             }
         };
         live.answering.remove(&item);
-        if live.asks.get(&request) != Some(&item) {
+        if live.asks.get(&engine_id) != Some(&item) {
             bail!("The question closed before your answer counted.");
         }
-        live.asks.remove(&request);
+        live.asks.remove(&engine_id);
         self.edit(&mut live, item, false, |b| {
             if let Body::Ask { status: s, answer, .. } = b {
                 *s = if arrived { status } else { "gone" }.into();
@@ -1203,7 +1211,7 @@ impl Threads {
     }
 
     /// A helper agent's own steps show on the line of the tool that started it.
-    fn on_helper(&self, live: &mut Live, tool: &str, m: &Value) {
+    fn on_helper(self: &Arc<Self>, live: &mut Live, tool: &str, m: &Value) {
         if m["type"] == "control_request" {
             return self.on_ask(live, m);
         }
@@ -1219,8 +1227,30 @@ impl Threads {
         }
     }
 
-    fn on_ask(&self, live: &mut Live, m: &Value) {
+    fn on_ask(self: &Arc<Self>, live: &mut Live, m: &Value) {
         let Some(request) = m["request_id"].as_str() else { return };
+        // An answer to this engine ID could now apply to either command. Retire the first
+        // decision and refuse the ambiguous request without offering a second approval.
+        if live.asks.get(request).is_some_and(|item| live.answering.contains(item)) {
+            // An answer is stuck on its way and could be read as meant for the new one. Only ending the engine stops it.
+            self.drop_engine(live);
+            let why = "The agent reused the ID of a question while your answer was on its way. Styr ended it so the answer cannot approve something else.";
+            self.end_turn(live, "failed", Some(why.into()));
+            return;
+        }
+        if let Some(item) = live.asks.remove(request) {
+            if let Some(proc) = &live.proc {
+                proc.send(claude::answer(
+                    request,
+                    json!({"behavior":"deny","message":"Styr refused overlapping requests with the same ID."}),
+                ));
+            }
+            self.edit(live, item, false, |body| {
+                close(body, "gone");
+            });
+            self.after_ask(live);
+            return;
+        }
         let q = &m["request"];
         if q["subtype"] != "can_use_tool" {
             if let Some(proc) = &live.proc {
@@ -1235,7 +1265,7 @@ impl Threads {
             _ => "permission",
         };
         let body = Body::Ask {
-            request: request.into(),
+            request: uuid::Uuid::new_v4().to_string(),
             tool_id: q["tool_use_id"].as_str().map(String::from),
             what: what.into(),
             tool,
@@ -1799,6 +1829,38 @@ mod tests {
         hub.on_ask(&mut live, &ask("third"));
         assert_eq!((live.asks.len(), live.thread.state), (1, State::NeedsYou));
         assert!(live.asks["third"] > 0);
+        Ok(())
+    }
+
+    /// The answer cannot be taken back and may now fit either command, so the engine ends instead of reading it.
+    #[tokio::test]
+    async fn an_overlapping_id_ends_an_engine_with_an_answer_on_its_way() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let hub = Threads::new(Store::open(&dir.path().join("test.db"))?)?;
+        let cwd = dir.path().to_string_lossy();
+        hub.trust(&cwd)?;
+        let id = hub.create(&cwd, None, None, false, "test").await?.id;
+        let ask = |command: &str| json!({ "request_id": "shared", "request": {"subtype":"can_use_tool","tool_name":"Bash","input":{"command":command}} });
+        let handle = hub.get(&id)?;
+        let mut live = handle.lock().await;
+        live.run = 7;
+        live.turn = Some(now());
+        hub.on_ask(&mut live, &ask("first"));
+        let first = live.asks["shared"];
+        live.answering.insert(first);
+        hub.on_ask(&mut live, &ask("second"));
+        assert_eq!((live.run, live.thread.state), (0, State::Failed), "nothing more is heard from or sent to it");
+        assert!(live.asks.is_empty() && live.open.is_empty() && live.thread.wants.is_none());
+        let asks: Vec<String> = hub
+            .store
+            .items(&id)?
+            .into_iter()
+            .filter_map(|i| match i.body {
+                Body::Ask { status, .. } => Some(status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asks, ["gone"]);
         Ok(())
     }
 

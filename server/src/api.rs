@@ -48,6 +48,7 @@ pub fn router(app: App) -> Router {
         .route("/api/threads/{id}/stop", post(stop))
         .route("/api/threads/{id}/warm", post(warm))
         .route("/api/threads/{id}/answer", post(answer))
+        .route("/api/threads/{id}/v1/answer", post(answer))
         .route("/api/threads/{id}/withdraw", get(withdrawal_receipt).post(withdraw))
         .route("/api/threads/{id}/again", post(again))
         .route("/api/search", get(search))
@@ -117,6 +118,7 @@ async fn state(State(app): State<App>) -> Json<Value> {
     let limit = t.limit.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Json(json!({
         "threads": threads,
+        "decision_ids": 1,
         "folders": folders,
         "engine": engine,
         "limit": limit,
