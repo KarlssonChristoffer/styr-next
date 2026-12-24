@@ -11,7 +11,14 @@ const origin = "http://127.0.0.1:1430";
 async function resetHint(page) {
   const button = page.getByRole("button", { name: "Reset", exact: true });
   const hint = "Backup images and copies in other tabs may remain.";
-  for (const [width, height] of [[1366,820], [320,568], [390,844], [430,932], [320,300], [480,320], [568,320], [601,350]]) {
+  const sizes = [[1366,820], [320,568], [390,844], [430,932], [320,300], [480,320], [568,320], [601,350],
+    [320,300,1.25], [320,300,1,24], [320,568,1.25], [320,568,1,24], [568,320,1.25], [568,320,1,24]];
+  for (const [width, height, zoom = 1, font] of sizes) {
+    const size = width + "x" + height + " zoom " + zoom + " font " + (font ?? "default");
+    await page.locator("#demo").evaluate((bar, { zoom, font }) => {
+      bar.style.zoom = zoom;
+      bar.style.fontSize = font ? font + "px" : "";
+    }, { zoom, font });
     await page.setViewportSize({ width, height });
     const narrow = width <= 760;
     await page.locator(narrow ? "#switch" : "nav button.new").focus();
@@ -30,8 +37,17 @@ async function resetHint(page) {
       return bar.scrollWidth <= bar.clientWidth && [...range.getClientRects()].every(r =>
         r.left >= 0 && r.right <= innerWidth && r.top >= bounds.top && r.bottom <= bounds.bottom &&
         [r.left + 1, r.right - 1].every(x => el.contains(document.elementFromPoint(x, r.y + r.height / 2))));
-    }), "Read the entire Reset note at " + width + "x" + height);
+    }), "Read the entire Reset note at " + size);
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    for (const target of ["#reset", ...(narrow ? ["#switch"] : []), "main .view", "main .composer textarea"]) {
+      assert(await page.locator(target).evaluate(el => {
+        const r = el.getBoundingClientRect();
+        return r.height >= 20 && r.top >= 0 && r.bottom <= innerHeight + 1 &&
+          el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+      }), target + " must stay reachable at " + size);
+    }
   }
+  await page.locator("#demo").evaluate(bar => bar.removeAttribute("style"));
   await page.setViewportSize({ width: 1366, height: 820 });
 }
 
