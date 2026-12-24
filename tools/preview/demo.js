@@ -1,5 +1,6 @@
 // Standalone example transport. No Styr service or real credentials.
-sessionStorage.server = JSON.stringify({port: 0, token: "demo"});
+const previewToken="demo";
+sessionStorage.server = JSON.stringify({port: 0, token: previewToken});
 localStorage.open = "chat";
 const now = Date.now();
 const threads = [
@@ -76,7 +77,19 @@ function showList(open){
 }
 toggle.onclick=()=>showList(!document.body.classList.contains("show-list"));
 document.addEventListener("click",e=>{if(e.target.closest("nav button.thread,nav button.new"))showList(false)},true);
-document.querySelector("#reset").onclick=()=>{
- for(const key of Object.keys(localStorage)) localStorage.removeItem(key);
+document.querySelector("#reset").onclick=async ()=>{
+ // Match the preview's draft and outbox scope without touching other servers or unowned records.
+ const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(previewToken));
+ const scope=Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,"0")).join("");
+ // Register after the window's pagehide checkpoint so even a blocked first write is discarded.
+ window.addEventListener("pagehide",()=>{
+  for(const storage of [localStorage,sessionStorage]){
+   for(const key of Object.keys(storage)){
+    if(key.startsWith("thread-draft:"+scope+":") || key.startsWith("server-outgoing:"+scope+":")){
+     storage.removeItem(key);
+    }
+   }
+  }
+ },{once:true});
  location.reload();
 };

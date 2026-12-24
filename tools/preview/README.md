@@ -4,7 +4,9 @@
 
 This is a user-level preview of a reviewed desktop UI. No agent, real conversations, server credentials,
 external font services or changes to the desktop build. Example answers are simulated in the tab.
-Drafts can persist locally. Use only example input. Reset clears storage on this dedicated origin.
+Drafts can persist locally. Use only example input. Reset clears drafts and outgoing records scoped to the sample server, including pending edits in this tab. It leaves unrelated storage and records with no server identity alone.
+
+After preparing app/dist, run `node tools/preview/reset.test.cjs` from the repository root with the existing Playwright installation on NODE_PATH. This uses fresh browser contexts and local files without a listener.
 The small-screen toggle is for the preview only. This does not certify the desktop app.
 
 ## Promote one UI build
