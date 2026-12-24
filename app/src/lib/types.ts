@@ -1,4 +1,6 @@
 /** What the server sends. Mirrors `server/src/model.rs`. */
+import type { Undoing } from "./undo.svelte";
+
 export type State = "idle" | "working" | "needs_you" | "failed";
 export type Json = any;
 
@@ -107,7 +109,7 @@ export type News =
   | { t: "hello" | "beat" }
   | { t: "engine"; data: Engine }
   | { t: "limit"; data: Json }
-  | { t: "thread"; thread: string; rev: number; data: Thread }
+  | { t: "thread"; thread: string; rev: number; data: Thread; undo?: Undoing }
   | { t: "item"; thread: string; rev: number; item: Item }
   | { t: "drop"; thread: string; rev: number; id: number }
   | { t: "more"; thread: string; rev: number; id: number; text: string };

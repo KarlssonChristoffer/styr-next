@@ -351,6 +351,31 @@ With the built app, debug server and fake agent, installed Chrome, playwright-co
 
 Chrome Element Timing reports the first painted text intersecting the viewport after the button click. Each search mode starts with a fresh document. A cold switch opens a previously unopened thread in that document and must issue exactly one history GET for that thread. This does not flush the server or OS cache. A warm switch must show the target thread's own text without another history GET. Each thread has distinct draft text. From the click through the paint observation, check visible composer values on animation frames and require the target draft. Sending and the first visible agent text are separate samples from the same click. The test creates 20 threads, checks for a recent streaming update from thread 20 before each action, and runs ten trials per case at 1440 × 900. The second pass keeps a search for Bench active after its results arrive. Search latency, the installed desktop shell and physical display latency are outside this measurement.
 
+## Undo from a message
+<!-- covers: server/src/snapshot.rs, server/src/threads/undo.rs, server/tests/undo.rs, app/src/parts/Undo.svelte, app/src/lib/undo.svelte.ts, tests/undo.test.cjs -->
+
+Before the agent starts on a message, Styr remembers the files in the thread's own separate copy. The user can later put them back to that point, and can undo that too. It is only for a copy the engine made for this thread, recognized by the name made from the thread's ID and by Git's record and the folder pointing at each other. In the user's own folder other programs may be working, so there the window only says why undo is missing. SSH folders have none either.
+
+**Why not Claude Code's own checkpoints.** Its [documentation](https://code.claude.com/docs/en/agent-sdk/file-checkpointing) says that they follow only its own file editing tools. What a command or a helper agent changes is not tracked. They have no preview, and a restore cannot be undone. The protocol message behind `rewindFiles()` is not documented, only the SDK's method. Styr therefore makes its own snapshot, with documented Git commands that only read the project.
+
+**What a snapshot is.** `git ls-files` names the tracked and the untracked files that are not ignored. `git hash-object -w --no-filters` stores their exact bytes. No branch, index, stash, ref or reflog changes, and no hook, filter, line ending conversion or file system monitor runs. New content goes to `styr-undo/` in Git's own folder for the copy (`.git/worktrees/<name>`), never to the project's objects. Content the project has already is read from there and not stored twice. A list per point holds each path, its permissions and its content. The files are on the same disk as the copy, so putting one back is a rename.
+
+**When.** The message waits in the server's line to the agent until its snapshot is there, for at most two seconds. The thread's lock is free meanwhile. For the first message Styr waits until the engine has answered its start and the copy is whole, since nothing can read the message earlier anyway. If the snapshot fails or takes too long, the message goes on without one and the thread shows why. A message sent while the agent works has no point of its own, because the files are moving. The message that started that work has one.
+
+**Going back.** The server reads every file again, without its cache, and shows which would change. The answer carries a fingerprint of what the user saw. When the user confirms, everything is read once more and any difference refuses the whole step. So does an agent that works, waits for an answer or has something running in the background, and another thread in the same copy. Then, in this order:
+
+1. The content that is about to go is stored again in `styr-undo`, also when the project has it, and a point for the present state is written to disk.
+2. Every file to come back is written beside the store and checked against its fingerprint. A full disk stops here, with nothing changed.
+3. Files that are in the way are moved aside, never deleted or overwritten, and checked once more. Then the new ones are moved in.
+
+If one move fails, for example because a file is locked, all are moved back. If the server is killed in between, the point from step 1 has no mark that it was finished. The window then says so and offers both directions. What was moved aside stays until the copy is removed.
+
+**What is left alone.** Commits, the branch and the index are never touched. The window tells how many commits were made since. Files that are ignored now or were ignored then are never removed. Submodules and other Git projects inside, files over 100 MB, special files, files Styr cannot read and, on Windows, links are listed as left as they are. A link is restored as a link and never followed, and a folder that has been replaced by one is never written through.
+
+**Cleanup.** At 40 points only the newest 30 are kept, with the content they need. An unfinished step is always kept. Everything goes with the copy, when Git removes its folder for it. Archiving a thread removes nothing, since it can be restored.
+
+**Older versions.** `undo: 1` in `/api/state` tells that the server has this. News of a point is an extra field on an ordinary numbered thread message, so older windows skip it without missing a revision. Nothing in SQLite changes.
+
 ## Folder approval and agent checks
 <!-- covers: server/src/copy.rs, server/src/copy_job.rs, server/src/identity.rs, server/tests/copy_recovery.rs, server/src/threads.rs, server/src/bin/fake_claude.rs, server/src/trust.rs, server/src/ssh.rs, server/tests/live.rs, server/tests/threads.rs, shell/build.rs, shell/capabilities/window.json -->
 

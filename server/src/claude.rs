@@ -168,6 +168,8 @@ impl Answer {
 
 struct Outgoing {
     message: Value,
+    /// Holds the line until something is done, or whoever does it is gone.
+    after: Option<oneshot::Receiver<()>>,
     answer: Option<(Arc<Answer>, oneshot::Sender<()>)>,
 }
 
@@ -177,12 +179,19 @@ pub struct Proc {
     #[cfg(windows)]
     pub(crate) copy_job: Option<Arc<crate::copy_job::CopyJob>>,
     input: mpsc::UnboundedSender<Outgoing>,
+    /// True once it has answered its start, and closed when it has ended.
+    pub ready: watch::Receiver<bool>,
 }
 
 impl Proc {
     pub fn send(&self, message: Value) {
+        self.send_after(message, None);
+    }
+
+    /// Like `send`, but this and all that is sent later wait for `after`. To the engine that is a user who writes a little later.
+    pub fn send_after(&self, message: Value, after: Option<oneshot::Receiver<()>>) {
         // A closed channel means it just ended; `Out::Gone` is on its way and says so.
-        self.input.send(Outgoing { message, answer: None }).ok();
+        self.input.send(Outgoing { message, after, answer: None }).ok();
     }
 
     /// Sends an answer, which must not be told as sent when it was not and can be taken back until it is. An error means
@@ -191,7 +200,7 @@ impl Proc {
     pub fn deliver(&self, message: Value) -> (Arc<Answer>, oneshot::Receiver<()>) {
         let (written, receipt) = oneshot::channel();
         let answer = Arc::new(Answer::waiting());
-        self.input.send(Outgoing { message, answer: Some((answer.clone(), written)) }).ok();
+        self.input.send(Outgoing { message, after: None, answer: Some((answer.clone(), written)) }).ok();
         (answer, receipt)
     }
 
@@ -202,6 +211,7 @@ impl Proc {
         let proc = Self {
             pid: None,
             input,
+            ready: watch::channel(false).1,
             #[cfg(windows)]
             copy_job: None,
         };
@@ -360,6 +370,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
             kill(pid);
         }
     });
+    let (tell_ready, ready) = watch::channel(false);
     let errors = tokio::spawn(async move {
         let (mut stderr, mut some, mut last) = (stderr, vec![0; 8192], vec![]);
         while let Ok(n @ 1..) = stderr.read(&mut some).await {
@@ -415,7 +426,12 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
                 heard = true;
                 // A new one each time, so a thread does not keep the room its longest line took.
                 match understood(&std::mem::take(&mut line)) {
-                    Ok(Some((value, length))) => out(Out::Line(value, length)).await,
+                    Ok(Some((value, length))) => {
+                        if value["type"] == "control_response" && value["response"]["request_id"] == "init" {
+                            tell_ready.send_replace(true);
+                        }
+                        out(Out::Line(value, length)).await;
+                    }
                     Ok(None) => {}
                     Err(why) => {
                         out(Out::TooMuch(why)).await;
@@ -427,6 +443,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
                 break;
             }
         }
+        drop(tell_ready);
         let code = exit.await.ok().flatten();
         // Something it left running can hold the error pipe open.
         let said = tokio::time::timeout(left.min(Duration::from_secs(1)), errors).await;
@@ -444,6 +461,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
     let proc = Proc {
         pid,
         input,
+        ready,
         #[cfg(windows)]
         copy_job,
     };
@@ -514,7 +532,10 @@ fn closed(_: &tokio::process::ChildStdin) -> impl Future<Output = ()> + Send + u
 /// Writes what is sent to the engine until its input breaks. Letting go of the queue then tells everyone who waits for a
 /// receipt. True when the input broke, and not when there is no more to write.
 async fn write_all(mut stdin: impl AsyncWrite + Unpin, mut queue: mpsc::UnboundedReceiver<Outgoing>) -> bool {
-    while let Some(Outgoing { message, answer }) = queue.recv().await {
+    while let Some(Outgoing { message, after, answer }) = queue.recv().await {
+        if let Some(after) = after {
+            after.await.ok();
+        }
         let line = format!("{message}\n");
         let whole = match answer {
             None => stdin.write_all(line.as_bytes()).await.is_ok() && stdin.flush().await.is_ok(),
@@ -617,6 +638,7 @@ mod tests {
         let proc = Proc {
             pid: None,
             input,
+            ready: watch::channel(false).1,
             #[cfg(windows)]
             copy_job: None,
         };

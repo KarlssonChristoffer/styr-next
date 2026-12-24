@@ -50,7 +50,7 @@ pub fn stays_inside(folder: &str, making: bool) -> Result<()> {
 }
 
 /// Recognize the two fixed names even when a Windows agent reports different capitalization.
-fn copy_root(path: &Path) -> bool {
+pub(crate) fn copy_root(path: &Path) -> bool {
     #[cfg(windows)]
     {
         path.file_name().is_some_and(|s| s.eq_ignore_ascii_case("worktrees"))
@@ -165,7 +165,7 @@ fn same(a: &Path, b: &Path) -> std::io::Result<bool> {
 }
 
 /// Whether the folder says itself that it belongs to this record of the project.
-fn points_to(place: &Path, record: &Path) -> std::io::Result<bool> {
+pub(crate) fn points_to(place: &Path, record: &Path) -> std::io::Result<bool> {
     let said = std::fs::read_to_string(place.join(".git"))?;
     let Some(to) = said.trim().strip_prefix("gitdir: ") else { return Ok(false) };
     same(&place.join(to), record)

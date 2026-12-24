@@ -11,6 +11,7 @@ mod look;
 pub mod model;
 pub mod private;
 mod repository;
+mod snapshot;
 mod ssh;
 pub mod store;
 pub mod threads;

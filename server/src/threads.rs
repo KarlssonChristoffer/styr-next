@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
 use std::time::Duration;
 use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, oneshot, watch};
 
+mod undo;
+
 const FOLLOW_CHECKS: i64 = 6 * 60 * 60 * 1000;
 /// An engine nobody has used for this long is stopped; the next message starts it again.
 const IDLE_STOP: i64 = 30 * 60_000;
@@ -1172,6 +1174,7 @@ impl Threads {
             self.changed(live);
             return Ok(());
         }
+        let after = self.remember_files(live, uuid);
         live.sent.insert(uuid.into(), item_id);
         if live.turn.is_none() {
             live.turn = Some(now());
@@ -1182,7 +1185,7 @@ impl Threads {
             self.changed(live);
         }
         if let Some(proc) = &live.proc {
-            proc.send(claude::user(uuid, content));
+            proc.send_after(claude::user(uuid, content), after);
             live.after_reply.insert(uuid.into(), live.replied);
         }
         Ok(())
