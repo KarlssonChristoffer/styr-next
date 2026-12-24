@@ -50,7 +50,7 @@ When Styr refuses to start it says why and has not changed your threads. Copy th
 
 Drafts and unsent messages from 0.2.0 and 0.3.0 come back the first time the window opens. If a thread already has a newer draft, both are shown. Check the thread before you send an old message again, because it may have arrived.
 
-Going back: finish or stop every task first. A thread that was interrupted while Claude Code made its **Separate copy** cannot go on in an earlier version. It says that the folder is missing, and its messages are kept. The other threads work. Use a new thread for that work. Drafts that have moved are not visible in the older window.
+Going back: finish or stop every task first. A thread that was interrupted while Claude Code made its **Separate copy** cannot go on in an earlier version. It says that a folder ending in `.unfinished` was not found, and its messages are kept. The other threads work. Use a new thread for that work. Drafts that have moved are not visible in the older window.
 
 <a name="vad-som-granskar-en-ändring"></a>
 
