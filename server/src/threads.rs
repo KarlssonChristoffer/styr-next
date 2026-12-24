@@ -113,7 +113,7 @@ pub struct Live {
     read_now: bool,
     /// The way the engine ended proves which messages it read. Over SSH it seldom does.
     certain: bool,
-    /// Messages sent again over SSH with a yes, by uuid, until they are read. An earlier one may have been read, so they are never just unread.
+    /// Uncertain messages sent again with a yes, by uuid, until they are read. An earlier one may have been read, so they are never just unread.
     repeats: HashSet<String>,
     /// Last sign of use, for `IDLE_STOP`.
     used: i64,
@@ -954,7 +954,7 @@ impl Threads {
         let body = Body::User { uuid: next.clone(), text: text.clone(), images, status: "sending".into() };
         let mut replacement = Item { id: 0, ts: now(), body };
         live.thread.unsent = self.store.retry_message(id, item, uuid, &mut replacement)?;
-        if status == "uncertain" && live.thread.cwd.starts_with("ssh://") {
+        if status == "uncertain" {
             live.repeats.insert(next.clone());
         }
         live.left.retain(|pending| pending.id != item);

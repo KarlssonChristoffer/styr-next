@@ -90,7 +90,7 @@ pub struct Item {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Body {
     /// `status`: sending, queued (waits for the agent's next step), read, failed (not read), uncertain (no
-    /// confirmation after a restart or a lost SSH connection).
+    /// confirmation after a restart or a lost SSH connection, also when sent again and still not read).
     User {
         uuid: String,
         text: String,

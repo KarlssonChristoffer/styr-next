@@ -98,14 +98,16 @@ impl Styr {
         Ok(())
     }
 
-    /// Sending again starts nothing, says why and keeps the message.
+    /// Sending again starts nothing, says why and keeps the message, as uncertain as it was.
     async fn refused(&self, id: &str, why: &str) -> Result<()> {
+        let before = self.message(id).await?.1;
         self.again(id).await?;
         let thread = self.thread().await?;
         let error = thread["error"].as_str().unwrap_or_default();
         ensure!(error.contains(why), "{why:?} is not why: {thread}");
         ensure!(thread["state"] == "failed" && thread["unsent"] == 1, "{thread}");
-        ensure!(self.message(id).await?.1 == "failed");
+        let after = self.message(id).await?.1;
+        ensure!(after == before, "the message was {before} and is now {after}");
         Ok(())
     }
 
@@ -409,7 +411,7 @@ async fn a_message_survives_a_window_that_leaves_while_it_is_sent() -> Result<()
     ensure!(left.is_err_and(|e| e.is_timeout()), "it was answered before the window left");
     let kept = async || {
         let sent_again = styr.message(&id).await.ok()?;
-        (sent_again.0 != uuid && sent_again.1 == "failed" && styr.thread().await.ok()?["unsent"] == 1).then_some(())
+        (sent_again.0 != uuid && sent_again.1 == "uncertain" && styr.thread().await.ok()?["unsent"] == 1).then_some(())
     };
     until("the message to come back", kept).await?;
     std::fs::write(project(dir).join("go"), "")?;

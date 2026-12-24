@@ -55,7 +55,8 @@ async fn retry_replaces_the_original_and_its_receipt_atomically() -> Result<()> 
     let Body::User { uuid: new, text, images, status } = &messages[0].body else { unreachable!() };
     assert_ne!(new, &uuid);
     assert_eq!(text, "once");
-    assert_eq!(status, "failed");
+    // The original may have been read, however the retry ended.
+    assert_eq!(status, "uncertain");
     assert_eq!(images.len(), 1);
     assert_eq!(hub.store.image(images[0])?, Some(("image/png".into(), vec![7, 8])));
     Ok(())
