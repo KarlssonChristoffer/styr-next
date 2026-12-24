@@ -5,9 +5,10 @@
 use super::{Live, Threads, held, last_question, saved, sending, set_status};
 use crate::claude::{PlanLimit, TurnError};
 use crate::model::{Body, Image, Item, State, Thread, now};
+use crate::store::Store;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,9 +63,35 @@ pub(super) struct Heard {
     refused: bool,
     paid: bool,
     error: Option<TurnError>,
+    /// A question closed without an answer in this turn, or in one before it that Styr went on with in the same go.
+    unanswered: bool,
     /// Which time in a row Styr has gone on by itself, while that work runs, and the limit the user said yes for. Otherwise 0.
     round: u32,
     chosen: Option<String>,
+}
+
+/// What has been said about paid usage, for each limit by its name.
+#[derive(Default)]
+pub(super) struct Paid {
+    /// Until when, and whether that time was told, as in `Store::paid_usage`.
+    until: HashMap<String, (i64, bool)>,
+    /// Those the disk has an older word about, since SQLite refused the last one.
+    unsaved: HashSet<String>,
+}
+
+impl Paid {
+    pub(super) fn new(until: HashMap<String, (i64, bool)>) -> Self {
+        Self { until, unsaved: HashSet::new() }
+    }
+
+    fn save(&mut self, store: &Store) {
+        self.unsaved.retain(|which| {
+            let result = store.save_paid_usage(which, self.until.get(which).copied());
+            let refused = result.is_err();
+            saved(result);
+            refused
+        });
+    }
 }
 
 fn opens(told: &PlanLimit, now: i64) -> Option<i64> {
@@ -78,6 +105,11 @@ fn closed(told: &PlanLimit, now: i64) -> bool {
 }
 
 impl Heard {
+    /// Nothing of what Styr went on with is left to run, or the user is about to send something else.
+    pub(super) fn forget_turn(&mut self) {
+        *self = Self { told: std::mem::take(&mut self.told), ..Self::default() };
+    }
+
     /// Whether the plan's limit ended the turn. Other errors can look much the same, as when the service is busy.
     fn hit(&self, now: i64) -> bool {
         let Some(error) = &self.error else { return false };
@@ -114,6 +146,7 @@ impl Threads {
             loop {
                 tokio::time::sleep(LOOK).await;
                 let Some(hub) = hub.upgrade() else { return };
+                hub.save_paid();
                 hub.carry_on(now()).await;
             }
         });
@@ -218,7 +251,7 @@ impl Threads {
     /// Whether usage is paid later than this, by what any thread was last told about each limit, and whether the end of it was told.
     /// Another limit saying that all is well takes nothing back.
     fn paid_after(&self, time: i64) -> Option<bool> {
-        held(&self.paid).values().filter(|(until, _)| *until > time).map(|(_, told)| *told).min()
+        held(&self.paid).until.values().filter(|(until, _)| *until > time).map(|(_, told)| *told).min()
     }
 
     /// Ends the wait when its time has come but going on is no longer Styr's to do.
@@ -291,7 +324,7 @@ impl Threads {
     /// The user sends something at once, so there is nothing more to wait for.
     pub(super) fn forget_limit(&self, live: &mut Live) {
         if live.turn.is_none() {
-            live.limits = Heard { told: std::mem::take(&mut live.limits.told), ..Heard::default() };
+            live.limits.forget_turn();
         }
         if live.thread.limit.take().is_some_and(|l| l.wait) {
             let text = "You sent a message now, so this thread no longer waits for the usage limit.";
@@ -312,7 +345,8 @@ impl Threads {
         let until = paid.then(|| opens(&told, now()).map_or((now() + LONGEST, false), |at| (at, true)));
         live.limits.told.insert(which.clone(), told);
         self.hear_paid(which, until);
-        if live.limits.round == 0 || live.turn.is_none() || live.stopping || !paid {
+        // Between two turns there is a round only while a message of it is still to be read.
+        if live.limits.round == 0 || live.limits.paid || !paid {
             return;
         }
         // Nobody has said yes to that. Messages it has not read are given back.
@@ -320,17 +354,27 @@ impl Threads {
         let text = "Claude Code said that going on uses paid extra usage, so Styr stopped the agent. Some may already have been used. \
                     Whether to go on is up to you.";
         self.add(live, Body::Note { text: text.into() });
+        if live.stopping {
+            // What the stop was to have read next would be paid too.
+            live.read_now = false;
+            return self.halt_waiting(live, None);
+        }
         saved(self.stop_now(live, false, None));
+    }
+
+    /// Tries again to save what SQLite refused. Until then a restart would forget it, so also at an orderly shutdown.
+    pub(super) fn save_paid(&self) {
+        held(&self.paid).save(&self.store);
     }
 
     /// Remembers until when usage is paid past this limit, or that it is not.
     fn hear_paid(&self, mut which: String, mut until: Option<(i64, bool)>) {
-        let mut all = held(&self.paid);
-        if !all.contains_key(&which) && all.len() >= NAMES {
+        let mut paid = held(&self.paid);
+        if !paid.until.contains_key(&which) && paid.until.len() >= NAMES {
             which = OTHER.into();
         }
-        let before = all.get(&which).copied();
-        if which == OTHER {
+        let before = paid.until.get(&which).copied();
+        if which == OTHER || which.is_empty() {
             // It can be any of several, so none of them takes back what another said.
             until = until.max(before);
         }
@@ -338,15 +382,17 @@ impl Threads {
             return;
         }
         match until {
-            Some(until) => all.insert(which.clone(), until),
-            None => all.remove(&which),
+            Some(until) => paid.until.insert(which.clone(), until),
+            None => paid.until.remove(&which),
         };
+        paid.unsaved.insert(which);
         // Still under the lock, so the disk never ends up with an older word than this.
-        saved(self.store.save_paid_usage(&which, until));
+        paid.save(&self.store);
     }
 
     /// A question from the agent closed and it got no answer. "Continue" could be read as a yes to it.
     pub(super) fn left_unanswered(&self, live: &mut Live) {
+        live.limits.unanswered |= live.turn.is_some();
         let Some(limit) = &mut live.thread.limit else { return };
         limit.question = true;
         if std::mem::take(&mut limit.wait) {
@@ -373,6 +419,7 @@ impl Threads {
         if live.proc.is_some() && live.first_pending_message().is_some() {
             // Written during the wait and sent with the rest, so still a part of the same round.
             (live.limits.round, live.limits.chosen) = (heard.round, heard.chosen.clone());
+            live.limits.unanswered = heard.round > 0 && heard.unanswered;
         }
         let new = !live.said.trim().is_empty();
         let question = if new { last_question(&live.said).is_some() } else { live.thread.question.is_some() };
@@ -402,7 +449,7 @@ impl Threads {
             which: by.map(|told| told.name.clone()).filter(|name| !name.is_empty() && name != OTHER),
             paid: heard.paid || by.is_some_and(|told| told.paid) || known.is_some(),
             unsure: !by.is_some_and(|told| told.free),
-            question: question || !new && before.as_ref().is_some_and(|l| l.question),
+            question: question || heard.unanswered || !new && before.as_ref().is_some_and(|l| l.question),
             wait: false,
             rounds: heard.round.max(before.as_ref().map_or(0, |l| l.rounds)),
             held: before.as_ref().map(|l| l.held.clone()).unwrap_or_default(),
@@ -442,7 +489,6 @@ impl Threads {
 mod tests {
     use super::*;
     use crate::claude::Proc;
-    use crate::store::Store;
     use serde_json::{Value, json};
 
     const HOUR: i64 = 3_600_000;
@@ -937,7 +983,7 @@ mod tests {
         }
         let told: usize = live.limits.told.iter().map(|(name, told)| name.len() + told.name.len()).sum();
         assert!(told < 20_000, "{told}");
-        assert!(held(&hub.paid).len() < 50 && hub.store.paid_usage()?.len() < 50);
+        assert!(held(&hub.paid).until.len() < 50 && hub.store.paid_usage()?.len() < 50);
         for n in 0..200 {
             let info = json!({ "status": "allowed", "rateLimitType": n.to_string(), "resetsAt": week });
             hub.on_line(&mut live, &event(&info));
@@ -957,6 +1003,228 @@ mod tests {
         live.next.clear();
         live.halted.insert("one".into());
         assert_eq!(live.due(at + HOUR), None);
+        Ok(())
+    }
+
+    async fn reopen(home: &std::path::Path) -> Result<Arc<Threads>> {
+        Threads::new(Store::open(&home.join("styr.db"))?)
+    }
+
+    /// SQLite refuses the word about paid usage once. Then the disk is well again and the server restarts.
+    #[tokio::test]
+    async fn paid_word_refused_once_survives_a_restart() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let hub = reopen(home.path()).await?;
+        let folder = tempfile::tempdir()?;
+        let cwd = folder.path().to_string_lossy().to_string();
+        hub.trust(&cwd)?;
+        let id = hub.create(&cwd, None, None, false, "test").await?.id;
+        folder.close()?;
+        let handle = hub.get(&id)?;
+        let (proc, _line) = Proc::never_reads();
+        {
+            let mut l = handle.lock().await;
+            (l.run, l.proc, l.turn) = (7, Some(proc), Some(now()));
+        }
+        let at = (now() / 1000 + 60) * 1000;
+        {
+            let mut l = handle.lock().await;
+            hub.on_line(&mut l, &event(&json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": at / 1000 })));
+            hub.on_line(&mut l, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": "limit" }));
+        }
+        hub.wait_for_limit(&id, true, Some(at)).await?;
+        let db = rusqlite::Connection::open(home.path().join("styr.db"))?;
+        db.execute_batch("CREATE TRIGGER full BEFORE INSERT ON paid_usage BEGIN SELECT RAISE(ABORT, 'full'); END;")?;
+        let paid = json!({ "status": "allowed", "rateLimitType": "seven_day", "isUsingOverage": true, "resetsAt": at / 1000 + 5 * 86_400 });
+        hub.on_line(&mut *handle.lock().await, &event(&paid));
+        db.execute_batch("DROP TRIGGER full")?;
+        // Told once more, and every save of the thread and the once-a-minute look have had their chance.
+        hub.on_line(&mut *handle.lock().await, &event(&paid));
+        hub.stop_idle(i64::MAX).await;
+        assert_eq!(hub.paid_after(at + HOUR), Some(true));
+        hub.shut_down().await;
+        let again = reopen(home.path()).await?;
+        assert!(again.get(&id)?.lock().await.thread.limit.as_ref().is_some_and(|l| l.wait));
+        assert_eq!(again.carry_on(at + HOUR).await, None, "Styr started paid usage");
+        Ok(())
+    }
+
+    /// Two limits without a name may be different ones, so one does not take back what the other said.
+    #[tokio::test]
+    async fn unnamed_limit_does_not_take_back_paid_usage() -> Result<()> {
+        let (hub, handle, at, _line) = waiting().await?;
+        let mut l = handle.lock().await;
+        hub.on_line(&mut l, &event(&json!({ "status": "allowed", "isUsingOverage": true, "resetsAt": at / 1000 + 5 * 86_400 })));
+        assert_eq!(hub.paid_after(at + HOUR), Some(true));
+        hub.on_line(&mut l, &event(&json!({ "status": "allowed", "resetsAt": at / 1000 })));
+        drop(l);
+        assert_eq!(hub.carry_on(at + HOUR).await, None);
+        Ok(())
+    }
+
+    fn user(l: &mut Live, hub: &Arc<Threads>, text: &str) -> Result<String> {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let mut item = sending(&uuid, text);
+        hub.store.take_message(&l.thread.id, &mut item, &[])?;
+        l.sent.insert(uuid.clone(), item.id);
+        l.open.insert(item.id, item);
+        Ok(uuid)
+    }
+
+    /// Styr went on with two messages. Between the turns of the first and the second it hears that usage is paid.
+    #[tokio::test]
+    async fn paid_between_two_turns_of_a_round_stops_the_next() -> Result<()> {
+        let (hub, handle, at, _line) = waiting().await?;
+        let mut l = handle.lock().await;
+        l.thread.limit = None;
+        let a = user(&mut l, &hub, "a")?;
+        let b = user(&mut l, &hub, "b")?;
+        (l.turn, l.limits.round, l.limits.chosen) = (Some(now()), 1, Some("five_hour".into()));
+        let state = |u: &str, s: &str| json!({ "type": "command_lifecycle", "command_uuid": u, "state": s });
+        hub.on_line(&mut l, &state(&a, "started"));
+        hub.on_line(&mut l, &state(&a, "completed"));
+        hub.on_line(&mut l, &json!({ "type": "result", "subtype": "success" }));
+        assert_eq!(l.limits.round, 1);
+        hub.on_line(
+            &mut l,
+            &event(&json!({ "status": "allowed", "rateLimitType": "seven_day", "isUsingOverage": true, "resetsAt": at / 1000 + 86_400 })),
+        );
+        hub.on_line(&mut l, &state(&b, "started"));
+        assert!(
+            l.stopping || l.limits.paid || !l.sent.contains_key(&b),
+            "the next message of the round runs on paid usage and nobody stops it"
+        );
+        Ok(())
+    }
+
+    /// In work that Styr went on with, the agent asks, the question closes as the limit is met, and nobody answered it.
+    #[tokio::test]
+    async fn question_cancelled_in_a_round_before_the_limit() -> Result<()> {
+        for cancel in [false, true] {
+            let (hub, handle, at, _line) = waiting().await?;
+            let mut l = handle.lock().await;
+            l.thread.limit = None;
+            (l.turn, l.limits.round, l.limits.chosen) = (Some(now()), 1, Some("five_hour".into()));
+            let asked = json!({ "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {} });
+            hub.on_line(&mut l, &json!({ "type": "control_request", "request_id": "one", "request": asked }));
+            if cancel {
+                hub.on_line(&mut l, &json!({ "type": "control_cancel_request", "request_id": "one" }));
+            }
+            hub.on_line(&mut l, &event(&json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": at / 1000 + 3600 })));
+            hub.on_line(&mut l, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": "limit" }));
+            let limit = l.thread.limit.clone().context("limit")?;
+            drop(l);
+            let started = hub.carry_on(at + 9 * HOUR).await;
+            assert!(started.is_none() && !limit.wait && limit.question, "cancel {cancel}: started {started:?} {limit:?}");
+        }
+        Ok(())
+    }
+
+    /// Stop before the agent has begun with "Continue". Later, work of its own meets the limit.
+    #[tokio::test]
+    async fn stop_before_it_began_leaves_no_yes_behind() -> Result<()> {
+        let (hub, handle, at, _line) = waiting().await?;
+        let id = handle.lock().await.thread.id.clone();
+        let a = {
+            let mut l = handle.lock().await;
+            l.thread.limit = None;
+            let a = user(&mut l, &hub, "Continue")?;
+            l.first = l.sent[&a];
+            (l.turn, l.limits.round, l.limits.chosen) = (Some(now()), 1, Some("five_hour".into()));
+            a
+        };
+        hub.stop(&id, false, None, None).await?;
+        let mut l = handle.lock().await;
+        hub.on_line(&mut l, &json!({ "type": "command_lifecycle", "command_uuid": a, "state": "cancelled" }));
+        assert!(l.turn.is_none(), "stopped");
+        hub.on_line(&mut l, &json!({ "type": "system", "subtype": "init" }));
+        hub.on_line(&mut l, &event(&json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": at / 1000 + 3600 })));
+        hub.on_line(&mut l, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": "limit" }));
+        assert!(!l.thread.limit.clone().context("limit")?.wait, "it waits and will go on although the user stopped it");
+        Ok(())
+    }
+
+    /// Interrupt and read in a round, and paid usage is told before the interrupt has ended the turn.
+    #[tokio::test]
+    async fn paid_while_interrupting() -> Result<()> {
+        let (hub, handle, at, _line) = waiting().await?;
+        let id = handle.lock().await.thread.id.clone();
+        let b = {
+            let mut l = handle.lock().await;
+            l.thread.limit = None;
+            let b = user(&mut l, &hub, "b")?;
+            (l.turn, l.limits.round, l.limits.chosen, l.engine_started) = (Some(now()), 1, Some("five_hour".into()), true);
+            b
+        };
+        hub.stop(&id, true, None, None).await?;
+        let mut l = handle.lock().await;
+        hub.on_line(
+            &mut l,
+            &event(&json!({ "status": "allowed", "rateLimitType": "seven_day", "isUsingOverage": true, "resetsAt": at / 1000 + 86_400 })),
+        );
+        hub.on_line(&mut l, &json!({ "type": "result", "subtype": "error_during_execution", "is_error": true }));
+        hub.on_line(&mut l, &json!({ "type": "command_lifecycle", "command_uuid": b, "state": "started" }));
+        assert!(l.stopping, "goes on on paid usage");
+        Ok(())
+    }
+
+    /// Rows SQLite refused before and during the wait keep their place, and held messages come after, once, in order.
+    #[tokio::test]
+    async fn waiting_rows_and_held_messages_keep_order() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let hub = reopen(home.path()).await?;
+        let folder = tempfile::tempdir()?;
+        let cwd = folder.path().to_string_lossy().to_string();
+        hub.trust(&cwd)?;
+        let id = hub.create(&cwd, None, None, false, "test").await?.id;
+        folder.close()?;
+        let handle = hub.get(&id)?;
+        let (proc, _line) = Proc::never_reads();
+        {
+            let mut l = handle.lock().await;
+            (l.run, l.proc, l.turn) = (7, Some(proc), Some(now()));
+        }
+        let at = (now() / 1000 + 60) * 1000;
+        let db = rusqlite::Connection::open(home.path().join("styr.db"))?;
+        db.execute_batch("CREATE TRIGGER full BEFORE INSERT ON items WHEN NEW.data ->> 'kind' IN ('text','turn') BEGIN SELECT RAISE(ABORT, 'full'); END;")?;
+        {
+            let mut l = handle.lock().await;
+            says(&hub, &mut l, "Working.");
+            hub.on_line(&mut l, &event(&json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": at / 1000 })));
+            hub.on_line(&mut l, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": "limit" }));
+            assert!(!l.waiting.is_empty());
+        }
+        hub.wait_for_limit(&id, true, Some(at)).await?;
+        for t in ["one", "two", "three"] {
+            hub.send(&id, &uuid::Uuid::new_v4().to_string(), t, vec![]).await?;
+        }
+        assert_eq!(hub.carry_on(at + HOUR).await, Some(id.clone()));
+        let kinds = |items: Vec<Item>| {
+            items
+                .into_iter()
+                .map(|i| match i.body {
+                    Body::User { text, status, .. } => format!("{text}:{status}"),
+                    Body::Text { text, .. } => format!("T:{text}"),
+                    Body::Turn { result, .. } => format!("turn {result}"),
+                    Body::Note { .. } => "note".into(),
+                    _ => "?".into(),
+                })
+                .collect::<Vec<_>>()
+        };
+        db.execute_batch("DROP TRIGGER full")?;
+        hub.stop_idle(i64::MAX).await;
+        let now_shown = kinds(hub.read(&id).await?.1);
+        assert_eq!(now_shown[0], "T:Working.");
+        assert_eq!(
+            now_shown
+                .iter()
+                .filter(|k| k.contains(':') && !k.starts_with("T:"))
+                .map(|k| k.split(':').next().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            [GO_ON, "one", "two", "three"]
+        );
+        hub.shut_down().await;
+        assert_eq!(kinds(reopen(home.path()).await?.read(&id).await?.1).len(), now_shown.len() + 1);
         Ok(())
     }
 }

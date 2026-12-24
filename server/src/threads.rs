@@ -445,8 +445,8 @@ pub struct Threads {
     pub engine: StdMutex<Value>,
     /// The plan's limits, as Claude Code last told them.
     pub limit: StdMutex<Value>,
-    /// Limits that usage is paid past, whichever thread was told, as in `Store::paid_usage`.
-    paid: StdMutex<HashMap<String, (i64, bool)>>,
+    /// What any thread was told about paid usage.
+    paid: StdMutex<limit::Paid>,
 }
 
 fn held<T>(m: &StdMutex<T>) -> StdGuard<'_, T> {
@@ -516,7 +516,7 @@ impl Threads {
             }
             lives.insert(thread.id.clone(), Arc::new(Mutex::new(Live::new(thread))));
         }
-        let paid = StdMutex::new(store.paid_usage()?);
+        let paid = StdMutex::new(limit::Paid::new(store.paid_usage()?));
         let hub = Arc::new(Self {
             store,
             paid,
@@ -1777,6 +1777,7 @@ impl Threads {
             }
             self.save_again(&mut live);
         }
+        self.save_paid();
     }
 
     // ---- What the engine says ----
@@ -1925,6 +1926,10 @@ impl Threads {
                     }
                     live.thread.unsent = self.unsent(live);
                     self.changed(live);
+                }
+                if live.turn.is_none() && live.first_pending_message().is_none() {
+                    // A later turn is the agent's own, and nobody has said yes to going on with that.
+                    live.limits.forget_turn();
                 }
             }
             _ => {}
