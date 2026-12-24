@@ -73,6 +73,10 @@ export function keep(id: string, text: string, images: Picture[] = []) {
   try {
     if (id === "new" && text) localStorage.setItem(PREFIX + id, text);
     else localStorage.removeItem(PREFIX + id);
+    if (id === "new" && recoveringFirst) {
+      localStorage.removeItem("creating");
+      recoveringFirst = false;
+    }
     return true;
   } catch {
     return false;
@@ -108,9 +112,10 @@ export function settleWithdrawal(id: string, uuid: string, removed: boolean) {
   return true;
 }
 
-export async function reconcileWithdrawals(id: string, items: Item[], receipt: (uuid: string) => Promise<boolean>) {
+export async function reconcileWithdrawals(id: string, items: Item[], receipt: (uuid: string) => Promise<boolean>, active?: Set<string>) {
   for (const entry of pending.get(id) ?? []) {
     const { uuid } = entry;
+    if (active?.has(uuid)) continue;
     const item = items.find(i => i.kind === "user" && i.uuid === uuid);
     // Cancellation briefly shows "failed" before the DELETE commits. Keep the copy until
     // we see a read, a definitive rejection, or a receipt for the missing UUID.
@@ -124,9 +129,9 @@ export async function reconcileWithdrawals(id: string, items: Item[], receipt: (
 
 // A window can close before POST /threads has answered. Never replay a possibly accepted request.
 const interrupted = localStorage.getItem("creating");
+let recoveringFirst = Boolean(interrupted);
 if (interrupted) {
   keep("new", [interrupted, drafts.new].filter(Boolean).join("\n"));
-  localStorage.removeItem("creating");
 }
 export const recoveredFirst = Boolean(interrupted);
 

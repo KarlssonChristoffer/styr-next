@@ -15,10 +15,8 @@ const c = "R0lGODlhAQABAIAAAAD/AP///ywAAAAAAQABAAACAUwAOw==";
 async function probe(browser, scenario, origin, token, api, cwd) {
   const page = await browser.newPage();
   page.setDefaultTimeout(9000);
-  page.on("pageerror", e=>console.log("error",e.name));
-  page.on("requestfailed", r=>console.log("failed",r.resourceType(),r.failure()?.errorText?.slice(0,40)));
-  page.on("response", r=>{if(r.status()>=400)console.log("response",r.status())});
-  page.on("websocket", ws=>ws.on("socketerror",()=>console.log("socket error")));
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.name));
   const post = (url, text, images = []) => api(url, { cwd, text, images, uuid: crypto.randomUUID() });
   const { id } = await post("threads", "långsamt " + scenario);
   const thread = "threads/" + id;
@@ -29,12 +27,15 @@ async function probe(browser, scenario, origin, token, api, cwd) {
     if (url.origin === origin && url.pathname.startsWith("/api/")) return route.continue();
     if (url.origin !== windowOrigin) return route.abort();
     if (url.pathname === "/") return route.continue();
-    return route.fulfill({ path: path.join("app/dist", url.pathname === "/" ? "index.html" : url.pathname) });
+    const file = path.join("app/dist", url.pathname);
+    if (!fs.existsSync(file)) return route.abort();
+    return route.fulfill({ path: file });
   });
   await page.addInitScript(({ id, scenario }) => {
     localStorage.open = id;
     const fetch = window.fetch.bind(window);
     window.fetch = async (...args) => {
+      if (scenario === "older" && String(args[0]).includes("/withdraw?")) return new Response("", { status: 405 });
       if (!String(args[0]).endsWith("/withdraw")) return fetch(...args);
       window.attempts = (window.attempts || 0) + 1;
       if (scenario === "refused") return new Response("{}", { status: 400 });
@@ -49,10 +50,7 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   const box = page.locator("main .composer textarea");
   const pictures = page.locator("main .composer img");
   const take = page.getByRole("button", { name: "Ta tillbaka", exact: true });
-  await take.waitFor().catch(async e=>{
-    console.log("status", (await api(thread)).items.map(i=>[i.kind,i.status]), "views",await page.locator("nav .thread").count(),await box.count(),await page.locator(".problem").count(),await page.locator(".lost").count());
-    throw e;
-  });
+  await take.waitFor();
   await box.fill("C");
   await page.locator("main .composer input[type=file]").setInputFiles({ name: "c.gif", mimeType: "image/gif", buffer: Buffer.from(c, "base64") });
   await pictures.first().waitFor();
@@ -60,10 +58,10 @@ async function probe(browser, scenario, origin, token, api, cwd) {
     Storage.prototype.setItem = () => { throw new DOMException("full", "QuotaExceededError"); };
   });
   await take.click();
-  const rejected = ["refused", "quota"].includes(scenario);
+  const rejected = ["refused", "quota", "older"].includes(scenario);
   if (rejected) {
     await page.locator("nav .toast").waitFor();
-    assert.equal(await page.evaluate(() => window.attempts || 0), scenario === "quota" ? 0 : 1);
+    assert.equal(await page.evaluate(() => window.attempts || 0), scenario === "refused" ? 1 : 0);
   } else {
     await page.waitForFunction(() => window.committed);
     if (scenario === "switch") {
@@ -77,13 +75,13 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   const expected = rejected ? "C" : "B\nC";
   for (let i = 0; i < 3; i++) {
     if (i || scenario === "reload") await page.reload();
-    console.log("checking draft", i, "server user count", (await api(thread)).items.filter(x=>x.kind==="user").length);
     await page.waitForFunction(text => document.querySelector("main .composer textarea")?.value === text, expected);
     assert.deepEqual(await pictures.evaluateAll(all => all.map(img => img.src.split(",")[1])), rejected ? [c] : [b, c]);
     const users = (await api(thread)).items.filter(i => i.kind === "user");
     assert.equal(users.length, rejected ? 2 : 1);
     assert.equal(users.filter(i => i.text === "B").length, Number(rejected));
   }
+  assert.deepEqual(errors, []);
   await page.close();
 }
 
@@ -115,7 +113,7 @@ async function run() {
     for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) {
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
-        for (const scenario of ["reload", "lost", "success", "switch", "refused", "quota"]) {
+        for (const scenario of ["reload", "lost", "success", "switch", "older", "refused", "quota"]) {
           console.log(name, scenario);
           await probe(browser, scenario, origin, token, api, cwd);
         }

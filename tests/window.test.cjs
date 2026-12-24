@@ -77,6 +77,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  if (url.pathname==="/api/trust") return route.fulfill({json:{trusted:false,git:false}});
  if (url.pathname==="/api/state") return route.fulfill({json:{folders:[],threads,claude:true,limit:null}});
  if (url.pathname==="/api/threads/trial") return route.fulfill({json:{rev:1,items:[item]}});
+ if (url.pathname==="/api/threads/trial/withdraw" && route.request().method()==="GET") return route.fulfill({json:{withdrawn:false}});
  if (url.pathname==="/api/threads/trial/withdraw") { await withdrawal; return route.fulfill({json:{}}); }
  if (url.pathname==="/api/threads") {await delay;return route.fulfill({status:503,json:{error:"Provfel"}})}
  if(url.pathname.startsWith("/api/")) return route.fulfill({json:{}});

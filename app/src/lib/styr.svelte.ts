@@ -253,13 +253,15 @@ class Styr {
     }
   }
 
+  async #withdrawn(id: string, uuid: string): Promise<boolean> {
+    const receipt = await this.call("GET", `/api/threads/${id}/withdraw?${new URLSearchParams({ uuid })}`);
+    if (typeof receipt.withdrawn !== "boolean") throw new Error("Missing withdrawal receipt.");
+    return receipt.withdrawn;
+  }
+
   async #recover(id: string, items: Item[]) {
     try {
-      const ok = await reconcileWithdrawals(id, items, async uuid => {
-        const receipt = await this.call("GET", `/api/threads/${id}/withdraw?${new URLSearchParams({ uuid })}`);
-        if (typeof receipt.withdrawn !== "boolean") throw new Error("Missing withdrawal receipt.");
-        return receipt.withdrawn;
-      });
+      const ok = await reconcileWithdrawals(id, items, uuid => this.#withdrawn(id, uuid), this.#withdrawing);
       if (!ok) this.say("Could not restore a saved message. Free some space and reopen Styr.");
     } catch {
       this.say("Could not verify the withdrawal. The saved copy will be checked on reconnect.");
@@ -368,6 +370,17 @@ class Styr {
     this.#withdrawing.add(uuid);
     const notice = this.toast;
     try {
+      // Verify receipt support before deletion. A stale row may already have a receipt.
+      const withdrawn = await this.#withdrawn(id, uuid).catch(() => null);
+      if (withdrawn === null) {
+        this.say("Could not check the message. Reconnect or update the server before taking it back.");
+        return;
+      }
+      if (withdrawn) {
+        if (!settleWithdrawal(id, uuid, true)) this.say("Free some space and reopen Styr to restore the saved message.");
+        await this.#read(id);
+        return;
+      }
       const images = await Promise.all(message.images.map(i => this.pictureData(i))).catch(() => null);
       if (!images || !prepareWithdrawal(id, { uuid, text, images })) {
         this.say("Could not save a copy. The message is still in the thread.");
@@ -377,9 +390,13 @@ class Styr {
         await this.call("POST", `/api/threads/${id}/withdraw`, { uuid });
       } catch (e) {
         this.say((e as Error).message);
-        if (e instanceof Rejected) settleWithdrawal(id, uuid, false);
+        if (e instanceof Rejected) {
+          const removed = await this.#withdrawn(id, uuid).catch(() => null);
+          if (removed !== null) settleWithdrawal(id, uuid, removed);
+        }
+        this.#withdrawing.delete(uuid);
         if (this.#loading.has(id)) this.#refresh.add(id);
-        else await this.#read(id);
+        else void this.#read(id);
         return;
       }
       if (!settleWithdrawal(id, uuid, true)) this.say("Free some space and reopen Styr to restore the saved message.");
