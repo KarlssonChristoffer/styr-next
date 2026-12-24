@@ -230,12 +230,38 @@ impl Store {
     }
 
     /// Takes in a message with its pictures, all of it or nothing. False when it is here already: the window sent it twice.
+    /// An error when its ID belongs to another message, which would otherwise be lost while the window believes it was sent.
     pub fn take_message(&self, thread: &str, item: &mut Item, pictures: &[Image]) -> Result<bool> {
         let mut db = self.db();
         let all = db.transaction()?;
         let new = Self::insert_message(&all, thread, item, pictures)?;
+        if !new && Self::is_another(&all, thread, item, pictures)? {
+            anyhow::bail!("This message ID already belongs to another message. Nothing was sent. Send it as a new message.");
+        }
         all.commit()?;
         Ok(new)
+    }
+
+    /// True only when what is saved under the message's ID proves that it was another one. The receipt always knows the
+    /// thread. The content is gone once the message was taken back or sent again, and can be damaged: that proves nothing.
+    fn is_another(db: &Connection, thread: &str, item: &Item, pictures: &[Image]) -> Result<bool> {
+        let Body::User { uuid, text, .. } = &item.body else { return Ok(false) };
+        if Self::receipt(db, uuid)?.is_some_and(|t| t != thread) {
+            return Ok(true);
+        }
+        let saved = "SELECT data FROM items WHERE thread = ?1 AND json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'uuid' = ?2";
+        let saved: Option<String> = db.query_row(saved, params![thread, uuid], |r| r.get(0)).optional()?;
+        let Some(Ok(Body::User { text: was, images, .. })) = saved.map(|data| serde_json::from_str(&data)) else { return Ok(false) };
+        if was != *text || images.len() != pictures.len() {
+            return Ok(true);
+        }
+        for (id, p) in images.iter().zip(pictures) {
+            let same = "SELECT media = ?2 AND bytes = ?3 FROM images WHERE id = ?1";
+            if db.query_row(same, params![id, p.media, p.bytes], |r| r.get(0)).optional()? == Some(false) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The thread a message went to, when it is here already.
