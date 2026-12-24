@@ -79,30 +79,59 @@ export function forgetCheckpoint(key: string) {
 export function checkpoint(key: string, value: object) {
   const old = pinOf(sessionStorage.getItem(key));
   const raw = JSON.stringify(value);
-  let saved = raw;
-  let pin;
-  if (raw.length >= 5 * 1024 * 1024) {
-    const picturePin = crypto.randomUUID();
-    saved = pack({ ...value, picturePin });
-    const ids = references(saved);
-    if (ids.length) {
-      pin = pinPrefix + picturePin;
-      localStorage.setItem(pin, JSON.stringify(ids));
+  // A second inline image may exceed the remaining quota even below 5 MiB.
+  if (raw.length < 5 * 1024 * 1024) {
+    try {
+      sessionStorage.setItem(key, raw);
+      releasePin(old);
+      return;
+    } catch (error) {
+      if (!byData.size) throw error;
     }
+  }
+  // Text-only changes can keep a pin even when shared storage is full.
+  const picturePin = old && owned.has(old) ? old.slice(pinPrefix.length) : crypto.randomUUID();
+  let saved = pack({ ...value, picturePin });
+  const ids = references(saved);
+  if (!ids.length) {
+    sessionStorage.setItem(key, raw);
+    releasePin(old);
+    return;
+  }
+  let pin = pinPrefix + picturePin;
+  if (pin === old) {
+    if (localStorage.getItem(pin) === JSON.stringify(ids)) {
+      sessionStorage.setItem(key, saved);
+      return;
+    }
+    const next = crypto.randomUUID();
+    saved = pack({ ...value, picturePin: next });
+    pin = pinPrefix + next;
+  }
+  try {
+    localStorage.setItem(pin, JSON.stringify(ids));
+  } catch {
+    // At quota the tab can still use its staged bytes. restorePins retries
+    // publication on reload before collection. Missing bytes stay visible.
+    sessionStorage.setItem(key, saved);
+    releasePin(old);
+    return;
   }
   try {
     sessionStorage.setItem(key, saved);
   } catch (error) {
-    if (pin) localStorage.removeItem(pin);
+    localStorage.removeItem(pin);
     throw error;
   }
-  if (pin) {
-    void ownPin(pin).then(held => {
-      if (held && pinOf(sessionStorage.getItem(key)) !== pin) releasePin(pin);
-    }).catch(() => {
-      // Retain the reference if ownership cannot be established.
-    });
-  }
+  // This random pin was just created by this document. It can be replaced
+  // synchronously in pagehide before the first lock callback ever runs.
+  owned.set(pin, () => {});
+  void ownPin(pin).then(held => {
+    if (!held) owned.delete(pin);
+    else if (pinOf(sessionStorage.getItem(key)) !== pin) releasePin(pin);
+  }).catch(() => {
+    owned.delete(pin);
+  });
   releasePin(old);
 }
 
