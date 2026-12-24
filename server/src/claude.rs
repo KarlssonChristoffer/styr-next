@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, ready};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -44,15 +44,19 @@ pub enum Stage {
 }
 
 /// An answer on its way to the engine. The thread and the writer share it, and its lock decides which of them was first.
-pub struct Answer(Mutex<Stage>);
+pub struct Answer {
+    stage: Mutex<Stage>,
+    /// What closed this particular reply while its receipt was pending.
+    pub(crate) failure: OnceLock<&'static str>,
+}
 
 impl Answer {
     pub(crate) fn waiting() -> Self {
-        Self(Mutex::new(Stage::Waiting))
+        Self { stage: Mutex::new(Stage::Waiting), failure: OnceLock::new() }
     }
 
     fn stage(&self) -> std::sync::MutexGuard<'_, Stage> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.stage.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// From now on no more of it is written, unless all of it already was. Says how far it had come. After `Begun` the

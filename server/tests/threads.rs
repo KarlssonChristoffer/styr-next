@@ -738,7 +738,7 @@ async fn a_yes_to_an_agent_that_has_ended_is_not_told_as_delivered() {
     let yes = json!({ "request": open_ask(&items), "choice": "allow" });
     let path = format!("/api/threads/{t}/answer");
     let (status, body) = styr.post(&path, yes.clone()).await;
-    assert_eq!((status, &body["error"]), (400, &json!("The agent ended before it got your answer.")));
+    assert_eq!((status, &body["error"]), (400, &json!("Styr could not confirm delivery of your answer.")));
     let items = styr.until(&t, "failed", |t, i| t["state"] == "failed" && of(i, "turn").len() == 1).await;
     let ask = of(&items, "ask")[0];
     assert_eq!((&ask["status"], &ask["answer"]["choice"]), (&json!("gone"), &json!("allow")), "what the user said is kept");
@@ -970,18 +970,10 @@ async fn a_busy_agent_that_dies_leaves_the_choice_that_was_on_its_way() {
     };
     let all = futures::future::join_all((0..8).map(|_| one())).await;
     let kept = ("gone".to_string(), Some("allow".to_string()));
-    let stopped = all.iter().filter(|(_, error)| error == "The agent was stopped before it got your answer.").count();
-    assert_eq!(stopped, 0, "no Stop was requested in {} crashes", all.len());
     for (_, error) in &all {
-        assert!(
-            matches!(
-                error.as_str(),
-                Some(
-                    "The agent ended. Styr could not confirm delivery of your answer." | "Styr could not confirm delivery of your answer."
-                )
-            ),
-            "{error}"
-        );
+        let ended = "The agent ended. Styr could not confirm delivery of your answer.";
+        let unknown = "Styr could not confirm delivery of your answer.";
+        assert!(error == ended || error == unknown, "no Stop was requested: {error}");
     }
     let lost = all.iter().filter(|(run, _)| run.iter().any(|found| *found != kept)).count();
     assert_eq!(lost, 0, "of {}: {all:?}", all.len());

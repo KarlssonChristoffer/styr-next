@@ -19,6 +19,7 @@ const IDLE_STOP: i64 = 30 * 60_000;
 const STOP_GRACE: Duration = Duration::from_secs(8);
 /// How long an answer keeps the thread to itself. Getting it to the engine takes far less, unless the engine is not reading.
 const ANSWER_HOLD: Duration = Duration::from_millis(250);
+const UNCONFIRMED: &str = "Styr could not confirm delivery of your answer.";
 /// Kinds of pictures that go both ways.
 pub const PICTURES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const LONG_TEXT: usize = 20_000;
@@ -103,6 +104,9 @@ impl Live {
         let mut torn = false;
         self.answering.retain(|_, answer| {
             let was = answer.take_back();
+            if self.stopping && was == Stage::Waiting {
+                answer.failure.get_or_init(|| "The agent was stopped before it got your answer.");
+            }
             torn |= was == Stage::Begun;
             was == Stage::Written
         });
@@ -660,6 +664,7 @@ impl Threads {
             if live.asks.values().any(|item| live.answering.contains_key(item)) {
                 // An answer is stuck on its way and could still arrive after a no. Ending the engine takes a moment, in which
                 // it could read again.
+                live.stopping = true;
                 self.drop_engine(&mut live);
                 self.end_turn(&mut live, "stopped", None);
                 return Ok(());
@@ -832,13 +837,14 @@ impl Threads {
                 arrived
             }
         };
+        // The thread may already be on another turn. Only report a cause observed for this reply.
+        let failure = mine.as_ref().and_then(|a| a.failure.get()).copied().unwrap_or(UNCONFIRMED);
         if !live.answering.get(&item).zip(mine.as_ref()).is_some_and(|(now, mine)| Arc::ptr_eq(now, mine)) {
-            // A stop or a failed turn took it back and closes the question.
-            bail!("The agent was stopped before it got your answer.");
+            bail!(failure);
         }
         live.answering.remove(&item);
         if live.asks.get(&engine_id) != Some(&item) {
-            bail!("The question closed before your answer counted.");
+            bail!(failure);
         }
         live.asks.remove(&engine_id);
         self.edit(&mut live, item, false, |b| {
@@ -858,7 +864,7 @@ impl Threads {
             // It hears nothing more, not even a stop. Ending what is left of it lets `on_gone` close the turn and say why.
             proc.kill();
         }
-        bail!("The agent ended before it got your answer.")
+        bail!(failure)
     }
 
     /// Closes what something left in the background asked, when the engine that would hear the answer is gone.
@@ -1369,6 +1375,7 @@ impl Threads {
             self.edit(live, item, false, |body| {
                 close(body, "gone");
             });
+            self.add(live, Body::Note { text: "Styr refused both questions because the agent used the same ID for both.".into() });
             self.after_ask(live);
             return;
         }
@@ -1490,6 +1497,11 @@ impl Threads {
     }
 
     fn on_gone(self: &Arc<Self>, live: &mut Live, code: Option<i32>, said: &str) {
+        for item in live.asks.values() {
+            if let Some(answer) = live.answering.get(item) {
+                answer.failure.get_or_init(|| "The agent ended. Styr could not confirm delivery of your answer.");
+            }
+        }
         live.proc = None;
         live.run = 0;
         live.background.clear();
