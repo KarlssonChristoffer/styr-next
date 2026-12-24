@@ -1,6 +1,6 @@
 # Drift och säkerhet
 <!-- för: Christoffer -->
-<!-- covers: server/src/main.rs, server/src/ssh.rs, server/src/api.rs, shell/installer.nsh, app/src/lib/outbox.ts, .github/workflows/styr.yml -->
+<!-- covers: server/src/main.rs, server/src/ssh.rs, server/src/api.rs, shell/src/main.rs, shell/installer.nsh, app/src/lib/outbox.ts, .github/workflows/styr.yml -->
 
 ## Var arbetet körs
 
@@ -23,7 +23,9 @@ Vid avbrott under första meddelandet återställs texten. Se efter om tråden r
 
 ## Återställning
 
-1. Låt aktiva jobb avslutas. Avsluta servern med det installerade programmets `--quit` och kontrollera att den har stannat. Att stänga fönstret räcker inte.
+1. Låt aktiva jobb avslutas. Stäng först fönstret för den version du ska säkerhetskopiera. Kör sedan samma programs `--quit` och kontrollera att rätt server har stannat innan du kopierar filer.
+   Med `STYR_HOME` satt måste du använda exakt samma datamapp även för `--quit`. Då avslutas bara den mappens server. Ett öppet fönster kan starta servern igen.
+   Kör aldrig `--quit` utan `STYR_HOME` för en separat provkopia. Det kan stänga ordinarie Styr.
 2. Kopiera hela datamappen `%USERPROFILE%\.styr` eller mappen från STYR_HOME till privat lagring med samma åtkomstskydd. Bevara SQLite-filerna tillsammans. Kopian innehåller en lokal nyckel. Fönstrets utkast och fjärrdatorns arbetsfiler ingår inte.
 3. Behåll föregående installationsfil. Vid fel, stoppa servern och spara även den nya mappen separat. Prova föregående version med en kopia av säkerhetskopian i en avskild miljö innan du återgår till den. Jämför sista meddelandet och bilderna. Återställning är ännu inte verifierad på din dator.
 
