@@ -300,3 +300,48 @@ test.each([false, true])("a stale reconcile leaves a newer pending copy of the s
   await resumed.reconcileWithdrawals("a", [], yes);
   expect(resumed.drafts.a).toBe("newer\nC");
 });
+
+test("a second revision gap stops even when the missing update concerns a pending withdrawal", async () => {
+  const { d, styr, reads, receipt } = await secondWindow();
+  styr.hear({ t: "drop", thread: "a", rev: 8, id: 1 });
+  reads[0]({ rev: 5, items: [queued] });
+  await vi.waitFor(() => expect(reads).toHaveLength(2));
+  styr.hear({ t: "drop", thread: "a", rev: 11, id: 2 });
+  reads[1]({ rev: 9, items: [{ ...queued, id: 2, status: "failed" }] });
+  await vi.waitFor(() => expect(styr.toast?.text).toContain("out of sync"));
+  expect(reads).toHaveLength(2);
+  expect(styr.talks.a).toBeUndefined();
+  expect(receipt).not.toHaveBeenCalled();
+  expect(d.hasWithdrawals("a")).toBe(true);
+});
+
+test("a contiguous drop on the retry still gets a fresh snapshot", async () => {
+  const { d, styr, reads, receipt } = await secondWindow();
+  receipt.mockReturnValue({ withdrawn: true });
+  styr.hear({ t: "drop", thread: "a", rev: 8, id: 1 });
+  reads[0]({ rev: 5, items: [queued] });
+  await vi.waitFor(() => expect(reads).toHaveLength(2));
+  styr.hear({ t: "drop", thread: "a", rev: 10, id: 2 });
+  reads[1]({ rev: 9, items: [{ ...queued, id: 2, status: "failed" }] });
+  await vi.waitFor(() => expect(reads).toHaveLength(3));
+  reads[2]({ rev: 10, items: [] });
+  await vi.waitFor(() => expect(d.drafts.a).toBe("B\nC"));
+  expect(receipt).toHaveBeenCalledTimes(1);
+  expect(d.pictures.a).toEqual([...b.images, ...c]);
+  expect(d.hasWithdrawals("a")).toBe(false);
+});
+
+test.each([
+  { rev: -1, items: [] },
+  { rev: 5, items: [{ ...queued, uuid: undefined }] },
+  { rev: 5, items: null },
+])("invalid history cannot settle a withdrawal ($rev, $items)", async history => {
+  const { d, styr, reads, receipt } = await secondWindow();
+  reads[0](history);
+  await tick();
+  expect(receipt).not.toHaveBeenCalled();
+  expect(styr.talks.a).toBeUndefined();
+  expect(d.hasWithdrawals("a")).toBe(true);
+  expect(d.drafts.a).toBe("C");
+  expect(styr.toast?.text).toContain("Incomplete thread history");
+});
