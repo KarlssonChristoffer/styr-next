@@ -61,4 +61,7 @@
   .reply :global(:is(.hljs-number, .hljs-literal, .hljs-symbol)) { color: #dfb57c; }
   .reply :global(:is(.hljs-title, .hljs-name, .hljs-section)) { color: #9dbbe8; }
   .reply :global(.hljs-deletion) { color: var(--red); }
+  @media (max-height: 640px) {
+    .reply { font-size: 14px; line-height: 20px; }
+  }
 </style>

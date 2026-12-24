@@ -102,6 +102,7 @@
             <p>{folder}</p>
             <p>En mapp kan ha egna inställningar för Claude Code, och de kan starta program så fort en agent startar där. Säg ja till dina egna projekt. Har du hämtat mappen från någon annan, titta i den först.</p>
             <button class="btn main" onclick={trust}>Ja, jag litar på den</button>
+            <small>Godkänn mappen för att kunna skicka.</small>
           </div>
         {/if}
       {/snippet}
@@ -114,10 +115,7 @@
         {/if}
       {/snippet}
     </Composer>
-    {#if folder && !editing}
-      {#if trusted === false}<p>Du behöver godkänna mappen innan du kan skicka.</p>
-      {:else}<p title={folder}>{folder}</p>{/if}
-    {/if}
+    {#if folder && !editing && trusted !== false}<p title={folder}>{folder}</p>{/if}
     {#if !editing && recent.length}
       <div class="recent">
         {#each recent as f (f)}<button onclick={() => choose(f)} title={f}><Icon name="folder" size={14} />{base(f)}</button>{/each}
@@ -143,6 +141,7 @@
   input:focus { border-color: var(--accent); }
   small { color: var(--muted); overflow-wrap: anywhere; }
   .trust { padding: 16px; border-bottom: 1px solid var(--line); }
+  .trust small { display: inline-block; padding: 4px 8px; }
   .trust h2 { font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
   .trust p { margin: 4px 0 12px; padding: 0; font-size: 14px; line-height: 20px; color: var(--text-2); }
   .recent { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 12px; padding: 0 4px; }

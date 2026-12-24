@@ -167,7 +167,7 @@
             {#if receipts[m.status]}
               <Mine text={m.text} images={m.images}>{#snippet receipt()}
                 {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} meddelanden läses` : "Läses"} så fort agenten är klar med steget</span>{/if}
-                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Läs nu</button>{/if}
+                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Låt agenten läsa nu</button>{/if}
                 {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Skicka nu</button>{/if}
                 {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>Ta bort</button>{/if}{/snippet}</Mine>
             {:else}<Mine text={m.text} images={m.images} />{/if}
@@ -184,7 +184,7 @@
           {const t = $derived(row.item)}
           <div class="row turn">
             {#if t.error}<div class="error">{#if plain(t.error)}<p>{plain(t.error)}</p><details><summary>Visa felet</summary>{t.error}</details>{:else}<p>{t.error}</p>{/if}</div>{/if}
-            <span>{t.result === "done" ? "Klar" : t.result === "stopped" ? "Du stoppade" : t.result === "interrupted" ? "Avbröt för att läsa ditt meddelande" : "Avbröts"}{t.ms > 1000 && t.result !== "interrupted" ? ` efter ${took(t.ms)}` : ""}</span><span>· {ago(t.ts, now)}</span>
+            <span>{t.result === "done" ? "Klar" : t.result === "stopped" ? "Du stoppade" : t.result === "interrupted" ? "Avbröt för att läsa ditt meddelande" : "Avbröts"}{t.ms > 1000 && t.result !== "interrupted" ? ` efter ${took(t.ms)}` : ""}</span><span>·</span><span>{ago(t.ts, now)}</span>
             {#if t.result === "done"}<button onclick={() => copy(rows.indexOf(row))} aria-label="Kopiera svaret" title="Kopiera svaret"><Icon name={copied === row.key ? "check" : "copy"} size={14} /></button>{/if}
             {#if t.result === "failed" && i === shown.length - 1}<button class="again" onclick={() => styr.send(thread.id, GO_ON, [])}>Försök igen</button>{/if}
           </div>
@@ -235,4 +235,9 @@
   summary:hover { color: var(--text); }
   .to-end { position: absolute; left: 50%; bottom: 12px; translate: -50%; display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px 0 8px; border-radius: 16px; font-size: 13px; background: var(--raised); border: 1px solid var(--line-strong); color: var(--text-2); }
   .to-end:hover { background: var(--hover); color: var(--text); }
+  @media (max-height: 640px) {
+    .inner { padding: 12px; }
+    .row { margin-top: 8px; }
+    .answer .author { margin-bottom: 0; }
+  }
 </style>

@@ -37,7 +37,7 @@
   {#if since > 2000}<span class="time">{took(since)}</span>{/if}
   {#if a?.phase === "starting" && since > 15_000}<span class="time">Det tar längre än vanligt</span>{/if}
   {#if left}<button class="steps" onclick={() => (open = !open)} aria-expanded={open} title={at?.text ?? "Agentens lista"}>Steg {Math.min(list.length - left + 1, list.length)} av {list.length}</button>{/if}
-  <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} title="Stoppa agenten (Esc)">Stoppa <kbd>Esc</kbd></button>
+  <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} title="Stoppa agenten (Esc)">Stoppa agenten <kbd>Esc</kbd></button>
 </div>
 
 <style>
@@ -56,4 +56,8 @@
   button { flex: none; height: 32px; padding: 0 12px; border-radius: var(--r-m); color: var(--muted); font-weight: 500; }
   button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
   kbd { margin-left: 4px; font-size: 11px; opacity: 0.7; }
+  @media (max-height: 640px) {
+    .now { height: 32px; padding: 0 8px; gap: 8px; }
+    button { padding: 0 4px; }
+  }
 </style>

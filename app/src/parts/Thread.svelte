@@ -91,7 +91,7 @@
   {#if thread.archived}
     <button class="btn quiet" onclick={() => styr.change(thread.id, { archived: false })}>Avslutad<span class="back">Ta tillbaka</span></button>
   {:else}
-    <button class="btn quiet" disabled={thread.state === "working"} onclick={finish} onblur={() => (sure = false)} title={thread.state === "working" ? "Stoppa agenten först, så går tråden att avsluta" : "Lägg undan tråden (Ctrl+E). Den finns kvar under Avslutade."}>{#if sure && loose}<span class="loose">{loose}</span>Avsluta ändå{:else}<Icon name="check" />Avsluta{/if}</button>
+    <button class="btn quiet" disabled={thread.state === "working"} onclick={finish} onblur={() => (sure = false)} title={thread.state === "working" ? "Stoppa agenten först, så går tråden att avsluta" : "Lägg undan tråden (Ctrl+E). Den finns kvar under Avslutade."}>{#if sure && loose}<span class="loose">{loose}</span>Avsluta ändå{:else}<Icon name="check" />Avsluta tråd{/if}</button>
   {/if}
 </header>
 
@@ -126,4 +126,10 @@
   .back { color: var(--accent); }
   .talk { position: relative; flex: 1; min-height: 0; }
   .foot { width: 100%; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 0 24px 20px; }
+  @media (max-height: 640px) {
+    header { padding: 8px 16px; }
+    header p { margin-top: 0; }
+    h1 { font-size: 16px; }
+    .foot { padding: 0 16px 8px; }
+  }
 </style>

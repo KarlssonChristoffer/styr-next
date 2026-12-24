@@ -47,7 +47,7 @@
     ask.what === "question"
       ? []
       : [
-          { name: ask.what === "plan" ? "Kör planen" : "Tillåt", run: () => answer("allow") },
+          { name: ask.what === "plan" ? "Kör planen" : "Tillåt en gång", run: () => answer("allow") },
           ...(ask.what === "permission" && ask.rules.length ? [{ name: "Tillåt i hela tråden", run: () => answer("allow_thread") }] : []),
           { name: ask.what === "plan" ? "Inte så" : "Neka", run: () => answer("deny") },
         ],
@@ -186,7 +186,7 @@
     </div>
     <footer>
       {#each acts as a, i (a.name)}
-        <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1, marked: mark === i }]} disabled={sending} onclick={a.run}>{a.name}<kbd>{i + 1}</kbd></button>
+        <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1, marked: mark === i }]} disabled={sending} onclick={a.run}>{a.name}{#if !typing}<kbd>{i + 1}</kbd>{/if}</button>
       {/each}
       {#if typing}<span class="hint">Enter skickar ditt svar i stället</span>{:else if mark >= 0}<span class="hint">Enter väljer</span>{/if}
       {#if ask.what === "permission" && covers}<p class="covers">Hela tråden betyder: {covers}</p>{/if}
@@ -217,9 +217,15 @@
   .plus { background: var(--green-bg); color: var(--green); }
   .minus { background: var(--red-bg); color: var(--red); }
   footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 16px; }
-  footer kbd { width: auto; height: auto; background: none; color: inherit; opacity: 0.55; font-size: 11px; }
+  footer kbd { border: 1px solid currentColor; background: none; color: inherit; opacity: 0.8; font-size: 11px; }
   .btn.marked { box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--accent); }
   .extra { margin-top: 4px; color: var(--amber); }
   .hint { margin-left: auto; font-size: 12px; color: var(--muted); }
   .covers { width: 100%; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  @media (max-height: 640px) {
+    header, footer { padding: 8px 12px; }
+    .what { margin: 0 12px; max-height: 22vh; }
+    pre { padding-block: 4px; }
+    h2 { font-size: 14px; }
+  }
 </style>

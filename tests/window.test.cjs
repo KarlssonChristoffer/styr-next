@@ -112,6 +112,10 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  assert(start.y < 200,"Short conversation starts near the thread header");
  assert.equal(await page.locator("nav [aria-current=true] .project").innerText(),"studio · drift");
  await page.setViewportSize({width:760,height:480});
+ const clip = await page.locator("main .view").boundingBox();
+ const prompt = await page.locator("main .row.mine").boundingBox();
+ assert(prompt.y >= clip.y,"Keep the short instruction visible above the permission");
+ assert(await page.getByRole("button",{name:/Tillåt en gång/}).isVisible());
  for (const selector of ["main .ask","main textarea","button.send","main .stop"]) {
    const rect = await page.locator(selector).boundingBox();
    assert(rect.y >= 0 && rect.y + rect.height <= 480 && rect.x + rect.width <= 760,selector);

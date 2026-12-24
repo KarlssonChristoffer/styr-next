@@ -1,13 +1,12 @@
-<!-- Styr's own mark: nine dots that say how a thread stands. They pour while it works, form a question when it waits
-     for the user, and rest when it does. -->
+<!-- Styr's own mark: nine dots show the state even with motion disabled. -->
 <script lang="ts">
   let { state }: { state: "working" | "you" | "failed" | "unread" | "rest" | "done" } = $props();
-  const on: Record<string, number[]> = { you: [1, 4, 7], failed: [0, 2, 4, 6, 8], unread: [4], rest: [], done: [] };
+  const on: Record<string, number[]> = { working: [0, 3, 4, 6, 8], you: [1, 4, 7], failed: [0, 2, 4, 6, 8], unread: [4], rest: [], done: [] };
 </script>
 
 <span class="mark {state}" aria-hidden="true">
   {#each { length: 9 } as _, i (i)}
-    <i class={{ on: on[state]?.includes(i) }} style:--d="{((i % 3) + Math.floor(i / 3)) * 130}ms"></i>
+    <i class={{ on: on[state]?.includes(i) }}></i>
   {/each}
 </span>
 
@@ -20,9 +19,5 @@
   .unread, .working { color: var(--accent); }
   .unread i.on { transform: scale(2); border-radius: 1px; }
   .rest, .done { color: var(--muted); }
-  .working i { animation: pour 1.3s var(--d) infinite; }
-  @keyframes pour {
-    0%, 60%, 100% { opacity: 0.22; }
-    25% { opacity: 1; }
-  }
+  .working i.on { border-radius: 50%; }
 </style>

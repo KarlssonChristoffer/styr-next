@@ -109,7 +109,7 @@
               <span class="project"><Mark state={mark(t)} /><span>{project(t.cwd)}</span></span>
               <span class="title">{t.title}{#if twins.has(t.title) && when(t.created, now) !== when(t.updated, now)}<i>{when(t.created, now)}</i>{/if}</span>
               <time>{when(t.state === "working" && t.activity ? t.activity.since : t.updated, now)}</time>
-              <span class={["meta", { roomy: t.state === "needs_you" }]}>{#if lines[t.id] && !named(t)}{lines[t.id]}{:else}{#if lost(t)}<span class="you">Meddelandet kom inte fram</span>{:else if status(t)}<span class={[mark(t), { ask: !t.archived && t.state === "idle" && !!t.question }]}>{status(t)}</span>{/if}{#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Utkast</span>{/if}{/if}</span>
+              <span class={["meta", { roomy: t.state === "needs_you" }]}>{#if lines[t.id] && !named(t)}{lines[t.id]}{:else}{#if lost(t)}<span class="you">Meddelandet kom inte fram</span>{:else if status(t)}<span class={[mark(t), { ask: !t.archived && t.state === "idle" && !!t.question }]}>{status(t)}</span>{/if}{#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Eget utkast</span>{/if}{/if}</span>
             </button>
           {/each}
         {/if}
@@ -133,7 +133,7 @@
   strong { gap: 10px; font-size: 21px; letter-spacing: -0.7px; }
   .new { gap: 6px; padding: 9px 12px; border-radius: var(--r-m); background: var(--raised); font-weight: 550; }
   .project { min-width: 0; gap: 8px; color: var(--muted); font-size: 12px; font-weight: 500; }
-  .project span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .project span { color: var(--text-2); font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .search:focus-within { border-color: var(--accent); }
   .search kbd { font-size: 11px; }
   .thread.waiting { background: rgb(243 188 112 / 6%); }

@@ -24,7 +24,7 @@
     ...listed.filter((m) => m.value !== "default" && (!m.value.startsWith("claude-") || m.value === model)).map((m) => ({ value: m.value as string | null, name: m.displayName, about: m.description }))]);
   const modes = $derived([usual(MODES[(mode ? null : modeNow) ?? styr.engine?.mode ?? ""]?.name ?? ""), ...Object.entries(MODES).map(([value, m]) => ({ value: value as string | null, ...m }))]);
   const modelName = $derived(model ? (listed.find((m) => m.value === model)?.displayName ?? short(model)) : modelNow ? short(modelNow) : (/(Opus|Sonnet|Haiku|Fable)( \d[\d.]*)?/.exec(listed.find((m) => m.value === "default")?.description ?? "")?.[0] ?? "Standardmodell"));
-  const modeName = $derived(MODES[modeNow ?? mode ?? styr.engine?.mode ?? ""]?.name ?? "Som i Claude Code");
+  const modeName = $derived(MODES[modeNow ?? mode ?? styr.engine?.mode ?? ""]?.name ?? "Behörighet som i Claude Code");
 </script>
 
 <Pick up label="Hur fritt agenten arbetar" value={mode} options={modes} onpick={onmode}>

@@ -31,4 +31,8 @@
   .box > button:hover { color: var(--text); }
   .images { display: flex; flex-wrap: wrap; gap: 8px; padding: 6px 0; }
   .receipt { display: flex; gap: 12px; margin-top: 4px; min-height: 20px; font-size: 13px; color: var(--muted); }
+  @media (max-height: 640px) {
+    .box { padding: 8px 12px; max-width: 100%; }
+    p { font-size: 14px; line-height: 20px; }
+  }
 </style>
