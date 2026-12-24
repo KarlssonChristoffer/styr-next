@@ -47,11 +47,13 @@ At server startup an indexed SQLite update marks user items still sending or que
 The optional SQLite benchmark uses synthetic data. Run `cargo test --release --locked -p styrd --lib history_speed -- --ignored --nocapture`. It excludes HTTP, the webview and rendering.
 
 ## Reading the window
-<!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/take-back.test.cjs -->
+<!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/take-back.test.cjs, tests/reply-redraw.test.cjs -->
 
 The window and sample preview use English even with a Swedish browser locale. Dates and times use en-GB in the device's time zone. Keep agent output, command descriptions and user messages in their original language. A message matching the retry prompt still shows its text and images. Permission scope describes what choosing “Allow in this thread” would grant before the user decides. Both Swedish and English server messages identify a pending queue warning or an unexpected Claude Code exit.
 
 The header uses the folder picker’s “Separate copy” label for worktrees, whether the folder name is clickable or plain text. Show all and Show less expand and collapse long messages without changing their text.
+
+Every whole-item update builds new rows for the thread. Reply.svelte derives its `text` and `done` props before using them, so only a reply whose text or state changed is parsed and sanitized again.
 
 Take back restores a queued or failed message to the composer after a successful withdrawal. Remove discards a local outbox entry. Only the original queue warning for this thread clears when the last waiting message is withdrawn.
 
@@ -87,32 +89,27 @@ To run the same-port test locally with permission for loopback, prepare the debu
 - Before a desktop release use the signed-in engine in a private scratch project. Check actual consent, denied actions, close/reopen, stop, crash and restart. Collect no raw prompts, credentials or profile files. Test upgrade and restore separately. Record the exact commit and outcomes in the PR.
 - CI uses read-only checkout, pinned actions and locked dependencies. Pushes to main and the active integration branch trigger the workflow, as do pull requests. The window job checks preview rollback under sh and Bash in a temporary home. Windows packaging starts after the window and the Linux and Windows server jobs pass. The macOS server tests run independently, so the installer artifact may appear while macOS is pending. Require every job, including macOS, to pass on the same commit before approving delivery. Test the Windows shell in release mode with the packaged Tauri custom protocol to reuse the compiled dependencies. Before upload, run the private simultaneous startup and same-port shutdown tests separately. Each exact filter must select and pass one test. Browser recovery and signed-in checks remain separate release checks. Review CI edits and dependency changes manually. Never install a package from an unreviewed branch on a live machine.
 
-### Four browser probes without a listener
+### Five browser probes without a listener
 
-From the same clean checkout, run `npm ci --prefix app` and `npm run build --prefix app`. From the repository root,
-pack the built window and tests together with `tar -cf probes.tar app/dist tests`. Copy `probes.tar` into a fresh private
-temporary directory in workshop. In that directory, use the existing Playwright installation and run the entire block
-in a separate shell. A missing file or failed probe must fail the run.
+<!-- covers: tools/browser-probes.sh, tools/browser-probes.test.sh, tests/ -->
+In an isolated workshop checkout, run `bash tools/browser-probes.sh <full-commit-sha>` with the reviewed SHA.
+The script requires that exact HEAD, exports the committed app and tests into a private temporary directory,
+builds offline with the locked packages in workshop's npm cache and uses workshop's existing Playwright installation.
+Uncommitted edits are excluded. No server build, port or GitHub Actions job is involved.
+A SHA mismatch exits with code 2. A missing package or failed probe stops the run. The temporary directory is removed on exit.
+Each probe must exit successfully and print exactly one `PROBE_OK <probe> <engine>` line for each of firefox, chrome and webkit after its assertions pass. A missing, repeated or unexpected result fails the run.
+Run `bash tools/browser-probes.test.sh` to check the SHA, early and late failures, missing WebKit results in both `take-back` and `reply-redraw`, duplicate Chrome and a complete run in a scratch repository.
 
-```sh
-tar -xf probes.tar || exit 1
-export NODE_PATH=/usr/local/lib/node_modules/@playwright/cli/node_modules
-for probe in tests/window.test.cjs tests/read-thread.test.cjs tests/approval-style.test.cjs tests/take-back.test.cjs
-do
-    node "$probe" || exit 1
-done
-```
-
-All four probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebKit. Check all three results per file.
+All five probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebKit. A complete run reports 15 results.
 
 - `window` covers SSH selection, draft recovery, withdrawal across thread switches, layout, search and permission decisions.
 - `read-thread` checks the unread list, scroll position, navigation to the next question and live completion.
 - `approval-style` checks permission controls, keyboard focus and status placement at three widths.
 - `take-back` checks competing notices and two confirmed withdrawals before the corresponding WebSocket removals.
+- `reply-redraw` counts HTML parses to check that an update redraws the changed reply and leaves the others alone.
 
 Set `SHOTS` to a temporary file prefix for Chrome screenshots of the window fixtures and approval views in all three engines.
-Remove the archive and temporary
-copies after checking the results. These probes cannot certify native behavior, connectivity or authentication.
+These probes cannot certify native behavior, connectivity or authentication.
 
 ## Folder approval and agent checks
 <!-- covers: server/src/copy.rs, server/src/copy_job.rs, server/tests/copy_recovery.rs, server/src/threads.rs, server/src/bin/fake_claude.rs, server/src/trust.rs, server/src/ssh.rs, server/tests/live.rs, server/tests/threads.rs, shell/build.rs, shell/capabilities/window.json -->
@@ -144,6 +141,6 @@ If a new image checkpoint exceeds session quota, try to save a text-only recover
 
 Web Locks serialize writes for a record. A stale window cannot replace another window's newer saved value. Keep the unsaved window open and copy its changes before reloading. The same applies if storage fills up. The key digest provides namespacing only. Drafts are unencrypted browser data, subject to quota and site-data deletion, and are outside the server database backup.
 
-For the opt-in browser test, use an isolated workspace with the built app, Playwright and its three browsers. With permission for temporary loopback ports, run `cargo build --locked -p styrd --bins` and `node tests/withdraw-recovery.test.cjs` from the root with the same Cargo target directory. It starts a private server and fake agent and checks lost responses, reloads, a stale second window, thread changes, rejection, replacing large images, a confirmed send with full session storage, an image competing with another server’s checkpoint, quota and a simulated older server. The four listener-free probes above remain separate.
+For the opt-in browser test, use an isolated workspace with the built app, Playwright and its three browsers. With permission for temporary loopback ports, run `cargo build --locked -p styrd --bins` and `node tests/withdraw-recovery.test.cjs` from the root with the same Cargo target directory. It starts a private server and fake agent and checks lost responses, reloads, a stale second window, thread changes, rejection, replacing large images, a confirmed send with full session storage, an image competing with another server’s checkpoint, quota and a simulated older server. The five listener-free probes above remain separate.
 
 The outgoing store keeps one entry per UUID. Reconnecting never replays unconfirmed user actions automatically.

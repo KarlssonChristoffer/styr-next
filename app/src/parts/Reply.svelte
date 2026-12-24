@@ -4,7 +4,10 @@
   import { openUrl } from "../lib/native";
 
   let { text, done = true }: { text: string; done?: boolean } = $props();
-  const parts = $derived(blocks(text));
+  // Props read through the thread's rows, which are new after every update. These stop an unchanged reply from being drawn again.
+  const said = $derived(text);
+  const ended = $derived(done);
+  const parts = $derived(blocks(said));
 
   async function click(e: MouseEvent) {
     const el = e.target as HTMLElement;
@@ -29,7 +32,7 @@
 <div class={["reply", { writing: !done }]} onclick={click}>
   {#each parts as part, i (i)}
     <!-- eslint-disable-next-line svelte/no-at-html-tags -- html() has made it safe -->
-    <div class="block">{@html html(done || i < parts.length - 1 ? part : settled(part), done || i < parts.length - 1)}</div>
+    <div class="block">{@html html(ended || i < parts.length - 1 ? part : settled(part), ended || i < parts.length - 1)}</div>
   {/each}
 </div>
 
