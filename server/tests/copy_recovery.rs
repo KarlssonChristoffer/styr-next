@@ -425,6 +425,31 @@ fn link(at: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The agent may spell the same Windows folder differently when reporting its working directory.
+#[cfg(windows)]
+#[test]
+fn a_copy_keeps_its_boundary_with_different_capitalization() -> Result<()> {
+    let dir = new_project()?;
+    let root = project(dir.path());
+    let copy = root.join(".claude").join("worktrees").join("example");
+    git(&root, &["worktree", "add", "--quiet", "--detach", copy.to_str().context("copy")?])?;
+    let paths = [root.join(r".Claude\Worktrees\example"), root.join(".CLAUDE/WORKTREES/example")];
+    for path in &paths {
+        assert_eq!(path.canonicalize()?, copy.canonicalize()?);
+        styrd::copy::stays_inside(path.to_str().context("folder")?, false)?;
+    }
+
+    let outside = dir.path().join("project-other");
+    std::fs::rename(&copy, &outside)?;
+    link(&copy, &outside)?;
+    for path in &paths {
+        let error = styrd::copy::stays_inside(path.to_str().context("folder")?, false).expect_err("outside copy");
+        assert!(error.to_string().contains("outside this project"));
+    }
+    unlink(&copy)?;
+    Ok(())
+}
+
 /// Takes away only the link.
 fn unlink(at: &Path) -> Result<()> {
     if cfg!(windows) {
