@@ -71,8 +71,13 @@ Kopiera inga nycklar från värddatorn.
 
 ## Prova utan att röra ett pågående jobb
 
-Skapa en tom Git-mapp i workshop med `mktemp -d`, `git init -b main`, en tom startcommit
-och `git switch -c ssh-probe`. Använd bara den mappen i provet.
+Skapa en tom Git-mapp i workshop. Använd bara den utskrivna sökvägen i provet.
+
+```sh
+d=$(mktemp -d) && cd "$d" && git init -q -b main &&
+  git -c user.name=Trial -c user.email=trial@example.invalid commit -q --allow-empty -m Start &&
+  git switch -q -c ssh-probe && pwd
+```
 
 - När programmet saknas kan du sätta `STYR_TEST_SSH` till provmappens fullständiga SSH-adress och köra
   `cargo test --locked -p styrd --test ssh_live -- --ignored`. Testet godkänner adressen i en tillfällig

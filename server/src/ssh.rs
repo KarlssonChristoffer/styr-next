@@ -8,6 +8,7 @@ pub(crate) struct Remote<'a> {
     path: &'a str,
 }
 
+const MISSING_AGENT: &str = "styr-ssh-missing-claude";
 const FORMAT: &str = "Ange ssh://namn/absolut/sökväg. Ange användare och port i SSH-inställningarna.";
 
 pub(crate) fn parse(cwd: &str) -> Result<Option<Remote<'_>>> {
@@ -56,7 +57,7 @@ impl Remote<'_> {
         ]);
         let mut script = format!("cd {} || exit 125; export PATH=\"$HOME/.local/bin:$PATH\"; ", quote(self.path));
         if program == "claude" {
-            script.push_str("command -v claude >/dev/null || exit 124; ");
+            script.push_str(&format!("command -v claude >/dev/null || {{ echo {MISSING_AGENT} >&2; exit 124; }}; "));
         }
         script.push_str("exec ");
         script.push_str(&quote(program));
@@ -71,7 +72,7 @@ impl Remote<'_> {
 
 pub(crate) fn reason(code: Option<i32>, stderr: String) -> String {
     match code {
-        Some(124) => {
+        Some(124) if stderr.lines().any(|line| line == MISSING_AGENT) => {
             "Fjärrdatorn hittar inte claude. Kontrollera att Claude Code är installerat för SSH-användaren i ~/.local/bin eller PATH."
                 .into()
         }
@@ -129,7 +130,7 @@ mod tests {
         assert_eq!(&args[args.len() - 3..args.len() - 1], ["--", "dev-box"]);
         let script = args.last().expect("shell command");
         assert!(script.starts_with(r"cd '/tmp/Åsa'\''s folder' || exit 125;"));
-        assert!(script.contains("command -v claude >/dev/null || exit 124;"));
+        assert!(script.contains("command -v claude") && script.contains(MISSING_AGENT));
         let git = target.command("git", &["status"])?;
         assert!(!git.get_args().last().expect("script").to_string_lossy().contains("claude"));
         assert!(script.ends_with(r"exec 'claude' '--model' 'a'\''b' '--resume' '$HOME; echo x'"));
@@ -138,7 +139,8 @@ mod tests {
 
     #[test]
     fn failures_explain_what_to_check() {
-        assert!(reason(Some(124), String::new()).contains("hittar inte claude"));
+        assert_eq!(reason(Some(124), "timeout".into()), "timeout");
+        assert!(reason(Some(124), MISSING_AGENT.into()).contains("hittar inte claude"));
         assert!(reason(Some(255), String::new()).contains("redan körs"));
         assert!(reason(Some(125), String::new()).contains("Mappen"));
         assert!(reason(Some(127), String::new()).contains("Claude Code"));
