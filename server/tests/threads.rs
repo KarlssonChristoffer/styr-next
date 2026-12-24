@@ -571,16 +571,225 @@ async fn reused_request_cannot_approve_a_different_command() {
 }
 
 #[tokio::test]
-async fn overlapping_request_ids_leave_no_decision_open() {
+async fn sequential_approval_then_denial_with_the_same_engine_id() {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
-    let t = styr.begin("overlap requests").await;
-    let items = styr.until(&t, "first", |_, i| !of(i, "ask").is_empty()).await;
-    let first = of(&items, "ask")[0]["request"].clone();
+    let t = styr.begin("reuse request").await;
+    let path = format!("/api/threads/{t}/v1/answer");
+    for (count, choice) in [(1, "allow"), (2, "deny")] {
+        let items = styr.until(&t, "next decision", |_, i| of(i, "ask").len() == count && open_ask(i).is_some()).await;
+        assert_eq!(styr.post(&path, json!({"request":open_ask(&items),"choice":choice})).await.0, 200);
+    }
+    assert!(said(&styr.done(&t).await).contains("second denied"));
+}
+
+/// Two requests open at once under one ID. Nobody can say which of them an answer is for, so none may be sent and nothing
+/// more may be asked by that agent. A restart keeps the reason, and the next agent can use the ID again.
+async fn overlapping_requests(prompt: &str, attempted: bool) {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin(prompt).await;
+    let request = open_ask(&styr.until(&t, "first", |_, i| open_ask(i).is_some()).await);
+    let first = if attempted {
+        block_input(&styr, &t, true).await;
+        let first = answering(&styr, &t, &request);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        on_its_way(&styr, &t, &request).await;
+        Some(first)
+    } else {
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        None
+    };
+    std::fs::write(dir.path().join("overlap"), "").unwrap();
+    let items = styr.until(&t, "overlap handled", |t, i| t["state"] == "failed" || of(i, "ask").len() > 1).await;
+    assert_eq!(of(&items, "ask").len(), 1, "the ambiguous ID was offered for another decision");
+    let failed = styr.thread(&t).await;
+    assert_eq!((&failed["state"], &failed["wants"]), (&json!("failed"), &Value::Null));
+    let error = failed["error"].as_str().unwrap();
+    assert!(error.contains("Check what ran before continuing."), "{error}");
+    assert!(!styr.threads.has_engine(&t).await);
+    if let Some(first) = first {
+        assert_eq!(within(10, "the attempted answer is refused", first).await.unwrap().0, 400);
+    }
+    // An agent that was still there would now read whatever was left for it.
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!dir.path().join("answered").exists(), "an answer reached the agent");
+    let refused = async |styr: &Styr| {
+        for path in ["answer", "v1/answer"] {
+            for stale in [request.as_deref().unwrap(), "shared"] {
+                let yes = json!({ "request": stale, "choice": "allow" });
+                assert_eq!(styr.post(&format!("/api/threads/{t}/{path}"), yes).await.0, 400);
+            }
+        }
+    };
+    refused(&styr).await;
+    let kept = ("gone".to_string(), attempted.then(|| "allow".to_string()));
+    let history = serde_json::to_string(&styr.items(&t).await).unwrap();
+    assert!(!history.contains("refused both"), "only what was observed may be claimed");
+    assert_eq!(on_disk(&dir), kept);
+
+    styr.server.abort();
+    styr.threads.shut_down().await;
+    let styr = Styr::start(&dir).await;
+    assert_eq!(on_disk(&dir), kept);
+    let after = styr.thread(&t).await;
+    assert_eq!((&after["state"], &after["error"]), (&json!("failed"), &failed["error"]));
+    refused(&styr).await;
+
+    styr.send(&t, "reuse request").await;
+    for (count, choice) in [(2, "deny"), (3, "allow")] {
+        let items = styr.until(&t, "next decision", |_, i| of(i, "ask").len() == count && open_ask(i).is_some()).await;
+        refused(&styr).await;
+        let answer = json!({ "request": open_ask(&items), "choice": choice });
+        assert_eq!(styr.post(&format!("/api/threads/{t}/v1/answer"), answer).await.0, 200);
+    }
     let items = styr.done(&t).await;
-    assert!(said(&items).contains("second denied"));
-    assert!(open_ask(&items).is_none());
-    assert_eq!(styr.post(&format!("/api/threads/{t}/answer"), json!({"request":first,"choice":"allow"})).await.0, 400);
+    assert!(said(&items).contains("second allowed"));
+    let asks: Vec<_> = of(&items, "ask").iter().map(|a| a["status"].as_str().unwrap()).collect();
+    assert_eq!(asks, ["gone", "denied", "allowed"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_request_ids_end_the_agent() {
+    overlapping_requests("overlap requests", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hook_callback_with_the_id_of_an_open_question_ends_the_agent() {
+    overlapping_requests("overlap hook", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_request_ids_keep_the_attempted_choice() {
+    overlapping_requests("overlap requests", true).await;
+}
+
+/// Command, status and output of every tool row.
+fn tool_rows(items: &[Value]) -> Vec<(&str, &str, &str)> {
+    let text = |v| Value::as_str(v).unwrap();
+    items.iter().filter(|t| t["kind"] == "tool").map(|t| (text(&t["input"]["command"]), text(&t["status"]), text(&t["output"]))).collect()
+}
+
+/// Two rows nobody can match with a result: neither may show one, and both must say why.
+fn assert_unattributed(items: &[Value], commands: [&str; 2]) {
+    let rows = tool_rows(items);
+    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), commands);
+    for (_, status, output) in rows {
+        assert_eq!(status, "stopped");
+        assert!(output.contains("cannot tell which result"), "{output}");
+        assert!(!output.contains("RESULT"), "a result was given to a command: {output}");
+        // The window hides shorter output from a stopped tool.
+        assert!(output.len() >= 200);
+    }
+    assert_eq!(of(items, "note").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_tool_ids_never_give_a_result_to_the_wrong_command() {
+    for (second, results) in [
+        ("SECOND", ["-RESULT", "!RESULT"]),
+        ("SECOND", ["!RESULT", "-RESULT"]),
+        ("gh pr create", ["-RESULT", "-RESULT"]),
+        ("gh pr create", ["!RESULT", "!RESULT"]),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let styr = Styr::start(&dir).await;
+        let url = "https://github.com/a/b/pull/1";
+        let [one, two] = results;
+        let t = styr.begin(&format!("shared tool: +gh pr create;+{second};>helper;{one} {url};@next;{two} {url};@end")).await;
+        // The turn is still going, so what the first result did is seen before the second comes.
+        let items = styr.until(&t, "two rows", |_, i| of(i, "tool").len() == 2 && of(i, "note").len() == 1).await;
+        assert!(tool_rows(&items).iter().all(|r| r.1 == "running" && !r.2.contains("RESULT")), "{items:#?}");
+        assert!(of(&items, "tool").iter().all(|t| t["steps"] == 0), "a helper's step was given to a command");
+        std::fs::write(dir.path().join("next"), "").unwrap();
+        let items = styr.until(&t, "both ended", |_, i| tool_rows(i).iter().all(|r| r.1 != "running")).await;
+        assert_unattributed(&items, ["gh pr create", second]);
+        assert_eq!(styr.thread(&t).await["pr"], Value::Null, "a pull request was read from an unattributed result");
+        std::fs::write(dir.path().join("end"), "").unwrap();
+        assert_unattributed(&styr.done(&t).await, ["gh pr create", second]);
+
+        styr.server.abort();
+        styr.threads.shut_down().await;
+        let styr = Styr::start(&dir).await;
+        assert_unattributed(&styr.items(&t).await, ["gh pr create", second]);
+        // Once all results are in, the ID is good for a tool of its own again.
+        styr.send(&t, "shared tool: +THIRD;-third").await;
+        let items = styr.until(&t, "second turn", |_, i| of(i, "turn").len() == 2).await;
+        assert_eq!(tool_rows(&items)[2], ("THIRD", "ok", "third"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_between_the_results_of_a_shared_tool_id_confirms_neither() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    // The third row shows that the server has read the first result.
+    let t = styr.begin("shared tool: +SAME;+SAME;-RESULT;+THIRD;@never").await;
+    styr.until(&t, "three rows", |_, i| of(i, "tool").len() == 3).await;
+    styr.server.abort();
+    styr.threads.shut_down().await;
+    let styr = Styr::start(&dir).await;
+    let items = styr.items(&t).await;
+    let rows = tool_rows(&items);
+    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), ["SAME", "SAME", "THIRD"]);
+    assert!(rows.iter().all(|r| r.1 == "stopped" && r.2.contains("cannot tell which result")), "{rows:?}");
+    assert_eq!(styr.thread(&t).await["state"], "failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_tool_id_stays_unattributed_until_every_result_is_in() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("shared tool: +ONE;+TWO;-RESULT;+THREE;-RESULT;-RESULT;+FOUR;-four;+FIVE;!five").await;
+    let items = styr.done(&t).await;
+    let rows = tool_rows(&items);
+    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), ["ONE", "TWO", "THREE", "FOUR", "FIVE"]);
+    assert!(rows[..3].iter().all(|r| r.1 == "stopped" && r.2.contains("cannot tell which result")), "{rows:?}");
+    assert_eq!(rows[3..], [("FOUR", "ok", "four"), ("FIVE", "failed", "five")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_that_shares_a_tool_id_does_not_answer_for_the_command() {
+    for steps in ["+FIRST;*question;-RESULT;-RESULT", "*question;+FIRST;-RESULT;-RESULT"] {
+        let dir = TempDir::new().unwrap();
+        let styr = Styr::start(&dir).await;
+        let t = styr.begin(&format!("shared tool: {steps}")).await;
+        let items = styr.done(&t).await;
+        let rows = tool_rows(&items);
+        assert_eq!((rows.len(), rows[0].1), (1, "stopped"), "{rows:?}");
+        assert!(rows[0].2.contains("cannot tell which result"));
+    }
+}
+
+/// The window puts a decision on the rows with the same `tool_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decision_is_only_linked_to_the_one_command_it_was_about() {
+    for (steps, linked, statuses) in [
+        // One after the other: the no belongs to the first alone.
+        ("+FIRST;?FIRST;!denied;+SECOND;-second", Some(0), ["failed", "ok"]),
+        ("+FIRST;-first;+SECOND;?SECOND;!denied", Some(1), ["ok", "failed"]),
+        // Asked while both were running: nobody can say whose it is, even with the same command.
+        ("+SAME;+SAME;?SAME;!denied;-ran", None, ["stopped", "stopped"]),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let styr = Styr::start(&dir).await;
+        let t = styr.begin(&format!("shared tool: {steps}")).await;
+        let asked = open_ask(&styr.until(&t, "a question", |_, i| open_ask(i).is_some()).await);
+        let no = json!({ "request": asked, "choice": "deny" });
+        assert_eq!(styr.post(&format!("/api/threads/{t}/v1/answer"), no).await.0, 200);
+        let before = styr.done(&t).await;
+        styr.server.abort();
+        styr.threads.shut_down().await;
+        let after = Styr::start(&dir).await.items(&t).await;
+        for items in [before, after] {
+            let (tools, asks) = (of(&items, "tool"), of(&items, "ask"));
+            assert_eq!(tools.iter().map(|r| r["status"].as_str().unwrap()).collect::<Vec<_>>(), statuses, "{steps}");
+            assert_eq!(asks[0]["status"], "denied");
+            let same: Vec<_> = (0..tools.len()).filter(|&i| tools[i]["tool_id"] == asks[0]["tool_id"]).collect();
+            assert_eq!(same, linked.into_iter().collect::<Vec<usize>>(), "{steps}");
+        }
+    }
 }
 
 /// Several windows at once: each call is in line for the thread's lock before the next is made, and none is let in until
@@ -780,7 +989,7 @@ async fn a_yes_to_an_agent_that_has_ended_is_not_told_as_delivered() {
     let yes = json!({ "request": open_ask(&items), "choice": "allow" });
     let path = format!("/api/threads/{t}/answer");
     let (status, body) = styr.post(&path, yes.clone()).await;
-    assert_eq!((status, &body["error"]), (400, &json!("The agent ended before it got your answer.")));
+    assert_eq!((status, &body["error"]), (400, &json!("Styr could not confirm delivery of your answer.")));
     let items = styr.until(&t, "failed", |t, i| t["state"] == "failed" && of(i, "turn").len() == 1).await;
     let ask = of(&items, "ask")[0];
     assert_eq!((&ask["status"], &ask["answer"]["choice"]), (&json!("gone"), &json!("allow")), "what the user said is kept");
@@ -800,14 +1009,145 @@ async fn a_yes_to_an_agent_that_has_ended_is_not_told_as_delivered() {
 /// An agent that asks and then reads nothing more, with so much sent to it that an answer cannot get through.
 async fn asked_by_a_busy_agent(styr: &Styr) -> (String, Option<String>) {
     let t = styr.begin("lov busy").await;
-    let request = open_ask(&styr.until(&t, "asks", |_, i| open_ask(i).is_some()).await);
-    styr.send(&t, "last one read").await;
-    styr.until(&t, "read by the agent", |_, i| i.iter().any(|u| u["text"] == "last one read" && u["status"] == "queued")).await;
+    let request = block_input(styr, &t, true).await;
+    (t, request)
+}
+
+async fn block_input(styr: &Styr, t: &str, fill: bool) -> Option<String> {
+    let request = open_ask(&styr.until(t, "asks", |_, i| open_ask(i).is_some()).await);
+    styr.send(t, "last one read").await;
+    styr.until(t, "read by the agent", |_, i| i.iter().any(|u| u["text"] == "last one read" && u["status"] == "queued")).await;
+    if !fill {
+        return request;
+    }
     // More than any pipe holds. A picture, since the pretend agent repeats every word.
     let picture = json!({ "media": "image/png", "data": "AAAA".repeat(500_000) });
     let (status, body) = styr.post(&format!("/api/threads/{t}/send"), json!({ "uuid": id(), "images": [picture] })).await;
     assert_eq!(status, 200, "{body}");
-    (t, request)
+    request
+}
+
+async fn let_agent_read_answer(dir: &TempDir, choice: &str) {
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    within(10, "agent reads full line", async {
+        while !std::fs::read_to_string(dir.path().join("answered")).is_ok_and(|s| s.trim() == format!("\"{choice}\"")) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// Queue cancellation ahead of settle on the thread lock, then let the agent read the whole
+/// line before either can run. Styr can no longer prevent that read, but must flag the reuse.
+#[tokio::test(flavor = "current_thread")]
+async fn cancellation_sees_written_before_settle() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("cancel partial").await;
+    let request = block_input(&styr, &t, false).await;
+    let first = answering(&styr, &t, &request);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    on_its_way(&styr, &t, &request).await;
+
+    let live = styr.threads.get(&t).unwrap();
+    let held = live.lock().await;
+    in_hand(&live, 3, "list, test and pending receipt").await;
+    std::fs::write(dir.path().join("cancel"), "").unwrap();
+    in_hand(&live, 4, "cancellation waiting for the thread").await;
+    let_agent_read_answer(&dir, "allow").await;
+    drop(held);
+
+    assert_eq!(within(10, "first answer settled", first).await.unwrap().0, 200);
+    let items = styr.until(&t, "reuse detected", |t, i| t["state"] == "failed" || of(i, "ask").len() == 2).await;
+    assert_eq!(of(&items, "ask").len(), 1);
+    assert_eq!(of(&items, "ask")[0]["status"], "allowed");
+    assert_eq!(on_disk(&dir), ("allowed".into(), Some("allow".into())));
+    assert!(styr.thread(&t).await["error"].as_str().unwrap().contains("Check what ran"));
+    assert_eq!(styr.thread(&t).await["state"], "failed");
+}
+
+/// A full line can still be unread when the agent cancels and immediately reuses the ID.
+/// Hold its reader until Styr sees the second request. No second choice is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_written_approval_cannot_be_offered_as_a_new_decision() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("cancel queued").await;
+    let request = block_input(&styr, &t, false).await.unwrap();
+    let path = format!("/api/threads/{t}/v1/answer");
+    assert_eq!(styr.post(&path, json!({"request":request,"choice":"allow"})).await.0, 200);
+    assert!(!dir.path().join("answered").exists());
+    std::fs::write(dir.path().join("cancel"), "").unwrap();
+    let items = styr.until(&t, "ID reused", |t, i| t["state"] == "failed" || of(i, "ask").len() == 2).await;
+    if open_ask(&items).is_some() {
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        let reply = styr.until(&t, "response to second command", |_, i| said(i).contains("second ")).await;
+        assert!(!said(&reply).contains("second allowed"), "the first approval reached the second command");
+    }
+    let failed = styr.thread(&t).await;
+    assert_eq!(failed["state"], "failed");
+    assert!(failed["error"].as_str().unwrap().contains("Check what ran"));
+    assert_eq!(of(&items, "ask").len(), 1);
+    assert_eq!(styr.post(&path, json!({"request":request,"choice":"deny"})).await.0, 400);
+    styr.server.abort();
+    styr.threads.shut_down().await;
+    let restarted = Styr::start(&dir).await;
+    let history = restarted.items(&t).await;
+    let asks = of(&history, "ask");
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0]["status"], "allowed");
+    assert_eq!(asks[0]["answer"]["choice"], "allow");
+    let after = restarted.thread(&t).await;
+    assert_eq!(after["state"], "failed");
+    assert_eq!(after["error"], failed["error"]);
+}
+
+async fn cancelled_answer(partial: bool) {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin(if partial { "cancel partial" } else { "cancel queued" }).await;
+    let request = block_input(&styr, &t, !partial).await;
+    let first = answering(&styr, &t, &request);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    on_its_way(&styr, &t, &request).await;
+    std::fs::write(dir.path().join("cancel"), "").unwrap();
+    let items = styr.until(&t, "cancel processed", |t, i| t["state"] == "failed" || of(i, "ask").len() == 2).await;
+    assert_eq!(of(&items, "ask")[0]["status"], "gone");
+    assert_eq!(of(&items, "ask")[0]["answer"]["choice"], "allow");
+    if partial {
+        assert_eq!(of(&items, "ask").len(), 1, "a torn answer must retire the agent before reuse");
+        assert_eq!(styr.thread(&t).await["state"], "failed");
+        assert_eq!(within(10, "partial decision refused", first).await.unwrap().0, 400);
+    } else {
+        let second = open_ask(&items).unwrap();
+        assert_ne!(Some(&second), request.as_ref());
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        assert_eq!(within(10, "old decision refused", first).await.unwrap().0, 400);
+        let deny = json!({"request":second,"choice":"deny"});
+        assert_eq!(styr.post(&format!("/api/threads/{t}/answer"), deny).await.0, 200);
+        styr.until(&t, "agent got the denial", |_, i| said(i).contains("second denied") || said(i).contains("second allowed")).await;
+        assert_eq!(std::fs::read_to_string(dir.path().join("answered")).unwrap().trim(), "\"deny\"");
+    }
+    styr.server.abort();
+    styr.threads.shut_down().await;
+    let restarted = Styr::start(&dir).await;
+    let history = restarted.items(&t).await;
+    let asks = of(&history, "ask");
+    assert_eq!(asks[0]["status"], "gone");
+    assert_eq!(asks[0]["answer"]["choice"], "allow");
+    if !partial {
+        assert_eq!(asks[1]["status"], "denied");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_queued_answer_cannot_reach_a_reused_id() {
+    cancelled_answer(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_partial_answer_ends_the_agent_before_id_reuse() {
+    cancelled_answer(true).await;
 }
 
 /// Waits until the server has let go of the thread with an answer on its way.
@@ -854,6 +1194,40 @@ async fn an_answer_the_agent_has_not_got_yet_is_not_told_as_given_and_holds_nobo
     let items = styr.done(&t).await;
     assert_eq!(on_disk(&dir), ("allowed".into(), Some("allow".into())));
     assert!(said(&items).starts_with("Svar: allow -"));
+}
+
+/// Which is heard first, that the agent ended or that the answer never got through, is chance. Hence several at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_agent_that_dies_leaves_the_choice_that_was_on_its_way() {
+    let one = async || {
+        let dir = TempDir::new().unwrap();
+        let styr = Styr::start(&dir).await;
+        let (t, request) = asked_by_a_busy_agent(&styr).await;
+        let first = answering(&styr, &t, &request);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        on_its_way(&styr, &t, &request).await;
+        std::fs::write(dir.path().join("die"), "").unwrap();
+        let (status, body) = within(30, "the answer is refused", first).await.unwrap();
+        assert_eq!(status, 400);
+        let items = styr.until(&t, "failed", |t, i| t["state"] == "failed" && of(i, "turn").len() == 1).await;
+        let ask = of(&items, "ask")[0];
+        let read = (ask["status"].as_str().unwrap().into(), ask["answer"]["choice"].as_str().map(String::from));
+        let saved = on_disk(&dir);
+        styr.threads.shut_down().await;
+        drop(styr);
+        let styr = Styr::start(&dir).await;
+        assert!(!styr.threads.has_engine(&t).await);
+        ([read, saved, on_disk(&dir)], body["error"].clone())
+    };
+    let all = futures::future::join_all((0..8).map(|_| one())).await;
+    let kept = ("gone".to_string(), Some("allow".to_string()));
+    for (_, error) in &all {
+        let ended = "The agent ended. Styr could not confirm delivery of your answer.";
+        let unknown = "Styr could not confirm delivery of your answer.";
+        assert!(error == ended || error == unknown, "no Stop was requested: {error}");
+    }
+    let lost = all.iter().filter(|(run, _)| run.iter().any(|found| *found != kept)).count();
+    assert_eq!(lost, 0, "of {}: {all:?}", all.len());
 }
 
 async fn stopped_with_an_answer_on_its_way(leaves: bool) {
@@ -932,11 +1306,56 @@ async fn a_yes_in_line_is_dropped_when_the_agent_is_stopped_to_read_on() {
     read_again_after_a_stop(true).await;
 }
 
-/// The answer itself is too long for the pipe, so the agent has the beginning of it when the turn is stopped. Nothing can be
-/// said after half a line, so the agent is ended at once and the next one gets the messages, if they were to be read.
-async fn stopped_with_half_an_answer_written(read: bool) {
+/// Fail the turn without closing the agent or cancelling its question. Resume reading only after the server saw the result.
+async fn fail_then_read(styr: &Styr, t: &str) {
+    std::fs::write(styr.dir.join("fail-turn"), "").unwrap();
+    styr.until(t, "failed turn", |_, items| of(items, "turn").first().is_some_and(|turn| turn["result"] == "failed")).await;
+    std::fs::write(styr.dir.join("go"), "").unwrap();
+}
+
+#[tokio::test]
+async fn failed_turn_takes_back_a_queued_approval() {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
+    let (t, request) = asked_by_a_busy_agent(&styr).await;
+    let first = answering(&styr, &t, &request);
+    styr.until(&t, "choice saved", |_, _| on_disk(&dir).1.is_some()).await;
+    on_its_way(&styr, &t, &request).await;
+    fail_then_read(&styr, &t).await;
+    let (status, body) = within(10, "answer refused", first).await.unwrap();
+    assert_eq!((status, &body["error"]), (400, &json!("Styr could not confirm delivery of your answer.")));
+    let items = styr
+        .until(&t, "queue read and request refused", |t, i| {
+            t["state"] == "idle"
+                && of(i, "turn").len() == 3
+                && std::fs::read_to_string(dir.path().join("answered")).is_ok_and(|s| s.ends_with('\n'))
+        })
+        .await;
+    assert_eq!(said(&items).matches("Du skrev: last one read").count(), 1);
+    assert_eq!(styr.thread(&t).await["unsent"], 0);
+    assert_eq!(on_disk(&dir), ("gone".into(), Some("allow".into())));
+    assert_eq!(std::fs::read_to_string(dir.path().join("answered")).unwrap(), "\"deny\"\n");
+}
+
+#[tokio::test]
+async fn failed_turn_retires_an_agent_with_half_an_answer() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let (t, first) = half_an_answer(&styr, &dir).await;
+    fail_then_read(&styr, &t).await;
+    assert_eq!(within(10, "answer refused", first).await.unwrap(), 400);
+    assert!(!styr.threads.has_engine(&t).await);
+    assert!(!dir.path().join("answered").exists());
+    assert_eq!(on_disk(&dir), ("gone".into(), Some("allow".into())));
+    let items = styr.items(&t).await;
+    let queued = message_uuid(&items, "last one read", "failed");
+    assert_eq!(styr.thread(&t).await["unsent"], 1);
+    assert_eq!(styr.post(&format!("/api/threads/{t}/again"), json!({ "uuid": queued })).await.0, 200);
+    assert_eq!(said(&styr.done(&t).await), "Du skrev: last one read");
+    assert_eq!(styr.thread(&t).await["unsent"], 0);
+}
+
+async fn half_an_answer(styr: &Styr, dir: &TempDir) -> (String, tokio::task::JoinHandle<u16>) {
     let t = styr.begin("fråga busy").await;
     let request = open_ask(&styr.until(&t, "asks", |_, i| open_ask(i).is_some()).await);
     styr.send(&t, "last one read").await;
@@ -944,8 +1363,17 @@ async fn stopped_with_half_an_answer_written(read: bool) {
     let long = json!({ "request": request, "choice": "allow", "answers": { "Vilken färg ska knappen ha?": "x".repeat(2_000_000) } });
     let call = styr.http.post(format!("{}/api/threads/{t}/answer", styr.base)).bearer_auth(TOKEN).json(&long);
     let first = tokio::spawn(async move { call.send().await.unwrap().status().as_u16() });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    on_its_way(&styr, &t, &request).await;
+    styr.until(&t, "choice saved", |_, _| on_disk(dir).1.is_some()).await;
+    on_its_way(styr, &t, &request).await;
+    (t, first)
+}
+
+/// The answer itself is too long for the pipe, so the agent has the beginning of it when the turn is stopped. Nothing can be
+/// said after half a line, so the agent is ended at once and the next one gets the messages, if they were to be read.
+async fn stopped_with_half_an_answer_written(read: bool) {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let (t, first) = half_an_answer(&styr, &dir).await;
     let since = std::time::Instant::now();
     assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": read })).await.0, 200);
     std::fs::write(dir.path().join("go"), "").unwrap();
@@ -972,15 +1400,73 @@ async fn messages_go_to_the_next_agent_when_half_an_answer_was_written() {
     stopped_with_half_an_answer_written(true).await;
 }
 
+async fn background_question(styr: &Styr, prompt: &str) -> (String, Option<String>) {
+    let t = styr.begin(prompt).await;
+    let request = open_ask(&styr.until(&t, "asks", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 1).await);
+    styr.send(&t, "last one read").await;
+    styr.until(&t, "nothing runs", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 2).await;
+    (t, request)
+}
+
+/// Queue Stop before settle, then let the agent read the entire answer before either can take the lock.
+async fn stop_after_background_write(choice: &str, status: &str, reason: Option<String>) {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let (t, request) = background_question(&styr, "kvar busy large request").await;
+    let body = json!({"request":request,"choice":choice,"message":reason});
+    let call = styr.http.post(format!("{}/api/threads/{t}/answer", styr.base)).bearer_auth(TOKEN).json(&body);
+    let first = tokio::spawn(async move { call.send().await.unwrap().status().as_u16() });
+    within(10, "choice saved", async {
+        while on_disk(&dir).1.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    on_its_way(&styr, &t, &request).await;
+
+    let live = styr.threads.get(&t).unwrap();
+    let held = live.lock().await;
+    in_hand(&live, 3, "pending receipt").await;
+    let call = styr.http.post(format!("{}/api/threads/{t}/stop", styr.base)).bearer_auth(TOKEN).json(&json!({}));
+    let stop = tokio::spawn(async move { call.send().await.unwrap().status().as_u16() });
+    in_hand(&live, 4, "stop before settle").await;
+    let_agent_read_answer(&dir, choice).await;
+    drop(held);
+    assert_eq!(within(10, "stop", stop).await.unwrap(), 200);
+    let response = within(10, "answer", first).await.unwrap();
+    let check = |items: &[Value]| {
+        let asks = of(items, "ask");
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0]["status"], status);
+        assert_eq!(asks[0]["answer"]["choice"], choice);
+        assert!(asks[0]["answer"]["message"] == body["message"]);
+    };
+    check(&styr.items(&t).await);
+    assert_eq!(response, 200);
+    assert!(styr.thread(&t).await["wants"].is_null());
+    styr.server.abort();
+    styr.threads.shut_down().await;
+    let restarted = Styr::start(&dir).await;
+    check(&restarted.items(&t).await);
+    assert_eq!(restarted.post(&format!("/api/threads/{t}/answer"), body).await.0, 400);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_between_turns_keeps_a_written_approval() {
+    stop_after_background_write("allow", "allowed", None).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_between_turns_keeps_a_written_denial_and_reason() {
+    stop_after_background_write("deny", "denied", Some("Do not change this. ".repeat(100_000))).await;
+}
+
 /// Something in the background asked, no turn is running, and the answer itself is too long to get through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_between_turns_ends_an_answer_that_never_got_through() {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
-    let t = styr.begin("kvar busy").await;
-    let request = open_ask(&styr.until(&t, "asks", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 1).await);
-    styr.send(&t, "last one read").await;
-    styr.until(&t, "nothing runs", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 2).await;
+    let (t, request) = background_question(&styr, "kvar busy").await;
     let long = json!({ "request": request, "choice": "deny", "message": "x".repeat(2_000_000) });
     let call = styr.http.post(format!("{}/api/threads/{t}/answer", styr.base)).bearer_auth(TOKEN).json(&long);
     let first = tokio::spawn(async move { call.send().await.unwrap().status().as_u16() });
