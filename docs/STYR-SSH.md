@@ -1,43 +1,37 @@
 <!-- för: Christoffer -->
-# En tråd på en annan dator
+# Work on another machine over SSH
 <!-- covers: server/src/ssh.rs, server/src/claude.rs, server/src/threads.rs, server/src/api.rs, server/tests/ssh.rs, server/tests/ssh_live.rs -->
+<a name="en-tråd-på-en-annan-dator"></a>
 
-Ange till exempel `ssh://bygg/home/dev/projekt` som mapp när du startar en tråd. `bygg` är ett namn som
-din vanliga SSH-klient känner till. Användarnamn, port och nyckel hör hemma i SSH-inställningarna.
-Skriv hela sökvägen, även om den innehåller mellanslag. Du kan välja mappen igen bland de senast använda.
+When you start a thread, enter a folder such as `ssh://bygg/home/dev/projekt`. Use a host name your usual SSH client knows, such as `bygg`. Set the user name, port and key in your SSH configuration. Enter the full path, including any spaces. You can pick the folder again from the recent list.
 
-- Välj bara en dator du litar på. Den tar emot det du skickar i chatten, även bilder.
-- SSH måste redan känna igen datorns värdnyckel och kunna logga in utan frågor. Styr vidarebefordrar
-  varken SSH-agenten eller portar. Första gången får du kontrollera värdnyckeln separat.
-- Fjärrdatorn behöver ett skal som förstår vanliga Unix-kommandon och en inloggad Claude Code som kan
-  startas med `claude` via SSH. Styr letar först i `~/.local/bin` och sedan i befintlig `PATH`.
-  Använd inte detta på en dator som kräver ett annat startkommando.
-- Filer, Git-gren och Claudes eget samtal finns på fjärrdatorn. Styr sparar trådens historik lokalt.
-  Behåll samma SSH-namn för samma dator. Efter omstart använder nästa meddelande samma samtals-id.
-  Om anslutningen bryts, kontrollera vad som hann köras innan du ber agenten försöka igen.
-  Ett tvångsstopp stänger SSH och kan lämna startade program kvar på fjärrdatorn.
+- Choose a machine you trust. It receives everything you send in the chat, including images.
+- SSH must already recognize the host key and sign in without prompting. Verify the host key separately the first time. Styr disables SSH agent and port forwarding.
+- The remote machine needs a shell that understands standard Unix commands. Sign in to Claude Code there and make sure SSH can run `claude`. Styr searches `~/.local/bin` first, then the existing `PATH`. Avoid hosts that require a different startup command.
+- Files, the Git branch and Claude’s conversation stay on the remote machine. Styr stores the thread history locally. Keep using the same SSH name for the same machine. After a restart, the next message uses the same conversation ID.
+- If the connection drops, check what ran before asking the agent to try again. A forced stop closes SSH and may leave remote programs running.
 
-## Prova
+<a name="prova"></a>
 
-Välj en tom testmapp på fjärrdatorn. Be agenten visa arbetsmappen och komma ihåg ett ord.
-Starta om Styr, öppna tråden och fråga efter ordet. Prova sedan en ny tråd med en mapp som saknas.
-Du ska se ett fel om fjärrmappen och inget arbete ska starta lokalt.
+## Test a remote thread
 
-## Fjärrkörning i den här miljön
+Use an empty test folder on the remote machine. Ask the agent to show its working folder and remember a word. Restart Styr, open the same thread and ask for the word. Then start a new thread with a folder that does not exist. You should see a remote folder error. No local work should start.
 
-När STYR_CLAUDE är satt är all SSH-körning i Styr spärrad. Det håller provagenten lokal även vid filförslag.
-Att skriva i rutan startar ingen fjärragent. Filförslag med @ kan däremot läsa filnamn via SSH i vanlig drift.
+<a name="fjärrkörning-i-den-här-miljön"></a>
 
-Använd en arbetsmiljö med ett fungerande startkommando. På själva tincan krävs ett separat startskript.
-Välj därför inte värden tincan direkt i Styr. Använd aldrig administratörskontot. Administratörsjobb
-lämnas till Countersign och du granskar dem separat i review.
+## Remote work in this environment
 
-Ett ja till SSH gäller den exakta adressen. Ett ja till en lokal mapp, en annan dator eller en överordnad fjärrmapp räcker inte. Ändra inte vad ett redan godkänt SSH-namn pekar på. För en äldre tråd utan godkännande, välj samma adress i Ny tråd, godkänn där och gå tillbaka till den befintliga tråden. Egen kopia erbjuds bara lokalt.
+Setting `STYR_CLAUDE` blocks all SSH use in Styr, including file suggestions. This keeps the test agent local. Typing in the message box does not start a remote agent. In normal use, file suggestions triggered by `@` can read file names over SSH.
 
-## Kontrollera startvägen i workshop
+Use a workspace where the startup command works. The tincan host requires a separate script, so never select it directly in Styr. Never use the admin account for Styr. Submit admin tasks to Countersign and consider them separately in review.
 
-Styr använder samma konto och sökväg för varje nytt samtal och när ett gammalt samtal fortsätter.
-Prova först från en terminal med Bash. Det här läser bara versionsnummer, kontostatus och devkits länkar.
+SSH approval applies only to the exact address. Trusting a local folder, another machine or a parent folder on the remote machine does not grant access. Keep approved SSH names pointing to the same machines. For an older thread without approval, select the same address in **New thread** (**Ny tråd**), approve it and return to the original thread. **Own copy** (**Egen kopia**) is available only for local folders.
+
+<a name="kontrollera-startvägen-i-workshop"></a>
+
+## Check how Styr finds Claude Code in workshop
+
+Styr uses the same account and search path for new and resumed conversations. Run this in Bash to check the version, sign-in status and devkit links without starting a conversation.
 
 ```sh
 ssh -T -S none -oBatchMode=yes -oStrictHostKeyChecking=yes -oClearAllForwardings=yes -oForwardAgent=no -oForwardX11=no workshop '
@@ -47,15 +41,9 @@ ssh -T -S none -oBatchMode=yes -oStrictHostKeyChecking=yes -oClearAllForwardings
 '
 ```
 
-Om kontrollen stannar efter devkit behöver SSH-användaren ett eget körbart `claude`.
-Claude-appens privata filer kan bytas ut när appen uppdateras. Länka inte till dem.
-Homelabs uppdatering på värddatorn gäller inte automatiskt i workshop.
+If devkit passes but the shell cannot find `claude`, check that the SSH user has a working Claude Code installation. The Claude app can replace its private files during updates. Never link to those files. Updating homelab on the host does not automatically update workshop.
 
-**För granskning före installation** — använd [Claude Codes ordinarie Linux-installation](https://code.claude.com/docs/en/setup)
-som vanlig användare i workshop. Följande förslag hämtar installationsskriptet till en tillfällig fil,
-visar det och kräver ett uttryckligt ja innan det körs. Det ändrar användarens installation.
-Kontrollera sedan startvägen ovan. Om kontot behöver logga in görs det i workshop med `claude auth login`.
-Kopiera inga nycklar från värddatorn.
+**Review before installing.** If you need to install Claude Code, use the [standard Linux installer](https://code.claude.com/docs/en/setup) as a regular user in workshop. The following commands download the installer to a temporary file and open it for review. The prompt asks in Swedish whether to install Claude Code for this user. Type `ja` only if you approve the change to your account.
 
 ```bash
 (
@@ -69,9 +57,13 @@ Kopiera inga nycklar från värddatorn.
 )
 ```
 
-## Prova utan att röra ett pågående jobb
+Repeat the search path check after installation. If you need to sign in, run `claude auth login` in workshop. Never copy keys from the host.
 
-Skapa en tom Git-mapp i workshop. Använd bara den utskrivna sökvägen i provet.
+<a name="prova-utan-att-röra-ett-pågående-jobb"></a>
+
+## Test without disturbing active work
+
+Create an empty Git project in workshop. Use only the path this command prints for the test.
 
 ```sh
 d=$(mktemp -d) && cd "$d" && git init -q -b main &&
@@ -79,13 +71,6 @@ d=$(mktemp -d) && cd "$d" && git init -q -b main &&
   git switch -q -c ssh-probe && pwd
 ```
 
-- När programmet saknas kan du sätta `STYR_TEST_SSH` till provmappens fullständiga SSH-adress och köra
-  `cargo test --locked -p styrd --test ssh_live -- --ignored`. Testet godkänner adressen i en tillfällig
-  databas och skickar en fråga. Om Claude finns kan det kosta pengar. Efter omstart och samma meddelande-id
-  ska det finnas ett enda misslyckat försök och ett oskickat meddelande.
-- När startvägen fungerar, be agenten visa `pwd`, `git branch --show-current`, vilken regel från devkit
-  som gäller före nya beroenden och resultatet av `check`. Mappen ska vara provmappen och grenen `ssh-probe`.
-  Prova minnesordet ovan. Be sedan agenten vänta, välj Stopp och fortsätt i samma tråd.
-- Om en anslutning bryts kan arbetet ha hunnit börja. Kontrollera provmappen och eventuella kvarvarande
-  processer innan du skickar något igen. Ett nytt meddelande får ett nytt id. Styr kan inte garantera att
-  ett externt kommando bara körs en gång. Styr byter aldrig till en lokal agent när SSH misslyckas.
+- **If Claude Code is missing**, set `STYR_TEST_SSH` to the full SSH address of the test folder and run `cargo test --locked -p styrd --test ssh_live -- --ignored`. This test approves the address in a temporary database and sends a prompt. **It can cost money if Claude Code is present.** After a restart and a retry with the same message ID, expect one failed attempt and one unsent message.
+- **Once Styr can find Claude Code**, ask the agent to show the output of `pwd` and `git branch --show-current`, explain the devkit rule for adding dependencies and report the result of `check`. Confirm that the folder is the test folder and the branch is `ssh-probe`. Try the [word test](#prova). Then ask the agent to wait, select **Stop agent** (**Stoppa agenten**) and continue in the same thread.
+- **If SSH disconnects**, the work may already have started. Check the test folder and any remaining processes before resending. A new message gets a new ID. Styr cannot guarantee that an external command runs only once. Styr never switches to a local agent when SSH fails.
