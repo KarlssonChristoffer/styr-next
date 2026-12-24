@@ -158,6 +158,20 @@ impl Store {
         Ok(true)
     }
 
+    /// Replace a failed message without a crash window. Keep both receipts and reuse the stored pictures.
+    pub(crate) fn retry_message(&self, thread: &str, old: i64, item: &mut Item) -> Result<usize> {
+        let Body::User { uuid, .. } = &item.body else { anyhow::bail!("Meddelandet finns inte") };
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO sent (uuid, thread) VALUES (?1, ?2)", params![uuid, thread])?;
+        Self::insert_item(&tx, thread, item)?;
+        let removed = tx.execute("DELETE FROM items WHERE thread = ?1 AND id = ?2", params![thread, old])?;
+        anyhow::ensure!(removed == 1, "Meddelandet finns inte längre");
+        let unsent = Self::count_unsent(&tx, thread)?;
+        tx.commit()?;
+        Ok(unsent)
+    }
+
     pub fn trust(&self, folder: &str) -> Result<()> {
         self.db().execute("INSERT OR IGNORE INTO trusted (folder) VALUES (?1)", [folder])?;
         Ok(())

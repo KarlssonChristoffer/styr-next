@@ -47,6 +47,7 @@ async fn retry_replaces_the_original_and_its_receipt_atomically() -> Result<()> 
     let hub = Threads::new(Store::open(&db)?)?;
     assert_eq!(hub.store.unsent(&id)?, 1);
     assert_eq!(sql.query_row("SELECT count(*) FROM sent", [], |row| row.get::<_, i64>(0))?, 2);
+    assert_eq!(sql.query_row("SELECT count(*) FROM images", [], |row| row.get::<_, i64>(0))?, 1);
     let (_, items) = hub.read(&id).await?;
     let messages: Vec<_> = items.iter().filter(|item| matches!(item.body, Body::User { .. })).collect();
     assert_eq!(messages.len(), 1);
