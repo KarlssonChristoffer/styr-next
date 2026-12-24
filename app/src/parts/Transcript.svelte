@@ -1,6 +1,6 @@
 <!-- What has been said and done in a thread. Follows the end while the user is there, and stays put when they read. -->
 <script lang="ts">
-  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { styr } from "../lib/styr.svelte";
   import type { Item, Thread, ToolItem, UserItem } from "../lib/types";
   import { keepsList } from "../lib/steps";
@@ -17,7 +17,8 @@
 
   type Row = { key: number; item: Exclude<Item, ToolItem> } | { key: number; tools: ToolItem[] };
   /** How many rows a long thread shows before asking for more. */
-  let most = $state(120);
+  const place = untrack(() => styr.places.get(thread.id));
+  let most = $state(place?.most ?? 120);
   const decided = $derived(decisions(items ?? []));
   const waited = $derived(waits(items ?? []));
   // Whole updates replace the item. Keep the same keyed row for every untouched item
@@ -85,14 +86,27 @@
   let previousCount = 0;
   $effect.pre(() => {
     const count = rows.length;
+    if (!previousCount && count && place) {
+      const first = rows.findIndex(row => row.key === place.first);
+      if (first >= 0) most = Math.max(most, count - first);
+    }
     if (previousCount && !end && count > previousCount && count > most) {
       most = count - Math.max(0, previousCount - most);
     }
     previousCount = count;
   });
   let top = 0;
+  // Some engines round scrollTop to whole pixels. Carry the remaining
+  // fraction through image loads and visits until the reader moves.
+  let fraction = 0;
+  function align(target: number) {
+    view.scrollTop = Math.round(target);
+    top = view.scrollTop;
+    fraction = Math.abs(target - top) < 1 ? target - top : 0;
+  }
   function scrolled() {
     if (!view) return;
+    if (top !== view.scrollTop) fraction = 0;
     // Only the user moving up leaves the end; the view changing size under them does not.
     if (view.scrollHeight - view.scrollTop - view.clientHeight < 48) end = true;
     else if (view.scrollTop < top - 1) end = false;
@@ -125,8 +139,7 @@
       if (end || !before || before.width !== contentRect.width || !row.isConnected) return;
       const delta = contentRect.height - before.height;
       if (delta && row.getBoundingClientRect().top + before.height <= view.getBoundingClientRect().top) {
-        view.scrollTop += delta;
-        top = view.scrollTop;
+        align(view.scrollTop + delta + (top === view.scrollTop ? fraction : 0));
       }
     });
     watch.observe(row);
@@ -137,12 +150,15 @@
     if (!inner) return;
     untrack(() => {
       const id = thread.id;
-      const place = styr.places.get(id);
       if (styr.seek) return;
-      const mine = [...inner!.querySelectorAll<HTMLElement>(".row.mine")].at(-1);
-      if (styr.fresh === id && mine) view.scrollTop = mine.offsetTop - view.offsetTop - 24;
-      else if (place !== undefined) view.scrollTop = place;
-      else return;
+      const mine = styr.fresh === id && [...inner!.querySelectorAll<HTMLElement>(".row.mine")].at(-1);
+      if (mine) view.scrollTop = mine.offsetTop - view.offsetTop - 24;
+      else if (place) {
+        const anchor = inner!.querySelector<HTMLElement>(`[data-key="${place.key}"]`);
+        align(anchor
+          ? view.scrollTop + anchor.getBoundingClientRect().top - view.getBoundingClientRect().top - place.offset
+          : place.top);
+      } else return;
       top = view.scrollTop;
       end = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
     });
@@ -179,6 +195,7 @@
       const box = (hits[0] ?? row).getBoundingClientRect();
       end = false;
       view.scrollTop += box.top - view.getBoundingClientRect().top - view.clientHeight / 3;
+      fraction = 0;
       top = view.scrollTop;
       end = view.scrollHeight - top - view.clientHeight < 48;
       // Older browsers have no highlights; the place is still right.
@@ -186,7 +203,30 @@
       setTimeout(() => CSS.highlights?.delete("hit"), 4000);
     });
   }
-  onDestroy(() => (end || !items ? styr.places.delete(thread.id) : styr.places.set(thread.id, top)));
+  // Only measure on departure. A pixel count alone includes images that
+  // may still be loading when the same thread is opened again.
+  function rememberPlace() {
+    if (!inner || !shown.length) return;
+    if (end) {
+      styr.places.delete(thread.id);
+      return;
+    }
+    const edge = view.getBoundingClientRect().top;
+    const nodes = inner.querySelectorAll<HTMLElement>(".page > .row");
+    let low = 0, high = nodes.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (nodes[mid].getBoundingClientRect().bottom <= edge) low = mid + 1;
+      else high = mid;
+    }
+    const anchor = nodes[low] ?? nodes[nodes.length - 1];
+    if (!anchor) return;
+    styr.places.set(thread.id, {
+      first: Number(nodes[0].dataset.key), key: Number(anchor.dataset.key),
+      offset: anchor.getBoundingClientRect().top - edge - (top === view.scrollTop ? fraction : 0),
+      top: view.scrollTop, most,
+    });
+  }
   async function older() {
     const before = view.scrollHeight - view.scrollTop;
     most += 200;
@@ -197,7 +237,11 @@
   let now = $state(Date.now());
   onMount(() => {
     const beat = setInterval(() => (now = Date.now()), 30_000);
-    return () => clearInterval(beat);
+    styr.rememberPlace = rememberPlace;
+    return () => {
+      clearInterval(beat);
+      if (styr.rememberPlace === rememberPlace) styr.rememberPlace = undefined;
+    };
   });
   let copied = $state(0);
   async function copy(row: number) {
@@ -228,7 +272,7 @@
           {#each group.rows as row, offset (row.key)}
             {const i = $derived(group.start + offset)}
             {#if "tools" in row}
-              <div class="row tools" {@attach row.tools.some(t => t.images?.length) && watchPictures}><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
+              <div class="row tools" data-key={row.key} {@attach row.tools.some(t => t.images?.length) && watchPictures}><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
             {:else if row.item.kind === "user"}
               {const m = $derived(row.item)}
               <div class="row mine" data-key={row.key} {@attach m.images?.length && watchPictures}>
@@ -256,12 +300,12 @@
                 {/if}
                 <Reply text={row.item.text} done={row.item.done} /></div>
             {:else if row.item.kind === "ask"}
-              <div class="row"><Answered ask={row.item} alone={!decided.told.has(row.item.id)} /></div>
+              <div class="row" data-key={row.key}><Answered ask={row.item} alone={!decided.told.has(row.item.id)} /></div>
             {:else if row.item.kind === "note"}
-              <p class="row note">{row.item.text}</p>
+              <p class="row note" data-key={row.key}>{row.item.text}</p>
             {:else}
               {const t = $derived(row.item)}
-              <div class="row turn">
+              <div class="row turn" data-key={row.key}>
                 {#if t.error}<div class="error">{#if plain(t.error)}<p>{plain(t.error)}</p><details><summary>Show error</summary>{t.error}</details>{:else}<p>{t.error}</p>{/if}</div>{/if}
                 <span>{t.result === "done" ? "Done" : t.result === "stopped" ? "You stopped the agent" : t.result === "interrupted" ? "Stopped to read your message" : "Interrupted"}{t.ms > 1000 && t.result !== "interrupted" ? ` after ${took(t.ms)}` : ""}</span><span>·</span><span>{ago(t.ts, now)}</span>
                 {#if t.result === "done"}<button onclick={() => copy(rows.indexOf(row))} aria-label="Copy reply" title="Copy reply"><Icon name={copied === row.key ? "check" : "copy"} size={14} /></button>{/if}

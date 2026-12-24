@@ -1,6 +1,7 @@
 // Two older images that load late must not move the message being read, however the reader got there.
 // Uses the built window with intercepted HTTP and WebSocket traffic: no server, agent or listener.
 // Run every engine, or name one: node tests/reading-jump.test.cjs chrome
+// Thread switch regression only: node tests/reading-jump.test.cjs firefox --switch
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const zlib = require("node:zlib");
@@ -40,6 +41,8 @@ async function check(browser, size, way, kind) {
     const gates = Object.fromEntries(keys.map(key => [key, new Promise(ok => { release[key] = ok; })]));
     if (kind === "loaded") for (const key of keys) release[key]();
     const thread = { id: "long", title: "Long thread", cwd: "/tmp/project", state: "idle", created: 1, updated: 1 };
+    const threads = [thread];
+    if (way === "switch") threads.push({ ...thread, id: "other", title: "Other thread" });
     const items = Array.from({ length: ROWS }, (_, i) => {
       const id = i + 1;
       if (keys.includes(id)) return { id, ts: 1, kind: "user", uuid: "sent-" + id, text: "Picture " + id, images: [id], status: "read" };
@@ -50,7 +53,11 @@ async function check(browser, size, way, kind) {
       const url = new URL(route.request().url());
       if (url.protocol === "blob:") return route.continue();
       if (url.pathname === "/api/search") return route.fulfill({ json: { long: `Reply ${match} ${WORD}` } });
-      if (url.pathname === "/api/state") return route.fulfill({ json: { folders: [], threads: [thread], decision_ids: 1, claude: true, limit: null } });
+      if (url.pathname === "/api/state") return route.fulfill({ json: { folders: [], threads, decision_ids: 1, claude: true, limit: null } });
+      if (url.pathname === "/api/threads/other") {
+        const replies = items.slice(-60).map(item => ({ ...item, id: item.id + 1000 }));
+        return route.fulfill({ json: { rev: 0, items: replies } });
+      }
       if (url.pathname === "/api/threads/long") return route.fulfill({ json: { rev: 0, items } });
       if (url.pathname.startsWith("/api/images/")) {
         const key = Number(url.pathname.split("/").pop());
@@ -156,6 +163,47 @@ async function check(browser, size, way, kind) {
       assert.deepEqual([...asked].sort((a, b) => a - b), keys, "both images are on their way");
       for (const key of keys) assert.equal(await row(key).locator("img").evaluateAll(all => all.some(img => img.naturalWidth)), false, "no image has arrived yet");
     }
+    if (way === "switch") {
+      // Leave the expanded history while both pictures are still pending.
+      await wheel(240);
+      const here = await reading();
+      const other = page.locator("nav button.thread").filter({ hasText: "Other thread" });
+      await other.click();
+      await row(1000 + ROWS).waitFor();
+      await settled();
+      await wheel(-480);
+      const there = await reading();
+      for (const key of keys) release[key]();
+      await settled();
+      assert(Math.abs(await topOf(there.key) - there.top) <= LIMIT, "late pictures moved the other thread");
+      const verify = async (target, expected, last) => {
+        await target.click();
+        await row(last).waitFor();
+        if (target === listed) for (const key of keys) await decoded(key);
+        await settled();
+        const back = await reading();
+        console.log(size, "reply", expected.key, "returned to", back.key, "delta", +(back.top-expected.top).toFixed(2));
+        assert.equal(back.key, expected.key, "returning changed the first whole reply");
+        assert(Math.abs(back.top - expected.top) <= LIMIT, "returning moved the reply being read");
+      };
+      // Repeat to expose accumulated rounding when images load again.
+      for (let visit = 0; visit < 5; visit++) {
+        await verify(listed, here, ROWS);
+        await verify(other, there, 1000 + ROWS);
+      }
+      await listed.click();
+      for (const key of keys) await decoded(key);
+      await settled();
+      await page.keyboard.press("Control+End");
+      await settled();
+      await verify(other, there, 1000 + ROWS);
+      await listed.click();
+      await row(ROWS).waitFor();
+      await settled();
+      assert(await view.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight < 2), "returning follows the end");
+      assert.deepEqual(errors, []);
+      return moves;
+    }
     if (way === "end") {
       await page.keyboard.press("Control+End");
       await settled();
@@ -184,7 +232,11 @@ async function check(browser, size, way, kind) {
 }
 
 (async () => {
-  const only = process.argv[2];
+  const args = process.argv.slice(2);
+  const switching = args.at(-1) === "--switch";
+  if (switching) args.pop();
+  assert(args.length <= 1, "expected [engine] [--switch]");
+  const only = args[0];
   const engines = Object.entries({ firefox, chrome: chromium, webkit }).filter(([name]) => !only || name === only);
   assert(engines.length, "unknown engine");
   for (const [name, engine] of engines) {
@@ -192,6 +244,11 @@ async function check(browser, size, way, kind) {
     const jumps = [];
     try {
       console.log(name, browser.version());
+      if (switching) {
+        for (const size of Object.keys(SIZES)) await check(browser, size, "switch", "late");
+        require("./probe-result.cjs")("reading-jump-switch", name);
+        continue;
+      }
       for (const kind of ["loaded", "late"]) for (const way of kind === "late" ? ["older", "search", "end"] : ["older", "search"]) for (const size of ["narrow", "wide"]) {
         for (const m of await check(browser, size, way, kind)) {
           const line = `${kind} ${way} ${size}, ${m.when}: reply ${m.reply} moved ${m.moved} px (image row grew ${m.grew} px)`;

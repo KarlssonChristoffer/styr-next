@@ -83,6 +83,8 @@ The header uses the folder picker’s “Separate copy” label for worktrees, w
 
 Transcript.svelte stacks rows in normal block flow so a growing reply does not trigger flex sizing for every message. The earlier messages button has its own padded container to keep its spacing separate from the first row's margin. Block groups cover ranges of 128 stored item IDs so a growing reply limits layout work to a small part of the history. IDs can have gaps. Opening older messages and revealing answered questions leave existing rows in their groups. Queued rows share a separate final group so new output above them keeps focus, selection and expanded text intact. Spacing and author labels also apply across group boundaries. Scrolling keeps the expanded rows in the document for selection and search. While the reader is above the end, appended rows can grow the visible history beyond its current limit so older rows stay in place. Returning to the end resumes following replies with that expanded limit.
 
+When switching threads, the window remembers the first displayed row, the expanded limit and the reading row's ID and offset before removing its elements. Returning restores the expanded range and aligns that row. The old scroll offset is a fallback if the row has gone. This is in memory only. A search or the start of an unread answer takes priority. Leaving at the end clears the saved place so following resumes.
+
 Only rows with pictures watch for late image resizing. If a row was above the viewport and changes height at the same width, the window adds the height difference to the current scroll position. This respects wheel movement between images. At the end, normal reply following takes precedence.
 
 Transcript.svelte reuses single rows by item identity and checks completed text for blanks only when it changes. Whole-item replacements get fresh rows. Tool groups, permissions and queue order still follow the full history. Reply.svelte derives its `text` and `done` props before using them, so only a reply whose text or state changed is parsed and sanitized again.
@@ -180,7 +182,7 @@ Run `node tests/deny-reflow.test.cjs` separately with the same workshop build an
 
 Run `node tests/queued-group.test.cjs` separately to check keyboard interruption, selection and expansion as agent output or a late answer appears, and spacing between a tool and an outgoing message. It uses the built window with intercepted requests.
 
-Run `node tests/reading-jump.test.cjs` separately with the built app and the same NODE_PATH. It checks late and already decoded images in narrow and wide windows after opening older messages or a search result, scrolling in both directions and following the end. HTTP and WebSocket traffic stays within the browser test.
+Run `node tests/reading-jump.test.cjs` separately with the built app and the same NODE_PATH. It checks late and already decoded images in narrow and wide windows after opening older messages or a search result, scrolling in both directions and following the end. Add `--switch` to test repeated thread changes while pictures are pending and after they have loaded, including a return to the end. HTTP and WebSocket traffic stays within the browser test.
 
 ### Windows response timing
 <!-- covers: tests/response.cjs, tests/withdraw-recovery.test.cjs, tests/recovery-options.cjs, tests/recovery-options.test.cjs, tools/measure-window.ps1 -->
