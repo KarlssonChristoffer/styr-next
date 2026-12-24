@@ -482,7 +482,17 @@ impl Threads {
         images: Vec<Image>,
     ) -> Result<String> {
         check_message(uuid, text, &images)?;
-        let beginning = self.beginning.lock().await;
+        // A saved retry need not wait for an unrelated start. Only contention costs an extra
+        // lookup: after waiting, check again in case the previous holder saved this UUID.
+        let beginning = match self.beginning.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Some(thread) = self.store.thread_of_message(uuid)? {
+                    return Ok(thread);
+                }
+                self.beginning.lock().await
+            }
+        };
         if let Some(thread) = self.store.thread_of_message(uuid)? {
             return Ok(thread);
         }
@@ -1722,6 +1732,33 @@ mod tests {
         assert_eq!(opened_pull_request(Some(&made), &format!("Creating\n{url}\n")).as_deref(), Some(url));
         assert_eq!(opened_pull_request(Some(&made), "https://github.com/a/b/pull/new/gren"), None);
         assert_eq!(opened_pull_request(Some(&tool("cat log")), url), None);
+    }
+
+    #[tokio::test]
+    async fn a_saved_first_message_does_not_wait_for_a_locked_spare() -> Result<()> {
+        let hub = Threads::new(Store::open(std::path::Path::new(":memory:"))?)?;
+        let folder = tempfile::tempdir()?;
+        let cwd = folder.path().to_string_lossy().into_owned();
+        hub.trust(&cwd)?;
+        let saved = hub.new_live(&cwd, None, None)?.thread;
+        let uuid = uuid::Uuid::now_v7().to_string();
+        hub.store.take_first_message(&saved, &mut sending(&uuid, "saved"), &[])?;
+
+        // Hold the prepared thread before it can be claimed. No process has to start.
+        let mut spare = hub.new_live(&cwd, None, None)?;
+        spare.spare = true;
+        let id = spare.thread.id.clone();
+        let spare = Arc::new(Mutex::new(spare));
+        hub.list_live(&id, &spare)?;
+        *held(&hub.spare) = Some(id);
+        let _busy = spare.lock().await;
+        let fresh = uuid::Uuid::now_v7().to_string();
+        let mut start = std::pin::pin!(hub.begin(&cwd, None, None, false, &fresh, "new", vec![]));
+        assert!(futures::poll!(&mut start).is_pending());
+        assert!(held(&hub.spare).is_none());
+        let retry = hub.begin(&cwd, None, None, false, &uuid, "saved", vec![]);
+        assert_eq!(futures::FutureExt::now_or_never(retry).expect("a saved receipt waited for another start")?, saved.id);
+        Ok(())
     }
 
     #[tokio::test]
