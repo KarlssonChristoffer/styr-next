@@ -1,0 +1,267 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { Item, News } from "./types";
+
+vi.mock("./native", () => ({ server: async () => ({ port: 1, token: "test-server" }), notify: async () => {} }));
+
+/** The line to the server. The test decides when it opens, speaks and breaks. */
+class Line {
+  static all: Line[] = [];
+  onopen = () => {};
+  onmessage = (_: { data: string }) => {};
+  onclose = () => {};
+  close = vi.fn();
+  send = vi.fn();
+  constructor() {
+    Line.all.push(this);
+  }
+  say(news: News) {
+    this.onmessage({ data: JSON.stringify(news) });
+  }
+}
+
+interface Asked {
+  path: string;
+  reply(body: object): Promise<void>;
+  fail(): Promise<void>;
+}
+let asked: Asked[];
+let frames: Map<number, () => void>;
+
+/** Everything already answered has had its effects. No time passes. */
+const settle = async () => void (await vi.advanceTimersByTimeAsync(0));
+const asks = (path: string) => asked.filter((a) => a.path === path);
+const history = (id = "a") => asks(`/api/threads/${id}`);
+const states = () => asks("/api/state");
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.resetModules();
+  Line.all = [];
+  asked = [];
+  frames = new Map();
+  const values: Record<string, string> = {};
+  vi.stubGlobal("localStorage", Object.assign(values, {
+    setItem(key: string, value: string) { values[key] = value; },
+    removeItem(key: string) { delete values[key]; },
+    getItem(key: string) { return values[key] ?? null; },
+  }));
+  vi.stubGlobal("navigator", { locks: { request: async (_: string, commit: () => boolean) => commit() } });
+  vi.stubGlobal("window", { setTimeout: () => 0 });
+  vi.stubGlobal("WebSocket", Line);
+  let frame = 0;
+  vi.stubGlobal("requestAnimationFrame", (draw: () => void) => (frames.set(++frame, draw), frame));
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
+  // Answers come only from the test, in the order it chooses.
+  vi.stubGlobal("fetch", (url: string) => new Promise((resolve, reject) => asked.push({
+    path: url.replace("http://127.0.0.1:1", ""),
+    reply: (body) => (resolve({ ok: true, status: 200, json: async () => body }), settle()),
+    fail: () => (reject(new Error("broken")), settle()),
+  })));
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+const state = (title: string, ids = ["a"]) => ({
+  threads: ids.map((id) => ({ id, title, state: "idle", updated: 1, unread: false, archived: false })), folders: [title], limit: null, claude: true,
+});
+const note = (id: number, text = "x"): Item => ({ id, ts: 0, kind: "note", text });
+const permission = (id: number): Item => ({
+  id, ts: 0, kind: "ask", request: "r", tool_id: null, what: "permission", tool: "Bash", input: {}, rules: [], reason: null, status: "open", answer: null,
+});
+const item = (rev: number, item: Item, thread = "a"): News => ({ t: "item", thread, rev, item });
+
+async function start() {
+  const { styr } = await import("./styr.svelte");
+  await styr.start();
+  Line.all[0].say({ t: "hello" });
+  await states()[0].reply(state("first", ["a", "b"]));
+  return styr;
+}
+/** Thread a is open and its history has arrived. */
+async function opened(rev: number, items: Item[]) {
+  const styr = await start();
+  styr.open("a");
+  await history()[0].reply({ rev, items });
+  expect(styr.talks.a.rev).toBe(rev);
+  return styr;
+}
+const hangUp = () => Line.all.at(-1)!.onclose();
+async function dial() {
+  const before = Line.all.length;
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(Line.all).toHaveLength(before + 1);
+  return Line.all.at(-1)!;
+}
+
+test("reconnecting reads the open thread again while its old read is unanswered", async () => {
+  const styr = await start();
+  styr.open("a");
+  hangUp();
+  (await dial()).say({ t: "hello" });
+  await states()[1].reply(state("second"));
+  expect(history()).toHaveLength(2);
+  await history()[1].reply({ rev: 7, items: [note(1), permission(2)] });
+  expect(styr.talks.a.items).toEqual([note(1), permission(2)]);
+});
+
+test("late old history cannot hide a new permission after the revisions started over", async () => {
+  const styr = await start();
+  styr.open("a");
+  hangUp();
+  const line = await dial();
+  line.say({ t: "hello" });
+  await states()[1].reply(state("second"));
+  await history()[1]?.reply({ rev: 1, items: [note(1)] });
+  line.say(item(2, permission(2)));
+  // The old server counted much further. Taking its answer in would make every new message look old.
+  await history()[0].reply({ rev: 50, items: [note(1)] });
+  expect(styr.talks.a).toEqual({ rev: 2, items: [note(1), permission(2)] });
+  line.say(item(3, note(3)));
+  expect(styr.talks.a.rev).toBe(3);
+});
+
+test.each(["answer", "failure"])("a stale %s does not end the newer read or speak for it", async (how) => {
+  const styr = await start();
+  styr.open("a");
+  // A gap in the old line's messages must not ask for anything on the new one.
+  Line.all[0].say(item(90, note(9)));
+  hangUp();
+  const line = await dial();
+  line.say({ t: "hello" });
+  await states()[1].reply(state("second"));
+  expect(history()).toHaveLength(2);
+  await (how === "answer" ? history()[0].reply({ rev: 50, items: [note(8)] }) : history()[0].fail());
+  expect(styr.toast).toBeNull();
+  expect(styr.talks.a).toBeUndefined();
+  // Still being read, so this waits for the answer instead of asking again.
+  line.say(item(3, permission(2)));
+  styr.open("a");
+  expect(history()).toHaveLength(2);
+  await history()[1].reply({ rev: 2, items: [note(1)] });
+  expect(styr.talks.a).toEqual({ rev: 3, items: [note(1), permission(2)] });
+  expect(history()).toHaveLength(2);
+});
+
+test("a state asked for before the disconnect does not open the line before hello", async () => {
+  const { styr } = await import("./styr.svelte");
+  await styr.start();
+  Line.all[0].say({ t: "hello" });
+  hangUp();
+  await states()[0].reply(state("old"));
+  expect(styr.link).toBe("lost");
+  expect(styr.threads).toEqual({});
+  const line = await dial();
+  line.say({ t: "hello" });
+  line.say({ t: "limit", data: "newest" });
+  // Nothing is taken in until this line's own state is here, or that state would overwrite it.
+  expect(styr.limit).toBeNull();
+  await states()[1].reply(state("new"));
+  expect(styr.link).toBe("on");
+  expect(styr.threads.a.title).toBe("new");
+  expect(styr.limit).toBe("newest");
+});
+
+test.each(["before", "after"])("an older state answered %s the new one changes nothing", async (when) => {
+  const { styr } = await import("./styr.svelte");
+  await styr.start();
+  Line.all[0].say({ t: "hello" });
+  hangUp();
+  const line = await dial();
+  line.say({ t: "hello" });
+  if (when === "before") {
+    await states()[0].reply(state("old"));
+    expect(styr.link).toBe("lost");
+    expect(styr.threads).toEqual({});
+  }
+  await states()[1].reply(state("new"));
+  line.say({ t: "limit", data: "newest" });
+  if (when === "after") await states()[0].reply(state("old"));
+  expect(styr.threads.a.title).toBe("new");
+  expect(styr.folders).toEqual(["new"]);
+  expect(styr.limit).toBe("newest");
+  expect(line.close).not.toHaveBeenCalled();
+});
+
+test("history asked for while away is asked for again after hello", async () => {
+  const styr = await start();
+  hangUp();
+  styr.open("a");
+  expect(history()).toHaveLength(1);
+  (await dial()).say({ t: "hello" });
+  await states()[1].reply(state("second"));
+  // The first answer may predate the line, and nobody would tell about what came in between.
+  await history()[0].reply({ rev: 5, items: [note(1)] });
+  expect(history()).toHaveLength(2);
+  await history()[1].reply({ rev: 6, items: [note(1), permission(2)] });
+  expect(styr.talks.a.items).toContainEqual(permission(2));
+});
+
+test("text waiting to be drawn when the line broke is not added to the new history", async () => {
+  const text = (said: string): Item => ({ id: 1, ts: 0, kind: "text", text: said, done: false });
+  const styr = await opened(5, [text("old")]);
+  Line.all[0].say({ t: "more", thread: "a", rev: 6, id: 1, text: " tail" });
+  hangUp();
+  (await dial()).say({ t: "hello" });
+  await states()[1].reply(state("second"));
+  await history()[1].reply({ rev: 5, items: [text("new")] });
+  for (const draw of [...frames.values()]) draw();
+  expect(styr.talks.a).toEqual({ rev: 5, items: [text("new")] });
+});
+
+test("kept history never takes in the new line's messages, even when it could not be read again", async () => {
+  const styr = await opened(50, [note(1)]);
+  hangUp();
+  const line = await dial();
+  line.say({ t: "hello" });
+  await states()[1].reply(state("second"));
+  await history()[1].fail();
+  expect(styr.talks.a.items).toEqual([note(1)]);
+  line.say(item(2, permission(2)));
+  expect(history()).toHaveLength(3);
+  await history()[2].reply({ rev: 2, items: [note(1), permission(2)] });
+  expect(styr.talks.a).toEqual({ rev: 2, items: [note(1), permission(2)] });
+});
+
+test("a thread created across a reconnect still gets its history", async () => {
+  const styr = await start();
+  const created = styr.create("/tmp/example", "first", [], null, null);
+  await settle();
+  await asks("/api/threads")[0].reply({ id: "c" });
+  hangUp();
+  (await dial()).say({ t: "hello" });
+  await states()[1].reply(state("second", ["a", "c"]));
+  await history("c")[0].reply({ rev: 1, items: [note(1)] });
+  expect(await created).toBe(true);
+  expect(styr.current).toBe("c");
+  expect(history("c")).toHaveLength(2);
+  await history("c")[1].reply({ rev: 2, items: [note(1), permission(2)] });
+  expect(styr.talks.c.items).toEqual([note(1), permission(2)]);
+});
+
+test("a saved withdrawal is settled by the new history, not by a stale one", async () => {
+  const styr = await start();
+  const d = await import("./drafts.svelte");
+  await d.prepareWithdrawal("a", { uuid: "u", text: "mine", images: [] });
+  const row = (id: number): Item => ({ id, ts: 0, kind: "user", uuid: "u", text: "mine", images: [], status: "queued" });
+  styr.open("a");
+  Line.all[0].say({ t: "drop", thread: "a", rev: 6, id: 1 });
+  hangUp();
+  const line = await dial();
+  line.say({ t: "hello" });
+  await states()[1].reply(state("second"));
+  // Missing here, but this history is stale: no receipt may be asked for because of it.
+  await history()[0].reply({ rev: 5, items: [] });
+  const receipts = () => asks("/api/threads/a/withdraw?uuid=u");
+  expect(receipts()).toHaveLength(0);
+  await history()[1].reply({ rev: 1, items: [row(1)] });
+  expect(d.hasWithdrawals("a")).toBe(true);
+  line.say({ t: "drop", thread: "a", rev: 2, id: 1 });
+  expect(history()).toHaveLength(3);
+  await history()[2].reply({ rev: 2, items: [] });
+  expect(receipts()).toHaveLength(1);
+  await receipts()[0].reply({ withdrawn: true });
+  expect(d.hasWithdrawals("a")).toBe(false);
+  expect(d.drafts.a).toBe("mine");
+});
