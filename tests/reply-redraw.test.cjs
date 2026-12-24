@@ -1,4 +1,4 @@
-// A whole-item update must redraw the reply it is about and leave the other replies alone.
+// A whole-item update must redraw the reply it is about and leave the other replies alone. A new word may only redraw its own block.
 // Counts HTML parses, not time, so the result does not depend on how fast the computer is.
 const {chromium, firefox, webkit} = require("playwright-core");
 const assert = require("node:assert/strict");
