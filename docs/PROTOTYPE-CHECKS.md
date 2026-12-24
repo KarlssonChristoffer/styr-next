@@ -10,7 +10,7 @@ Det återstår att visa att hela kedjan fungerar i det installerade Windows-fön
 
 - **Automatiska kontroller.** [Körningen för #4](https://github.com/KarlssonChristoffer/styr-next/actions/runs/51549502013)
   klarade alla fem jobb, även bygget av Windows-paketet. Loggarna visar 47 godkända servertester per system på Windows, Linux och macOS
-  samt 46 apptester. På varje system hoppades tre prov över, med riktig lokal agent, med saknat fjärrprogram respektive hastighetsmätning.
+  samt 46 apptester. Tre prov kördes inte på något av systemen. De gäller en riktig lokal agent, ett saknat fjärrprogram och en hastighetsmätning.
   Bygget säger inget om installation på din dator.
 - **Fönstret i #4.** I Firefox, Chrome och WebKit gav sökning med Ctrl+K, nedåtpil och Enter noll svar på en öppen fråga.
   Ett avsiktligt engångsgodkännande från skrivrutan gav exakt ett svar. Det provet använde simulerade serversvar.
@@ -107,13 +107,15 @@ Kontrollera sökväg och tidsgräns innan du tillåter det en gång. Använd oli
 ### C. SSH och leverans
 
 - Använd bara en i förväg godkänd, isolerad SSH-provmiljö och en tom provmapp.
-  Följ [SSH-guiden](STYR-SSH.md) för att kontrollera startvägen. Använd aldrig administratörskonto eller tincan direkt.
+  Använd bara den läsande kontrollen av startvägen i [SSH-guiden](STYR-SSH.md). Byt först ut `workshop` mot den godkända provmiljöns SSH-namn.
+  Hoppa över installation och inloggningsändringar. Använd aldrig administratörskonto eller tincan direkt.
   Låt agenten visa datornamn, `pwd` och gren. Kontrollera adressen, upprepa A2 och B2 och granska filerna på fjärrsidan.
   Prova minnesordet efter en omstart av den lokala provdatorn.
 - För avbrottsprovet behövs en provmiljö som kan bryta **enbart provets SSH-anslutning**. Saknas den, hoppa över steget.
   Låt nätet och alla andra anslutningar vara. Kontrollera att inget försök startar automatiskt och att arbetet inte flyttar till datorn.
   Öppna **Visa felet** om sammanfattningen bara säger att Claude Code stängdes. Kontrollera på fjärrsidan om jobbet fortsätter innan du skickar igen.
-- Prova hela vägen till ett PR-utkast bara med uttryckligt tillstånd i ett separat privat provrepo utan driftsättning eller koppling till verkliga tjänster.
+- Gå tillbaka till en lokal Git-mapp på Windows för PR-provet. **Egen kopia** finns bara lokalt.
+  Prova hela vägen till ett PR-utkast bara med uttryckligt tillstånd i ett separat privat provrepo utan driftsättning eller koppling till verkliga tjänster.
   Välj **Egen kopia**. Kontrollera att utkastet visar rätt gren och ändring och att Styr visar rätt nummer och teststatus. Gör ingen merge.
 
 Anteckna steg, commit, miljö, **godkänt**, **underkänt** eller **inte provat** och vad du såg. Ta aldrig med nycklar,
