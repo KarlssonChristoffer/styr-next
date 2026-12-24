@@ -573,10 +573,25 @@ mod quit_tests {
     #[ignore = "starts private servers on loopback"]
     fn two_real_servers_in_a_row_on_one_port_are_both_stopped() {
         struct Running(std::process::Child);
+        impl Running {
+            fn exited_within(&mut self, timeout: Duration) -> std::io::Result<bool> {
+                let began = Instant::now();
+                while self.0.try_wait()?.is_none() {
+                    if began.elapsed() >= timeout {
+                        return Ok(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(true)
+            }
+        }
         impl Drop for Running {
             fn drop(&mut self) {
                 self.0.kill().ok();
-                self.0.wait().ok();
+                // Reap even on assertion failure, without blocking or panicking again during unwinding.
+                if !matches!(self.exited_within(Duration::from_secs(5)), Ok(true)) {
+                    eprintln!("Could not reap private server {}", self.0.id());
+                }
             }
         }
         let home = Server::new("real", None);
@@ -604,12 +619,14 @@ mod quit_tests {
         };
         let servers = RefCell::new(vec![start()]);
         let stops = std::cell::Cell::new(0);
-        let stopped = stop_server(&home.dir, Duration::from_secs(5), &|to, method, path, token| {
+        let timeout = Duration::from_secs(5);
+        let stopped = stop_server(&home.dir, timeout, &|to, method, path, token| {
             let said = ask_briefly(to, method, path, token);
             if path == "/api/quit" {
                 stops.set(stops.get() + 1);
                 if stops.get() == 1 {
-                    servers.borrow_mut()[0].0.wait().unwrap();
+                    // stop_server cannot check its deadline while this callback is running.
+                    assert!(servers.borrow_mut()[0].exited_within(timeout).unwrap(), "the first server did not exit after quit");
                     servers.borrow_mut().push(start());
                 }
             }
