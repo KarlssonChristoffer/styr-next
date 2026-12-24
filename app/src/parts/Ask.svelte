@@ -103,7 +103,8 @@
     return ask.what === "question" ? reply(text) : answer("deny", text);
   }
   function key(e: KeyboardEvent) {
-    const el = e.target as HTMLElement;
+    const el = e.target;
+    if (!(el instanceof HTMLElement) || !(el.closest(".ask") || el.matches(".composer textarea"))) return;
     if (e.ctrlKey || e.altKey || e.metaKey || sending || ((el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) && el.value)) return;
     if (e.key === "Escape" && (mark >= 0 || picked.length)) {
       // The first Esc lets go of the choice. The next one stops the agent.

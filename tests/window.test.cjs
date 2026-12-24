@@ -9,6 +9,8 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  const page=await browser.newPage();
  page.setDefaultTimeout(4500);
  const errors=[];
+ let answers = 0;
+ page.on("request", r => { if (new URL(r.url()).pathname.endsWith("/answer")) answers++; });
  page.on("pageerror", e=>errors.push(e.name));
  await page.routeWebSocket("**/ws", ws=>ws.onMessage(()=>ws.send(JSON.stringify({t:"hello"}))));
  let release;
@@ -138,11 +140,23 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  assert(bottom.y + bottom.height <= 480,"Long instructions keep send on screen");
  await box.fill("");
  await page.keyboard.press("Control+k");
+ // The permission card ignores accidental input for its first 400 ms.
+ await page.waitForTimeout(450);
+ await page.keyboard.press("ArrowDown");
+ await page.keyboard.press("Enter");
  await page.keyboard.type("drift");
+ assert.equal(answers,0,"Search must not answer the permission request");
+ assert.equal(await page.locator(".ask .marked").count(),0,"Search must not select a permission");
  assert.equal(await page.locator("nav .thread").count(),1);
  await page.keyboard.press("Escape");
  assert.equal(await page.locator("nav .thread").count(),4);
- console.log(name,"conversation, next question, small window and search passed");
+ await box.focus();
+ const answered = page.waitForRequest("**/answer");
+ await page.keyboard.press("ArrowDown");
+ await page.keyboard.press("Enter");
+ assert.equal((await answered).postDataJSON().choice, "allow");
+ assert.equal(answers, 1);
+ console.log(name,"conversation, next question, small window, search and intentional approval passed");
  await page.getByText(thread.title,{exact:true}).click();
  await page.getByRole("button",{name:"Modell",exact:true}).click();
  const menu = await page.getByRole("listbox").boundingBox();
