@@ -155,6 +155,13 @@ impl Fake {
         let said = words(m);
         let has = |w: &str| said.to_lowercase().contains(w);
         say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}));
+        // Even the first wait handles incoming commands, including an immediate stop.
+        if has("döv") {
+            self.deaf = true;
+            loop {
+                self.wait(1000)?;
+            }
+        }
         self.wait(10)?;
         if has("kvar") {
             // Something left in the background asks, and nobody waits for it before the turn is done.
@@ -166,12 +173,6 @@ impl Fake {
         if has("krasch") {
             eprintln!("fake crash");
             std::process::exit(3);
-        }
-        if has("döv") {
-            self.deaf = true;
-            loop {
-                self.wait(1000)?;
-            }
         }
         if has("fel") {
             return Ok(());
