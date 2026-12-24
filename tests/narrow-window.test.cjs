@@ -140,6 +140,33 @@ module.exports = async function narrow(page, api, id, cwd) {
   await page.waitForTimeout(100);
   assert.deepEqual(settled, []);
 
+  // A slow double click is still one gesture that began on the list. Windows allows 500 ms between the presses by default.
+  await size(380, 420);
+  const pane = page.locator("nav .scroll");
+  for (const [pause, held] of [[250, 200], [420, 40]]) {
+    await actions.first().evaluate(el => el.scrollIntoView({ block: "nearest" }));
+    const place = await actions.first().boundingBox();
+    await threads.click();
+    await settle();
+    // Put the row where Allow will be, so both clicks land in the same place.
+    const from = await row.boundingBox();
+    const down = place.y + place.height / 2 - from.y - from.height / 2;
+    assert.ok(down > 0);
+    await pane.evaluate((el, by) => { el.style.paddingTop = by + "px"; }, down);
+    await page.mouse.move(place.x + place.width / 2, place.y + place.height / 2);
+    await page.mouse.down({ clickCount: 1 });
+    await page.mouse.up({ clickCount: 1 });
+    assert.ok(await box.isVisible(), "The first click opens the chat");
+    await page.waitForTimeout(pause);
+    await page.mouse.down({ clickCount: 2 });
+    await page.waitForTimeout(held);
+    await page.mouse.up({ clickCount: 2 });
+    await page.waitForTimeout(200);
+    assert.deepEqual(settled, [], `Second press after ${pause} ms, held for ${held} ms`);
+    await pane.evaluate(el => { el.style.paddingTop = ""; });
+  }
+  await size(380, 240);
+
   // Letters typed in the list search it. The other shortcuts lead to the chat, with the keyboard in the message box.
   await threads.click();
   await page.keyboard.type("lov");

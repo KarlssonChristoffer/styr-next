@@ -64,6 +64,20 @@ test("an answer that ends under the list is read once the chat is back, and only
   expect(fetch).toHaveBeenCalledOnce();
 });
 
+test("opening the search in the list does not forget the answer that ended under it", () => {
+  const fetch = answer(true);
+  vi.stubGlobal("fetch", fetch);
+  styr.threads = { a: { id: "a", title: "a", state: "idle", archived: false, unread: true, updated: 1 } as any };
+  styr.current = "a";
+  styr.show(true);
+  styr.seen();
+  // Ctrl+K asks for the list again.
+  styr.show(true);
+  styr.show(false);
+  expect(styr.threads.a.unread).toBe(false);
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
 test("every kind of news about a thread is taken in", async () => {
   const text = (id: number) => ({ id, ts: 0, kind: "note", text: "x" }) as const;
   vi.stubGlobal("fetch", answer(true, { threads: [], folders: [], limit: null, claude: true, rev: 0, items: [] }));
