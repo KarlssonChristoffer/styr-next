@@ -36,7 +36,7 @@ class Styr {
   /** The open thread. Null is the page for a new one. */
   current = $state<string | null>(null);
   talks = $state<Record<string, Talk>>({});
-  outbox = $state<Record<string, Outgoing[]>>(restore());
+  outbox = $state<Record<string, Outgoing[]>>({});
   /** Keeps the open thread where it is in the list until the user leaves it. */
   held = $state<string | null>(null);
   /** Set while a thread is opened to read an answer nobody has seen, so it opens at its start. */
@@ -66,7 +66,8 @@ class Styr {
   async start() {
     try {
       this.#server = await native.server();
-      await openDrafts(this.#server.token);
+      const scope = await openDrafts(this.#server.token);
+      this.outbox = restore(scope);
     } catch (e) {
       this.problem = e instanceof Error ? e.message : String(e);
       return;

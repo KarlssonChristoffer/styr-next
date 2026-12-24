@@ -1,11 +1,13 @@
 import type { Outgoing } from "./styr.svelte";
 
 // Only unconfirmed messages. On restart let the server reconcile UUIDs before offering a manual retry.
-const prefix = "outgoing:";
+// A window stays with one server until reload. Never touch unscoped outgoing:* records.
+let prefix = "";
 /** When the last message was written. Storage has no order of its own, so each record says where it belongs. */
 let last = 0;
 
 export function remember(thread: string, message: Outgoing): boolean {
+  if (!prefix) return false;
   // Never the same twice, and never back in time if the clock is.
   last = Math.max(Date.now(), last + 1);
   try {
@@ -18,10 +20,11 @@ export function remember(thread: string, message: Outgoing): boolean {
 }
 
 export function forgetSaved(uuid: string) {
-  localStorage.removeItem(prefix + uuid);
+  if (prefix) localStorage.removeItem(prefix + uuid);
 }
 
-export function restore(): Record<string, Outgoing[]> {
+export function restore(scope: string): Record<string, Outgoing[]> {
+  prefix = "server-outgoing:" + scope + ":";
   const found: { thread: string; message: Outgoing; at: number }[] = [];
   for (const key of Object.keys(localStorage)) {
     if (!key.startsWith(prefix)) continue;

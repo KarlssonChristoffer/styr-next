@@ -25,6 +25,9 @@ function storage() {
 async function reload() {
   vi.resetModules();
   const { styr } = await import("./styr.svelte");
+  expect(styr.outbox).toEqual({});
+  const { restore } = await import("./outbox");
+  styr.outbox = restore(scope);
   return { styr };
 }
 
@@ -56,7 +59,11 @@ function server(lost: number) {
   return { items, posts };
 }
 
-beforeEach(() => vi.stubGlobal("localStorage", storage()));
+const scope = "fixture";
+beforeEach(() => {
+  vi.stubGlobal("localStorage", storage());
+  restore(scope);
+});
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -78,7 +85,7 @@ test("the window is told when a message is sent, fails and is gone", async () =>
 test("unconfirmed messages come back in the order they were written", () => {
   vi.spyOn(Date, "now").mockReturnValue(1000);
   for (const uuid of ["c", "a", "b"]) remember("t", said(uuid));
-  expect(restore().t.map((o) => o.uuid)).toEqual(["c", "a", "b"]);
+  expect(restore(scope).t.map((o) => o.uuid)).toEqual(["c", "a", "b"]);
 });
 
 test("what is written after a reload comes last, also when the clock has gone back", async () => {
@@ -86,16 +93,25 @@ test("what is written after a reload comes last, also when the clock has gone ba
   remember("t", said("b"));
   vi.resetModules();
   const next = await import("./outbox");
-  next.restore();
+  next.restore(scope);
   now.mockReturnValue(1000);
   next.remember("t", said("a"));
-  expect(next.restore().t.map((o) => o.uuid)).toEqual(["b", "a"]);
+  expect(next.restore(scope).t.map((o) => o.uuid)).toEqual(["b", "a"]);
 });
 
-test("a message saved by an earlier version is still restored, before newer ones", () => {
+test("an unscoped record stays intact and hidden even when its UUID matches", () => {
   remember("t", said("a"));
-  localStorage.setItem("outgoing:z", JSON.stringify({ thread: "t", message: said("z", "gammalt") }));
-  expect(restore().t.map((o) => o.text)).toEqual(["gammalt", "a"]);
+  const legacy = JSON.stringify({ thread: "t", message: said("a", "unknown") });
+  localStorage.setItem("outgoing:a", legacy);
+  expect(restore(scope).t.map((o) => o.text)).toEqual(["a"]);
+  forgetSaved("a");
+  expect(localStorage.getItem("outgoing:a")).toBe(legacy);
+});
+
+test("scoped records without a timestamp precede newer ones", () => {
+  remember("t", said("a"));
+  localStorage.setItem("server-outgoing:fixture:z", JSON.stringify({ thread: "t", message: said("z") }));
+  expect(restore(scope).t.map(o => o.uuid)).toEqual(["z", "a"]);
 });
 
 test("a lost confirmation, a reload and a retry give one message with the same id", async () => {
@@ -127,7 +143,7 @@ test("opening the thread after a reload clears what the server already has, with
   styr.open("a");
   await vi.waitFor(() => expect(styr.outbox.a).toEqual([]));
   expect(posts).toHaveLength(1);
-  expect(restore()).toEqual({});
+  expect(restore(scope)).toEqual({});
 });
 
 test("a retry that fails again is still there after the next reload", async () => {
@@ -149,16 +165,16 @@ test("the same words in two threads stay apart through reload and retry", async 
   await styr.deliver("a", "1");
   expect(posts).toEqual([{ thread: "a", uuid: "1" }]);
   expect(styr.outbox.b.map((o) => o.uuid)).toEqual(["2"]);
-  expect(Object.keys(restore())).toEqual(["b"]);
+  expect(Object.keys(restore(scope))).toEqual(["b"]);
 });
 
 test("pictures come back whole, and forgetting takes only one message", () => {
   const images = [{ media: "image/png", data: "AAEC" }];
   remember("a", { ...said("1"), images });
   remember("a", said("2"));
-  expect(restore().a[0].images).toEqual(images);
+  expect(restore(scope).a[0].images).toEqual(images);
   forgetSaved("1");
-  expect(restore().a.map((o) => o.uuid)).toEqual(["2"]);
+  expect(restore(scope).a.map((o) => o.uuid)).toEqual(["2"]);
 });
 
 test("a full storage says no, and keeps what was saved before", () => {
@@ -170,23 +186,23 @@ test("a full storage says no, and keeps what was saved before", () => {
   vi.stubGlobal("localStorage", { setItem });
   expect(remember("a", said("2"))).toBe(false);
   vi.stubGlobal("localStorage", kept);
-  expect(restore().a.map((o) => o.uuid)).toEqual(["1"]);
+  expect(restore(scope).a.map((o) => o.uuid)).toEqual(["1"]);
 });
 
 test("damaged records and other keys are passed over", () => {
   remember("a", said("1"));
   localStorage.setItem("draft:a", "utkast");
-  localStorage.setItem("outgoing:x", "{");
-  localStorage.setItem("outgoing:y", "null");
-  localStorage.setItem("outgoing:z", JSON.stringify({ thread: "b", message: said("another") }));
-  expect(Object.keys(restore())).toEqual(["a"]);
-  expect(restore().a.map((o) => o.uuid)).toEqual(["1"]);
+  localStorage.setItem("server-outgoing:fixture:x", "{");
+  localStorage.setItem("server-outgoing:fixture:y", "null");
+  localStorage.setItem("server-outgoing:fixture:z", JSON.stringify({ thread: "b", message: said("another") }));
+  expect(Object.keys(restore(scope))).toEqual(["a"]);
+  expect(restore(scope).a.map((o) => o.uuid)).toEqual(["1"]);
 });
 
 test("a damaged thread key cannot stop recovery of other conversations", () => {
   for (const key of ["constructor", "__proto__", "toString"]) remember(key, said(key));
   remember("normal", said("keep"));
-  expect(restore().normal.map(m => m.uuid)).toEqual(["keep"]);
+  expect(restore(scope).normal.map(m => m.uuid)).toEqual(["keep"]);
 });
 
 test("a missing revision during a pending snapshot triggers a fresh read without another event", async () => {
