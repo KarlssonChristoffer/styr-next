@@ -238,6 +238,15 @@ impl Store {
         Ok(new)
     }
 
+    /// The thread a message went to, when it is here already.
+    pub(crate) fn thread_of_message(&self, uuid: &str) -> Result<Option<String>> {
+        Self::receipt(&self.db(), uuid)
+    }
+
+    fn receipt(db: &Connection, uuid: &str) -> Result<Option<String>> {
+        Ok(db.query_row("SELECT thread FROM sent WHERE uuid = ?1", [uuid], |r| r.get(0)).optional()?)
+    }
+
     /// Takes in a new thread with its first message, all of it or nothing. When the message is here already, nothing is
     /// saved and the thread it went to is given back.
     pub(crate) fn take_first_message(&self, thread: &Thread, item: &mut Item, pictures: &[Image]) -> Result<Option<String>> {
@@ -246,7 +255,7 @@ impl Store {
         let mut db = self.db();
         let all = db.transaction()?;
         if !Self::insert_message(&all, &thread.id, item, pictures)? {
-            return Ok(Some(all.query_row("SELECT thread FROM sent WHERE uuid = ?1", [uuid], |r| r.get(0))?));
+            return Self::receipt(&all, &uuid);
         }
         all.execute("INSERT INTO threads (id, data) VALUES (?1, ?2)", params![thread.id, serde_json::to_string(thread)?])?;
         all.commit()?;

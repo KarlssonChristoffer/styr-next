@@ -150,6 +150,9 @@ pub struct Threads {
     runs: AtomicU64,
     /// The thread started ahead, by id.
     spare: StdMutex<Option<String>>,
+    /// Held from looking for a first message until it is saved, so the same one at once waits for its answer instead of
+    /// taking the agent started ahead or being refused.
+    beginning: Mutex<()>,
     /// Models and commands, as Claude Code last listed them.
     pub engine: StdMutex<Value>,
     /// The plan's limits, as Claude Code last told them.
@@ -206,6 +209,7 @@ impl Threads {
             tx: broadcast::channel(4096).0,
             runs: AtomicU64::new(0),
             spare: StdMutex::new(None),
+            beginning: Mutex::new(()),
             engine: StdMutex::new(Value::Null),
             limit: StdMutex::new(Value::Null),
         });
@@ -464,7 +468,8 @@ impl Threads {
     }
 
     /// A new thread and its first message, saved together before anyone sees them. Gives the thread's id. The same message
-    /// once more gives the thread it already went to, and starts nothing.
+    /// once more gives the thread it already went to, and starts nothing. That holds also when the folder has moved or the
+    /// server is closing, since only new work needs either.
     #[allow(clippy::too_many_arguments)]
     pub async fn begin(
         self: &Arc<Self>,
@@ -477,6 +482,10 @@ impl Threads {
         images: Vec<Image>,
     ) -> Result<String> {
         check_message(uuid, text, &images)?;
+        let beginning = self.beginning.lock().await;
+        if let Some(thread) = self.store.thread_of_message(uuid)? {
+            return Ok(thread);
+        }
         let mut live = self.new_thread(cwd, model, mode, copy, text).await?;
         // Locked from here on, so shutdown either comes before all of it or finds the message saved.
         let mut item = sending(uuid, text);
@@ -490,6 +499,7 @@ impl Threads {
                 return other?.context("Thread not found.");
             }
         }
+        drop(beginning);
         let thread = json!(live.thread);
         self.say_in(&mut live, json!({ "t": "thread", "data": thread }));
         self.deliver(&mut live, uuid, text, &images, item)?;
