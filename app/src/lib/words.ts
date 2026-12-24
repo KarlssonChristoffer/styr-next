@@ -159,11 +159,15 @@ export function sum(all: ToolItem[]): string {
 
 /** What an answered question left behind, in one line. */
 export function answered(a: AskItem): string {
+  if (a.status === "gone") {
+    const subject = a.what === "permission" ? tool(a.tool, a.input).what || a.tool : "";
+    if (a.answer) return (subject ? subject + " — " : "") + "Delivery of your answer could not be confirmed.";
+    return "The agent no longer needs an answer" + (subject ? " about " + subject : "");
+  }
   const stopped = a.status === "denied" && !a.answer;
-  if (a.what === "question") return stopped ? "You stopped before answering" : a.status === "gone" ? "The agent no longer needs an answer" : "";
+  if (a.what === "question") return stopped ? "You stopped before answering" : "";
   if (a.what === "plan") {
     if (a.status === "allowed") return "You approved the plan";
-    if (a.status === "gone") return "The agent no longer needs an answer";
     if (stopped) return "You stopped before answering";
     return a.answer?.message ? `You requested changes: ${a.answer.message}` : "You rejected the plan";
   }

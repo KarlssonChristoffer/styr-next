@@ -36,8 +36,14 @@
     }
     return [...all, ...waiting];
   });
-  /** What the user said about a tool, by the tool's id. */
-  const leave = $derived(new Map((items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.what === "permission").map((a) => [a.tool_id ?? "", a.status === "open" ? "waiting for you" : a.answer?.choice === "allow_thread" ? "you allowed in this thread" : a.status === "allowed" ? "you allowed" : a.answer ? "you denied" : ""])));
+  function decisionLabel(ask: AskItem) {
+    if (ask.status === "open") return "waiting for you";
+    // A gone request can retain an attempted choice. Answered explains it separately.
+    if (ask.status === "gone") return "";
+    if (ask.status === "allowed") return ask.answer?.choice === "allow_thread" ? "you allowed in this thread" : "you allowed";
+    return ask.status === "denied" && ask.answer ? "you denied" : "";
+  }
+  const leave = $derived(new Map((items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.what === "permission").map((a) => [a.tool_id ?? "", decisionLabel(a)])));
   const shown = $derived(rows.slice(-most));
   const waiting = $derived((items ?? []).filter((i) => i.kind === "user" && i.status === "queued").length);
 
