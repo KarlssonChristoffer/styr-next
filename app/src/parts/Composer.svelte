@@ -2,7 +2,7 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from "svelte";
   import { innerHeight, innerWidth } from "svelte/reactivity/window";
-  import { dismissIncomplete, drafts, incomplete, keep, pictures, receiveDraft, returnDraft } from "../lib/drafts.svelte";
+  import { dismissIncomplete, draftChanged, drafts, incomplete, keep, pictures, receiveDraft, returnDraft } from "../lib/drafts.svelte";
   import { styr, type Picture } from "../lib/styr.svelte";
   import { base } from "../lib/words";
   import Icon from "./Icon.svelte";
@@ -23,6 +23,7 @@
 
   let text = $state(untrack(() => drafts[name] ?? ""));
   let images = $state<Picture[]>(untrack(() => pictures[name] ?? []));
+  let conflict = $state(untrack(() => draftChanged(name)));
   const recovery = $derived(incomplete[name]);
   let box: HTMLTextAreaElement;
   let picker: HTMLInputElement;
@@ -63,7 +64,7 @@
     void styr.files(cwd, q).then((f) => old || ((files = f), (at = 0)));
     return () => (old = true);
   });
-  const cannotSend = $derived((!text.trim() && !images.length) || blocked || busy || recovery !== undefined);
+  const cannotSend = $derived((!text.trim() && !images.length) || blocked || busy || conflict || recovery !== undefined);
 
   $effect(() => {
     void text;
@@ -108,6 +109,7 @@
   }
 
   async function send() {
+    conflict = draftChanged(name);
     if (cannotSend) return;
     const [t, i] = [text.trim(), $state.snapshot(images)];
     text = "";
@@ -175,7 +177,9 @@
 </script>
 
 <!-- A file dropped beside the box would otherwise open in place of the whole window. -->
-<svelte:window onkeydown={stray} onpaste={strayPaste} ondragover={(e) => (e.preventDefault(), (over = true))} ondragleave={(e) => e.relatedTarget || (over = false)} ondrop={drop} />
+<svelte:window onstorage={(e) => {
+  if (e.key === null || e.key.endsWith(":" + name)) conflict = draftChanged(name);
+}} onkeydown={stray} onpaste={strayPaste} ondragover={(e) => (e.preventDefault(), (over = true))} ondragleave={(e) => e.relatedTarget || (over = false)} ondrop={drop} />
 
 <div class={["composer", { over }]}>
   {#if commands.length}
@@ -186,6 +190,12 @@
     </div>
   {/if}
   {@render top?.()}
+  {#if conflict}
+    <div class="recovery" role="alert">
+      <strong>This draft changed in another window.</strong>
+      <p>Sending is paused here. Keep this window open to copy your edits. Reload to see the saved draft.</p>
+    </div>
+  {/if}
   {#if recovery !== undefined}
     <div class="recovery" role="alert">
       <strong>Latest draft not saved</strong>

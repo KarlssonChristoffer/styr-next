@@ -204,6 +204,16 @@ export async function openDrafts(token: string) {
   return scope;
 }
 
+// A storage event can arrive after Enter. Check the same snapshot at send time as at save time.
+export function draftChanged(id: string) {
+  if (!prefix) return false;
+  try {
+    return localStorage.getItem(prefix + id) !== (stored.get(id)?.raw ?? null);
+  } catch {
+    return true;
+  }
+}
+
 // Serialize competing windows and compare the entire last observed record under the lock.
 // Never let an old composer overwrite a newer draft, a pending withdrawal or its recovery.
 async function write(id: string, change: (waiting: Withdrawal[]) => boolean) {
@@ -211,7 +221,7 @@ async function write(id: string, change: (waiting: Withdrawal[]) => boolean) {
   const key = prefix + id;
   const commit = () => {
     try {
-      if (localStorage.getItem(key) !== (stored.get(id)?.raw ?? null)) return false;
+      if (draftChanged(id)) return false;
       return change(pending.get(id) ?? []);
     } catch {
       // Firefox also reports exceptions escaping a lock callback as window errors.

@@ -408,7 +408,8 @@ async function compareServers(home, a, cwd) {
 async function firstMessage(browser, home, cwd, { restart = false, change, withdraw = false, concurrent = false }) {
   // "egen tur" queues the first message until another client takes it back.
   const text = withdraw ? "egen tur" : "first message";
-  let original;
+  let original, other;
+  const live = concurrent === "live";
   const context = await browser.newContext();
   const posts = [];
   let lose = true;
@@ -451,6 +452,18 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
   page.on("request", r => {
     if (r.method() === "POST" && /\/(send|again)$/.test(r.url())) extra++;
   });
+  async function editOther(text, gif) {
+    await other.locator("main .composer textarea").fill(text);
+    if (gif) {
+      if (await other.locator("main .composer img").count()) await other.getByRole("button", { name: "Remove image" }).click();
+      await other.locator("main .composer input[type=file]").setInputFiles({ name: "other.gif", mimeType: "image/gif", buffer: Buffer.from(gif, "base64") });
+    }
+    await other.waitForFunction(({ id, text, gif }) => Object.keys(localStorage).some(key => {
+      if (!key.endsWith(":" + id)) return false;
+      const saved = JSON.parse(localStorage[key]);
+      return saved.text === text && (!gif || saved.images[0]?.data === gif);
+    }), { id: original, text, gif });
+  }
   const first = async server => {
     await server.api("trust", { cwd });
     await serve(context, [server.origin]);
@@ -470,14 +483,12 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
       assert.equal((await messages(server, original)).length, 0);
     } else await answered(server.api, 1);
     if (concurrent) {
-      const other = await context.newPage();
+      other = await context.newPage();
       await open(other, server);
       await other.locator("nav button.thread").first().click();
       await other.locator("main .row.mine").first().waitFor();
-      await other.locator("main .composer textarea").fill("existing draft");
-      await other.waitForFunction(id => Object.keys(localStorage).some(key =>
-        key.endsWith(":" + id) && JSON.parse(localStorage[key]).text === "existing draft"), original);
-      await other.close();
+      await editOther("existing draft", live ? b : null);
+      if (!live) await other.close();
       await page.locator("nav button.new").click();
     }
   };
@@ -497,6 +508,7 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
         if (route.request().method() !== "POST") return route.fallback();
         posts.push(route.request().postDataJSON());
         const response = await route.fetch();
+        if (live) await editOther("newer draft", c);
         await box.fill("next draft");
         await page.locator("main .composer input[type=file]").setInputFiles({ name: "next.gif", mimeType: "image/gif", buffer: Buffer.from(c, "base64") });
         await picture.waitFor();
@@ -526,10 +538,24 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
     if (change) await checkMessage(server, original, posts[0].uuid, text);
     if (withdraw) assert.equal((await messages(server, original)).length, 0);
     if (concurrent) {
+      if (live) {
+        // Both windows are still open. Neither Enter nor the button may submit the older copy.
+        assert.equal(await box.inputValue(), "existing draft");
+        assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + b);
+        assert(await page.locator("main button.send").isDisabled());
+        await page.locator("main .composer [role=alert]").filter({ hasText: "another window" }).waitFor();
+        await box.press("Enter");
+        assert.equal(await box.inputValue(), "existing draft");
+        assert.equal(await other.locator("main .composer textarea").inputValue(), "newer draft");
+        assert(await other.locator("main button.send").isEnabled());
+      }
       await page.reload();
       await page.locator("main .row.mine").first().waitFor();
-      assert.equal(await box.inputValue(), "existing draft");
-      assert.equal(await picture.count(), 0);
+      assert.equal(await box.inputValue(), live ? "newer draft" : "existing draft");
+      if (live) {
+        assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + c);
+        assert(await page.locator("main button.send").isEnabled());
+      } else assert.equal(await picture.count(), 0);
       await page.locator("nav button.new").click();
       await picture.waitFor();
       assert.equal(await box.inputValue(), "next draft");
@@ -593,7 +619,7 @@ async function runEngine(name, engine) {
       try {
         if (process.argv.includes("--first")) {
           for (const [what, how] of Object.entries({
-            concurrent: { restart: true, concurrent: true }, reload: {}, withdrawn: { withdraw: true },
+            live: { concurrent: "live" }, concurrent: { restart: true, concurrent: true }, reload: {}, withdrawn: { withdraw: true },
             restart: { restart: true }, edited: { change: "edited message" }, "edited after restart": { restart: true, change: "edited message" },
           })) {
             const own = path.join(home, what.replaceAll(" ", "-"));
