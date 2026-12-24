@@ -20,6 +20,7 @@ class Line {
 }
 
 interface Asked {
+  uuid?: string;
   path: string;
   reply(body: object): Promise<void>;
   fail(): Promise<void>;
@@ -52,7 +53,8 @@ beforeEach(() => {
   vi.stubGlobal("requestAnimationFrame", (draw: () => void) => (frames.set(++frame, draw), frame));
   vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
   // Answers come only from the test, in the order it chooses.
-  vi.stubGlobal("fetch", (url: string) => new Promise((resolve, reject) => asked.push({
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) => new Promise((resolve, reject) => asked.push({
+    uuid: init?.body ? JSON.parse(String(init.body)).uuid : undefined,
     path: url.replace("http://127.0.0.1:1", ""),
     reply: (body) => (resolve({ ok: true, status: 200, json: async () => body }), settle()),
     fail: () => (reject(new Error("broken")), settle()),
@@ -224,6 +226,10 @@ test("kept history never takes in the new line's messages, even when it could no
   expect(styr.talks.a).toEqual({ rev: 2, items: [note(1), permission(2)] });
 });
 
+const firstRow = (): Item => ({
+  kind: "user", id: 1, ts: 1, uuid: asks("/api/threads")[0].uuid!, text: "first", images: [], status: "read",
+});
+
 test("a thread created across a reconnect still gets its history", async () => {
   const styr = await start();
   const created = styr.create("/tmp/example", "first", [], null, null);
@@ -233,11 +239,11 @@ test("a thread created across a reconnect still gets its history", async () => {
   (await dial()).say({ t: "hello" });
   await states()[1].reply(state("second", ["a", "c"]));
   await history("c")[0].reply({ rev: 1, items: [note(1)] });
+  expect(history("c")).toHaveLength(2);
+  await history("c")[1].reply({ rev: 2, items: [firstRow(), permission(2)] });
   expect(await created).toBe(true);
   expect(styr.current).toBe("c");
-  expect(history("c")).toHaveLength(2);
-  await history("c")[1].reply({ rev: 2, items: [note(1), permission(2)] });
-  expect(styr.talks.c.items).toEqual([note(1), permission(2)]);
+  expect(styr.talks.c.items).toEqual([firstRow(), permission(2)]);
 });
 
 test("a reread planned on the old line is not made on the new one", async () => {
@@ -267,7 +273,7 @@ test("a new thread whose history was dropped by the state answer is read again",
   await vi.waitFor(() => expect(asks("/api/threads")).toHaveLength(1));
   vi.stubGlobal("navigator", { locks: { request: async (_: string, commit: () => boolean) => (await gate, commit()) } });
   await asks("/api/threads")[0].reply({ id: "c" });
-  await history("c")[0].reply({ rev: 1, items: [note(1)] });
+  await history("c")[0].reply({ rev: 1, items: [firstRow()] });
   // The thread is not the open one yet, so the state leaves its history out.
   await states()[1].reply(state("second", ["a", "c"]));
   release();
@@ -284,7 +290,8 @@ test("creating a thread does not add reads after a second gap", async () => {
   await history("c")[0].reply({ rev: 1, items: [] });
   Line.all[0].say(item(9, note(9), "c"));
   await history("c")[1].reply({ rev: 5, items: [] });
-  expect(await created).toBe(true);
+  expect(await created).toBe(false);
+  expect(styr.toast?.text).toContain("could not confirm");
   expect(styr.toast?.text).toContain("out of sync");
   expect(history("c")).toHaveLength(2);
 });

@@ -15,6 +15,8 @@ let prefix = "";
 let creating: Content | undefined;
 let attempt: Attempt | undefined;
 const unsaved = new Set<string>();
+// A successful write can still lose a race with a different browser process.
+const edited = new Set<string>();
 const stored = new Map<string, { raw: string; revision: string }>();
 const pending = new Map<string, Withdrawal[]>();
 const receivers = new Map<string, (text: string, images: Picture[]) => void>();
@@ -52,12 +54,17 @@ function sameDraft(a: Content, b: Content) {
     a.images.every((p, i) => p.data === b.images[i].data && p.media === b.images[i].media);
 }
 
-export function preserveConflict(id: string) {
-  const draft = current(id);
+export function preserveConflict(id: string, leaving = false) {
+  const first = leaving && id === "new" && creating;
+  const draft = first ? prepend(first, current(id)) : current(id);
   const base = stored.get(id);
   // A stale but unedited display may already have been sent in another window.
-  if ((!draft.text && !draft.images.length) || (base && sameDraft(draft, JSON.parse(base.raw)))) return true;
+  if (!draft.text && !draft.images.length) return true;
   try {
+    if (!first && base && sameDraft(draft, JSON.parse(base.raw))) {
+      const shared = localStorage.getItem(prefix + id);
+      if (!edited.has(id) || !shared || sameDraft(draft, JSON.parse(shared))) return true;
+    }
     if (localCopies[id]) return false;
     sessionStorage.setItem(copyKey(id), JSON.stringify(draft));
     return true;
@@ -107,14 +114,17 @@ export function dismissIncomplete(id: string) {
 // A reload can cancel a queued Web Lock. Keep the last edit in this tab only,
 // without touching the shared record or granting ourselves the lock.
 export function checkpointDrafts() {
-  for (const id of unsaved) {
+  const candidates = new Set([...unsaved, ...edited]);
+  if (creating) candidates.add("new");
+  for (const id of candidates) {
     try {
       const key = prefix + id;
       const base = stored.get(id);
       if (localStorage.getItem(key) !== (base?.raw ?? null)) {
-        preserveConflict(id);
+        preserveConflict(id, true);
         continue;
       }
+      if (!unsaved.has(id)) continue;
       const draft = id === "new" && creating ? prepend(creating, current(id)) : current(id);
       // Keep references to unchanged images, never a copy of the previous draft.
       const prior: Saved | undefined = base && JSON.parse(base.raw);
@@ -294,6 +304,7 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
   } else {
     localStorage.removeItem(prefix + id);
     stored.delete(id);
+    edited.delete(id);
   }
   unsaved.delete(id);
   if (!Object.hasOwn(incomplete, id)) markEdit(id, "styrImages", false);
@@ -302,19 +313,31 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
   return true;
 }
 
+// A revision is already a random UUID persisted before dispatch. Two processes may still
+// see that same snapshot after a lock handoff. Never lend its ID to an unsaved edit.
+function savedId(id: string, draft: Content) {
+  const entry = stored.get(id);
+  if (!entry || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(entry.revision)) return;
+  const base: Saved = JSON.parse(entry.raw);
+  if (!base.creating && sameDraft({ ...base, text: base.text.trim() }, draft)) return entry.revision;
+}
+
 // Consume one shared revision under the same lock as edits. Never wait for HTTP here.
-export function claimDraft(id: string, expected: Content, ready: () => boolean, dispatch: () => void) {
+export function claimDraft(id: string, expected: Content, ready: () => boolean, dispatch: (uuid: string) => boolean) {
   return write(id, waiting => {
     if (!ready() || !sameDraft(current(id), expected)) return false;
+    const uuid = savedId(id, { ...expected, text: expected.text.trim() }) ?? crypto.randomUUID();
+    // A full outbox must leave the shared record and the composer untouched.
+    if (!dispatch(uuid)) return false;
     const empty = { text: "", images: [] };
     save(id, empty, waiting);
     update(id, empty);
-    dispatch();
     return true;
   }, true);
 }
 
 export function keep(id: string, text: string, images: Picture[] = []) {
+  if (!sameDraft(current(id), { text, images })) edited.add(id);
   const previous = pictures[id] ?? [];
   if (images.some((image, i) => image.data !== previous[i]?.data || image.media !== previous[i]?.media)) markEdit(id, "styrImages");
   update(id, { text, images });
@@ -341,8 +364,16 @@ export async function beginCreation(text: string, images: Picture[], settings: u
   creating = { text, images };
   update("new", { text: "", images: [] });
   const before = attempt;
+  const revision = savedId("new", creating);
   const known = !!before && before.digest === await digestOf(before.uuid, creating, settings);
-  const uuid = known ? before.uuid : crypto.randomUUID();
+  // New threads also have a destination, model and permission mode. Bind the attempt
+  // to those settings so simultaneous starts in different folders cannot share an ID.
+  let uuid: string = crypto.randomUUID();
+  if (known) uuid = before.uuid;
+  else if (revision) {
+    const hex = await digestOf(revision, { text, images }, settings);
+    uuid = [hex.slice(0, 8), hex.slice(8, 12), "8" + hex.slice(13, 16), "a" + hex.slice(17, 20), hex.slice(20, 32)].join("-");
+  }
   attempt = known ? before : { uuid, digest: await digestOf(uuid, { text, images }, settings) };
   const draft = current("new");
   if (await keep("new", draft.text, draft.images)) return { uuid, known };

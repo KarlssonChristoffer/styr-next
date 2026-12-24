@@ -9,7 +9,7 @@ const answer = (ok: boolean, body: object = {}) => vi.fn(async () => ({ ok, stat
 
 test("the first message in a thread shows at once and is sent", async () => {
   restore("fixture");
-  const fetch = answer(true);
+  const fetch = vi.fn(() => new Promise<Response>(() => {}));
   vi.stubGlobal("fetch", fetch);
   styr.send("a", "hej", []);
   expect(styr.outbox.a.map((o) => o.text)).toEqual(["hej"]);
@@ -24,7 +24,7 @@ test("a message that did not get through stays, says why, and can be sent again 
   const { uuid } = styr.outbox.b[0];
   const saved = "server-outgoing:fixture:" + uuid;
   expect(JSON.parse(localStorage.getItem(saved)!).message.text).toBe("hej");
-  const again = answer(true);
+  const again = answer(true, { rev: 1, items: [{ id: 1, kind: "user", uuid, text: "hej", images: [] }] });
   vi.stubGlobal("fetch", again);
   await styr.deliver("b", styr.outbox.b[0].uuid);
   expect(styr.outbox.b).toEqual([]);
@@ -86,7 +86,11 @@ test("the first text remains recoverable until thread creation is confirmed", as
   await openDrafts("fixture");
   let resolve!: (response: Response) => void;
   const reply = new Promise<Response>((done) => { resolve = done; });
-  vi.stubGlobal("fetch", () => reply);
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") return reply;
+    const { attempt } = JSON.parse(record()!);
+    return Response.json({ rev: 1, items: [{ kind: "user", uuid: attempt.uuid, text: "första", images: [] }] });
+  });
   const started = styr.create("/tmp/example", "första", [], null, null);
   const record = () => [...values.entries()].find(([key]) => key.endsWith(":new"))?.[1];
   await vi.waitFor(() => expect(record()).toBeDefined());
@@ -98,7 +102,7 @@ test("the first text remains recoverable until thread creation is confirmed", as
 });
 
 test("a window never sends decisions to a server without decision IDs", async () => {
-  const state = { threads: [], folders: [], limit: null, claude: true };
+  const state = { threads: [], folders: [], limit: null, claude: true, items: [], rev: 0 };
   const fetch = answer(true, state);
   vi.stubGlobal("fetch", fetch);
   await styr.load();

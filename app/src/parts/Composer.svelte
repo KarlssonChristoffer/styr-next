@@ -14,7 +14,7 @@
     /** The folder `@` finds files in. */
     cwd: string;
     placeholder: string;
-    onsend: (text: string, images: Picture[]) => void | Promise<boolean>;
+    onsend: (text: string, images: Picture[], uuid?: string) => void | false | Promise<boolean>;
     ontype?: () => void;
     choices?: Snippet;
     top?: Snippet;
@@ -25,7 +25,7 @@
   let text = $state(untrack(() => drafts[name] ?? ""));
   let images = $state<Picture[]>(untrack(() => pictures[name] ?? []));
   let conflict = $state(untrack(() => draftChanged(name)));
-  let copyFailed = $state(false);
+  let copyFailed = $state(untrack(() => conflict && !preserveConflict(name)));
   const local = $derived(localCopies[name]);
   const recovery = $derived(incomplete[name]);
   let box: HTMLTextAreaElement;
@@ -87,7 +87,9 @@
       opening = false;
       if (name === "new") return;
     }
-    void keep(name, value, attachments).then(saved => {
+    // A transfer can clear the source while this composer is still mounted.
+    // Only track the input, never write it back in response to that clear.
+    void untrack(() => keep(name, value, attachments)).then(saved => {
       if (!saved && draftChanged(name)) {
         conflict = true;
         copyFailed = !preserveConflict(name);
@@ -129,10 +131,13 @@
     const t = original.trim();
     busy = true;
     const outgoing: { delivery?: void | Promise<boolean> } = {};
-    function dispatch() {
+    function dispatch(uuid?: string) {
+      const result = onsend(t, i, uuid);
+      if (result === false) return false;
+      outgoing.delivery = result;
       text = "";
       images = [];
-      outgoing.delivery = onsend(t, i);
+      return true;
     }
     // First messages already reserve their draft in beginCreation.
     if (name === "new") dispatch();
@@ -205,7 +210,10 @@
 
 <!-- A file dropped beside the box would otherwise open in place of the whole window. -->
 <svelte:window onstorage={(e) => {
-  if (e.key === null || e.key.endsWith(":" + name)) conflict = draftChanged(name);
+  if (e.key === null || e.key.endsWith(":" + name)) {
+    conflict = draftChanged(name);
+    if (conflict) copyFailed = !preserveConflict(name);
+  }
 }} onkeydown={stray} onpaste={strayPaste} ondragover={(e) => (e.preventDefault(), (over = true))} ondragleave={(e) => e.relatedTarget || (over = false)} ondrop={drop} />
 
 <div class={["composer", { over }]}>

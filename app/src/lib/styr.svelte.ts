@@ -259,7 +259,7 @@ class Styr {
     const talk = this.talks[news.thread];
     if (!talk) return;
     if (take(talk, news) === "gap") void this.#read(news.thread);
-    if (news.t === "item" && news.item.kind === "user") this.#arrived(news.thread, [news.item]);
+    if (news.t === "item" && news.item.kind === "user") void this.#arrived(news.thread, [news.item]);
   }
 
   #changed(t: Thread) {
@@ -294,6 +294,7 @@ class Styr {
     try {
       const talk: Talk = await this.call("GET", `/api/threads/${id}`);
       if (stale()) return;
+      if (!Array.isArray(talk?.items)) throw new Error("Incomplete thread history.");
       // The server answers under the thread's lock. `take` below can stop between a move's drop and its item.
       const snapshot = hasWithdrawals(id) ? withdrawalSnapshot(talk) : null;
       for (const news of waiting) {
@@ -307,7 +308,8 @@ class Styr {
       }
       this.talks[id] = talk;
       delete this.historyIssue[id];
-      this.#arrived(id, talk.items);
+      // Image checks can take a network round trip. Let new socket events apply meanwhile.
+      void this.#arrived(id, talk.items);
       if (snapshot) void this.#recover(id, snapshot);
     } catch (e) {
       // A discarded replay cannot request another read through its buffered drops.
@@ -341,13 +343,29 @@ class Styr {
     }
   }
 
-  /** What the server has is no longer on its way. */
-  #arrived(id: string, items: Item[]) {
-    const out = this.outbox[id];
-    if (!out?.length) return;
-    const have = new Set(items.map((i) => (i.kind === "user" ? i.uuid : "")));
-    for (const o of out) if (have.has(o.uuid)) forgetSaved(o.uuid);
-    this.outbox[id] = out.filter((o) => !have.has(o.uuid));
+  // A repeated UUID can return HTTP 200 without inserting this content. Only the
+  // requested thread's own user row and its stored image bytes confirm delivery.
+  async #matches(item: UserItem, message: Pick<Outgoing, "text" | "images">) {
+    if (item.text !== message.text || !Array.isArray(item.images) || item.images.length !== message.images.length) return false;
+    try {
+      for (const [i, id] of item.images.entries()) {
+        if (!Number.isSafeInteger(id)) return false;
+        const picture = await this.pictureData(id);
+        if (picture.media !== message.images[i].media || picture.data !== message.images[i].data) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async #arrived(id: string, items: Item[]) {
+    for (const out of this.outbox[id] ?? []) {
+      const row = items.find((item): item is UserItem => item.kind === "user" && item.uuid === out.uuid);
+      if (!row) continue;
+      if (await this.#matches(row, out)) this.forget(id, out.uuid);
+      else out.error = "Delivery could not be confirmed. Check the text and images in this thread.";
+    }
   }
 
   // ---- What the user does ----
@@ -406,9 +424,11 @@ class Styr {
       }
       const generation = this.#generation;
       await this.#read(id);
+      if (!this.talks[id] && generation !== this.#generation) await this.#read(id);
       const talk = this.talks[id];
-      // Older servers can return a new, empty thread for a repeated UUID.
-      if (first.known && !talk?.items.some(item => item.kind === "user" && item.uuid === first.uuid)) {
+      const row = talk?.items.find((item): item is UserItem => item.kind === "user" && item.uuid === first.uuid);
+      if (!row || !await this.#matches(row, { text, images })) {
+        if (this.historyIssue[id] && this.toast) throw new Error(this.toast.text + " " + uncertain);
         throw new Error(uncertain);
       }
       this.held = id;
@@ -419,7 +439,7 @@ class Styr {
       this.fresh = null;
       this.current = id;
       // A reconnect may have left that read behind or dropped its history. A read that failed is not repeated.
-      if (!this.talks[id] && (talk || generation !== this.#generation)) void this.#read(id);
+      if (!this.talks[id]) void this.#read(id);
       try {
         localStorage.open = id;
       } catch {
@@ -437,27 +457,31 @@ class Styr {
     }
   }
 
-  send(id: string, text: string, images: Picture[]) {
-    const out: Outgoing = { uuid: crypto.randomUUID(), text, images, error: null };
-    if (!remember(id, out)) this.say("Storage is full. Keep this window open until the message arrives.");
+  send(id: string, text: string, images: Picture[], uuid: string = crypto.randomUUID()) {
+    const out: Outgoing = { uuid, text, images, error: null };
+    if (!remember(id, out)) {
+      this.say("Message not sent. Keep this window open and free some storage.");
+      return false;
+    }
     this.outbox[id] = [...(this.outbox[id] ?? []), out];
     void this.deliver(id, out.uuid);
+    return true;
   }
 
   async deliver(id: string, uuid: string) {
     const out = this.outbox[id]?.find((o) => o.uuid === uuid);
     if (!out) return;
-    const retry = !!out.error;
     out.error = null;
     try {
       await this.call("POST", `/api/threads/${id}/send`, { uuid, text: out.text, images: out.images });
-      if (!this.talks[id]) this.forget(id, uuid);
-      else if (retry && this.outbox[id]?.some((m) => m.uuid === uuid)) {
+      if (this.outbox[id]?.some((m) => m.uuid === uuid)) {
         // A duplicate POST succeeds without a new socket event. Read after the receipt.
         if (this.#loading.has(id)) this.#refresh.add(id);
         else await this.#read(id);
-        if (this.outbox[id]?.some((m) => m.uuid === uuid)) out.error = "Check the thread before trying again";
-      } else forgetSaved(uuid);
+        if (this.outbox[id]?.some((m) => m.uuid === uuid)) {
+          out.error = "Check the thread before trying again";
+        }
+      }
     } catch (e) {
       out.error = (e as Error).message;
     }

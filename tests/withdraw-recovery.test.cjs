@@ -589,7 +589,12 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
     const { id } = first ? { id: "new" } : await api("threads", { cwd, text: "initial", images: [], uuid: crypto.randomUUID() });
     await serve(context, [origin]);
     let posts = 0;
-    context.on("request", r => { if (r.method() === "POST" && r.url().endsWith(first ? "/api/threads" : "/send")) posts++; });
+    const attempts = new Set();
+    context.on("request", r => {
+      if (r.method() !== "POST" || !r.url().endsWith(first ? "/api/threads" : "/send")) return;
+      posts++;
+      attempts.add(r.postDataJSON().uuid);
+    });
     async function checkHistory(expected) {
       for (let i = 0; i < 80; i++) {
         const rows = (await api("threads/" + id)).items.filter(i => i.kind === "user").map(i => i.text);
@@ -663,13 +668,13 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
       if (first) {
         await Promise.any([a, other].map(p => p.locator("main .row.mine").filter({ hasText: "shared" }).first().waitFor()));
         await sleep(350);
-        assert.equal(posts, 1);
+        assert.equal(attempts.size, 1);
         assert.equal((await api("state")).threads.length, before + 1);
         return;
       }
       await a.locator("main .row.mine").filter({ hasText: "shared" }).first().waitFor();
       await sleep(250);
-      assert.equal(posts, 1, "Only one page may send the same saved revision");
+      assert.equal(attempts.size, 1, "Both pages must use the same ID for the saved revision");
       await checkHistory(["initial", "shared"]);
       await a.reload();
       await a.locator("main .row.mine").first().waitFor();
@@ -822,6 +827,133 @@ async function raceRevision(browser, server, cwd, delayed, runs) {
   } finally { await context.close(); }
 }
 
+// Both tabs load a large first draft before either can start a thread or edit it.
+async function competingFirst(browser, server, cwd, edit) {
+  const { origin, token, api } = server;
+  const context = await browser.newContext();
+  try {
+    await serve(context, [origin]);
+    const pages = [await context.newPage(), await context.newPage()];
+    const both = fn => Promise.all(pages.map(fn));
+    const box = p => p.locator("main .composer textarea");
+    const posts = [];
+    context.on("request", r => {
+      if (r.method() === "POST" && r.url().endsWith("/api/threads")) posts.push(r.postDataJSON().uuid);
+    });
+    const [a, other] = pages;
+    const before = (await api("state")).threads.length;
+    const gif = Buffer.concat([Buffer.from(b, "base64"), Buffer.alloc(1000000)]).toString("base64");
+    for (const p of pages) {
+      p.setDefaultTimeout(30000);
+      await p.addInitScript(cwd => localStorage.folder = cwd, cwd);
+      await p.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+      await p.locator("nav button.new").click();
+      if (p === a) {
+        await box(a).fill("first message");
+        await a.locator("main .composer input[type=file]").setInputFiles({ name: "big.gif", mimeType: "image/gif", buffer: Buffer.from(gif, "base64") });
+        await a.waitForFunction(() => Object.keys(localStorage).some(k => k.endsWith(":new") && JSON.parse(localStorage[k]).images.length === 1));
+      }
+      await p.locator("main .composer img").waitFor();
+      await p.locator("main button.send:enabled").waitFor();
+    }
+    const rev = await both(p => p.evaluate(() => JSON.parse(localStorage[Object.keys(localStorage).find(k => k.endsWith(":new"))]).revision));
+    assert(rev[0] && rev[0] === rev[1]);
+    if (edit) {
+      await both((p, i) => box(p).fill("edit " + i));
+      await sleep(500);
+      await both(async p => { await p.reload(); await p.locator("main .composer img").first().waitFor(); });
+      const versions = await both(async p => [await box(p).inputValue(), ...await p.locator(".composer .recovery pre").allTextContents()]);
+      assert.deepEqual([...new Set(versions.flat())].sort(), ["edit 0", "edit 1"]);
+      const copies = await both(p => p.locator(".composer .recovery img").count());
+      assert.equal(copies[0] + copies[1], 1);
+      assert.equal(posts.length, 0);
+      console.log("Both edits and attachments recovered");
+      return;
+    }
+    await both(p => box(p).press("Enter"));
+    await Promise.any([a, other].map(p => p.locator("main .row.mine").first().waitFor()));
+    await sleep(600);
+    const threads = (await api("state")).threads;
+    console.log("First with 1 MB", { posts: posts.length, ids: new Set(posts).size, created: threads.length - before });
+    assert.equal(new Set(posts).size, 1);
+    assert.equal(threads.length, before + 1);
+    const match = [];
+    for (const t of threads) {
+      const { items } = await api("threads/" + t.id);
+      match.push(...items.filter(i => i.kind === "user" && i.uuid === posts[0]));
+    }
+    assert.equal(match.length, 1);
+    assert.equal(match[0].text, "first message");
+    await checkPicture(server, match[0], gif);
+  } finally { await context.close(); }
+}
+
+async function interruptedFirst(browser, { origin, token, api }, cwd) {
+  const context = await browser.newContext();
+  try {
+    await serve(context, [origin]);
+    const { id } = await api("threads", { cwd, text: "saved thread", uuid: crypto.randomUUID(), images: [] });
+    const box = p => p.locator("main .composer textarea");
+    async function open() {
+      const p = await context.newPage();
+      p.setDefaultTimeout(20000);
+      await p.addInitScript(cwd => localStorage.folder = cwd, cwd);
+      await p.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+      await p.locator("nav button.new").click();
+      return p;
+    }
+    const a = await open();
+    const thread = a.locator("nav button.thread").filter({ hasText: "saved thread" });
+    await thread.click();
+    await box(a).fill("preserve this");
+    await a.waitForFunction(id => Object.keys(localStorage).some(k => k.endsWith(":" + id) && JSON.parse(localStorage[k]).text === "preserve this"), id);
+    await a.evaluate(() => {
+      const write = Storage.prototype.setItem;
+      const remove = Storage.prototype.removeItem;
+      Storage.prototype.setItem = function(k, v) {
+        if (k.startsWith("server-outgoing:")) throw new DOMException("full", "QuotaExceededError");
+        return write.call(this, k, v);
+      };
+      Storage.prototype.removeItem = function(k) {
+        if (k.startsWith("thread-draft:")) window.removed = true;
+        return remove.call(this, k);
+      };
+    });
+    await box(a).press("Enter");
+    await a.locator("nav .toast").waitFor();
+    assert.equal(await a.evaluate(() => !!window.removed), false, "Never clear before the outbox is saved");
+    assert.equal(await box(a).inputValue(), "preserve this");
+    assert.equal((await api("threads/" + id)).items.filter(i => i.kind === "user").length, 1);
+    await a.locator("nav button.new").click();
+    await box(a).fill("pending");
+    let held;
+    const pending = new Promise(resolve => held = resolve);
+    await a.route("**/api/threads", route => held(route));
+    await a.locator("main button.send:enabled").click();
+    const route = await pending;
+    const other = await open();
+    assert.equal(await box(other).inputValue(), "pending");
+    await box(other).fill("replacement");
+    await other.waitForFunction(() => Object.keys(localStorage).some(k => k.endsWith(":new") && JSON.parse(localStorage[k]).text === "replacement"));
+    await a.reload();
+    await route.abort().catch(() => {});
+    await a.locator("nav button.new").click();
+    assert.equal(await box(a).inputValue(), "replacement");
+    assert.equal(await a.locator(".composer .recovery pre").textContent(), "pending");
+    await a.getByRole("button", { name: "Dismiss local copy" }).click();
+    await fillSession(a);
+    await box(other).fill("newer");
+    await a.locator(".composer [role=alert]").waitFor();
+    await box(a).fill("unsaved");
+    const warning = a.locator(".composer .recovery").filter({ hasText: "could not save" });
+    await warning.waitFor();
+    await thread.click();
+    await a.locator("nav button.new").click();
+    assert.equal(await box(a).inputValue(), "unsaved");
+    assert.equal(await warning.count(), 1, "The full-storage warning must survive a thread switch");
+  } finally { await context.close(); }
+}
+
 async function withServer(home, use) {
   const child = spawn(exe("styrd"), [], { stdio: "ignore", windowsHide: true,
     env: { ...process.env, STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: process.argv.includes("--revision") ? "1" : "25" } });
@@ -864,6 +996,9 @@ async function runEngine(name, engine) {
       try {
         if (process.argv.includes("--revision")) {
           console.log("Loopback ports", new URL(origin).port, new URL(windowOrigin).port);
+          await interruptedFirst(browser, server, cwd);
+          await competingFirst(browser, server, cwd, false);
+          await competingFirst(browser, server, cwd, true);
           await raceRevision(browser, server, cwd, false, Number(process.env.ROUNDS ?? 10));
           await raceRevision(browser, server, cwd, true, 2);
           return;

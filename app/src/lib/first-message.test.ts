@@ -34,7 +34,7 @@ beforeEach(() => {
     if (url.includes("/withdraw?")) return Response.json({ withdrawn });
     if (init.method !== "POST") {
       const first = [...threads.values()].find((_, i) => url.endsWith("/thread-" + i));
-      return Response.json({ rev: 1, items: first ? [{ ...first, kind: "user", id: 1, status: "read" }] : [] });
+      return Response.json({ rev: 1, items: first ? [{ ...first, images: first.images.map((_, i) => i + 1), kind: "user", id: 1, status: "read" }] : [] });
     }
     const post = JSON.parse(String(init.body));
     posts.push(post);
@@ -53,6 +53,7 @@ async function boot() {
   const drafts = await import("./drafts.svelte");
   await drafts.openDrafts("test-server");
   const { styr } = await import("./styr.svelte");
+  vi.spyOn(styr, "pictureData").mockImplementation(async id => threads.get(posts.at(-1)!.uuid)!.images[id - 1]);
   const send = ({ cwd, text, images, model, mode, copy }: Request) => styr.create(cwd, text, images, model, mode, copy);
   /** As the composer does it: what was not taken comes back. */
   async function submit(change: Partial<Request> = {}) {
@@ -65,6 +66,21 @@ async function boot() {
 }
 const record = () => Object.entries(localStorage).find(([key]) => key.startsWith("thread-draft:") && key.endsWith(":new"))?.[1] as string | undefined;
 const ids = () => posts.map((p) => p.uuid);
+
+test("a first message still in flight survives replacement in a second tab", async () => {
+  const a = await boot();
+  answer = "never";
+  void a.send(request);
+  await vi.waitFor(() => expect(posts).toHaveLength(1));
+  const other = await boot();
+  await other.keep("new", "replacement", [png]);
+  a.checkpointDrafts();
+  const next = await boot();
+  expect(next.drafts.new).toBe("replacement");
+  expect(next.pictures.new).toEqual([png]);
+  expect(next.localCopies.new).toEqual({ text: request.text, images: request.images });
+  expect(posts).toHaveLength(1);
+});
 
 test("two windows reading the same saved creation use one ID even if the clear is late", async () => {
   const a = await boot();
