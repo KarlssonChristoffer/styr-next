@@ -402,6 +402,9 @@ async fn archive_between_turns_keeps_the_queue_withdrawable() {
     let archive = || styr.http.patch(format!("{}/api/threads/{t}", styr.base)).bearer_auth(TOKEN).json(&json!({"archived": true}));
     assert_eq!(archive().send().await.unwrap().status(), 400);
     assert_eq!(styr.thread(&t).await["archived"], false);
+    // Expire the idle timeout while B still needs this engine.
+    styr.threads.stop_idle(-1).await;
+    assert!(styr.threads.has_engine(&t).await);
     assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({"uuid": b["uuid"]})).await.0, 200);
     let remaining = styr.items(&t).await;
     assert!(!remaining.iter().any(|i| i["uuid"] == b["uuid"]));
