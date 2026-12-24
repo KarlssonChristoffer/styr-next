@@ -28,6 +28,8 @@ impl Store {
         let db = Connection::open(path)?;
         let mode: String = db.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
+        // What is removed is also overwritten in the file. Otherwise it stays there until something else needs the room.
+        db.pragma_update_and_check(None, "secure_delete", "ON", |_| Ok(()))?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, data TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT NOT NULL, data TEXT NOT NULL);
@@ -46,6 +48,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS withdrawn (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY AUTOINCREMENT, media TEXT NOT NULL, bytes BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS trusted (folder TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS tidied (what TEXT PRIMARY KEY, upto INTEGER NOT NULL) WITHOUT ROWID;
              PRAGMA user_version = 1;",
         )?;
         // Older servers replace the whole JSON on a rename or a read receipt. They leave other columns alone.
@@ -216,10 +219,78 @@ impl Store {
     pub(crate) fn withdraw_message(&self, thread: &str, uuid: &str, id: i64) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
+        let images = "SELECT data -> '$.images' FROM items WHERE thread = ?1 AND id = ?2 AND json_valid(data)";
+        let images: Option<String> = tx.query_row(images, params![thread, id], |row| row.get(0)).optional()?.flatten();
         let removed = tx.execute("DELETE FROM items WHERE thread = ?1 AND id = ?2", params![thread, id])?;
         anyhow::ensure!(removed == 1, "Styr did not delete the message.");
+        // The withdrawal counts more than the cleaning, which the next start does as well.
+        if let Some(Err(e)) = images.map(|images| Self::forget_pictures_of(&tx, thread, &images)) {
+            eprintln!("styrd: could not remove the pictures of a withdrawn message: {e:#}");
+        }
         tx.execute("INSERT INTO withdrawn (uuid, thread) VALUES (?1, ?2)", params![uuid, thread])?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes the pictures of a message that is gone. Send now lets the next message have the same ones, always in the same thread.
+    fn forget_pictures_of(db: &Connection, thread: &str, images: &str) -> Result<()> {
+        if Self::unreadable_rows(db, Some(thread))? {
+            return Ok(());
+        }
+        db.execute(
+            "DELETE FROM images WHERE id IN (SELECT value FROM json_each(?2))
+             AND id NOT IN (SELECT value FROM items, json_each(items.data, '$.images') WHERE thread = ?1)",
+            params![thread, images],
+        )?;
+        Ok(())
+    }
+
+    /// Nobody can tell which pictures such a row has, so while there is one, none is removed. It may be repaired.
+    fn unreadable_rows(db: &Connection, thread: Option<&str>) -> Result<bool> {
+        let any = "SELECT EXISTS(SELECT 1 FROM items WHERE (?1 IS NULL OR thread = ?1) AND NOT json_valid(data))";
+        Ok(db.query_row(any, [thread], |row| row.get(0))?)
+    }
+
+    /// Removes what older servers left: pictures without a message, and the error output of agents. Only before any thread runs,
+    /// when no row waits in memory with a picture the disk does not know of. A row that starts to refer to pictures outside
+    /// `images` has to be counted here.
+    pub(crate) fn tidy(&self) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let upto = |what: &str| -> Result<i64> {
+            Ok(tx.query_row("SELECT upto FROM tidied WHERE what = ?1", [what], |row| row.get(0)).optional()?.unwrap_or(0))
+        };
+        let done = |what: &str, upto: i64| {
+            let set = "INSERT INTO tidied (what, upto) VALUES (?1, ?2) ON CONFLICT (what) DO UPDATE SET upto = ?2";
+            tx.execute(set, params![what, upto])
+        };
+        // Reading the whole history takes a while, so only when a message has been taken back since the last time.
+        let withdrawn: i64 = tx.query_row("SELECT COUNT(*) FROM withdrawn", [], |row| row.get(0))?;
+        if withdrawn != upto("pictures")? && !Self::unreadable_rows(&tx, None)? {
+            tx.execute("DELETE FROM images WHERE id NOT IN (SELECT value FROM items, json_each(items.data, '$.images'))", [])?;
+            done("pictures", withdrawn)?;
+        }
+        // The end of a turn is written once, so rows seen before need no second look. An older server can have added more.
+        let highest: i64 = tx.query_row("SELECT coalesce(max(id), 0) FROM items", [], |row| row.get(0))?;
+        let seen = upto("errors")?;
+        if highest != seen {
+            let turns = "id > ?1 AND json_valid(data) AND data ->> 'kind' = 'turn' AND data ->> 'error' LIKE 'Claude Code %'";
+            Self::forget_errors(&tx, "items", turns, seen)?;
+            done("errors", highest)?;
+        }
+        Self::forget_errors(&tx, "threads", "?1 >= 0 AND json_valid(data) AND data ->> 'error' LIKE 'Claude Code %'", 0)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn forget_errors(db: &Connection, table: &str, which: &str, after: i64) -> Result<()> {
+        let mut query = db.prepare(&format!("SELECT rowid, data ->> 'error' FROM {table} WHERE {which}"))?;
+        let rows = query.query_map([after], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+        for (row, error) in rows.collect::<rusqlite::Result<Vec<_>>>()? {
+            if let Some(told) = crate::claude::without_its_words(&error) {
+                db.execute(&format!("UPDATE {table} SET data = json_set(data, '$.error', ?2) WHERE rowid = ?1"), params![row, told])?;
+            }
+        }
         Ok(())
     }
 

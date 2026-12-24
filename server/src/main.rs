@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use styrd::{api, store::Store, threads::Threads};
+use styrd::{api, private, store::Store, threads::Threads};
 
 /// `STYR_HOME`, else `.styr` in the user's folder.
 fn home() -> Result<PathBuf> {
@@ -61,8 +61,9 @@ async fn hold(dir: &Path) -> Result<std::fs::File> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let dir = home()?;
-    std::fs::create_dir_all(&dir)?;
+    private::folder(&dir, std::env::var_os("STYR_HOME").is_some())?;
     if let Err(e) = serve(&dir).await {
+        private::file(&dir.join("error.txt")).ok();
         std::fs::write(dir.join("error.txt"), format!("{e:#}")).ok();
         return Err(e);
     }
@@ -80,7 +81,9 @@ async fn serve(dir: &Path) -> Result<()> {
         eprintln!("styrd: {e:#}");
     }
     let token = token(dir)?;
-    let threads = Threads::new(Store::open(&dir.join("styr.db"))?)?;
+    let history = dir.join("styr.db");
+    private::file(&history)?;
+    let threads = Threads::new(Store::open(&history)?)?;
     let quit = Arc::new(tokio::sync::Notify::new());
     let dev = std::env::var("STYR_DEV_ORIGIN").ok().map(Arc::from);
     let app = api::App { threads: threads.clone(), token: token.into(), port, dev, quit: quit.clone() };

@@ -1,9 +1,10 @@
 //! Runs the threads. One lock per thread: everything that changes a thread happens under it, is saved, and goes to the
 //! window as a numbered message, so a window that missed one notices and reads the thread again.
-use crate::claude::{self, Answer, Out, Proc, Stage, Start};
+use crate::claude::{self, Answer, Out, Proc, Stage, Start, Why};
 use crate::copy::{self, Copying};
 use crate::identity;
 use crate::model::{Activity, Body, Image, Item, State, Thread, clip, clip_str, last_question, now, title_of};
+use crate::repository::own_pull_request;
 use crate::store::Store;
 use crate::trust;
 use anyhow::{Context, Result, bail};
@@ -13,7 +14,7 @@ use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
 use std::time::Duration;
-use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, oneshot, watch};
 
 const FOLLOW_CHECKS: i64 = 6 * 60 * 60 * 1000;
 /// An engine nobody has used for this long is stopped; the next message starts it again.
@@ -26,6 +27,7 @@ const REFUSED: &str = "The user said no to this. Do not try it another way; ask 
 const UNCONFIRMED: &str = "Styr could not confirm delivery of your answer.";
 /// Kinds of pictures that go both ways.
 pub const PICTURES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const LONG_NAME: usize = 4096;
 const LONG_TEXT: usize = 20_000;
 const LONG_OUTPUT: usize = 12_000;
 /// Finished messages still remembered while the engine is not known to have read a reply sent before them.
@@ -185,6 +187,8 @@ pub struct Live {
     certain: bool,
     /// Uncertain messages sent again with a yes, by uuid, until they are read. An earlier one may have been read, so they are never just unread.
     repeats: HashSet<String>,
+    /// How much the engine has said since `unfinished` was last measured.
+    heard: usize,
     /// Last sign of use, for `IDLE_STOP`.
     used: i64,
     /// Started ahead of its first message. Nobody sees it and nothing is saved until then.
@@ -221,6 +225,23 @@ impl Live {
 
     fn too_much_waits(&self) -> bool {
         self.waiting.len() >= WAITING_ROWS || self.waiting.values().map(|row| row.bytes).sum::<usize>() >= WAITING_BYTES
+    }
+
+    /// About how much memory everything the engine has not finished takes.
+    fn unfinished(&self) -> usize {
+        let rows = self.open.values().map(|item| item.body.size());
+        let names = self.tools.keys().chain(self.asks.keys()).chain(self.replies.keys()).chain(&self.background);
+        rows.chain(names.map(|name| name.len() + 200)).sum()
+    }
+
+    /// Whether there is room for one more line, this long. Measured seldom, since most of what is said is finished at once.
+    fn has_room(&mut self, line: usize) -> bool {
+        self.heard += line;
+        if self.heard <= UNFINISHED {
+            return true;
+        }
+        self.heard = 0;
+        self.unfinished() <= UNFINISHED
     }
 
     /// Messages to review that the disk does not know as such yet.
@@ -354,6 +375,7 @@ impl Live {
             read_now: false,
             certain: false,
             repeats: HashSet::new(),
+            heard: 0,
             used: now(),
             spare: false,
         }
@@ -367,6 +389,11 @@ const SHARED_TOOL: &str = "The agent used the same ID for overlapping tool reque
 const SHARED_TOOL_NOTE: &str = "The agent used the same ID for overlapping tool requests. Styr \
                                 cannot tell which result belongs to which command. Check what ran before continuing.";
 
+/// How much an agent may have unfinished at once: replies, tools and questions. Styr keeps all of it in memory.
+const UNFINISHED: usize = 16 * 1024 * 1024;
+const TOO_MUCH_UNFINISHED: &str = "The agent left more unfinished than Styr can keep in memory, so Styr stopped the agent.";
+/// How much news may wait for a window that does not read it.
+const NEWS: usize = 64 * 1024 * 1024;
 const UNSAVABLE: &str = "Styr cannot save this thread, so the agent was stopped. Check that the disk has free space and that Styr may write to \
                          it.";
 
@@ -394,6 +421,10 @@ pub struct Threads {
     /// Listed but never run or modified. Retry normal recovery on the next startup after repair.
     unreadable: HashMap<String, Thread>,
     tx: broadcast::Sender<String>,
+    /// How long each message is that some window has not read yet, oldest first.
+    unread: StdMutex<VecDeque<usize>>,
+    /// Counts the times that was too much. Every window then reads all of it again.
+    pub(crate) behind: watch::Sender<u64>,
     runs: AtomicU64,
     /// The thread started ahead, by id.
     spare: StdMutex<Option<String>>,
@@ -421,6 +452,8 @@ impl Threads {
     pub fn new(store: Store) -> Result<Arc<Self>> {
         let mut lives = HashMap::new();
         let mut unreadable = HashMap::new();
+        // Older servers saved more than this one does. If it fails, the next start tries again.
+        saved(store.tidy());
         let mut threads = store.threads()?;
         let mut interrupted = store.threads_with_open_questions()?;
         interrupted.extend(threads.iter().filter(|t| matches!(t.state, State::Working | State::NeedsYou)).map(|t| t.id.clone()));
@@ -475,6 +508,8 @@ impl Threads {
             closing: AtomicBool::new(false),
             unreadable,
             tx: broadcast::channel(4096).0,
+            unread: StdMutex::default(),
+            behind: watch::channel(0).0,
             runs: AtomicU64::new(0),
             spare: StdMutex::new(None),
             beginning: Mutex::new(()),
@@ -498,8 +533,18 @@ impl Threads {
     }
 
     fn say(&self, message: Value) {
+        let message = message.to_string();
+        let mut unread = held(&self.unread);
+        unread.push_back(message.len());
         // Nobody listening is fine: the window reads everything when it opens.
-        self.tx.send(message.to_string()).ok();
+        self.tx.send(message).ok();
+        while unread.len() > self.tx.len() {
+            unread.pop_front();
+        }
+        if unread.iter().sum::<usize>() > NEWS {
+            // The queue is let go of when the windows that hold it are.
+            self.behind.send_modify(|times| *times += 1);
+        }
     }
 
     fn say_in(&self, live: &mut Live, mut message: Value) {
@@ -1006,11 +1051,18 @@ impl Threads {
                     return;
                 }
                 match out {
-                    Out::Line(line) => hub.on_line(&mut live, &line),
+                    Out::Line(line, length) => {
+                        hub.on_line(&mut live, &line);
+                        // It may have ended the engine itself.
+                        if live.run == run && !live.has_room(length) {
+                            hub.too_much(&mut live, TOO_MUCH_UNFINISHED);
+                        }
+                    }
+                    Out::TooMuch(why) => hub.too_much(&mut live, why),
                     Out::Deaf => live.end_if_unheard(),
-                    Out::Gone(code, said, certain) => {
+                    Out::Gone(code, why, certain) => {
                         live.certain = certain;
-                        hub.on_gone(&mut live, code, &said);
+                        hub.on_gone(&mut live, code, why);
                     }
                 }
             })
@@ -1682,12 +1734,21 @@ impl Threads {
 
     // ---- What the engine says ----
 
+    /// Ends an engine that says more than Styr can take in. Only its own thread hears of it.
+    fn too_much(self: &Arc<Self>, live: &mut Live, why: &str) {
+        if live.spare {
+            // Nobody has seen it. The first message starts another.
+            return self.drop_engine(live);
+        }
+        live.stopping = true;
+        self.stop_engine(live, "failed", Some(why.into()));
+    }
+
     fn on_line(self: &Arc<Self>, live: &mut Live, m: &Value) {
         live.used = now();
         if live.proc.is_some() && self.can_save(live).is_err() {
             // What more it says could be neither saved nor kept.
-            live.stopping = true;
-            return self.stop_engine(live, "failed", Some(UNSAVABLE.into()));
+            return self.too_much(live, UNSAVABLE);
         }
         if let Some(helper) = m["parent_tool_use_id"].as_str() {
             return self.on_helper(live, helper, m);
@@ -1706,7 +1767,8 @@ impl Threads {
                 self.say(json!({ "t": "engine", "data": about }));
             }
             "control_response" if m["response"]["subtype"] == "error" => {
-                let text = format!("Claude Code rejected a change: {}", m["response"]["error"].as_str().unwrap_or("unknown error"));
+                let why = m["response"]["error"].as_str().unwrap_or("unknown error");
+                let text = format!("Claude Code rejected a change: {}", clip_str(why, LONG_OUTPUT));
                 self.add(live, Body::Note { text });
             }
             "command_lifecycle" => self.on_message_state(live, m),
@@ -1727,6 +1789,7 @@ impl Threads {
                     let all: Vec<&str> = m["errors"].as_array()?.iter().filter_map(Value::as_str).collect();
                     (!all.is_empty()).then(|| all.join("\n"))
                 });
+                let error = error.map(|e| clip_str(&e, LONG_OUTPUT));
                 match (stopped, failed) {
                     (true, _) => self.end_turn(live, "stopped", None),
                     (_, true) => {
@@ -1816,7 +1879,8 @@ impl Threads {
     fn on_system(&self, live: &mut Live, m: &Value) {
         match m["subtype"].as_str().unwrap_or("") {
             "init" => {
-                let text = |k: &str| m[k].as_str().map(String::from);
+                // They are kept and sent with the thread each time it changes, so nothing but a name will do.
+                let text = |k: &str| m[k].as_str().filter(|t| t.len() <= LONG_NAME).map(String::from);
                 live.thread.session = text("session_id").or(live.thread.session.take());
                 live.thread.model_now = text("model");
                 live.thread.mode_now = text("permissionMode");
@@ -1833,7 +1897,7 @@ impl Threads {
                 self.doing(live, "waiting", None);
             }
             "status" => {
-                if let Some(mode) = m["permissionMode"].as_str() {
+                if let Some(mode) = m["permissionMode"].as_str().filter(|t| t.len() <= LONG_NAME) {
                     live.thread.mode_now = Some(mode.into());
                     self.changed(live);
                 }
@@ -1848,7 +1912,7 @@ impl Threads {
             }
             "api_retry" => {
                 let try_again = json!({ "attempt": m["attempt"], "of": m["max_retries"], "status": m["error_status"] });
-                self.doing(live, "retrying", Some(try_again));
+                self.doing(live, "retrying", Some(clip(&try_again, 300)));
             }
             "task_started" if m["is_backgrounded"] == true => {
                 live.background.extend(m["task_id"].as_str().map(String::from));
@@ -1969,7 +2033,7 @@ impl Threads {
         }
     }
 
-    fn on_results(&self, live: &mut Live, content: &Value) {
+    fn on_results(self: &Arc<Self>, live: &mut Live, content: &Value) {
         for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
             let Some(id) = block["tool_use_id"].as_str() else { continue };
             let said = match &block["content"] {
@@ -2024,7 +2088,7 @@ impl Threads {
                 }
             }
             if let Some(url) = opened_pull_request(live.open.get(&item).map(|i| &i.body), &said) {
-                live.thread.pr = Some(json!({ "url": url, "mine": true }));
+                self.adopt_pull_request(live, url);
             }
             let status = match (block["is_error"] == true, live.stopping) {
                 (true, true) => "stopped",
@@ -2264,7 +2328,7 @@ impl Threads {
         }
     }
 
-    fn on_gone(self: &Arc<Self>, live: &mut Live, code: Option<i32>, said: &str) {
+    fn on_gone(self: &Arc<Self>, live: &mut Live, code: Option<i32>, why: Why) {
         for item in live.asks.values() {
             if let Some(answer) = live.answering.get(item) {
                 answer.failure.get_or_init(|| "The agent ended. Styr could not confirm delivery of your answer.");
@@ -2280,7 +2344,7 @@ impl Threads {
         live.run = 0;
         live.background.clear();
         live.halted.clear();
-        if said.contains("No conversation found") {
+        if why == Why::Known(claude::NO_CONVERSATION) {
             // Its memory of the talk is gone from disk; the next message starts a fresh one.
             live.thread.session = None;
             let text = "Claude Code can no longer find this conversation. Your next message will start a new conversation without the history above.";
@@ -2292,18 +2356,13 @@ impl Threads {
         }
         if live.turn.is_some() || !live.sent.is_empty() || unheard {
             let stopped = live.stopping;
-            let why = if said.trim().is_empty() {
-                format!("exit code {}", code.map_or("unknown".into(), |c| c.to_string()))
-            } else {
-                said.trim().into()
-            };
             let error = (!stopped).then(|| {
                 let prefix = if live.certain && live.thread.cwd.starts_with("ssh://") {
                     "Claude Code did not start"
                 } else {
                     "Claude Code exited unexpectedly"
                 };
-                format!("{prefix}: {}", clip_str(&why, 800))
+                format!("{prefix}: {}", why.told(code))
             });
             self.end_turn(live, if stopped { "stopped" } else { "failed" }, error);
         } else {
@@ -2316,6 +2375,27 @@ impl Threads {
         }
     }
 
+    /// Follows a pull request a command said it opened, once the folder's remotes say that it is in the project. Any program can
+    /// print an address, and this one is shown as the thread's own and looked up without asking.
+    fn adopt_pull_request(self: &Arc<Self>, live: &Live, url: String) {
+        let (hub, id, cwd) = (self.clone(), live.thread.id.clone(), live.thread.cwd.clone());
+        tokio::spawn(async move {
+            if !hub.trusts(&cwd).unwrap_or(false) {
+                return;
+            }
+            let Some(remotes) = run(&cwd, "git", &["remote", "-v"]).await else { return };
+            let Some(url) = own_pull_request(&remotes, &url) else { return };
+            let Ok(live) = hub.get(&id) else { return };
+            let mut live = live.lock().await;
+            live.thread.pr = Some(json!({ "url": url, "mine": true }));
+            hub.changed(&mut live);
+            if live.turn.is_none() {
+                // The look after the turn came before this.
+                hub.look_at_git(&live);
+            }
+        });
+    }
+
     /// The branch and its pull request, read with `gh` after each turn, beside the thread. A pull request the agent opened
     /// itself is followed by its address: agents often work in a copy of the folder, on another branch than the folder's.
     fn look_at_git(self: &Arc<Self>, live: &Live) {
@@ -2326,14 +2406,22 @@ impl Threads {
                 return;
             }
             let Some(mut branch) = run(&cwd, "git", &["branch", "--show-current"]).await.filter(|b| !b.is_empty()) else { return };
+            // An older version took the address from any command. `gh` would ask whatever server it names.
+            let own = match &known {
+                Some(url) => match run(&cwd, "git", &["remote", "-v"]).await {
+                    Some(remotes) => own_pull_request(&remotes, url),
+                    None => return,
+                },
+                None => None,
+            };
             let mut ask = vec!["pr", "view"];
-            ask.extend(known.as_deref());
+            ask.extend(own.as_deref());
             ask.extend(["--json", "number,title,url,state,isDraft,headRefName,statusCheckRollup"]);
             let mut found = run(&cwd, "gh", &ask).await.and_then(|p| serde_json::from_str::<Value>(&p).ok());
             if let Some(pr) = &mut found {
                 pr["checks"] = checks(&pr["statusCheckRollup"]).into();
                 pr["statusCheckRollup"].take();
-                if known.is_some() {
+                if own.is_some() {
                     pr["mine"] = true.into();
                 }
             }
@@ -2348,7 +2436,7 @@ impl Threads {
                 return;
             }
             // No answer means no network, not that it is gone, as long as the folder is on the same branch.
-            let same = known.is_some() || live.thread.branch.as_ref() == Some(&branch);
+            let same = own.is_some() || known.is_none() && live.thread.branch.as_ref() == Some(&branch);
             let pr = found.or(old.filter(|_| same));
             if live.thread.branch.as_ref() != Some(&branch) || live.thread.pr != pr {
                 live.thread.branch = Some(branch);
@@ -2637,7 +2725,7 @@ mod tests {
                 live.thread.cwd = "ssh://example.invalid/tmp".into();
             }
             live.certain = certain;
-            threads.on_gone(&mut live, Some(125), "test reason");
+            threads.on_gone(&mut live, Some(125), Why::Known("test reason"));
             let expected = format!("{prefix}: test reason");
             assert_eq!(live.thread.error.as_deref(), Some(expected.as_str()));
             let items = threads.store.items(&live.thread.id)?;
@@ -3561,7 +3649,8 @@ mod tests {
             for choice in ["allow", "allow_thread", "deny"] {
                 for full in [false, true] {
                     let kept: Outcome = ("gone".into(), Some(choice.into()));
-                    let (read, saved, error) = answer_overtaken(turn, choice, full, |hub, live| hub.on_gone(live, Some(3), "")).await?;
+                    let (read, saved, error) =
+                        answer_overtaken(turn, choice, full, |hub, live| hub.on_gone(live, Some(3), Why::Silent)).await?;
                     assert_eq!(error, "The agent ended. Styr could not confirm delivery of your answer.");
                     assert_eq!((read, saved), (kept.clone(), kept), "turn: {turn}, disk full: {full}");
                 }
@@ -3577,7 +3666,7 @@ mod tests {
             let found = answer_overtaken(true, choice, false, |hub, live| {
                 live.stopping = true;
                 live.take_back_answers();
-                hub.on_gone(live, Some(3), "");
+                hub.on_gone(live, Some(3), Why::Silent);
             });
             let stopped: Outcome = ("denied".into(), None);
             assert_eq!(found.await?, (stopped.clone(), stopped, "The agent was stopped before it got your answer.".into()));
