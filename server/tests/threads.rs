@@ -92,6 +92,12 @@ fn id() -> String {
 fn of<'a>(items: &'a [Value], kind: &str) -> Vec<&'a Value> {
     items.iter().filter(|i| i["kind"] == kind).collect()
 }
+fn message_uuid<'a>(items: &'a [Value], text: &str, status: &str) -> &'a str {
+    let mut matching = items.iter().filter(|i| i["kind"] == "user" && i["text"] == text && i["status"] == status);
+    let item = matching.next().unwrap_or_else(|| panic!("missing {status} message: {text}"));
+    assert!(matching.next().is_none(), "duplicate {status} message: {text}");
+    item["uuid"].as_str().expect("user message uuid")
+}
 fn said(items: &[Value]) -> String {
     of(items, "text").iter().filter_map(|i| i["text"].as_str()).collect()
 }
@@ -187,9 +193,10 @@ async fn stop_gives_back_what_was_not_read() {
 
     let thread = styr.thread(&t).await;
     assert_eq!((&thread["unsent"], &thread["unread"]), (&json!(2), &json!(false)));
-    let uuid = |i: &Value| json!({ "uuid": i["uuid"] });
-    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), uuid(&items[3])).await.0, 200);
-    assert_eq!(styr.post(&format!("/api/threads/{t}/again"), uuid(&items[4])).await.0, 200);
+    assert_eq!((&items[3]["text"], &items[4]["text"]), (&json!("ett"), &json!("två")));
+    let uuid = |text| json!({ "uuid": message_uuid(&items, text, "failed") });
+    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), uuid("ett")).await.0, 200);
+    assert_eq!(styr.post(&format!("/api/threads/{t}/again"), uuid("två")).await.0, 200);
     let items = styr.until(&t, "sent again", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
     assert_eq!(said(&items), "Du skrev: två");
     assert_eq!(styr.thread(&t).await["unsent"], 0);
@@ -205,8 +212,7 @@ async fn a_waiting_message_can_be_taken_back_or_read_at_once() {
     styr.send(&t, "ångrat").await;
     styr.send(&t, "viktigt").await;
     let items = styr.until(&t, "both wait", |_, i| i.iter().filter(|x| x["status"] == "queued").count() == 2).await;
-    let uuid = |text: &str| items.iter().find(|i| i["text"] == text).unwrap()["uuid"].clone();
-    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": uuid("ångrat") })).await.0, 200);
+    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": message_uuid(&items, "ångrat", "queued") })).await.0, 200);
     let left = styr.until(&t, "any", |_, _| true).await;
     assert!(!left.iter().any(|x| x["text"] == "ångrat"), "it is gone when the server says so, not later");
     styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await;
@@ -243,7 +249,7 @@ async fn taken_back_while_a_deaf_agent_is_replaced(full: bool) {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
     let t = styr.begin("döv").await;
-    styr.until(&t, "read", |_, i| i[0]["status"] == "read").await;
+    styr.until(&t, "read", |_, i| i.iter().any(|u| u["kind"] == "user" && u["text"] == "döv" && u["status"] == "read")).await;
     for text in ["ångrat", "andra", "tredje"] {
         styr.send(&t, text).await;
     }
@@ -260,7 +266,8 @@ async fn taken_back_while_a_deaf_agent_is_replaced(full: bool) {
     let since = std::time::Instant::now();
     assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await.0, 200);
     tokio::time::sleep(Duration::from_millis(6500)).await;
-    let (status, body) = styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": items[1]["uuid"] })).await;
+    let (status, body) =
+        styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": message_uuid(&items, "ångrat", "queued") })).await;
     assert_eq!(status, 200, "{body}");
     assert!(since.elapsed() >= Duration::from_secs(8), "the agent must be replaced during the withdrawal");
 
@@ -295,14 +302,15 @@ async fn a_withdrawal_that_times_out_before_the_agent_is_replaced_keeps_the_mess
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
     let t = styr.begin("döv").await;
-    styr.until(&t, "read", |_, i| i[0]["status"] == "read").await;
+    styr.until(&t, "read", |_, i| i.iter().any(|u| u["kind"] == "user" && u["text"] == "döv" && u["status"] == "read")).await;
     for text in ["ångrat", "andra"] {
         styr.send(&t, text).await;
     }
     let items = styr.until(&t, "both wait", |_, i| i.iter().filter(|x| x["status"] == "queued").count() == 2).await;
     let since = std::time::Instant::now();
     assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await.0, 200);
-    let (status, body) = styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": items[1]["uuid"] })).await;
+    let (status, body) =
+        styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": message_uuid(&items, "ångrat", "queued") })).await;
     assert_ne!(status, 200, "{body}");
     assert!(body.to_string().contains("Agenten svarar inte just nu"), "{body}");
     assert!(since.elapsed() < Duration::from_secs(8), "the withdrawal must give up before the agent is replaced");
@@ -326,8 +334,8 @@ async fn a_withdrawal_that_times_out_before_the_agent_is_replaced_keeps_the_mess
     assert_eq!(said(&items), "Du skrev: andra");
     assert_eq!(styr.thread(&t).await["unsent"], 1);
 
-    let kept = of(&items, "user").into_iter().find(|u| u["text"] == "ångrat").unwrap();
-    let (path, which) = (format!("/api/threads/{t}/again"), json!({ "uuid": kept["uuid"] }));
+    let kept = message_uuid(&items, "ångrat", "failed");
+    let (path, which) = (format!("/api/threads/{t}/again"), json!({ "uuid": kept }));
     let (one, two) = tokio::join!(styr.post(&path, which.clone()), styr.post(&path, which.clone()));
     assert_eq!([one.0, two.0].iter().filter(|&&status| status == 200).count(), 1, "{one:?} {two:?}");
 
@@ -472,8 +480,8 @@ async fn stop_after_withdrawal_reaches_the_engines_own_turn() {
     let items = styr
         .until(&t, "thinking with unread message", |t, i| t["activity"]["phase"] == "thinking" && i.iter().any(|i| i["status"] == "queued"))
         .await;
-    let queued = items.iter().find(|i| i["status"] == "queued").unwrap();
-    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({"uuid":queued["uuid"]})).await.0, 200);
+    let queued = message_uuid(&items, "egen tur", "queued");
+    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({"uuid":queued})).await.0, 200);
     styr.until(&t, "tool after cancellation", |t, _| t["activity"]["tool"]["input"].is_object()).await;
     assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({})).await.0, 200);
     let items = styr.until(&t, "interrupt receipt", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
@@ -494,16 +502,16 @@ async fn archive_between_turns_keeps_the_queue_withdrawable() {
             t["state"] == "idle" && of(i, "turn").len() == 1 && i.iter().any(|i| i["text"] == "B" && i["status"] == "queued")
         })
         .await;
-    let b = items.iter().find(|i| i["text"] == "B").unwrap();
+    let b = message_uuid(&items, "B", "queued");
     let archive = || styr.http.patch(format!("{}/api/threads/{t}", styr.base)).bearer_auth(TOKEN).json(&json!({"archived": true}));
     assert_eq!(archive().send().await.unwrap().status(), 400);
     assert_eq!(styr.thread(&t).await["archived"], false);
     // Expire the idle timeout while B still needs this engine.
     styr.threads.stop_idle(-1).await;
     assert!(styr.threads.has_engine(&t).await);
-    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({"uuid": b["uuid"]})).await.0, 200);
+    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({"uuid": b})).await.0, 200);
     let remaining = styr.items(&t).await;
-    assert!(!remaining.iter().any(|i| i["uuid"] == b["uuid"]));
+    assert!(!remaining.iter().any(|i| i["uuid"] == b));
     assert_eq!(of(&remaining, "turn").len(), 1);
     assert_eq!(archive().send().await.unwrap().status(), 200);
     assert_eq!(styr.thread(&t).await["archived"], true);
