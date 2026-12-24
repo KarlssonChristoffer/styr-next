@@ -232,6 +232,8 @@
   // may still be loading when the same thread is opened again.
   function rememberPlace() {
     if (!inner || !shown.length) return;
+    // The scroll event waits for the next frame, so a move just before leaving may not have arrived.
+    scrolled();
     if (end) {
       styr.places.delete(thread.id);
       return;
