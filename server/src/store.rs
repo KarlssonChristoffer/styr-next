@@ -18,7 +18,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT NOT NULL, data TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS items_by_thread ON items (thread, id);
              CREATE INDEX IF NOT EXISTS pending_messages ON items (thread)
-                 WHERE data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued');
+                 WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued');
              CREATE TABLE IF NOT EXISTS sent (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY AUTOINCREMENT, media TEXT NOT NULL, bytes BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS trusted (folder TEXT PRIMARY KEY);
@@ -118,7 +118,7 @@ impl Store {
         let affected = {
             let mut update = tx.prepare(
                 "UPDATE items SET data = json_set(data, '$.status', 'failed')
-                 WHERE data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued')
+                 WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued')
                  RETURNING thread",
             )?;
             update.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?
@@ -138,7 +138,7 @@ impl Store {
     }
 
     fn count_unsent(db: &Connection, thread: &str) -> Result<usize> {
-        let count = "SELECT COUNT(*) FROM items WHERE thread = ?1 AND data ->> 'kind' = 'user' AND data ->> 'status' = 'failed'";
+        let count = "SELECT COUNT(*) FROM items WHERE thread = ?1 AND json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' = 'failed'";
         Ok(db.prepare_cached(count)?.query_row([thread], |r| r.get::<_, i64>(0))? as usize)
     }
 
