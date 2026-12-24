@@ -2735,3 +2735,47 @@ async fn a_crash_is_not_told_as_the_users_own_stop() {
     let items = styr.until(&t, "failed", |t, _| t["state"] == "failed").await;
     assert_eq!(of(&items, "ask")[0]["status"], "gone");
 }
+
+/// Stopped at its question, FIRST never had a result. The next one under its ID may be its own, whatever runs then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_owed_from_a_stopped_turn_is_not_given_to_the_next_command() {
+    for results in ["-from FIRST;!from SECOND", "!from FIRST;-from SECOND"] {
+        let dir = TempDir::new().unwrap();
+        let styr = Styr::start(&dir).await;
+        let t = styr.begin("shared tool: +FIRST;?FIRST").await;
+        styr.until(&t, "the question", |t, _| t["state"] == "needs_you").await;
+        assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({})).await.0, 200);
+        styr.done(&t).await;
+        // Once both results are in, the ID is good for a command of its own again.
+        styr.send(&t, &format!("shared tool: +SECOND;{results};+THIRD;-third")).await;
+        let items = styr.until(&t, "second turn", |_, i| of(i, "turn").len() == 2).await;
+        let check = |items: &[Value]| {
+            let rows = tool_rows(items);
+            assert_eq!(of(items, "tool")[1]["outcome_unknown"], true, "{rows:?}");
+            assert!(rows[1].1 == "stopped" && !rows[1].2.contains("from "), "{rows:?}");
+            assert_eq!((rows[0], rows[2]), (("FIRST", "stopped", ""), ("THIRD", "ok", "third")));
+        };
+        check(&items);
+        styr.server.abort();
+        styr.threads.shut_down().await;
+        check(&Styr::start(&dir).await.items(&t).await);
+    }
+}
+
+/// What may be a replay of FIRST's result settles nothing, so SECOND's own can still come when THIRD runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replayed_result_does_not_settle_what_the_id_owes() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("shared tool: +FIRST;-passed;+SECOND;-passed;?SECOND").await;
+    styr.until(&t, "the question", |t, _| t["state"] == "needs_you").await;
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({})).await.0, 200);
+    styr.done(&t).await;
+    styr.send(&t, "shared tool: +THIRD;-from SECOND").await;
+    let items = styr.until(&t, "second turn", |_, i| of(i, "turn").len() == 2).await;
+    let rows = tool_rows(&items);
+    assert_eq!(rows[0], ("FIRST", "ok", "passed"));
+    let unknown: Vec<_> = of(&items, "tool").iter().map(|r| r["outcome_unknown"] == true).collect();
+    assert_eq!(unknown, [false, true, true], "{rows:?}");
+    assert!(!rows[2].2.contains("from SECOND"), "{rows:?}");
+}

@@ -1,0 +1,356 @@
+//! An agent on this computer that ends while the thread rests, after the user answered something it left running. The whole program
+//! on a loopback port of its own, with the fake agent, which lists what it has really read. Styr cannot see that list.
+mod common;
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// How long Styr is watched for starting an agent by itself. Later than this is not seen.
+const QUIET: Duration = Duration::from_millis(1500);
+const DOUBT: &str = "Styr cannot tell if it got your answer";
+
+struct Styr {
+    dir: tempfile::TempDir,
+    child: tokio::process::Child,
+    http: reqwest::Client,
+    base: String,
+    key: String,
+    id: String,
+}
+
+/// Everything the user can see of the thread.
+#[derive(Clone, Debug, PartialEq)]
+struct View {
+    state: Value,
+    error: Value,
+    wants: Value,
+    items: Vec<Value>,
+}
+
+impl View {
+    fn of(&self, kind: &str) -> Vec<&Value> {
+        self.items.iter().filter(|i| i["kind"] == kind).collect()
+    }
+
+    fn asks(&self) -> Vec<(&str, &str)> {
+        self.of("ask").iter().map(|a| (a["status"].as_str().unwrap_or("?"), a["answer"]["choice"].as_str().unwrap_or("-"))).collect()
+    }
+
+    fn doubts(&self) -> usize {
+        self.of("note").iter().filter(|n| n["text"].as_str().is_some_and(|t| t.contains(DOUBT))).count()
+    }
+}
+
+async fn launch(dir: &tempfile::TempDir) -> Result<(tokio::process::Child, String, String)> {
+    let home = dir.path().join("home");
+    // Left by the server before this one.
+    std::fs::remove_file(home.join("port")).ok();
+    let child = common::styrd()
+        .env("STYR_HOME", &home)
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env("STYR_PORT", "0")
+        .env("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude"))
+        .env("FAKE_RECEIPTS", dir.path().join("receipts"))
+        .env_remove("FAKE_PACE")
+        .env_remove("STYR_DEV_ORIGIN")
+        .spawn()?;
+    let since = Instant::now();
+    loop {
+        // Written last, so the key is there too.
+        if let Some(port) = std::fs::read_to_string(home.join("port")).ok().and_then(|p| p.parse::<u16>().ok()) {
+            return Ok((child, format!("http://127.0.0.1:{port}/api"), std::fs::read_to_string(home.join("token"))?));
+        }
+        ensure!(since.elapsed() < Duration::from_secs(30), "the server did not start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+impl Styr {
+    async fn begin(text: &str) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("project"))?;
+        let (child, base, key) = launch(&dir).await?;
+        let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(20)).build()?;
+        let mut styr = Self { dir, child, http, base, key, id: String::new() };
+        let cwd = styr.at("");
+        styr.post("/trust", json!({ "cwd": cwd })).await?;
+        let new = json!({ "cwd": cwd, "text": text, "uuid": uuid::Uuid::new_v4().to_string() });
+        styr.id = styr.post("/threads", new).await?["id"].as_str().context("id")?.into();
+        Ok(styr)
+    }
+
+    /// The server goes away, by its own quit or killed on the spot, and a new one opens the same data.
+    async fn restart(&mut self, killed: bool) -> Result<()> {
+        if killed {
+            self.child.start_kill()?;
+        } else {
+            self.post("/quit", json!({})).await?;
+        }
+        let status = tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await??;
+        ensure!(status.success() != killed, "{status}");
+        (self.child, self.base, self.key) = launch(&self.dir).await?;
+        Ok(())
+    }
+
+    /// In the agent's folder.
+    fn at(&self, name: &str) -> PathBuf {
+        self.dir.path().join("project").join(name)
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Result<Value> {
+        let sent = self.http.post(format!("{}{path}", self.base)).bearer_auth(&self.key).json(&body).send().await?;
+        let (status, body) = (sent.status(), sent.json().await?);
+        ensure!(status.is_success(), "{path}: {status} {body}");
+        Ok(body)
+    }
+
+    async fn tell(&self, what: &str, body: Value) -> Result<Value> {
+        self.post(&format!("/threads/{}/{what}", self.id), body).await
+    }
+
+    async fn send(&self, text: &str) -> Result<()> {
+        self.tell("send", json!({ "text": text, "uuid": uuid::Uuid::new_v4().to_string() })).await.map(drop)
+    }
+
+    async fn get(&self, path: &str) -> Result<Value> {
+        let got = self.http.get(format!("{}{path}", self.base)).bearer_auth(&self.key).send().await?;
+        Ok(got.error_for_status()?.json().await?)
+    }
+
+    async fn thread(&self) -> Result<Value> {
+        let all = self.get("/state").await?;
+        Ok(all["threads"].as_array().context("threads")?.iter().find(|t| t["id"] == self.id.as_str()).context("thread")?.clone())
+    }
+
+    async fn view(&self) -> Result<View> {
+        let mut t = self.thread().await?;
+        let items = self.get(&format!("/threads/{}", self.id)).await?["items"].as_array().context("items")?.clone();
+        Ok(View { state: t["state"].take(), error: t["error"].take(), wants: t["wants"].take(), items })
+    }
+
+    async fn until(&self, what: &str, ok: impl Fn(&View) -> bool) -> Result<View> {
+        let since = Instant::now();
+        loop {
+            let view = self.view().await?;
+            if ok(&view) {
+                return Ok(view);
+            }
+            ensure!(since.elapsed() < Duration::from_secs(20), "never: {what}: {} {}", view.state, view.error);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The agent gets one more thing to read, which changes nothing for the user. With `busy` and no `go` it then reads no more.
+    async fn mode(&self, mode: &str) -> Result<()> {
+        let to = format!("{}/threads/{}", self.base, self.id);
+        self.http.patch(to).bearer_auth(&self.key).json(&json!({ "mode": mode })).send().await?.error_for_status()?;
+        let since = Instant::now();
+        while self.thread().await?["mode_now"] != mode {
+            ensure!(since.elapsed() < Duration::from_secs(20), "the agent never took the mode");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
+    async fn answer(&self, view: &View, choice: &str) -> Result<()> {
+        let open = view.of("ask").into_iter().find(|a| a["status"] == "open").context("no open question")?;
+        self.tell("v1/answer", json!({ "request": open["request"], "choice": choice })).await.map(drop)
+    }
+
+    /// What each agent has read, by process ID.
+    fn receipts(&self) -> Result<Vec<(String, String)>> {
+        let all = std::fs::read_to_string(self.dir.path().join("receipts"))?;
+        Ok(all.lines().filter_map(|l| l.split_once(' ')).map(|(pid, what)| (pid.into(), what.into())).collect())
+    }
+
+    fn read(&self, what: &str) -> Result<usize> {
+        Ok(self.receipts()?.iter().filter(|(_, r)| r == what).count())
+    }
+
+    fn end_agent(&self, end: End) -> Result<()> {
+        match end {
+            End::Code(code) => {
+                // Whole at once, since the agent looks for it all the time.
+                std::fs::write(self.at("dying"), code.to_string())?;
+                std::fs::rename(self.at("dying"), self.at("die"))?;
+            }
+            #[cfg(unix)]
+            End::Signal => {
+                let pid = self.receipts()?.pop().context("no agent")?.0;
+                ensure!(std::process::Command::new("kill").args(["-KILL", &pid]).status()?.success());
+            }
+        }
+        Ok(())
+    }
+
+    /// Nothing starts and nothing changes by itself.
+    async fn stays(&self, as_it_was: &View) -> Result<()> {
+        let receipts = self.receipts()?;
+        let since = Instant::now();
+        while since.elapsed() < QUIET {
+            assert_eq!(self.receipts()?, receipts, "Styr started or told an agent something by itself");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(&self.view().await?, as_it_was, "the thread changed by itself");
+        Ok(())
+    }
+
+    /// Neither a restart nor the next message sends an answer again, and a late one is refused.
+    async fn goes_on(&mut self, killed: bool, starts: usize) -> Result<()> {
+        let before = self.view().await?;
+        self.restart(killed).await?;
+        self.stays(&before).await?;
+        for ask in before.of("ask") {
+            for choice in ["allow", "deny"] {
+                let late = self.tell("v1/answer", json!({ "request": ask["request"], "choice": choice })).await;
+                assert!(late.is_err(), "{choice} was taken after the end");
+            }
+        }
+        let (allowed, denied) = (self.read("allow")?, self.read("deny")?);
+        std::fs::remove_file(self.at("die")).ok();
+        self.send("vidare igen").await?;
+        let turns = before.of("turn").len() + 1;
+        let after = self.until("the next answer", |v| v.state == "idle" && v.of("turn").len() == turns).await?;
+        assert_eq!((after.asks(), &after.error), (before.asks(), &Value::Null));
+        assert_eq!((self.read("start")?, self.read("vidare igen")?), (starts + 1, 1));
+        assert_eq!((self.read("allow")?, self.read("deny")?), (allowed, denied), "an answer was sent again");
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Code(i32),
+    #[cfg(unix)]
+    Signal,
+}
+
+fn name(choice: &str) -> &str {
+    if choice == "allow" { "allowed" } else { "denied" }
+}
+
+/// The turn is done, the user answers what was left running, and then the agent ends. `read` says if it had read the answer.
+async fn answered_then_ended(choice: &str, read: bool, end: End) -> Result<(Styr, View)> {
+    let styr = Styr::begin("kvar busy").await?;
+    let asked = styr.until("the question", |v| v.state == "needs_you" && v.of("turn").len() == 1).await?;
+    if !read {
+        // It takes this and then nothing more.
+        styr.mode("plan").await?;
+    }
+    styr.answer(&asked, choice).await?;
+    let answered = styr.view().await?;
+    assert_eq!((answered.asks(), &answered.state), (vec![(name(choice), choice)], &json!("idle")));
+    let since = Instant::now();
+    while read && styr.read(choice)? == 0 {
+        ensure!(since.elapsed() < Duration::from_secs(20), "the agent never read the answer");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    styr.end_agent(end)?;
+    Ok((styr, answered))
+}
+
+/// "Allowed" and "denied" say only that the answer is in the agent's input. When it then crashes nobody knows if it was read, so the
+/// user must be told. That also goes for one that did read it, since Styr cannot tell them apart.
+async fn told_after_a_crash(choice: &str, read: bool, end: End, killed: bool) -> Result<()> {
+    let (mut styr, answered) = answered_then_ended(choice, read, end).await?;
+    tokio::time::sleep(QUIET).await;
+    let lost = styr.view().await?;
+    assert_eq!(styr.read(choice)?, usize::from(read), "the test itself is wrong about what was read");
+    ensure!(
+        lost.state == "failed" && lost.doubts() == 1,
+        "{choice}, read: {read}, {end:?}: nothing tells that the answer may be lost: {}, {} notes",
+        lost.state,
+        lost.of("note").len()
+    );
+    assert!(lost.error.as_str().is_some_and(|e| e.contains("exited unexpectedly")), "{}", lost.error);
+    assert_eq!(lost.asks(), answered.asks(), "the choice was changed");
+    assert_eq!((lost.of("turn").len(), &lost.of("turn")[1]["result"]), (2, &json!("failed")));
+    styr.stays(&lost).await?;
+    styr.goes_on(killed, 1).await
+}
+
+#[tokio::test]
+async fn a_yes_the_agent_never_read_is_told_when_it_crashes_at_rest() -> Result<()> {
+    told_after_a_crash("allow", false, End::Code(3), false).await
+}
+
+#[tokio::test]
+async fn a_no_the_agent_never_read_is_told_when_it_crashes_at_rest() -> Result<()> {
+    told_after_a_crash("deny", false, End::Code(3), true).await
+}
+
+#[tokio::test]
+async fn an_answer_only_the_agent_knows_it_read_is_told_too() -> Result<()> {
+    tokio::try_join!(told_after_a_crash("allow", true, End::Code(3), true), told_after_a_crash("deny", true, End::Code(3), false))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_answer_is_told_when_a_signal_ends_the_agent_at_rest() -> Result<()> {
+    tokio::try_join!(told_after_a_crash("allow", false, End::Signal, true), told_after_a_crash("deny", false, End::Signal, false))?;
+    Ok(())
+}
+
+/// An agent that ends by itself without an error is an ordinary end, and the thread goes on resting.
+async fn rests_after_a_clean_end(choice: &str, killed: bool) -> Result<()> {
+    let (mut styr, answered) = answered_then_ended(choice, true, End::Code(0)).await?;
+    styr.stays(&answered).await?;
+    styr.goes_on(killed, 1).await
+}
+
+#[tokio::test]
+async fn a_clean_end_at_rest_is_no_failure() -> Result<()> {
+    tokio::try_join!(rests_after_a_clean_end("allow", false), rests_after_a_clean_end("deny", true))?;
+    Ok(())
+}
+
+/// A message the agent has read after the answer proves that it has the answer too. An answer in a turn that is over is not in doubt
+/// either. With `again`, a second question is answered after that message, and that answer is in doubt although the first is not.
+async fn crash_after_a_later_message(text: &str, choice: &str, again: bool, killed: bool) -> Result<()> {
+    let mut styr = Styr::begin(text).await?;
+    std::fs::write(styr.at("go"), "")?;
+    let background = text.contains("kvar");
+    let asked = styr.until("the question", |v| v.state == "needs_you" && v.of("turn").len() == usize::from(background)).await?;
+    styr.answer(&asked, choice).await?;
+    if background {
+        styr.send(if again { "kvar" } else { "vidare" }).await?;
+    }
+    let (state, turns) = (if again { "needs_you" } else { "idle" }, if background { 2 } else { 1 });
+    styr.until("the last turn", |v| v.state == state && v.of("turn").len() == turns).await?;
+    assert_eq!(styr.read(choice)?, 1);
+    std::fs::remove_file(styr.at("go"))?;
+    styr.mode("plan").await?;
+    if again {
+        styr.answer(&styr.view().await?, choice).await?;
+    }
+    let before = styr.view().await?;
+    styr.end_agent(End::Code(3))?;
+    if again {
+        let lost = styr.until("the doubt", |v| v.state == "failed").await?;
+        assert_eq!((lost.doubts(), lost.asks()), (1, vec![(name(choice), choice); 2]));
+        assert_eq!(styr.read(choice)?, 1, "the second was never read");
+        styr.stays(&lost).await?;
+    } else {
+        styr.stays(&before).await?;
+    }
+    styr.goes_on(killed, 1).await
+}
+
+#[tokio::test]
+async fn a_crash_at_rest_is_no_failure_when_the_answer_is_known_to_be_read() -> Result<()> {
+    tokio::try_join!(
+        crash_after_a_later_message("kvar busy", "allow", false, false),
+        crash_after_a_later_message("kvar busy", "deny", false, true),
+        crash_after_a_later_message("lov busy", "allow", false, true),
+        crash_after_a_later_message("lov busy", "deny", false, false),
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_read_message_clears_only_the_answers_before_it() -> Result<()> {
+    crash_after_a_later_message("kvar busy", "allow", true, false).await
+}

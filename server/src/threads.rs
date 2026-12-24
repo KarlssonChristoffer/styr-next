@@ -30,6 +30,8 @@ const LONG_TEXT: usize = 20_000;
 const LONG_OUTPUT: usize = 12_000;
 /// Finished messages still remembered while the engine is not known to have read a reply sent before them.
 const FINISHED_KEPT: usize = 32;
+/// Tool IDs remembered because a turn ended before their result. Far more than one engine leaves behind.
+const OWED_KEPT: usize = 4096;
 
 /// The latest reply under one request ID, from the user or from Styr itself. Only the engine knows when it has read it.
 struct Reply {
@@ -47,7 +49,52 @@ struct ToolUse {
     rows: Vec<i64>,
     /// Results still to come.
     waiting: usize,
+    /// A result under this ID can belong to another command: one of these, or an earlier one whose result never came.
     shared: bool,
+    /// More than one of these ran at the same time.
+    overlapped: bool,
+}
+
+/// Results the engine still owes, by its tool ID. A turn can end without them, and one that comes late names only the ID, so it could
+/// pass for the result of the next command. Only hashes of the IDs are kept, and at most `OWED_KEPT`.
+#[derive(Default)]
+struct Owed {
+    results: HashMap<u64, usize>,
+    /// Some had no room. From then on no result of this engine proves anything.
+    full: bool,
+}
+
+impl Owed {
+    fn stamp(&self, tool: &str) -> u64 {
+        self.results.hasher().hash_one(tool)
+    }
+
+    fn has(&self, tool: &str) -> bool {
+        self.results.contains_key(&self.stamp(tool))
+    }
+
+    fn add(&mut self, tool: &str, results: usize) {
+        let stamp = self.stamp(tool);
+        if results == 0 {
+            return;
+        }
+        if self.results.len() >= OWED_KEPT && !self.results.contains_key(&stamp) {
+            self.full = true;
+            return;
+        }
+        *self.results.entry(stamp).or_default() += results;
+    }
+
+    /// One of them came.
+    fn settle(&mut self, tool: &str) {
+        let stamp = self.stamp(tool);
+        if let Some(left) = self.results.get_mut(&stamp) {
+            *left -= 1;
+            if *left == 0 {
+                self.results.remove(&stamp);
+            }
+        }
+    }
 }
 
 /// One thread while the server runs.
@@ -69,6 +116,8 @@ pub struct Live {
     tools: HashMap<String, ToolUse>,
     /// Fingerprints only. The same engine can replay output across turns, even after a later use of the ID.
     results: HashSet<u64>,
+    /// What this engine still owes from before the tools above.
+    owed: Owed,
     /// Open item IDs by engine request ID. Only Styr decision IDs go to windows.
     asks: HashMap<String, i64>,
     /// Those of them with an answer on its way to the engine.
@@ -78,6 +127,8 @@ pub struct Live {
     replies: HashMap<String, Reply>,
     /// The number of the latest reply.
     replied: u64,
+    /// The number of the latest answer behind `Thread::answer_unconfirmed`.
+    unconfirmed: u64,
     /// Messages the engine is not known to have, by uuid, with the latest reply sent before each. It reads in order, so
     /// having the message means having those replies.
     after_reply: HashMap<String, u64>,
@@ -175,6 +226,9 @@ impl Live {
     fn has_message(&mut self, uuid: &str) {
         if let Some(read) = self.after_reply.remove(uuid) {
             self.replies.retain(|_, reply| reply.number > read);
+            if read >= self.unconfirmed {
+                self.thread.answer_unconfirmed = false;
+            }
             self.forget_finished();
         }
     }
@@ -226,10 +280,12 @@ impl Live {
             writing: None,
             tools: HashMap::new(),
             results: HashSet::new(),
+            owed: Owed::default(),
             asks: HashMap::new(),
             answering: HashMap::new(),
             replies: HashMap::new(),
             replied: 0,
+            unconfirmed: 0,
             after_reply: HashMap::new(),
             finished: VecDeque::new(),
             sent: HashMap::new(),
@@ -264,6 +320,10 @@ const SHARED_TOOL_NOTE: &str = "The agent used the same ID for overlapping tool 
                                 cannot tell which result belongs to which command. Check what ran before continuing.";
 
 const UNREADABLE: &str = "Styr cannot read the thread history. The thread is still here. Restore its history before continuing.";
+
+const INTERRUPTED: &str = "Styr restarted while the agent was working. Type \"continue\" to resume.";
+const ANSWER_AT_RESTART: &str = "The SSH connection closed when Styr restarted. Styr cannot tell if the agent got your answer and will not \
+                                 send it again. Check what ran on the remote computer before continuing.";
 
 /// Said to the agent, which is the one that can tell the user: a note about it could not be saved either.
 const UNSAVED_REQUEST: &str = "Styr could not save this request, so it was refused without asking the user. \
@@ -307,6 +367,10 @@ impl Threads {
         let mut threads = store.threads()?;
         let mut interrupted = store.threads_with_open_questions()?;
         interrupted.extend(threads.iter().filter(|t| matches!(t.state, State::Working | State::NeedsYou)).map(|t| t.id.clone()));
+        // The connection went with the server, and with it perhaps an answer that already reads as given.
+        let answered: HashSet<_> =
+            threads.iter().filter(|t| t.answer_unconfirmed && !interrupted.contains(&t.id)).map(|t| t.id.clone()).collect();
+        interrupted.extend(answered.iter().cloned());
         store.recover_pending(&mut threads, &interrupted)?;
         for mut thread in threads {
             // No engine survives the server, so whatever ran was cut off.
@@ -315,6 +379,7 @@ impl Threads {
                 thread.activity = None;
                 thread.wants = None;
                 thread.unread = true;
+                thread.answer_unconfirmed = false;
                 let items = match store.items(&thread.id) {
                     Ok(items) => items,
                     Err(error) if error.is::<serde_json::Error>() => {
@@ -335,7 +400,7 @@ impl Threads {
                     }
                     close(&mut item.body, "gone").then_some(item)
                 });
-                let text = "Styr restarted while the agent was working. Type \"continue\" to resume.".to_string();
+                let text = if answered.contains(&thread.id) { ANSWER_AT_RESTART } else { INTERRUPTED }.to_string();
                 store.recover_interrupted(&mut thread, closed, Item { id: 0, ts: now(), body: Body::Note { text } })?;
             }
             lives.insert(thread.id.clone(), Arc::new(Mutex::new(Live::new(thread))));
@@ -579,6 +644,7 @@ impl Threads {
             question: None,
             asked: false,
             unsent: 0,
+            answer_unconfirmed: false,
             branch: None,
             pr: None,
         }))
@@ -794,6 +860,8 @@ impl Threads {
         }
         live.proc = Some(proc);
         live.results.clear();
+        live.owed = Owed::default();
+        live.thread.answer_unconfirmed = false;
         live.replies.clear();
         live.after_reply.clear();
         live.finished.clear();
@@ -1146,6 +1214,7 @@ impl Threads {
         mut receipt: oneshot::Receiver<()>,
     ) -> Result<()> {
         let run = live.run;
+        let mut between = live.turn.is_none();
         let mine = live.answering.get(&item).cloned();
         let arrived = match tokio::time::timeout(ANSWER_HOLD, &mut receipt).await {
             Ok(receipt) => receipt.is_ok(),
@@ -1168,6 +1237,17 @@ impl Threads {
             bail!(failure);
         }
         live.asks.remove(&engine_id);
+        between |= live.turn.is_none();
+        if arrived && live.run == run {
+            // A cancellation may already have seen Written while we waited to regain the lock.
+            live.remember_reply(&engine_id);
+            if between && live.thread.cwd.starts_with("ssh://") {
+                // In a turn, losing the connection fails the turn. Here nothing else would tell. On disk before the answer reads as given.
+                live.unconfirmed = live.replied;
+                live.thread.answer_unconfirmed = true;
+                saved(self.store.save_thread(&live.thread));
+            }
+        }
         self.edit(&mut live, item, false, |b| {
             if let Body::Ask { status: s, .. } = b {
                 *s = if arrived { status } else { "gone" }.into();
@@ -1175,10 +1255,6 @@ impl Threads {
         });
         self.after_ask(&mut live);
         if arrived {
-            // A cancellation may already have seen Written while we waited to regain the lock.
-            if live.run == run {
-                live.remember_reply(&engine_id);
-            }
             return Ok(());
         }
         if let Some(proc) = live.proc.as_ref().filter(|_| live.run == run) {
@@ -1260,6 +1336,7 @@ impl Threads {
             live.thread.archived = archived;
             if archived {
                 live.thread.unread = false;
+                live.thread.answer_unconfirmed = false;
                 self.drop_engine(&mut live);
                 self.forget_asks(&mut live);
             }
@@ -1274,6 +1351,7 @@ impl Threads {
             live.stale = false;
             live.proc = None;
             live.run = 0;
+            live.thread.answer_unconfirmed = false;
             live.thread.mode_now = None;
         }
     }
@@ -1303,9 +1381,12 @@ impl Threads {
                 && now() - live.used > after
                 && live.first_pending_message().is_none()
             {
-                // Closing its input lets it end by itself.
+                // Closing its input lets it end by itself, after what is already there.
                 live.proc = None;
                 live.run = 0;
+                if std::mem::take(&mut live.thread.answer_unconfirmed) {
+                    self.changed(&mut live);
+                }
                 if live.spare {
                     held(&self.lives).remove(&live.thread.id);
                 }
@@ -1560,12 +1641,13 @@ impl Threads {
                 Some("tool_use") => {
                     let (Some(tool_id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) else { continue };
                     let mut row = None;
+                    let owed = live.owed.has(tool_id);
                     // Questions and plans show as a card of their own.
                     if !matches!(name, "AskUserQuestion" | "ExitPlanMode") {
                         let input = clip(&block["input"], LONG_TEXT);
                         let body = Body::Tool {
                             tool_id: uuid::Uuid::new_v4().to_string(),
-                            outcome_unknown: live.tools.contains_key(tool_id),
+                            outcome_unknown: owed || live.tools.contains_key(tool_id),
                             name: name.into(),
                             input: input.clone(),
                             output: String::new(),
@@ -1583,7 +1665,8 @@ impl Threads {
                     let used = live.tools.entry(tool_id.into()).or_default();
                     used.waiting += 1;
                     used.rows.extend(row);
-                    if used.waiting > 1 {
+                    used.overlapped |= used.waiting > 1;
+                    if owed || used.waiting > 1 {
                         let known = std::mem::replace(&mut used.shared, true);
                         // Saved on the rows at once, so it also holds after a stop or a restart.
                         for row in used.rows.clone() {
@@ -1620,13 +1703,23 @@ impl Threads {
             // The engine gives no occurrence number. Even a genuine repeat is indistinguishable
             // from an old result. A collision or a full set must only hide an outcome, never prove one.
             let stamp = live.results.hasher().hash_one((id, block["is_error"] == true, &said));
-            let fresh = live.results.len() < 65_536 && live.results.insert(stamp);
-            let Some(used) = live.tools.get_mut(id) else { continue };
+            let fresh = !live.owed.full && live.results.len() < 65_536 && live.results.insert(stamp);
+            let Some(used) = live.tools.get_mut(id) else {
+                // Late, from a turn that has ended. What may be a replay settles nothing.
+                if fresh {
+                    live.owed.settle(id);
+                }
+                continue;
+            };
             used.waiting -= 1;
             if used.waiting > 0 {
                 continue;
             }
             let Some(used) = live.tools.remove(id) else { continue };
+            if !fresh && !used.overlapped {
+                // It may be a replay, and then the one for this command is still to come.
+                live.owed.add(id, 1);
+            }
             if used.shared {
                 // All have ended, but how each of them did is not known.
                 for row in used.rows {
@@ -1818,7 +1911,9 @@ impl Threads {
         let ms = live.turn.take().map_or(0, |t| (now() - t - waited).max(0));
         live.stopping = false;
         let result = if std::mem::take(&mut live.read_now) && result == "stopped" { "interrupted" } else { result };
-        live.tools.clear();
+        for (id, used) in std::mem::take(&mut live.tools) {
+            live.owed.add(&id, used.waiting);
+        }
         // Something it left running in the background may still wait for its answer when the turn is done.
         if result != "done" || live.proc.is_none() {
             self.refuse_asks(live, if matches!(result, "stopped" | "interrupted") { "stopped" } else { "gone" });
@@ -1850,6 +1945,7 @@ impl Threads {
             live.sent.clear();
             live.repeats.clear();
             live.withdrawn.clear();
+            live.thread.answer_unconfirmed = false;
         }
         live.thread.error = error.as_deref().map(|e| clip_str(e, 300));
         self.add(live, Body::Turn { ms, result: result.into(), error });
@@ -1893,6 +1989,9 @@ impl Threads {
                 answer.failure.get_or_init(|| "The agent ended. Styr could not confirm delivery of your answer.");
             }
         }
+        // An answer of the user's that the agent may never have got. Its question can already read as answered.
+        let unheard = live.thread.cwd.starts_with("ssh://")
+            && (live.thread.answer_unconfirmed || live.asks.values().any(|item| live.answering.contains_key(item)));
         live.proc = None;
         live.run = 0;
         live.background.clear();
@@ -1903,7 +2002,7 @@ impl Threads {
             self.add(live, Body::Note { text: text.into() });
             self.changed(live);
         }
-        if live.turn.is_some() || !live.sent.is_empty() {
+        if live.turn.is_some() || !live.sent.is_empty() || unheard {
             let stopped = live.stopping;
             let why = if said.trim().is_empty() {
                 format!("exit code {}", code.map_or("unknown".into(), |c| c.to_string()))
@@ -2726,6 +2825,77 @@ mod tests {
 
     fn message_state(uuid: &str, state: &str) -> Value {
         json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": state })
+    }
+
+    /// An agent Styr lets go of at rest gets what is already in its input first. A later restart must not call that a lost answer.
+    #[tokio::test]
+    async fn an_agent_let_go_at_rest_leaves_no_answer_in_doubt() -> Result<()> {
+        for archive in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let (hub, handle, id, _line) = with_silent_engine(&dir.path().join("test.db")).await?;
+            {
+                let mut live = handle.lock().await;
+                hub.on_line(&mut live, &json!({ "type": "result", "subtype": "success" }));
+                live.thread.cwd = "ssh://example.invalid/tmp".into();
+                live.thread.answer_unconfirmed = true;
+                hub.changed(&mut live);
+            }
+            let on_disk = || -> Result<bool> { Ok(hub.store.threads()?.iter().any(|t| t.answer_unconfirmed)) };
+            assert!(on_disk()?);
+            if archive {
+                hub.patch(&id, &json!({ "archived": true })).await?;
+            } else {
+                hub.stop_idle(-1).await;
+            }
+            assert!(!hub.has_engine(&id).await);
+            assert!(!on_disk()?, "archive: {archive}");
+        }
+        Ok(())
+    }
+
+    /// An engine can live for days and leave a result out in every turn. What is remembered of that has a limit, and past it no
+    /// result is taken for a success.
+    #[tokio::test]
+    async fn owed_results_are_bounded_and_never_forgotten_into_a_success() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (hub, handle, _, _line) = with_silent_engine(&dir.path().join("test.db")).await?;
+        let mut live = handle.lock().await;
+        let starts = |id: &str| json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": {} }] } });
+        let result = |id: &str, said: &str| json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": said }] } });
+        let shown = |hub: &Threads, live: &Live| {
+            let Ok(items) = hub.store.items(&live.thread.id) else { return None };
+            items.into_iter().rev().find_map(|i| match i.body {
+                Body::Tool { status, outcome_unknown, .. } => Some((status, outcome_unknown)),
+                _ => None,
+            })
+        };
+        for n in 0..OWED_KEPT {
+            live.owed.add(&format!("old-{n}"), 1);
+        }
+        assert!(!live.owed.full);
+        // Full, but all are known, so an ordinary command is as before.
+        hub.on_line(&mut live, &starts("ordinary"));
+        hub.on_line(&mut live, &result("ordinary", "done"));
+        assert_eq!(shown(&hub, &live), Some(("ok".into(), false)));
+        assert_eq!(live.owed.results.len(), OWED_KEPT);
+
+        // A turn ends without this one, and there is no room to remember it.
+        hub.on_line(&mut live, &starts("one more"));
+        hub.on_line(&mut live, &json!({ "type": "result", "subtype": "success" }));
+        assert_eq!((live.owed.results.len(), live.owed.full), (OWED_KEPT, true));
+        hub.on_line(&mut live, &starts("one more"));
+        hub.on_line(&mut live, &result("one more", "late"));
+        assert_eq!(shown(&hub, &live), Some(("stopped".into(), true)));
+
+        // Nothing is left behind by results that do come.
+        let mut owed = Owed::default();
+        owed.add("a", 2);
+        owed.settle("a");
+        assert!(owed.has("a"));
+        owed.settle("a");
+        owed.settle("a");
+        assert!(!owed.has("a") && owed.results.is_empty());
+        Ok(())
     }
 
     /// An engine may finish a message without ever saying that it queued or started it. It lives for many turns, so what is

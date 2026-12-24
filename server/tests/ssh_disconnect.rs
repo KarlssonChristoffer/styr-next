@@ -1099,3 +1099,338 @@ async fn completed_work_with_a_start_error_preserves_prior_uncertainty() -> Resu
     )?;
     Ok(())
 }
+
+/// The turn is done, and something left running asks. The local `ssh` takes the answer, but it never gets to the agent.
+/// Returns the connection, what the user saw then, and the question.
+async fn answered_between_turns(lab: &Lab, styr: &Styr, choice: &str) -> Result<(Link, View, String)> {
+    styr.begin(lab, "kvar").await?;
+    let link = lab.accept(1, usize::MAX).await?;
+    link.agent_said("that it is done with the message", |v| v["state"] == "completed").await?;
+    // What the agent says to this comes after that, so Styr has heard both when it shows.
+    let thread = styr.view().await?.thread;
+    let to = format!("{}/threads/{}", styr.base, thread["id"].as_str().context("no thread")?);
+    styr.http.patch(to).bearer_auth(&styr.token).json(&json!({ "mode": "plan" })).send().await?.error_for_status()?;
+    let asked = styr.until("the mode", |v| v.thread["mode_now"] == "plan").await?;
+    let request = asked.asks()[0].0.clone();
+    assert_eq!((asked.asks()[0].1, asked.of("turn")[0]["result"].as_str()), ("open", Some("done")));
+
+    link.wire.up.store(false, SeqCst);
+    styr.tell("v1/answer", json!({ "request": request, "choice": choice })).await?;
+    link.styr_wrote("the answer", |v| v["type"] == "control_response").await?;
+    let answered = styr.view().await?;
+    assert_eq!(answered.thread["state"], "idle");
+    Ok((link, answered, request))
+}
+
+/// The next message starts a new agent, which gets that message and never the old answer.
+async fn goes_on_without_the_answer(lab: &Lab, styr: &Styr, request: &str) -> Result<()> {
+    styr.waits_for_the_user(lab).await?;
+    styr.stale(request).await?;
+    styr.send("vidare").await?;
+    let link = lab.accept(2, usize::MAX).await?;
+    let done = styr.idle().await?;
+    assert_eq!((link.messages(), link.decisions()), (vec!["vidare".to_string()], vec![]));
+    assert_eq!((&done.thread["error"], lab.links()), (&Value::Null, 2));
+    Ok(())
+}
+
+/// "Allowed" says only that the local `ssh` has the answer, so the user must be told that the connection went.
+async fn answer_lost_with_the_connection(choice: &str, killed: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    let (link, answered, request) = answered_between_turns(&lab, &styr, choice).await?;
+    link.cut()?;
+    link.client_ended().await?;
+    styr.waits_for_the_user(&lab).await?;
+    let lost = styr.view().await?;
+    ensure!(lost.lost(), "nothing tells that the connection went: {}, error {}", lost.thread["state"], lost.thread["error"]);
+    assert_eq!(lost.asks(), answered.asks(), "the choice was changed");
+    assert_eq!(lost.of("turn").len(), 2);
+
+    let styr = styr.restart(&lab, killed).await?;
+    let back = styr.view().await?;
+    assert_eq!((back.told(), &back.items), (lost.told(), &lost.items), "the restart changed what the user is told");
+    goes_on_without_the_answer(&lab, &styr, &request).await?;
+    assert!(link.decisions().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_between_turns_lost_with_the_connection_is_told_and_not_sent_again() -> Result<()> {
+    tokio::try_join!(answer_lost_with_the_connection("allow", false), answer_lost_with_the_connection("deny", true))?;
+    Ok(())
+}
+
+/// The server goes away instead, and takes the connection with it.
+async fn answer_lost_with_the_server(killed: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    let (link, answered, request) = answered_between_turns(&lab, &styr, "allow").await?;
+    if !killed {
+        lab.linger()?;
+    }
+    let styr = styr.restart(&lab, killed).await?;
+    link.client_ended().await?;
+    let back = styr.view().await?;
+    let notes: Vec<_> = back.of("note").iter().filter_map(|n| n["text"].as_str()).collect();
+    ensure!(
+        back.thread["state"] == "failed" && notes.len() == 1 && notes[0].contains("your answer"),
+        "nothing tells that the answer may be lost: {}, {notes:?}",
+        back.thread["state"]
+    );
+    assert_eq!(back.asks(), answered.asks(), "the choice was changed");
+
+    let styr = styr.restart(&lab, killed).await?;
+    let twice = styr.view().await?;
+    assert_eq!((twice.told(), &twice.items), (back.told(), &back.items), "a second restart changed something");
+    goes_on_without_the_answer(&lab, &styr, &request).await?;
+    assert!(link.decisions().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_between_turns_lost_with_the_server_is_told_once_and_not_sent_again() -> Result<()> {
+    tokio::try_join!(answer_lost_with_the_server(false), answer_lost_with_the_server(true))?;
+    Ok(())
+}
+
+/// Without an answer that may be lost, a connection that goes while the thread rests is no failure. `later` is a message the agent
+/// has read after the answer, so it has the answer too.
+async fn rests_after_a_cut(text: &str, later: bool, killed: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, text).await?;
+    let link = lab.accept(1, usize::MAX).await?;
+    let request = styr.until("the question", |v| v.thread["state"] == "needs_you").await?.asks()[0].0.clone();
+    styr.until("the end of the turn or a question in it", |v| text == "lov" || v.of("turn").len() == 1).await?;
+    styr.tell("v1/answer", json!({ "request": request, "choice": "allow" })).await?;
+    let turns = if later { 2 } else { 1 };
+    if later {
+        styr.send("vidare").await?;
+    }
+    styr.until("the answer", |v| v.thread["state"] == "idle" && v.of("turn").len() == turns).await?;
+    let ended = |link: &Link| link.wire.said.lock().unwrap().iter().filter(|v| v["state"] == "completed").count() == turns;
+    until("the end of the last message", async || ended(&link).then_some(())).await?;
+    // Heard after that, so nothing is still on its way.
+    let thread = styr.view().await?.thread;
+    let to = format!("{}/threads/{}", styr.base, thread["id"].as_str().context("no thread")?);
+    styr.http.patch(to).bearer_auth(&styr.token).json(&json!({ "mode": "plan" })).send().await?.error_for_status()?;
+    let before = styr.until("the mode", |v| v.thread["mode_now"] == "plan").await?;
+    assert_eq!(link.decisions(), ["allow"]);
+    link.cut()?;
+    link.client_ended().await?;
+    styr.waits_for_the_user(&lab).await?;
+    let after = styr.view().await?;
+    assert_eq!((after.told(), &after.items), (before.told(), &before.items), "a rest was told as a failure");
+    let styr = styr.restart(&lab, killed).await?;
+    let back = styr.view().await?;
+    assert_eq!((back.told(), &back.items), (before.told(), &before.items));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_connection_lost_at_rest_is_no_failure_when_no_answer_is_in_doubt() -> Result<()> {
+    tokio::try_join!(rests_after_a_cut("lov", false, false), rests_after_a_cut("kvar", true, true))?;
+    Ok(())
+}
+
+// Approvals, tool results, stop and restart together over SSH.
+
+const GATE: &str = "Styr cannot tell if it had read the last reply";
+
+fn rows(v: &View) -> Vec<(String, String, String, bool)> {
+    let s = |x: &Value| x.as_str().unwrap_or("").to_string();
+    v.of("tool").iter().map(|t| (s(&t["input"]["command"]), s(&t["status"]), s(&t["output"]), t["outcome_unknown"] == true)).collect()
+}
+
+/// The approvals gate ends the engine over SSH: the follow-up is uncertain, a restart keeps it, and the next agent decides anew.
+async fn gate_over_ssh(killed: bool, cancel: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    let again = if cancel { "cancel, ask SECOND" } else { "ask SECOND" };
+    styr.begin(&lab, &format!("one id: tool FIRST, ask FIRST, until reuse, {again}, until never")).await?;
+    let link = lab.accept(1, usize::MAX).await?;
+    let asked = styr.until("the question", |v| v.thread["state"] == "needs_you").await?;
+    let first = asked.asks()[0].0.clone();
+    styr.tell("v1/answer", json!({ "request": first, "choice": "allow" })).await?;
+    link.styr_wrote("the yes", |v| v["type"] == "control_response").await?;
+    styr.send("nästa").await?;
+    link.styr_wrote("the follow-up", |v| v["type"] == "user" && v["message"]["content"][0]["text"] == "nästa").await?;
+    std::fs::write(lab.at("Åsa's project/reuse"), "")?;
+    let ended = styr.until("the gate", |v| v.thread["state"] == "failed").await?;
+    let error = ended.thread["error"].as_str().unwrap_or_default();
+    ensure!(error.contains(if cancel { "reused a cancelled question ID" } else { GATE }), "{error}");
+    link.client_ended().await?;
+    assert_eq!(ended.asks(), [(first.clone(), "allowed")], "SECOND must not be offered");
+    assert_eq!(ended.messages()[1], ("nästa", "uncertain"));
+    assert_eq!((&ended.thread["unsent"], &ended.thread["wants"]), (&json!(1), &Value::Null));
+    styr.waits_for_the_user(&lab).await?;
+    let uuid = ended.uuid("nästa")?;
+    styr.needs_a_yes(&uuid).await?;
+    let styr = styr.restart(&lab, killed).await?;
+    styr.waits_for_the_user(&lab).await?;
+    assert_eq!(styr.view().await?.items, ended.items);
+    styr.stale(&first).await?;
+    styr.needs_a_yes(&uuid).await?;
+    styr.tell("again", json!({ "uuid": uuid, "confirm_uncertain": true })).await?;
+    let second = lab.accept(2, usize::MAX).await?;
+    goes_on_in(&second, &asked.thread["session"])?;
+    styr.idle().await?;
+    styr.send("one id: ask THIRD, read").await?;
+    let third = styr.until("the new question", |v| v.thread["state"] == "needs_you").await?.asks()[1].0.clone();
+    styr.stale(&first).await?;
+    styr.tell("v1/answer", json!({ "request": third, "choice": "deny" })).await?;
+    let done = styr.idle().await?;
+    assert_eq!(second.decisions(), ["deny"]);
+    assert_eq!(done.asks(), [(first, "allowed"), (third, "denied")]);
+    assert_eq!((&done.thread["unsent"], lab.links()), (&json!(0), 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reused_request_over_ssh_leaves_the_follow_up_uncertain() -> Result<()> {
+    tokio::try_join!(gate_over_ssh(false, false), gate_over_ssh(true, true))?;
+    Ok(())
+}
+
+/// A replayed result comes while the question about the second use is open. Then the connection goes, before or after a yes.
+async fn replay_while_asking(answer: bool, killed: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, "one id: tool A, ok A, tool A, ask A, until replay, ok A, until never").await?;
+    let link = lab.accept(1, usize::MAX).await?;
+    let asked = styr.until("the question", |v| v.thread["state"] == "needs_you").await?;
+    let request = asked.asks()[0].0.clone();
+    assert_eq!(asked.of("ask")[0]["tool_id"], asked.of("tool")[1]["tool_id"]);
+    if answer {
+        styr.tell("v1/answer", json!({ "request": request, "choice": "allow" })).await?;
+        link.styr_wrote("the yes", |v| v["type"] == "control_response").await?;
+    }
+    std::fs::write(lab.at("Åsa's project/replay"), "")?;
+    let replayed = styr.until("the replay", |v| v.of("tool")[1]["outcome_unknown"] == true).await?;
+    let first = ("A".to_string(), "ok".to_string(), "ok".to_string(), false);
+    let r = rows(&replayed);
+    assert_eq!((&r[0], r[1].2.as_str(), r[1].3), (&first, "", true));
+    assert_eq!(replayed.asks(), [(request.clone(), if answer { "allowed" } else { "open" })], "a replay settles no question");
+    link.cut()?;
+    let lost = styr.lost(&lab).await?;
+    assert_eq!(lost.asks(), [(request.clone(), if answer { "allowed" } else { "gone" })]);
+    assert_eq!(rows(&lost), r);
+    let styr = styr.restart(&lab, killed).await?;
+    styr.waits_for_the_user(&lab).await?;
+    assert_eq!(styr.view().await?.items, lost.items);
+    styr.stale(&request).await?;
+    // The next agent uses the same ID with the same words. It is a new process, so its result is its own.
+    styr.send("one id: tool A, ok A").await?;
+    let second = lab.accept(2, usize::MAX).await?;
+    let done = styr.idle().await?;
+    let all = rows(&done);
+    assert_eq!((&all[..2], &all[2]), (&r[..], &first));
+    assert!(second.decisions().is_empty());
+    assert_eq!(lab.links(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn replayed_result_during_an_approval_survives_a_cut_and_a_restart() -> Result<()> {
+    tokio::try_join!(replay_while_asking(false, true), replay_while_asking(true, false))?;
+    Ok(())
+}
+
+/// Half an answer is in `ssh` when the user stops, or when `ssh` dies.
+async fn half_over_ssh(stop: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, "hold half").await?;
+    let link = lab.accept(1, usize::MAX).await?;
+    let asked = styr.until("the question", |v| v.thread["state"] == "needs_you").await?;
+    let request = asked.asks()[0].0.clone();
+    styr.send("nästa").await?;
+    link.styr_wrote("the follow-up", |v| v["message"]["content"][0]["text"] == "nästa").await?;
+    // The local ssh reads no more, so two megabytes of yes cannot fit.
+    let group = format!("-{}", std::fs::read_to_string(link.dir.join("pid"))?);
+    let signal = async |name: &str| Command::new("/bin/kill").args([name, "--", &group]).status().await;
+    ensure!(signal("-STOP").await?.success());
+    let yes = styr.tell("v1/answer", json!({ "request": request, "choice": "allow" }));
+    let end = async {
+        // No answer at all, so it can never come first and be taken. Styr looks for one on its way before it reads the choice.
+        until("the yes on its way", async || {
+            let e = styr.tell("v1/answer", json!({ "request": request, "choice": "none" })).await.err()?.to_string();
+            e.contains("already on its way").then_some(())
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if stop {
+            styr.tell("stop", json!({ "read": true })).await
+        } else {
+            ensure!(signal("-KILL").await?.success());
+            Ok(())
+        }
+    };
+    let (yes, end) = tokio::join!(yes, end);
+    end?;
+    assert!(yes.is_err(), "half an answer was told as given");
+    link.client_ended().await?;
+    let ended = styr.until("the end", |v| v.thread["state"] != "working" && v.thread["state"] != "needs_you").await?;
+    assert_eq!(ended.asks(), [(request.clone(), if stop { "denied" } else { "gone" })]);
+    assert_eq!((ended.messages(), &ended.thread["unsent"]), (vec![("hold half", "read"), ("nästa", "uncertain")], &json!(1)));
+    styr.waits_for_the_user(&lab).await?;
+    let uuid = ended.uuid("nästa")?;
+    styr.needs_a_yes(&uuid).await?;
+    let styr = styr.restart(&lab, false).await?;
+    assert_eq!(styr.view().await?.items, ended.items);
+    styr.stale(&request).await?;
+    styr.needs_a_yes(&uuid).await?;
+    assert!(link.decisions().is_empty());
+    assert_eq!(lab.links(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn half_an_answer_over_ssh_repeats_nothing() -> Result<()> {
+    tokio::try_join!(half_over_ssh(true), half_over_ssh(false))?;
+    Ok(())
+}
+
+/// Stop goes out while a question is open and the line is silent. Then the line is cut, or the grace runs out.
+async fn stop_an_approval_in_silence(cut: bool, read: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, "lov").await?;
+    let link = lab.accept(1, usize::MAX).await?;
+    let request = styr.until("the question", |v| v.thread["state"] == "needs_you").await?.asks()[0].0.clone();
+    styr.send("nästa").await?;
+    styr.until("the queue", |v| v.messages() == [("lov", "read"), ("nästa", "queued")]).await?;
+    link.wire.down.store(false, SeqCst);
+    link.wire.up.store(false, SeqCst);
+    styr.tell("stop", json!({ "read": read })).await?;
+    link.styr_wrote("the stop", |v| v["request"]["subtype"] == "interrupt").await?;
+    let late = styr.tell("v1/answer", json!({ "request": request, "choice": "allow" })).await;
+    assert!(late.is_err(), "a yes was taken after the stop");
+    if cut {
+        link.cut()?;
+    }
+    link.client_ended().await?;
+    let ended = styr.until("the end", |v| v.of("turn").len() == 1).await?;
+    assert_eq!(ended.asks(), [(request.clone(), "denied")]);
+    assert_eq!((ended.messages(), &ended.thread["unsent"]), (vec![("lov", "read"), ("nästa", "uncertain")], &json!(1)));
+    styr.waits_for_the_user(&lab).await?;
+    styr.needs_a_yes(&ended.uuid("nästa")?).await?;
+    let styr = styr.restart(&lab, cut).await?;
+    assert_eq!(styr.view().await?.items, ended.items);
+    styr.stale(&request).await?;
+    assert!(link.decisions().is_empty());
+    assert!(link.wire.written.lock().unwrap().iter().all(|v| v["response"]["response"]["behavior"] != "allow"));
+    assert_eq!(lab.links(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_during_an_approval_in_silence_repeats_nothing() -> Result<()> {
+    tokio::try_join!(
+        stop_an_approval_in_silence(true, false),
+        stop_an_approval_in_silence(true, true),
+        stop_an_approval_in_silence(false, true),
+    )?;
+    Ok(())
+}
