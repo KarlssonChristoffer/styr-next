@@ -821,10 +821,17 @@ impl Threads {
         live.lock().await.proc.is_some()
     }
 
+    /// Ends every engine and saves the text shown since the last periodic save. The turn stays open on disk, so the next
+    /// start tells the user it was interrupted and gives back what the agent never read.
     pub async fn shut_down(&self) {
         let all: Vec<_> = held(&self.lives).values().cloned().collect();
         for live in all {
-            self.drop_engine(&mut *live.lock().await);
+            let mut live = live.lock().await;
+            // Under the same lock, so nothing more can be shown after the save.
+            self.drop_engine(&mut live);
+            if let Some(item) = live.writing.and_then(|(id, _)| live.open.get(&id)) {
+                saved(self.store.save_item(item));
+            }
         }
     }
 
