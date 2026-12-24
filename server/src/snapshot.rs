@@ -114,7 +114,9 @@ struct Files {
 impl Files {
     /// Whether it may have been there without being saved.
     fn ignores(&self, name: &[u8]) -> bool {
-        !self.absent.contains(name) && self.ignored.iter().any(|i| i == name || i.ends_with(b"/") && name.starts_with(i))
+        !self.absent.contains(name)
+            && (self.ignored.iter().any(|i| i == name || i.ends_with(b"/") && name.starts_with(i))
+                || parents(name).any(|folder| matches!(self.at.get(folder), Some(Entry::Left(..)))))
     }
 
     /// Every path this knows something about.
@@ -259,8 +261,6 @@ struct Scan {
 struct Plan {
     remove: BTreeSet<Name>,
     write: BTreeSet<Name>,
-    /// Those to write that are also to remove, written another way.
-    twice: BTreeSet<Name>,
     kept: Vec<Kept>,
 }
 
@@ -499,6 +499,7 @@ impl Copy {
         let mut stamps = BTreeMap::new();
         let mut folders = HashMap::new();
         let mut read = vec![];
+        let mut instead = vec![];
         for name in names {
             // Through a link in the way, this would be a file somewhere else.
             if !inside(&name) || files.at.contains_key(&name) || !self.in_real_folders(&name, &mut folders)? {
@@ -512,7 +513,8 @@ impl Copy {
                 stamps.insert(name.clone(), stamp);
                 files.at.insert(name, entry);
             } else if about.is_dir() {
-                // A folder where a file was. What is in it is listed by itself.
+                // What is in it is listed by itself.
+                instead.push(name);
             } else if !about.is_file() {
                 files.at.insert(name, Entry::Left("Not an ordinary file".into(), None));
             } else if about.len() > LARGE {
@@ -545,12 +547,59 @@ impl Copy {
             }
             read = again;
         }
+        self.once(&mut files, &mut stamps);
+        // Git does not tell that it ignores a folder where it knows of a file.
+        for folder in instead {
+            self.unlisted(&folder, &mut files)?;
+        }
         files.absent = also.iter().filter(|name| !files.at.contains_key(**name)).map(|name| name.to_vec()).collect();
         if cached {
             // Only makes the next one faster.
             self.remember(&files, &stamps, began).ok();
         }
         Ok(Scan { files, stamps })
+    }
+
+    /// Counts everything in a folder that was not listed as ignored.
+    fn unlisted(&self, folder: &[u8], files: &mut Files) -> Result<()> {
+        for entry in fs::read_dir(self.at(folder))? {
+            let entry = entry?;
+            let name = [folder, b"/", &bytes(entry.file_name().into())].concat();
+            if files.at.contains_key(&name) || files.ignores(&name) {
+                continue;
+            }
+            match entry.file_type()?.is_dir() {
+                true => self.unlisted(&name, files)?,
+                false => files.ignored.push(name),
+            }
+        }
+        Ok(())
+    }
+
+    /// Where Name and name are the same file, only the way it is written on the disk counts. Otherwise a new name for it would
+    /// look like one file to remove and another to leave.
+    fn once(&self, files: &mut Files, stamps: &mut BTreeMap<Name, Stamp>) {
+        let mut alike: HashMap<String, Vec<&Name>> = HashMap::new();
+        for name in stamps.keys() {
+            alike.entry(shown(name).to_lowercase()).or_default().push(name);
+        }
+        let mut twice = vec![];
+        for names in alike.into_values().filter(|names| names.len() > 1) {
+            let real: Vec<_> = names.iter().map(|name| self.at(name).canonicalize().ok()).collect();
+            for (n, name) in names.iter().enumerate() {
+                let other = real.iter().enumerate().any(|(m, path)| m != n && path.is_some() && *path == real[n]);
+                if other && real[n].as_ref() != Some(&self.at(name)) {
+                    twice.push(name.to_vec());
+                }
+            }
+        }
+        for name in twice {
+            // A link has the real name of what it leads to, which says nothing about its own.
+            if !matches!(files.at.get(&name), Some(Entry::Link(_))) {
+                files.at.remove(&name);
+                stamps.remove(&name);
+            }
+        }
     }
 
     fn head(&self) -> Result<String> {
@@ -723,20 +772,8 @@ impl Copy {
                 (Some(then), Some(now)) if then == now && !matches!(then, Entry::Left(_, None)) => {}
                 (_, Some(Entry::Left(why, _))) | (Some(Entry::Left(why, _)), _) => keep(why),
                 (Some(_), _) => drop(plan.write.insert(name.clone())),
-                (None, Some(_)) if target.ignores(name) => keep("Git ignored it then, so Styr did not save it"),
+                (None, Some(_)) if target.ignores(name) => keep("Styr did not save it then"),
                 (None, _) => drop(plan.remove.insert(name.clone())),
-            }
-        }
-        // Where Name and name are the same file, a new way to write it is no other file. Removing one would remove both.
-        let small = |name: &Name| shown(name).to_lowercase();
-        let then: HashMap<String, &Name> =
-            if plan.remove.is_empty() { HashMap::new() } else { target.at.keys().map(|name| (small(name), name)).collect() };
-        for name in &plan.remove {
-            if let Some(other) = then.get(&small(name)).filter(|other| self.one_file(name, other))
-                && !matches!(target.at.get(*other), Some(Entry::Left(..)))
-            {
-                plan.write.insert(other.to_vec());
-                plan.twice.insert(other.to_vec());
             }
         }
         // Nothing that was not listed may be in the way.
@@ -777,11 +814,6 @@ impl Copy {
             }
         }
         Ok(())
-    }
-
-    fn one_file(&self, a: &[u8], b: &[u8]) -> bool {
-        let real = |name: &[u8]| self.at(name).canonicalize().ok();
-        a != b && real(a).is_some() && real(a) == real(b)
     }
 
     /// Puts all files back to a point, if they are still as `seen` in a `look`. Either all of it is done or, unless the program
@@ -875,10 +907,6 @@ impl Copy {
                 false => None,
             };
             let had = now.stamps.get(name);
-            if found.is_none() && plan.twice.contains(name) {
-                // It was the same file under another name, and is moved already.
-                continue;
-            }
             ensure!(found.as_ref() == had, "{} changed meanwhile.", shown(name));
             let Some(had) = had else { continue };
             let aside = old.join(n.to_string());
@@ -1073,6 +1101,8 @@ fn answer(git: Command, input: Vec<u8>) -> Result<(Vec<u8>, Option<String>)> {
     out.read_to_end(&mut said)?;
     let ok = git.0.wait()?.success();
     let error = errors.join().unwrap_or_default();
+    // Git only warns about a folder it cannot read, and then the list is not whole.
+    let ok = ok && !error.contains("could not open directory");
     Ok((said, (!ok).then(|| if error.is_empty() { "Git failed.".into() } else { format!("Git failed: {error}") })))
 }
 

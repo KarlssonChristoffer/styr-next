@@ -289,6 +289,86 @@ fn strange_and_long_names() {
     assert!(place.all().is_empty());
 }
 
+/// Only means something where the disk takes both ways to write a name for the same file, as Windows and macOS mostly do.
+#[test]
+fn a_new_way_to_write_a_name_is_undone_without_losing_the_file() {
+    let place = place(&[("Readme.md", "one"), ("Src/Deep.txt", "deep")]);
+    let id = place.take();
+    git(&place.root, &["mv", "Readme.md", "other"]);
+    git(&place.root, &["mv", "other", "README.md"]);
+    git(&place.root, &["mv", "Src", "aside"]);
+    git(&place.root, &["mv", "aside", "src"]);
+    let renamed = place.all();
+    let before = place.back(&id).expect("back");
+    assert_eq!(place.all().into_keys().collect::<Vec<_>>(), ["Readme.md", "Src/Deep.txt"]);
+    put(&place.root, "Readme.md", "two");
+    place.back(&before).expect("forward");
+    assert_eq!(place.all(), renamed);
+}
+
+/// Git leaves such a folder out of its list of what it ignores.
+#[test]
+fn what_is_in_an_ignored_folder_where_a_tracked_file_was_stays() {
+    let place = place(&[(".gitignore", "made\n"), ("a.txt", "a")]);
+    put(&place.root, "made", "a file");
+    git(&place.root, &["add", "-A", "-f"]);
+    fs::remove_file(place.root.join("made")).expect("gone");
+    put(&place.root, "made/keys", "only here");
+    let id = place.take();
+    put(&place.root, ".gitignore", "");
+    put(&place.root, "a.txt", "b");
+    let look = place.copy.look(&id).expect("a look");
+    assert!(look.kept.iter().any(|k| k.path == "made/keys"), "{look:?}");
+    place.back(&id).expect("back");
+    assert_eq!(fs::read(place.root.join("made/keys")).expect("still there"), b"only here");
+    assert_eq!(fs::read(place.root.join("a.txt")).expect("there"), b"a");
+}
+
+#[test]
+fn what_was_in_a_project_inside_stays_when_it_is_no_project_any_more() {
+    let place = place(&[("a.txt", "a")]);
+    put(&place.root, "inner/work", "only here");
+    git(&place.root.join("inner"), &["init", "--quiet"]);
+    git(&place.root.join("inner"), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "--allow-empty", "-m", "x"]);
+    let id = place.take();
+    fs::remove_dir_all(place.root.join("inner/.git")).expect("gone");
+    put(&place.root, "a.txt", "b");
+    place.back(&id).expect("back");
+    assert_eq!(fs::read(place.root.join("inner/work")).expect("still there"), b"only here");
+    assert_eq!(fs::read(place.root.join("a.txt")).expect("there"), b"a");
+}
+
+/// How long a message has to wait. Run alone: `cargo test --release -p styrd --lib measure_snapshots -- --ignored --nocapture`.
+#[test]
+#[ignore = "only measures"]
+fn measure_snapshots() {
+    for count in [100, 2_000, 20_000] {
+        let files: Vec<(String, String)> =
+            (0..count).map(|n| (format!("src/{}/{}/file{n}.ts", n % 40, n % 7), format!("line of {n}\n").repeat(300))).collect();
+        let place = place(&files.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect::<Vec<_>>());
+        let time = |what: &str, prepare: &dyn Fn(usize), work: &dyn Fn()| {
+            let mut took: Vec<f64> = (0..9)
+                .map(|n| {
+                    prepare(n);
+                    let began = std::time::Instant::now();
+                    work();
+                    began.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            took.sort_by(f64::total_cmp);
+            println!("{count} files, {what}: median {:.0} ms, slowest {:.0} ms", took[4], took[8]);
+        };
+        let forget = |_| drop(fs::remove_file(place.copy.store.join("seen")));
+        time("the first message", &forget, &|| drop(place.take()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        place.take();
+        let ten = |n| (0..10).for_each(|m| put(&place.root, &format!("src/{m}/{m}/file{m}.ts"), format!("{n}")));
+        time("a later one, ten files changed", &ten, &|| drop(place.take()));
+        let id = place.take();
+        time("a look", &ten, &|| drop(place.copy.look(&id)));
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -333,6 +413,19 @@ mod unix {
         assert_eq!(fs::read(place.root.join("a.txt")).expect("there"), b"a");
     }
 
+    /// Git warns and goes on. What it did not see must not look new once it can be read.
+    #[test]
+    fn a_folder_that_cannot_be_read_gives_no_undo_point() {
+        let place = place(&[("a.txt", "a")]);
+        put(&place.root, "closed/theirs", "kept");
+        set_mode(&place.root.join("closed"), 0).expect("closed");
+        // An administrator can read anything, so this proves nothing for one.
+        let closed = fs::read_dir(place.root.join("closed")).is_err();
+        let taken = place.copy.take(&Point::default()).map(|_| ());
+        set_mode(&place.root.join("closed"), 0o755).expect("open");
+        assert_eq!(taken.is_err(), closed, "{taken:?}");
+    }
+
     #[test]
     fn if_one_file_is_stuck_all_are_moved_back() {
         let place = place(&[("a.txt", "a"), ("dir/b.txt", "b"), ("z.txt", "z")]);
@@ -355,6 +448,51 @@ mod unix {
         fs::remove_file(place.root.join("dir/try")).ok();
         place.back(&id).expect("back");
         assert_eq!(fs::read(place.root.join("dir/b.txt")).expect("there"), b"b");
+    }
+
+    /// Run with TMPDIR on a small disk of its own, such as a tmpfs of 24 MB: `cargo test -p styrd --lib full_disk -- --ignored`.
+    #[test]
+    #[ignore = "needs a small disk of its own"]
+    fn a_full_disk_changes_nothing() {
+        let place = place(&[("a.txt", "a")]);
+        // Content that cannot be made smaller, so what is stored takes as much room.
+        let mut dice = Dice(7);
+        let mut noise = |size: usize| (0..size).map(|_| dice.throw(256) as u8).collect::<Vec<_>>();
+        for name in ["one", "two", "dir/three"] {
+            put(&place.root, name, noise(700_000));
+        }
+        let id = place.take();
+        for name in ["one", "two", "dir/three", "four"] {
+            put(&place.root, name, noise(600_000));
+        }
+        let was = place.all();
+        let filler = place._dir.path().join("filler");
+        let (mut stopped, mut done) = (0, 0);
+        for room in (0..80u64).map(|n| n * 65_536) {
+            let mut fill = File::create(&filler).expect("a file");
+            while fill.write_all(&[0; 65_536]).is_ok() {}
+            fill.set_len(fill.metadata().expect("there").len().saturating_sub(room)).expect("some room");
+            let taken = place.copy.take(&Point::default()).map(|_| ());
+            let look = place.copy.look(&id);
+            let went = look.and_then(|look| place.copy.back(&id, &look.seen, 1));
+            match went {
+                Err(why) => {
+                    stopped += 1;
+                    fs::remove_file(&filler).expect("gone");
+                    assert_eq!(place.all(), was, "with {room} bytes: {why:#}");
+                }
+                Ok((before, _)) => {
+                    done += 1;
+                    fs::remove_file(&filler).expect("gone");
+                    place.copy.finish(&before, 1).expect("finished");
+                    place.back(&before).expect("forward");
+                    assert_eq!(place.all(), was, "with {room} bytes");
+                }
+            }
+            assert!(place.copy.points().expect("points").iter().all(|p| !p.back || p.done), "with {room} bytes, {taken:?}");
+        }
+        eprintln!("{stopped} stopped with nothing changed, {done} done");
+        assert!(stopped > 5 && done > 5);
     }
 
     /// Any edits at all, there and back again. Every file is compared, also the ignored ones that must not change.
@@ -441,6 +579,12 @@ mod unix {
                 edit(&place.root, &outside, &mut dice);
             }
             points.push((place.take(), place.all(), ignored()));
+            // Whatever was there is saved or known not to be. Anything else would look new later, and go.
+            let (id, then, _) = points.last().expect("just taken");
+            let files = place.copy.files(id).expect("the list");
+            for name in then.keys() {
+                assert!(files.at.contains_key(name.as_bytes()) || files.ignores(name.as_bytes()), "seed {seed}: {name} is not told about");
+            }
         }
         for _ in 0..dice.throw(12) {
             edit(&place.root, &outside, &mut dice);
