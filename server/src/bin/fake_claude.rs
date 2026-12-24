@@ -5,7 +5,8 @@
 //! At the usual pace, the tool in "långsamt" runs until a file named `go` is in the agent's folder. With a pace above 1, for a while.
 //! Only as the whole message: "cancel and hold" asks with the ID "shared", reads nothing after the next message, cancels the question
 //! when there is a file named `cancel` in its folder, and never asks again. "hold half" does the same with a question so long that
-//! only the beginning of a yes gets through. "reuse request" asks twice with that ID.
+//! only the beginning of a yes gets through. "reuse request" asks twice with that ID. "too much: " and "deep", "long", "wide", "endless",
+//! "open" or "errors" says more than Styr can take in.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -16,7 +17,7 @@ use std::time::Duration;
 /// What it answers when a person looks on.
 const SAMPLE: &str = "Knappen i kassan heter nu **Betala** i stället för *Fortsätt*. Den låg på två ställen:\n\n- `src/kassa/Knapp.svelte`, som syns på webben\n- `src/kassa/kvitto.ts`, där texten återanvänds i mejlet\n\nTesterna går igenom. Jag ändrade inte engelskan, eftersom den redan säger *Pay*.\n\n```ts\nexport const etikett = (språk: string) => (språk === \"sv\" ? \"Betala\" : \"Pay\");\n```\n\nVill du att jag byter i orderhistoriken också?";
 
-/// Only local_retry sets this folder. Count a queued message separately from a completed turn.
+/// Only local_retry and message_order set this folder. Count a queued message separately from one it began with and a completed turn.
 fn retry_note(file: &str, message: &Value) {
     let Some(dir) = std::env::var_os("FAKE_RETRY_NOTES") else { return };
     let path = std::path::PathBuf::from(dir).join(file);
@@ -31,6 +32,12 @@ fn say(v: Value) {
     }
     let mut out = std::io::stdout().lock();
     writeln!(out, "{v}").and_then(|()| out.flush()).unwrap_or_else(|_| std::process::exit(0));
+}
+
+/// Begins with a message. Noted first, so what a test reads is never less than what the server can have heard.
+fn begin(m: &Value) {
+    retry_note("began", &json!({"agent":std::process::id(),"uuid":m["uuid"]}));
+    say(json!({"type":"command_lifecycle","command_uuid":m["uuid"],"state":"started"}));
 }
 
 struct Fake {
@@ -162,11 +169,61 @@ impl Fake {
         say(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":output}]}}));
         // Real Claude Code hands over waiting messages here, between two steps.
         while let Some(next) = self.waiting.pop_front() {
-            say(json!({"type":"command_lifecycle","command_uuid":next["uuid"],"state":"started"}));
+            begin(&next);
             self.text(&format!("Uppfattat: {}\n\n", words(&next)))?;
             say(json!({"type":"command_lifecycle","command_uuid":next["uuid"],"state":"completed"}));
         }
         Ok(())
+    }
+
+    /// Lines that are JSON, but more than a server can hold for one agent.
+    fn too_much(&mut self, how: &str) -> Step {
+        let raw = |parts: &[&str], times: usize, middle: &str| {
+            let mut out = std::io::stdout().lock();
+            let mut print = |text: &str| out.write_all(text.as_bytes()).unwrap_or_else(|_| std::process::exit(0));
+            print(parts[0]);
+            (0..times).for_each(|_| print(middle));
+            print(parts[1]);
+            out.flush().unwrap_or_else(|_| std::process::exit(0));
+        };
+        let megabyte = "x".repeat(1024 * 1024);
+        match how {
+            "deep" => {
+                let (open, close) = ("[".repeat(100_000), "]".repeat(100_000));
+                raw(&["{\"type\":\"system\",\"deep\":", "}\n"], 1, &format!("{open}{close}"));
+            }
+            // Never a line feed.
+            "long" => raw(&["{\"type\":\"user\",\"text\":\"", ""], 200, &megabyte),
+            "wide" => raw(&["{\"type\":\"user\",\"many\":[0", "]}\n"], 1024, &",0".repeat(1024)),
+            // One reply that never ends, and requests nobody has answered.
+            "endless" => {
+                say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text","text":""}}}));
+                for _ in 0..200 {
+                    say(
+                        json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":megabyte}}}),
+                    );
+                }
+            }
+            "open" => {
+                for i in 0..200 {
+                    let input = json!({"command":megabyte});
+                    say(
+                        json!({"type":"control_request","request_id":format!("open-{i}"),"request":{"subtype":"can_use_tool","tool_name":"Bash","input":input}}),
+                    );
+                }
+            }
+            // Hidden from the server's memory, not from the reader: it must go on without keeping it.
+            "errors" => {
+                let mut errors = std::io::stderr().lock();
+                (0..200).for_each(|_| errors.write_all(megabyte.as_bytes()).unwrap_or_else(|_| std::process::exit(0)));
+                return self.text("still here");
+            }
+            other => panic!("unknown: {other}"),
+        }
+        // Only Styr ends it.
+        loop {
+            self.wait(1000)?;
+        }
     }
 
     fn ask(&mut self, tool: &str, input: Value, more: Value) -> Step<Value> {
@@ -324,6 +381,9 @@ impl Fake {
         }
         if let Some(steps) = said.strip_prefix("shared tool: ") {
             return self.shared_tool(steps);
+        }
+        if let Some(how) = said.strip_prefix("too much: ") {
+            return self.too_much(how);
         }
         if said == "reuse request" {
             let first = self.ask_with_id("shared", "Bash", json!({"command":"echo FIRST"}), json!({"tool_use_id":"FIRST"}))?;
@@ -667,7 +727,7 @@ fn main() {
             }
             continue;
         };
-        say(json!({"type":"command_lifecycle","command_uuid":m["uuid"],"state":"started"}));
+        begin(&m);
         say(
             json!({"type":"system","subtype":"init","session_id":me.session,"model":after("--model").unwrap_or_else(|| "claude-fake".into()),"permissionMode":me.mode,"cwd":me.cwd}),
         );

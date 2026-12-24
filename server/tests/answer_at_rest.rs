@@ -603,10 +603,14 @@ async fn told_once_when_the_crash_is_not_saved(items: bool, recovers: bool, kill
         sql.execute_batch(release)?;
         // Any later change saves the thread, also one that has nothing to do with the answer.
         if killed {
-            assert_eq!(styr.view().await?.doubts(), 0, "the warning was never refused");
+            // Asked of the disk itself, since the window can read what waits to be saved.
+            let warnings = "SELECT count(*) FROM items WHERE data ->> 'kind' = 'note' AND data ->> 'text' LIKE '%cannot tell if it got%'";
+            assert_eq!(sql.query_row(warnings, [], |row| row.get::<_, i64>(0))?, 0, "the warning was never refused");
+            assert_eq!(styr.view().await?.doubts(), 1, "the user cannot read the warning until the disk works");
             let to = format!("{}/threads/{}", styr.base, styr.id);
             styr.http.patch(to).bearer_auth(&styr.key).json(&json!({ "title": "renamed" })).send().await?.error_for_status()?;
-            assert_eq!(styr.view().await?.doubts(), 1, "the warning was not saved with the thread");
+            assert_eq!(sql.query_row(warnings, [], |row| row.get::<_, i64>(0))?, 1, "the warning was not saved with the thread");
+            assert_eq!(styr.view().await?.doubts(), 1, "the warning is shown twice");
         }
         styr.restart(killed).await?;
     } else {
