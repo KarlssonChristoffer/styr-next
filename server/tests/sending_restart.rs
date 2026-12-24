@@ -94,3 +94,83 @@ async fn restart_keeps_the_picture_and_counts_only_unconfirmed_messages() -> Res
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn malformed_history_does_not_block_recovery_of_valid_messages() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("test.db");
+    let folder = dir.path().to_string_lossy();
+    let threads = Threads::new(Store::open(&db)?)?;
+    threads.trust(&folder)?;
+    let broken = threads.create(&folder, None, None, false, "broken").await?.id;
+    let healthy = threads.create(&folder, None, None, false, "healthy").await?.id;
+    for id in [&broken, &healthy] {
+        let body = Body::User { uuid: uuid::Uuid::now_v7().to_string(), text: "saved".into(), images: vec![], status: "sending".into() };
+        assert!(threads.store.take_message(id, &mut Item { id: 0, ts: 1, body }, &[])?);
+    }
+    drop(threads);
+    // Simulate a database from before the pending-message index was introduced.
+    let conn = rusqlite::Connection::open(&db)?;
+    conn.execute_batch("DROP INDEX IF EXISTS pending_messages")?;
+    conn.execute("INSERT INTO items (thread, data) VALUES (?1, 'broken JSON')", [&broken])?;
+    drop(conn);
+
+    for _ in 0..2 {
+        let threads = Threads::new(Store::open(&db)?)?;
+        let list = threads.list().await;
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|t| t.unsent == 1));
+        let (_, items) = threads.read(&healthy).await?;
+        assert!(matches!(&items[..], [Item { body: Body::User { status, .. }, .. }] if status == "failed"));
+        assert!(threads.read(&broken).await.is_err(), "do not silently discard damaged history");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovered_messages_can_be_withdrawn_or_sent_again() -> Result<()> {
+    // Limit the fake engine setting to a child process running this test only.
+    let fake = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_fake_claude"));
+    if std::env::var_os("STYR_CLAUDE").as_deref() != Some(fake) {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "recovered_messages_can_be_withdrawn_or_sent_again"])
+            .env("STYR_CLAUDE", fake)
+            .env("FAKE_PACE", "1")
+            .status()?;
+        anyhow::ensure!(status.success(), "isolated recovery test failed: {status}");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("test.db");
+    let folder = dir.path().to_string_lossy();
+    let before = Threads::new(Store::open(&db)?)?;
+    before.trust(&folder)?;
+    let id = before.create(&folder, None, None, false, "retry").await?.id;
+    let take = uuid::Uuid::now_v7().to_string();
+    let retry = uuid::Uuid::now_v7().to_string();
+    for (uuid, status, text) in [(&take, "queued", "remove"), (&retry, "sending", "retry once")] {
+        let body = Body::User { uuid: uuid.clone(), text: text.into(), images: vec![], status: status.into() };
+        assert!(before.store.take_message(&id, &mut Item { id: 0, ts: 1, body }, &[])?);
+    }
+    drop(before);
+    let threads = Threads::new(Store::open(&db)?)?;
+    threads.withdraw(&id, &take).await?;
+    assert_eq!(threads.list().await[0].unsent, 1);
+    assert!(!threads.has_engine(&id).await);
+    threads.again(&id, &retry).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while threads.list().await[0].state == State::Working {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+    let (_, items) = threads.read(&id).await?;
+    threads.shut_down().await;
+    assert_eq!(threads.list().await[0].unsent, 0);
+    let users: Vec<_> = items.iter().filter(|i| matches!(i.body, Body::User { .. })).collect();
+    assert_eq!(users.len(), 1);
+    assert!(matches!(&users[0].body, Body::User { uuid, text, status, .. }
+        if uuid != &retry && text == "retry once" && status == "read"));
+    assert!(items.iter().any(|i| matches!(&i.body, Body::Text { text, .. } if text.contains("retry once"))));
+    Ok(())
+}
