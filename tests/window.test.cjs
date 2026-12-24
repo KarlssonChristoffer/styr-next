@@ -110,10 +110,12 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await page.getByText(chat.title,{exact:true}).click();
  await page.getByText("Nu hamnar meddelandet i rätt tråd.").waitFor();
  await capture("chat");
+ const sendY = (await page.locator("button.send").boundingBox()).y;
  const start = await page.locator("main .mine").first().boundingBox();
  await page.keyboard.press("Control+j");
  await page.locator("main .ask").waitFor();
  await capture("ask");
+ assert.equal((await page.locator("button.send").boundingBox()).y,sendY,"Stable send position across threads");
  const explanation = await page.locator("main .answer").last().boundingBox();
  const decision = await page.locator("main .ask").boundingBox();
  assert(decision.y - explanation.y - explanation.height < 100,"Keep the explanation by the decision");

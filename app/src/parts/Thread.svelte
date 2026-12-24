@@ -91,11 +91,11 @@
   {#if thread.archived}
     <button class="btn quiet" onclick={() => styr.change(thread.id, { archived: false })}>Avslutad<span class="back">Ta tillbaka</span></button>
   {:else if thread.state !== "working"}
-    <button class="btn quiet" onclick={finish} onblur={() => (sure = false)} title="Lägg undan tråden (Ctrl+E). Den finns kvar under Avslutade.">{#if sure && loose}<span class="loose">{loose}</span>Avsluta ändå{:else}<Icon name="check" />Flytta till Avslutade{/if}</button>
+    <button class="btn quiet" onclick={finish} onblur={() => (sure = false)} title="Lägg undan tråden (Ctrl+E). Den finns kvar under Avslutade.">{#if sure && loose}<span class="loose">{loose}</span>Avsluta ändå{:else}Arkivera tråd{/if}</button>
   {/if}
 </header>
 
-<div class="talk"><Transcript {thread} ontakeback={takeBack} bind:this={transcript} /></div>
+<div class={["talk", { live: working || ask }]}><Transcript {thread} ontakeback={takeBack} bind:this={transcript} /></div>
 
 <div class="foot">
   {#if working || ask}<Now {thread} />{/if}
@@ -108,14 +108,13 @@
 </div>
 
 <style>
-  :global(main):has(> header)::before { content: ""; flex: 1 1 0; max-height: 8vh; }
-  header { display: flex; align-items: center; gap: 16px; width: min(var(--column), 100% - 48px); margin: 0 auto; padding: 20px 0; border-bottom: 1px solid var(--line); }
+  header { display: flex; align-items: center; gap: 16px; width: min(var(--column), 100% - 48px); margin: 0 auto; padding: 24px 0 20px; border-bottom: 1px solid var(--line); }
   .names { flex: 1; min-width: 0; }
   .title { display: block; max-width: 100%; height: 24px; margin-left: -6px; padding: 0 6px; border-radius: var(--r-s); }
   button.title:hover { background: var(--hover); }
   input.title { width: 100%; background: var(--raised); border: 0; font-weight: 500; font-size: 15px; }
-  h1 { font-size: 19px; line-height: 24px; letter-spacing: -0.4px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  header .btn { border: 1px solid var(--line-strong); }
+  h1 { font-size: 22px; line-height: 24px; letter-spacing: -0.4px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header .btn { font-size: 13px; }
   header p { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; line-height: 16px; color: var(--muted); white-space: nowrap; overflow: hidden; }
   header p button { color: var(--accent); }
   header p button:hover { text-decoration: underline; }
@@ -125,10 +124,11 @@
   .failed { color: var(--red); }
   .loose { color: var(--amber); }
   .back { color: var(--accent); }
-  .talk { position: relative; display: flex; flex-direction: column; min-height: 0; }
+  .talk { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .talk :global(.view) { flex: 1; }
+  .talk.live :global(.inner) { min-height: 100%; justify-content: flex-end; }
   .foot :global(.composer:has(.ask)) { border-color: var(--amber); }
-  :global(main):has(> header)::after { content: ""; flex: 1 1 0; }
-  .foot { width: 100%; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 0 24px 20px; }
+  .foot { flex: none; width: 100%; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 0 24px 20px; }
   @media (max-height: 640px) {
     header { width: calc(100% - 32px); padding: 8px 0; }
     header p { margin-top: 0; }

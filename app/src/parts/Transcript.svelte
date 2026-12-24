@@ -168,7 +168,7 @@
             {#if receipts[m.status]}
               <Mine text={m.text} images={m.images}>{#snippet receipt()}
                 {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} meddelanden läses` : "I kö. Agenten läser det"} efter pågående steg</span>{/if}
-                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Avbryt steget och skicka nu</button>{/if}
+                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Skicka nu och avbryt steget</button>{/if}
                 {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Skicka nu</button>{/if}
                 {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>Ta bort</button>{/if}{/snippet}</Mine>
             {:else}<Mine text={m.text} images={m.images} />{/if}
@@ -227,7 +227,9 @@
   .tools { margin-top: 8px; }
   .tools + .row { margin-top: 20px; }
   .answer:has(+ .tools) { color: var(--text-2); }
-  .result { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; color: var(--green); font-size: 14px; font-weight: 550; }
+  .answer:has(.result) :global(.block:first-child > p:first-child) { font-size: 17px; line-height: 28px; }
+  .result { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; color: var(--text-2); font-size: 14px; font-weight: 550; }
+  .result :global(svg) { color: var(--green); }
   .result::after { content: ""; flex: 1; height: 1px; background: var(--line-strong); }
   .mine { margin-top: 32px; }
   .mine button { color: var(--text-2); font-weight: 500; }

@@ -50,7 +50,7 @@
   const groups = $derived([
     { id: "you", name: "Väntar på dig", threads: found.filter((t) => on(t) === "you").sort(byNeed) },
     { id: "working", name: "Arbetar", threads: found.filter((t) => on(t) === "working") },
-    { id: "rest", name: "Vilande", threads: found.filter((t) => on(t) === "rest") },
+    { id: "rest", name: "Utan aktivitet", threads: found.filter((t) => on(t) === "rest") },
     { id: "done", name: "Avslutade", threads: found.filter((t) => on(t) === "done") },
   ]);
   /** Names more than one thread has. Those also show when they began. */
@@ -93,7 +93,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="edge" onpointerdown={drag} ondblclick={() => size(320)} title="Dra för att ändra bredden"></div>
   <div class="bar">
-    <strong><Mark state="unread" />Styr</strong>
+    <strong><Mark state="brand" />Styr</strong>
     <button class={["new", { here: !styr.current }]} onclick={() => styr.open(null)} title="Ny tråd (Ctrl+N)"><Icon name="plus" />Ny tråd</button>
   </div>
   <label class="search" title="Sök i namn och innehåll (Ctrl+K)"><Icon name="search" /><input bind:this={field} bind:value={query} placeholder="Sök i trådar" aria-label="Sök bland trådar" onkeydown={key} /><kbd>Ctrl K</kbd></label>
@@ -126,21 +126,23 @@
 <style>
   @media (max-width: 960px) { nav { width: 232px !important; } }
   .edge { position: absolute; top: 0; bottom: 0; right: -3px; z-index: 5; width: 6px; cursor: col-resize; touch-action: none; }
-  .edge:hover, .edge:active { background: rgb(165 171 238 / 25%); }
+  .edge:hover, .edge:active { background: rgb(117 221 207 / 25%); }
   nav { position: relative; display: flex; flex-direction: column; flex: none; padding: 0 12px; background: var(--side); border-right: 1px solid var(--line); }
   .bar, strong, .new, .project { display: flex; align-items: center; }
   .bar { justify-content: space-between; padding: 18px 6px; }
-  strong { gap: 10px; font-size: 21px; letter-spacing: -0.7px; }
+  strong { gap: 10px; font-size: 23px; letter-spacing: -0.7px; }
   .new { gap: 6px; padding: 9px 12px; border-radius: var(--r-m); background: var(--raised); font-weight: 550; }
   .project { min-width: 0; gap: 8px; color: var(--muted); font-size: 14px; font-weight: 500; }
-  .project span { color: var(--text-2); font-weight: 450; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .project span { color: var(--text-2); font-weight: 500; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .search:focus-within { border-color: var(--accent); }
   .search kbd { font-size: 11px; }
-  .thread.waiting { background: rgb(243 188 112 / 6%); }
+  .thread.waiting { background: rgb(243 188 112 / 7%); }
   .thread.waiting.here { background: var(--amber-bg); box-shadow: inset 3px 0 var(--amber); }
   .new:hover { background: var(--hover); }
   .thread:hover .project span, .thread:hover .title { color: var(--text); }
-  .new.here, .thread.here, .thread.at { background: var(--accent-bg); box-shadow: inset 3px 0 var(--accent); }
+  .new.here { background: var(--accent-bg); color: var(--accent); }
+  .thread.here { background: var(--raised); box-shadow: inset 3px 0 var(--accent); }
+  .thread.at { outline: 1px solid var(--accent); outline-offset: -1px; }
   .search { border: 1px solid var(--line); border-radius: var(--r-m); background: var(--surface); display: flex; align-items: center; gap: 12px; height: 36px; padding: 0 12px; color: var(--muted); }
   .search input { flex: 1; min-width: 0; background: none; border: 0; color: var(--text); }
   .search input::placeholder { color: var(--muted); }
@@ -150,7 +152,9 @@
   h2.head { position: sticky; top: 0; bottom: 0; z-index: 1; background: var(--side); }
   @media (max-height: 640px) { h2.head { position: static; } }
   .head.you { color: var(--amber); }
-  .head i { font: 11px/18px var(--mono); background: var(--surface); padding: 0 6px; border-radius: 6px; }
+  .head i { font: 12px/18px var(--mono); opacity: .8; }
+  .head::after { content: ""; height: 1px; flex: 1; background: var(--line); }
+  .head kbd { order: 1; }
   .head kbd { margin-left: auto; font-size: 11px; font-weight: 400; color: var(--muted); }
   .turn { transition: transform 120ms; }
   .turn.open { transform: rotate(90deg); }
@@ -159,11 +163,11 @@
   .thread:focus-visible { outline-offset: -2px; }
   .title { grid-area: 2 / 1 / 3 / -1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
   .strong .title, .here .title { color: var(--text); }
-  .thread .title { color: var(--text); }
   .meta { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 18px; color: var(--muted); }
   .meta.roomy { display: -webkit-box; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; -webkit-line-clamp: 2; line-clamp: 2; }
   .meta > span + span::before { content: " · "; color: var(--muted); }
   .meta .working { color: var(--accent); }
+  .meta:empty { display: none; }
   .meta .you { color: var(--amber); }
   .meta .ask, .draft { color: var(--text-2); }
   .meta .passed { color: var(--green); }

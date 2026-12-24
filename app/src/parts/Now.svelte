@@ -20,7 +20,7 @@
   });
   const a = $derived(thread.activity);
   const asks = $derived(thread.state === "needs_you");
-  const said = $derived(asks ? { text: "Väntar på ditt svar", what: "", code: false } : a ? doing(a) : { text: "Arbetar", what: "", code: false });
+  const said = $derived(asks ? { text: "Behöver ditt beslut", what: "", code: false } : a ? doing(a) : { text: "Arbetar", what: "", code: false });
   const since = $derived(a ? now - a.since : 0);
 </script>
 
@@ -41,7 +41,7 @@
 </div>
 
 <style>
-  .now { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 4px 0 16px; color: var(--text-2); font-size: 13px; }
+  .now { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0; color: var(--text-2); font-size: 13px; }
   .text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .code { font-family: var(--mono); font-size: 12px; }
   .time { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -57,7 +57,7 @@
   button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
   kbd { margin-left: 4px; font-size: 11px; opacity: 0.7; }
   @media (max-height: 640px) {
-    .now { height: 32px; padding: 0 8px; gap: 8px; }
+    .now { height: 32px; padding: 0; gap: 8px; }
     button { padding: 0 4px; }
   }
 </style>

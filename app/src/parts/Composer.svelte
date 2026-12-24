@@ -197,7 +197,7 @@
 
 <style>
   .composer { position: relative; border-radius: var(--r-l); background: var(--surface); border: 1px solid var(--line-strong); transition: border-color 120ms; }
-  .composer:focus-within { border-color: rgb(165 171 238 / 70%); }
+  .composer:focus-within { border-color: rgb(117 221 207 / 55%); }
   .composer.over { border-color: var(--accent); background: var(--accent-bg); }
   textarea { display: block; width: calc(100% - 32px); min-height: 24px; margin: 16px; padding: 0; background: none; border: 0; resize: none; font-size: 15px; line-height: 24px; }
   textarea::placeholder { color: var(--muted); }
@@ -205,6 +205,8 @@
   .gap { flex: 1; }
   .send { display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r-m); background: var(--accent); color: var(--side); transition: background 120ms; }
   .send:disabled { background: var(--raised); color: var(--muted); opacity: 1; }
+  .row :global(.pick) { min-width: 0; }
+  .row :global(.trigger span) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .images { display: flex; gap: 8px; padding: 12px 16px 0; flex-wrap: wrap; }
   .images div { position: relative; }
   .images img { height: 64px; border-radius: var(--r-s); display: block; }
