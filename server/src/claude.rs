@@ -154,7 +154,7 @@ fn arguments<'a>(s: &Start<'a>) -> Vec<&'a str> {
 }
 
 /// Starts it. What it says goes to `out`, one line at a time.
-pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static, ()> + Send + 'static) -> Result<Proc> {
+pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + 'static) -> Result<Proc> {
     let args = arguments(s);
     let remote = crate::ssh::parse(s.cwd)?;
     let mut cmd = match remote {
