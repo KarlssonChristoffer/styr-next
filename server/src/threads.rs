@@ -970,9 +970,14 @@ impl Threads {
     }
 
     /// Stops the turn. Messages it has not read are given back, or with `read` it goes on with them at once.
-    pub async fn stop(self: &Arc<Self>, id: &str, read: bool, one: Option<&str>) -> Result<()> {
+    /// With `decisions`, only while exactly those wait: a stop denies them all, and the user must have seen each one.
+    pub async fn stop(self: &Arc<Self>, id: &str, read: bool, one: Option<&str>, decisions: Option<HashSet<i64>>) -> Result<()> {
         let live = self.get(id)?;
         let mut live = live.lock().await;
+        // Under the lock that adds and closes decisions, and before anything is stopped, denied or taken back.
+        if decisions.is_some_and(|seen| seen != live.asks.values().copied().collect()) {
+            bail!("The agent's questions have changed. Check what it waits for before you interrupt.");
+        }
         if live.turn.is_none() && !live.asks.is_empty() {
             if live.asks.values().any(|item| live.answering.contains_key(item)) {
                 // An answer is stuck on its way and could still arrive after a no. Ending the engine takes a moment, in which
@@ -2512,7 +2517,7 @@ mod tests {
                 "stop" => {
                     hub.on_line(&mut live, &ask("can_use_tool"));
                     drop(live);
-                    hub.stop(&id, false, None).await?;
+                    hub.stop(&id, false, None, None).await?;
                     live = handle.lock().await;
                 }
                 "failed turn" => {

@@ -97,11 +97,12 @@ async function start(browser, server, home, { first = "långsamt", alpha = "Alph
   await t.tabTo(control);
   return t;
 }
-const stop = ["stop", { read: true }];
+/** The request names every decision the user could see, and no other. */
+const stop = (...decisions) => ["stop", { read: true, decisions }];
 /** Every message is read after exactly one stop, in order. */
-async function readAll(t, check, texts) {
+async function readAll(t, check, texts, ...decisions) {
   await until("the key is acted on", () => t.acts.length, n => n > 0).catch(() => {});
-  check("requests", t.acts, [stop]);
+  check("requests", t.acts, [stop(...decisions)]);
   if (!t.acts.length) return;
   await until("everything is read", t.users, all => texts.every(x => all.some(i => i.text.trim() === x.trim() && i.status === "read")));
   check("reading order", (await t.users()).slice(1).map(i => i.text.trim()), texts.map(x => x.trim()));
@@ -169,7 +170,7 @@ for (const key of ["Enter", "Space"]) {
     await t.page.getByText("Press again to interrupt").waitFor();
     check("focus after one press", await t.focus(), command);
     await t.page.keyboard.press(key);
-    await readAll(t, check, ["Alpha"]);
+    await readAll(t, check, ["Alpha"], (await openAsk(t)).id);
     check("decision after two", (await openAsk(t)).status, "denied");
   }];
   decisionCases[`${key} interrupts at once when the button was chosen after the decision`] = [deciding, async (t, check) => {
@@ -177,7 +178,7 @@ for (const key of ["Enter", "Space"]) {
     await decide(t);
     await t.tabTo(command);
     await t.page.keyboard.press(key);
-    await readAll(t, check, ["Alpha", "Beta"]);
+    await readAll(t, check, ["Alpha", "Beta"], (await openAsk(t)).id);
   }];
   decisionCases[`Deny still denies with ${key} after focus was let go`] = [deciding, async (t, check) => {
     await t.queue("Beta");
@@ -221,10 +222,51 @@ Object.assign(decisionCases, {
       check("Alpha", (await t.find("Alpha")).status, "queued");
     },
   ],
+  ...Object.fromEntries(["Enter", "Space"].map(key => [`a held ${key} leaves a decision revealed meanwhile, and a second press denies it`, [
+    { first: "kvar lov", fromClient: true },
+    async (t, check) => {
+      const open = async () => (await t.items()).filter(i => i.kind === "ask" && i.status === "open");
+      const [first, second] = await until("two decisions", open, items => items.length === 2);
+      const writes = watch(t);
+      // Space acts when it is let go, after the change. Enter acts when it goes down.
+      if (key === "Space") await t.page.keyboard.down(key);
+      await t.api(`threads/${t.id}/v1/answer`, { request: first.request, choice: "deny" });
+      await t.page.locator("main .ask").filter({ hasText: "git push" }).waitFor();
+      await t.settle();
+      for (let i = 0; i < 3; i++) await t.page.keyboard.down(key);
+      await t.page.keyboard.up(key);
+      await sleep(350);
+      check("held key", writes, []);
+      check("composer", await t.box.inputValue(), "");
+      check("still open", (await open()).map(i => i.request), [second.request]);
+      await t.page.getByText("Press again to interrupt").waitFor();
+      await t.page.keyboard.press(key);
+      await readAll(t, check, ["Alpha"], second.id);
+      check("open after the second press", await open(), []);
+    },
+  ]])),
+  "a decision another client makes does not turn the same key into a stop": [deciding, async (t, check) => {
+    await decide(t);
+    await t.box.focus();
+    await t.tabTo(command);
+    const { request } = await openAsk(t);
+    await t.api(`threads/${t.id}/v1/answer`, { request, choice: "allow" });
+    await t.page.locator("main .ask").waitFor({ state: "detached" });
+    await t.settle();
+    check("requests after Enter", await t.quiet(), []);
+    check("decision", (await openAsk(t)).status, "allowed");
+  }],
+  "Esc on the button stops the agent at once": [deciding, async (t, check) => {
+    await decide(t);
+    await t.page.keyboard.press("Escape");
+    await until("the stop", () => openAsk(t), i => i.status === "denied");
+    check("requests", t.acts, [["stop", { read: false }]]);
+    await until("Alpha is given back", () => t.find("Alpha"), i => i.status === "failed");
+  }],
   "a mouse click interrupts a decision at once": [deciding, async (t, check) => {
     await decide(t);
     await t.button().click();
-    await readAll(t, check, ["Alpha"]);
+    await readAll(t, check, ["Alpha"], (await openAsk(t)).id);
   }],
   "returning to the window does not renew focus on the button": [deciding, async (t, check) => {
     const writes = watch(t);
@@ -345,7 +387,7 @@ const cases = {
     check("focus after another message", await t.focus(), "BODY");
     await spaceIsQuiet(t, check);
     check("requests after Enter", await t.quiet(), []);
-    check("requests", t.acts, [stop]);
+    check("requests", t.acts, [stop()]);
   }],
   "a stop on its way is not repeated on B": [{ first: "döv" }, async (t, check) => {
     await t.page.keyboard.press("Enter");
@@ -353,7 +395,7 @@ const cases = {
     await t.queue("Beta");
     check("focus", await t.focus(), "BODY");
     check("requests after Enter", await t.quiet(), []);
-    check("requests", t.acts, [stop]);
+    check("requests", t.acts, [stop()]);
   }],
   ...decisionCases,
   "focus moved to the composer stays there": [{}, async (t, check) => {

@@ -349,6 +349,82 @@ async fn a_waiting_message_can_be_taken_back_or_read_at_once() {
     assert_eq!(said(&items), "Du skrev: viktigt");
 }
 
+/// The IDs of the decisions that wait.
+fn waiting(items: &[Value]) -> Vec<i64> {
+    items.iter().filter(|i| i["kind"] == "ask" && i["status"] == "open").map(|i| i["id"].as_i64().unwrap()).collect()
+}
+
+/// A stop that names decisions counts only while exactly those wait: not one more, one fewer or another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupt_denies_only_the_decisions_the_window_had() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("kvar lov").await;
+    styr.until(&t, "asks twice", |_, i| waiting(i).len() == 2).await;
+    styr.send(&t, "later").await;
+    let items = styr.until(&t, "waits", |_, i| i.iter().any(|x| x["text"] == "later" && x["status"] == "queued")).await;
+    let both = waiting(&items);
+    let stop = format!("/api/threads/{t}/stop");
+    let refused = async |seen: Value| {
+        let before = styr.items(&t).await;
+        let (status, body) = styr.post(&stop, json!({ "read": true, "decisions": seen })).await;
+        assert_eq!(status, 400, "{seen}");
+        assert!(body["error"].as_str().unwrap().starts_with("The agent's questions have changed."), "{body}");
+        // Longer than the agent needs to act on an interrupt.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(styr.items(&t).await, before, "{seen}: nothing may change");
+        assert_eq!(styr.thread(&t).await["state"], "needs_you", "{seen}");
+    };
+    for seen in [json!([]), json!([both[0]]), json!([both[1]]), json!([both[0], both[1], both[1] + 1])] {
+        refused(seen).await;
+    }
+    // Another client answers the first. The highest ID is the same as before.
+    let first = of(&items, "ask")[0]["request"].clone();
+    assert_eq!(styr.post(&format!("/api/threads/{t}/v1/answer"), json!({ "request": first, "choice": "deny" })).await.0, 200);
+    styr.until(&t, "one left", |_, i| waiting(i) == both[1..]).await;
+    refused(json!(both)).await;
+
+    assert_eq!(styr.post(&stop, json!({ "read": true, "decisions": [both[1]] })).await.0, 200);
+    let items = styr.until(&t, "read", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
+    assert_eq!(of(&items, "turn")[0]["result"], "interrupted");
+    assert!(of(&items, "ask").iter().all(|a| a["status"] == "denied"));
+    assert!(said(&items).ends_with("Du skrev: later"));
+}
+
+/// Older windows name no decisions, and neither does Stop agent. Both still stop everything, in any order of the IDs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_without_decisions_or_with_all_of_them_denies_everything() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    for body in
+        [json!({}), json!({ "read": true }), json!({ "read": false, "decisions": null }), json!({ "read": true, "decisions": "all" })]
+    {
+        let t = styr.begin("kvar lov").await;
+        let items = styr.until(&t, "asks twice", |_, i| waiting(i).len() == 2).await;
+        let mut body = body;
+        if body["decisions"] == "all" {
+            body["decisions"] = waiting(&items).into_iter().rev().collect();
+        }
+        assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), body.clone()).await.0, 200, "{body}");
+        let items = styr.until(&t, "stopped", |t, i| t["state"] == "idle" && of(i, "turn").len() == 1).await;
+        assert!(of(&items, "ask").iter().all(|a| a["status"] == "denied"), "{body}");
+    }
+}
+
+/// What it left running still asks when the turn is done. There is no turn to stop, only that question to deny.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_between_turns_is_not_denied_unseen() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("kvar").await;
+    let items = styr.until(&t, "done and asking", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 1).await;
+    let stop = format!("/api/threads/{t}/stop");
+    assert_eq!(styr.post(&stop, json!({ "read": true, "decisions": [] })).await.0, 400);
+    assert_eq!(waiting(&styr.items(&t).await), waiting(&items));
+    assert_eq!(styr.post(&stop, json!({ "read": true, "decisions": waiting(&items) })).await.0, 200);
+    assert_eq!(of(&styr.items(&t).await, "ask")[0]["status"], "denied");
+}
+
 /// Send the interrupt in the same batch as the first message, before any HTTP polling can hide the race.
 #[test]
 fn the_deaf_agent_ignores_even_an_immediate_stop() {

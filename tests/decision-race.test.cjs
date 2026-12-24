@@ -1,5 +1,5 @@
-// A decision can be open on the server before the window hears of it. "Interrupt and send" pressed in between was never
-// about that decision, so it must not deny it. Stop agent, and an interruption chosen with the decision in sight, still do.
+// Decisions can come and go on the server before the window hears of it. "Interrupt and send" pressed in between was never
+// about those that wait now, so it must not deny them. Stop agent, and an interruption chosen with the decision in sight, still do.
 // Runs the built window in Chrome against a private loopback styrd and fake_claude for each case, with scratch data only.
 // The server's messages are held at the browser's socket, never by a timer, and what happened is read from the database.
 // Needs `cargo build -p styrd`, the built app and playwright-core on NODE_PATH. APP_DIST picks another built window.
@@ -27,10 +27,10 @@ async function until(what, get, ok) {
   throw Error(`Timed out: ${what}`);
 }
 
-const untouched = { decision: "open", messages: { Alpha: "queued", Beta: "queued" }, turns: [], agent: [] };
-const interrupted = { decision: "denied", messages: { Alpha: "read", Beta: "read" }, turns: ["interrupted", "done", "done"],
+const untouched = { decisions: ["open"], messages: { Alpha: "queued", Beta: "queued" }, turns: [], agent: [] };
+const interrupted = { decisions: ["denied"], messages: { Alpha: "read", Beta: "read" }, turns: ["interrupted", "done", "done"],
   agent: ["Du skrev: Alpha", "Du skrev: Beta"] };
-const stopped = { decision: "denied", messages: { Alpha: "failed", Beta: "failed" }, turns: ["stopped"], agent: [] };
+const stopped = { decisions: ["denied"], messages: { Alpha: "failed", Beta: "failed" }, turns: ["stopped"], agent: [] };
 
 const old = "an older window's request";
 const cases = {
@@ -38,8 +38,22 @@ const cases = {
   "Enter before the window hears of the decision": { late: true, act: t => t.page.keyboard.press("Enter"), want: untouched },
   "Space before the window hears of the decision": { late: true, act: t => t.page.keyboard.press("Space"), want: untouched },
   "a click before the window hears of the decision": { late: true, act: t => t.button.click(), want: untouched },
+  "a held Enter before the window hears of the decision": { late: true, want: untouched, act: async t => {
+    for (let i = 0; i < 4; i++) await t.page.keyboard.down("Enter");
+    await t.page.keyboard.up("Enter");
+  } },
+  "a held Space before the window hears of the decision": { late: true, want: untouched, act: async t => {
+    for (let i = 0; i < 4; i++) await t.page.keyboard.down("Space");
+    await t.page.keyboard.up("Space");
+  } },
+  // The window still shows both. The newest one is the same before and after, so only the whole set tells.
+  ...Object.fromEntries(["Enter", "Space"].map(key => [`${key} before the window hears that another client answered the first of two`,
+    { late: true, two: true, act: t => t.page.keyboard.press(key), want: { ...untouched, decisions: ["denied", "open"] } }])),
   // Stop agent is about everything the agent does, whether the window has heard of it or not.
   "Stop agent before the window hears of the decision": { late: true, act: t => t.page.getByRole("button", { name: "Stop agent" }).click(), want: stopped },
+  "Esc before the window hears of the decision": { late: true, act: t => t.page.keyboard.press("Escape"), want: stopped },
+  "Stop agent before the window hears that another client answered the first of two": { late: true, two: true, want: { ...stopped, decisions: ["denied", "denied"] },
+    act: t => t.page.getByRole("button", { name: "Stop agent" }).click() },
   "Stop agent with the decision in sight": { act: t => t.page.getByRole("button", { name: "Stop agent" }).click(), want: stopped },
   "a click on Interrupt and send with the decision in sight": { act: t => t.button.click(), want: interrupted },
   // An installed window that says nothing about decisions keeps working as before.
@@ -47,7 +61,7 @@ const cases = {
 };
 
 async function run(browser, name) {
-  const { late, act, want } = cases[name];
+  const { late, two, act, want } = cases[name];
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "styr-decision-race-"));
   const cwd = path.join(home, "project");
   fs.mkdirSync(cwd);
@@ -71,13 +85,13 @@ async function run(browser, name) {
       return r.json();
     };
     await api("trust", { cwd });
-    const { id } = await api("threads", { cwd, text: "shared tool: +echo hi;@decide;?echo hi", images: [], uuid: crypto.randomUUID() });
+    const { id } = await api("threads", { cwd, text: two ? "kvar lov" : "shared tool: +echo hi;@decide;?echo hi", images: [], uuid: crypto.randomUUID() });
     db = new DatabaseSync(path.join(home, "styr.db"), { readOnly: true });
     // What is on disk: the decision, the queue, how each turn ended and what the agent said.
     const seen = () => {
       const items = db.prepare("SELECT data FROM items WHERE thread = ? ORDER BY id").all(id).map(r => JSON.parse(r.data));
       return {
-        decision: items.find(i => i.kind === "ask")?.status,
+        decisions: items.filter(i => i.kind === "ask").map(i => i.status),
         messages: Object.fromEntries(items.filter(i => i.kind === "user").slice(1).map(i => [i.text, i.status])),
         turns: items.filter(i => i.kind === "turn").map(i => i.result),
         agent: items.filter(i => i.kind === "text").map(i => i.text),
@@ -108,36 +122,52 @@ async function run(browser, name) {
       await page.locator("main .view .row.mine").filter({ hasText: text }).getByRole("button", { name: command }).waitFor();
     };
     const focused = () => page.evaluate(() => document.activeElement.innerText?.trim());
+    if (two) await until("two decisions", seen, s => s.decisions.length === 2);
     await queue("Alpha");
-    for (let i = 0; i < 40 && await focused() !== command; i++) await page.keyboard.press("Shift+Tab");
+    const reach = async () => {
+      await page.locator("main .composer textarea").focus();
+      for (let i = 0; i < 40 && await focused() !== command; i++) await page.keyboard.press("Shift+Tab");
+    };
+    await reach();
     await queue("Beta");
-    await until("focus follows to Beta", focused, f => f === command);
+    // Focus never follows while a decision waits, so there the user goes to the button.
+    if (two) await reach();
+    await until("focus on Beta's button", focused, f => f === command);
 
     holding = !!late;
-    fs.writeFileSync(path.join(cwd, "decide"), "");
-    await until("the decision is on disk", () => seen().decision, s => s === "open");
+    if (two) {
+      const first = (await api("threads/" + id)).items.find(i => i.kind === "ask");
+      await api(`threads/${id}/v1/answer`, { request: first.request, choice: "deny" });
+    } else fs.writeFileSync(path.join(cwd, "decide"), "");
+    const start = { ...untouched, decisions: two ? ["denied", "open"] : ["open"] };
+    await until("the change is on disk", seen, s => JSON.stringify(s.decisions) === JSON.stringify(start.decisions));
+    const card = page.locator("main .ask");
     if (late) {
       await until("its notification is held", () => held.some(m => JSON.parse(m).item?.kind === "ask"), Boolean);
-      check("the window shows no decision", await deny.count(), 0);
+      if (two) check("the window shows the first decision", await card.innerText().then(x => x.includes("git fetch")), true);
+      else check("the window shows no decision", await card.count(), 0);
       check("focus", await focused(), command);
     } else await deny.waitFor();
-    check("before", seen(), untouched);
+    check("before", seen(), start);
 
     posts.length = 0;
     await act({ page, button, api, id });
     if (name !== old) await until("the server answers the request", () => posts.length, Boolean);
     // Wait for the outcome, then see that it stays. An untouched thread has nothing else to wait for.
-    if (want !== untouched) await until("the outcome", seen, s => JSON.stringify(s) === JSON.stringify(want)).catch(() => {});
+    const open = want.decisions.includes("open");
+    if (!open) await until("the outcome", seen, s => JSON.stringify(s) === JSON.stringify(want)).catch(() => {});
     await sleep(700);
-    check("requests", posts.map(([what]) => what), name === old ? [] : ["stop"]);
+    // Refused, not only without effect. The older request and a plain stop are never refused.
+    check("requests", posts, name === old ? [] : [["stop", open ? 400 : 200]]);
     check("on disk", seen(), want);
-    if (want === untouched && seen().decision === "open") {
-      // The same agent still waits: the window now shows the question, and an answer reaches it.
+    if (open && seen().decisions.includes("open")) {
+      // The same agent still waits: the window now shows what waits, and an answer reaches it.
       heard();
+      await card.filter({ hasText: two ? "git push" : "echo hi" }).waitFor();
       await deny.waitFor();
       await sleep(450); // The card ignores presses meant for the one before it.
       await deny.click();
-      await until("the agent goes on", seen, s => s.agent[0] === "steps done" && s.messages.Beta === "read");
+      await until("the agent goes on", seen, s => s.agent[0]?.startsWith(two ? "Svar: deny" : "steps done") && s.messages.Beta === "read");
       check("the first turn", seen().turns[0], "done");
     }
   } catch (e) { failed.push(`${name}: ${e.message}`); }

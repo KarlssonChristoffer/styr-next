@@ -43,11 +43,11 @@
     let lastQueued: Row | undefined;
     // The last finished turn tells whether the agent is still in the same one.
     let turn = 0;
-    // The newest decision that waits. Interrupting would deny it.
-    let asked = 0;
+    // Every decision that waits. Interrupting would deny them all.
+    const asks: number[] = [];
     for (const item of items ?? []) {
       if (item.kind === "turn") turn = item.id;
-      if (item.kind === "ask" && item.status === "open") asked = item.id;
+      if (item.kind === "ask" && item.status === "open") asks.push(item.id);
       const last = all.at(-1);
       if (item.kind === "tool" && keepsList(item)) continue;
       if (item.kind === "tool") {
@@ -66,9 +66,10 @@
         } else all.push(row);
       }
     }
-    return { rows: all.concat(pending), waiting, lastQueued, turn, asked, pendingCount: pending.length };
+    return { rows: all.concat(pending), waiting, lastQueued, turn, asks, pendingCount: pending.length };
   });
-  const { rows, waiting, lastQueued, turn, asked, pendingCount } = $derived(history);
+  const { rows, waiting, lastQueued, turn, asks, pendingCount } = $derived(history);
+  const asked = $derived(asks.join());
   const shown = $derived(rows.slice(-most));
 
   // Group by persistent item ID, not visible position. Revealing an answered
@@ -112,7 +113,7 @@
   // joins, keyboard focus follows the button, in the turn where the user focused it and nowhere else.
   let interrupt = $state<HTMLButtonElement>();
   /** The interrupt button that last had focus, and what waited then. Kept until the user moves on, even if the button goes. */
-  let held: { el: HTMLElement; key: number; turn: number; asked: number; followed?: boolean; released?: boolean } | undefined;
+  let held: { el: HTMLElement; key: number; turn: number; asked: string; followed?: boolean; released?: boolean } | undefined;
   const hold = (el: HTMLElement, followed = false) => (held = { el, key: lastQueued?.key ?? 0, turn, asked, followed });
   $effect.pre(() => {
     const next = lastQueued;
@@ -133,10 +134,10 @@
       });
     });
   });
-  // The user never chose the button that focus followed to, so a new decision lets go of it.
+  // The user never chose the button that focus followed to, so a decision lets go of it.
   $effect.pre(() => {
-    const decision = asked; // Read first, so that every new decision runs this.
-    if (!held?.followed || decision <= held.asked || held.el !== document.activeElement) return;
+    const now = asked; // Read first, so that every change runs this.
+    if (!held?.followed || now === held.asked || held.el !== document.activeElement) return;
     held.released = true;
     held.el.blur();
   });
@@ -153,12 +154,14 @@
     e.stopPropagation();
   }
   function interruptNow(e: MouseEvent) {
-    // A key pressed or released after a decision arrived was meant for the time before it. `detail` is 0 without a pointer.
-    if (e.detail === 0 && held && asked > held.asked) {
+    // A key pressed or released after the decisions changed was meant for those before. Another client can answer one and
+    // reveal the next. `detail` is 0 without a pointer.
+    if (e.detail === 0 && held && asked !== held.asked) {
       hold(held.el);
-      return styr.say("The agent now waits for your decision. Press again to interrupt and deny it.");
+      return styr.say(asks.length ? "The agent now waits for your decision. Press again to interrupt and deny it." : "The agent no longer waits for your decision. Press again to interrupt it.");
     }
-    void styr.stop(thread.id, true);
+    // The server checks the same, since a change may still be on its way here.
+    void styr.stop(thread.id, true, asks);
   }
   let top = 0;
   // Some engines round scrollTop to whole pixels. Carry the remaining

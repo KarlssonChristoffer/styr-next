@@ -312,6 +312,10 @@ struct Stop {
     /// Go on at once with the messages that wait, instead of giving them back.
     #[serde(default)]
     read: Option<ReadNow>,
+    /// Every decision that waited in the window, by item ID. If others wait now, nothing happens. Without it, as in older
+    /// windows and for a plain stop, whatever waits is denied.
+    #[serde(default)]
+    decisions: Option<HashSet<i64>>,
 }
 
 // compat-until: 2027-01-23. Earlier windows chose one UUID, newer ones choose all or none.
@@ -328,7 +332,7 @@ async fn stop(State(app): State<App>, Path(id): Path<String>, Json(s): Json<Stop
         Some(ReadNow::One(ref uuid)) => (false, Some(uuid.as_str())),
         None => (false, None),
     };
-    app.threads.stop(&id, all, one).await?;
+    app.threads.stop(&id, all, one, s.decisions).await?;
     Ok(Json(json!({})))
 }
 
