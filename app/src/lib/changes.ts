@@ -25,6 +25,8 @@ export interface Changes {
   minus: number;
   /** Files with changes from before, not touched since. */
   before: number;
+  /** Files with changes from before that have changed again. Their lines are not in the sum. */
+  mixed?: number;
   files: ChangedFile[];
   moved?: boolean;
   part?: boolean;
@@ -36,8 +38,7 @@ const some = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one
 export function headline(all: Changes): string {
   const what = all.since === "commit" ? "uncommitted file" : "changed file";
   if (!all.total) return `No ${what}s`;
-  const mixed = all.files.filter((f) => f.mixed).length;
-  return (all.more_new ? "At least " : "") + some(all.total, what) + (mixed ? `, ${mixed} also changed before` : "");
+  return (all.more_new ? "At least " : "") + some(all.total, what) + (all.mixed ? `, ${all.mixed} also changed before` : "");
 }
 
 /** What is compared, then everything that is left out or uncertain. */
@@ -49,11 +50,10 @@ export function compared(all: Changes): string[] {
     start: `Compared with how this folder looked when the agent started, ${at}. Changes made by you or others since then are included.`,
     commit: `Styr does not know how this folder looked when the agent started. This is compared with ${last}, and some of it may be from before.`,
   }[all.since];
-  const mixed = all.files.some((f) => f.mixed);
   return [
     first,
     all.before && `${some(all.before, "file")} with changes from before the agent started, and the same now, ${all.before === 1 ? "is" : "are"} left out.`,
-    mixed && "Files that had changes before and have changed again are not in the sum of lines.",
+    all.mixed && "Files that had changes before and have changed again are not in the sum of lines.",
     all.moved && "The folder no longer builds on the commit it was on then, so differences between the two are included.",
     all.part && "Only this thread's folder is shown. It is a part of a larger project.",
     all.more_new && "There are more new files than Styr reads. Only some of them are included.",

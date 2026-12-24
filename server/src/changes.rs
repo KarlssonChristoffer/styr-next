@@ -309,6 +309,11 @@ impl Changes {
         for (key, n) in [("plus", counted(|f| f.plus)), ("minus", counted(|f| f.minus)), ("before", untouched)] {
             all[key] = n.into();
         }
+        // The window only knows the files on the list.
+        let mixed = files.iter().filter(|f| f.mixed).count();
+        if mixed > 0 {
+            all["mixed"] = mixed.into();
+        }
         files.truncate(LISTED);
         if lines {
             repo.patches(&commit, &mut files).await?;
@@ -392,7 +397,8 @@ impl<'a> Repo<'a> {
         repo.head = text(&repo.git(&["rev-parse", "--verify", "--quiet", "HEAD"], None, 1000).await?.out);
         let wanted = "^(core\\.(autocrlf|eol|ignorecase|filemode|symlinks|precomposeunicode|longpaths|trustctime|checkstat|fscache|sparsecheckout))$";
         let settings = repo.git(&["config", "-z", "--get-regexp", wanted], None, NAMES).await?.out;
-        let ignores = text(&repo.git(&["config", "--type=path", "--get", "core.excludesFile"], None, 10_000).await?.out);
+        let wanted = "^core\\.(excludesfile|attributesfile)$";
+        let lists = repo.git(&["config", "-z", "--type=path", "--get-regexp", wanted], None, 100_000).await?.out;
         // The settings can say that the files are somewhere else. Only the approved folder counts.
         let (at, whole) = (trust::name(cwd).ok_or(Why::Gone)?, trust::name(top).ok_or(Why::NoGit)?);
         if !trust::covers(std::slice::from_ref(&whole), &at) {
@@ -405,7 +411,7 @@ impl<'a> Repo<'a> {
         }
         let own = changes.scratch.join(uuid::Uuid::new_v4().simple().to_string());
         let (git, common, head, sha256) = (PathBuf::from(git), repo.common.clone(), repo.head.clone(), format == "sha256");
-        let made = tokio::task::spawn_blocking(move || make_own(own, &git, &common, &head, sha256, &settings, &ignores));
+        let made = tokio::task::spawn_blocking(move || make_own(own, &git, &common, &head, sha256, &settings, &lists));
         repo.own = Some(made.await.map_err(|_| Why::Failed)?.map_err(|_| Why::Failed)?);
         Ok(repo)
     }
@@ -642,11 +648,16 @@ fn mark(path: &Path) -> String {
     format!("{} at {}", about.len(), time.as_nanos())
 }
 
+fn bytes(hex: &str) -> Option<Vec<u8>> {
+    let pairs = hex.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok());
+    pairs.collect::<Option<Vec<_>>>().filter(|b| b.len() >= 20)
+}
+
 /// Makes the folder Git works in instead of the repository's.
-fn make_own(own: PathBuf, git: &Path, common: &Path, head: &str, sha256: bool, settings: &[u8], ignores: &str) -> Result<Own> {
+fn make_own(own: PathBuf, git: &Path, common: &Path, head: &str, sha256: bool, settings: &[u8], lists: &[u8]) -> Result<Own> {
     let own = Own(own);
     let dir = &own.0;
-    for part in ["objects/info", "refs", "info"] {
+    for part in ["objects/info", "refs", "info", "git"] {
         std::fs::create_dir_all(dir.join(part))?;
     }
     let mut config = format!("[core]\n\tbare = false\n\tbigFileThreshold = {LARGE}\n");
@@ -672,16 +683,25 @@ fn make_own(own: PathBuf, git: &Path, common: &Path, head: &str, sha256: bool, s
         bail!("a path Git can read");
     }
     std::fs::write(dir.join("objects/info/alternates"), objects + "\n")?;
-    // What the user ignores everywhere, and then what this repository does. Later lines win, as in Git.
-    let usual = || {
-        let set = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
-        Some(set.or_else(|| Some(std::env::home_dir()?.join(".config")))?.join("git/ignore"))
+    // What the user has said about files everywhere, in a file of their choice or in the usual place.
+    let lists = String::from_utf8_lossy(lists);
+    let everywhere = |setting: &str, usual: &str| {
+        let chosen = lists.split('\0').filter_map(|l| l.split_once('\n')).rfind(|(key, _)| *key == setting);
+        let file = chosen.map(|(_, file)| PathBuf::from(file)).or_else(|| {
+            let set = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+            Some(set.or_else(|| Some(std::env::home_dir()?.join(".config")))?.join("git").join(usual))
+        });
+        file.and_then(|f| small(&f)).unwrap_or_default()
     };
-    let everywhere = if ignores.is_empty() { usual() } else { Some(ignores.into()) };
-    let mut exclude = everywhere.and_then(|f| small(&f)).unwrap_or_default();
+    // Then what this repository does. Later lines win, as in Git.
+    let mut exclude = everywhere("core.excludesfile", "ignore");
     exclude.push(b'\n');
     exclude.extend(small(&common.join("info/exclude")).unwrap_or_default());
     std::fs::write(dir.join("info/exclude"), exclude)?;
+    // The project's own `.gitattributes` go before the user's and after the repository's, so each stays in its place. They only
+    // name filters. What a filter runs is in the settings, which are not here.
+    std::fs::write(dir.join("info/attributes"), small(&common.join("info/attributes")).unwrap_or_default())?;
+    std::fs::write(dir.join("git/attributes"), everywhere("core.attributesfile", "attributes"))?;
     let index = git.join("index");
     if let Ok(about) = std::fs::metadata(&index)
         && about.is_file()
@@ -690,6 +710,14 @@ fn make_own(own: PathBuf, git: &Path, common: &Path, head: &str, sha256: bool, s
         let mut to = std::fs::File::create(dir.join("index"))?;
         std::io::copy(&mut std::fs::File::open(&index)?, &mut to)?;
         to.set_modified(about.modified()?)?;
+        // An index can be in two parts. The first then has the name of the other, which is what it holds.
+        for entry in std::fs::read_dir(git)?.flatten() {
+            let name = entry.file_name();
+            let Some(sum) = name.to_str().and_then(|n| n.strip_prefix("sharedindex.")).and_then(bytes) else { continue };
+            if std::fs::read(&index)?.windows(sum.len()).any(|w| w == sum) {
+                std::fs::copy(entry.path(), dir.join(&name))?;
+            }
+        }
     }
     Ok(own)
 }
@@ -805,4 +833,30 @@ fn unquote(name: &[u8]) -> Option<Vec<u8>> {
         });
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The time is for the whole look, so nothing that comes after it is up may begin or go on.
+    #[tokio::test]
+    async fn a_look_ends_when_its_time_is_up() {
+        let home = tempfile::TempDir::new().unwrap();
+        let dir = home.path().join("project");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap().success());
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        let cwd = dir.to_str().unwrap();
+        let threads = Threads::new(Store::open(&home.path().join("styr.db")).unwrap()).unwrap();
+        threads.trust(cwd).unwrap();
+        let changes = Changes::new(threads).unwrap();
+        let mut repo = Repo::open(&changes, cwd).await.unwrap();
+        assert_eq!(repo.compare("", true).await.unwrap().files.len(), 1);
+        repo.end = Instant::now();
+        assert_eq!(repo.compare("", true).await.err(), Some(Why::Slow));
+        assert_eq!(repo.marks(vec![b"a.txt".to_vec()]).await.err(), Some(Why::Slow));
+        drop(repo);
+        assert_eq!(std::fs::read_dir(&changes.scratch).unwrap().count(), 0);
+    }
 }
