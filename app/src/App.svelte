@@ -89,6 +89,18 @@
     if (inChat(e) && (e.detail ? press.stale || early(press.at) : early(e.timeStamp))) stop(e);
   }
 
+  /** Pasted and dropped text goes where typed letters go. A picture has no place there. Neither may reach the hidden chat. */
+  function guardInsert(e: ClipboardEvent | DragEvent) {
+    if (!styr.listing) return;
+    const data = "clipboardData" in e ? e.clipboardData : e.dataTransfer;
+    const text = data?.getData("text/plain");
+    if (e.type === "paste" && text && e.target instanceof HTMLInputElement) return;
+    stop(e);
+    if (e.type === "dragover") return;
+    if (text) list?.find(text);
+    else if (data?.files.length) styr.say("Open the chat to attach an image.");
+  }
+
   function key(e: KeyboardEvent) {
     // Letters go to the message box. While the list covers it, they go to the search.
     if (styr.listing && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1 && e.key !== " " && !(e.target instanceof HTMLInputElement)) list?.find();
@@ -109,7 +121,7 @@
   }
 </script>
 
-<svelte:window onkeydowncapture={guardKey} onkeyupcapture={() => (holding = false)} onpointerdowncapture={pressed} onmousedowncapture={mouseDown} onclickcapture={guardClick} onkeydown={key} onpagehide={checkpointDrafts} />
+<svelte:window onkeydowncapture={guardKey} onkeyupcapture={() => (holding = false)} onpointerdowncapture={pressed} onmousedowncapture={mouseDown} onclickcapture={guardClick} onpastecapture={guardInsert} ondragovercapture={guardInsert} ondropcapture={guardInsert} onkeydown={key} onpagehide={checkpointDrafts} />
 
 {#if styr.problem}
   <p class="problem">{styr.problem}</p>

@@ -292,6 +292,69 @@ async function run(page, api, id, cwd) {
   await size(380, 240);
   await settle();
 
+  step = "pasting in the list";
+  // Pasted and dropped text follows the letters to the search, also when the hidden message box had the caret last.
+  const hidden = () => box.evaluate(el => el.value);
+  await threads.click();
+  await page.keyboard.type("klistrat");
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Control+x");
+  await page.keyboard.press("Escape");
+  await box.fill("mitt utkast");
+  await threads.click();
+  assert.ok(await focused(row));
+  await page.keyboard.press("Control+v");
+  assert.equal(await hidden(), "mitt utkast", "Nothing reaches the hidden message box");
+  assert.equal(await search.inputValue(), "klistrat");
+  assert.ok(await focused(search));
+  await page.keyboard.press("End");
+  await page.keyboard.press("Control+v");
+  assert.equal(await search.inputValue(), "klistratklistrat", "The search field pastes as usual");
+  await page.keyboard.press("Escape");
+  // Dictation puts whole words where the caret is, without any key.
+  await threads.click();
+  await page.keyboard.insertText("dikterat");
+  assert.equal(await hidden(), "mitt utkast", "Dictation does not reach the hidden message box");
+  const give = (selector, type, text, file) => page.locator(selector).first().evaluate((el, [type, text, file]) => {
+    const data = new DataTransfer();
+    if (text) data.setData("text/plain", text);
+    if (file) data.items.add(new File(["picture"], "a.png", { type: "image/png" }));
+    const init = { bubbles: true, cancelable: true };
+    const event = type === "paste" ? new ClipboardEvent(type, { ...init, clipboardData: data }) : new DragEvent(type, { ...init, dataTransfer: data });
+    el.dispatchEvent(event);
+    return event.defaultPrevented;
+  }, [type, text, file]);
+  for (const [selector, type] of [["nav .thread.here", "drop"], ["nav input", "drop"], ["main textarea", "paste"]]) {
+    step = `text by ${type} on ${selector}`;
+    if (type === "drop") assert.ok(await give(selector, "dragover", "två\nrader"));
+    assert.ok(await give(selector, type, "två\nrader"));
+    assert.equal(await search.inputValue(), "två rader");
+    assert.equal(await hidden(), "mitt utkast");
+    await search.fill(""); // Shows the threads again.
+  }
+  for (const [selector, type] of [["nav .thread.here", "paste"], ["nav input", "paste"], ["nav .thread.here", "drop"], ["main textarea", "paste"]]) {
+    step = `a picture by ${type} on ${selector}`;
+    if (type === "drop") await give(selector, "dragover", "", true);
+    assert.ok(await give(selector, type, "", true), "The window does not open the file");
+    await page.locator("nav .toast", { hasText: "Open the chat to attach an image." }).waitFor();
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator("main .images img").count(), 0, "No picture in the hidden message box");
+    assert.equal(await page.locator(".composer.over").count(), 0);
+  }
+  step = "returning to the chat after a paste";
+  await search.focus();
+  await page.keyboard.press("Escape");
+  assert.equal(await hidden(), "mitt utkast");
+  await box.fill("");
+  await settle();
+  await page.keyboard.press("Enter");
+  // In the chat both still go to the message box.
+  await give("main", "paste", "i chatten");
+  assert.equal(await hidden(), "i chatten");
+  await box.fill("");
+  await page.waitForTimeout(100);
+  assert.deepEqual(settled, []);
+
   step = "using the shortcuts";
   // Letters typed in the list search it. The other shortcuts lead to the chat, with the keyboard in the message box.
   await threads.click();
