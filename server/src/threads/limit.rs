@@ -738,6 +738,22 @@ mod tests {
         Ok(())
     }
 
+    /// The same in work that Styr went on with. What it says there is only the work, but a question still ends it.
+    #[tokio::test]
+    async fn a_question_in_work_that_styr_continued_ends_the_wait() -> Result<()> {
+        for (text, waits) in [("Now the tests.", true), ("Should I delete the old table?", false)] {
+            let (hub, handle, at, _line) = waiting().await?;
+            let mut live = handle.lock().await;
+            live.thread.limit = None;
+            (live.turn, live.heard.round, live.heard.chosen) = (Some(now()), 1, Some("five_hour".into()));
+            says(&hub, &mut live, text);
+            hub.on_line(&mut live, &event(&json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": at / 1000 + 3600 })));
+            hub.on_line(&mut live, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": "limit" }));
+            assert_eq!(live.thread.limit.as_ref().context("limit")?.wait, waits, "{text}");
+        }
+        Ok(())
+    }
+
     /// Anything new, question or not, in a turn of its own, between turns or before the limit stops that too. A new yes covers it.
     #[tokio::test]
     async fn anything_new_ends_the_wait_until_the_user_has_seen_it() -> Result<()> {
