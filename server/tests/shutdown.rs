@@ -181,10 +181,32 @@ async fn nothing_starts_once_shutdown_has_begun() -> Result<()> {
 /// Shutdown gets the lock after a slow write but before its receipt can close the question.
 #[tokio::test]
 async fn an_answer_that_arrives_as_shutdown_begins_is_told_as_unconfirmed() -> Result<()> {
+    if !in_answer_process("an_answer_that_arrives_as_shutdown_begins_is_told_as_unconfirmed")? {
+        return Ok(());
+    }
+    for active in [false, true] {
+        for choice in ["allow", "deny"] {
+            answer_during_shutdown(choice, active, true, Marker::Normal).await?;
+        }
+        answer_during_shutdown("allow", active, false, Marker::Normal).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_shutdown_marker_does_not_hide_an_unconfirmed_answer() -> Result<()> {
+    if !in_answer_process("a_failed_shutdown_marker_does_not_hide_an_unconfirmed_answer")? {
+        return Ok(());
+    }
+    answer_during_shutdown("allow", false, true, Marker::FailOnce).await?;
+    answer_during_shutdown("allow", false, true, Marker::FailAlways).await
+}
+
+fn in_answer_process(test: &str) -> Result<bool> {
     let fake = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_fake_claude"));
     if std::env::var_os("STYR_CLAUDE").as_deref() != Some(fake) || std::env::var("FAKE_RECEIPTS").as_deref() != Ok("receipts") {
         let status = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "an_answer_that_arrives_as_shutdown_begins_is_told_as_unconfirmed", "--nocapture"])
+            .args(["--exact", test, "--nocapture"])
             .env("STYR_CLAUDE", fake)
             .env_remove("FAKE_PACE")
             .env_remove("FAKE_RETRY")
@@ -192,18 +214,19 @@ async fn an_answer_that_arrives_as_shutdown_begins_is_told_as_unconfirmed() -> R
             .env("FAKE_RECEIPTS", "receipts")
             .status()?;
         ensure!(status.success(), "isolated shutdown test failed: {status}");
-        return Ok(());
+        return Ok(false);
     }
-    for active in [false, true] {
-        for choice in ["allow", "deny"] {
-            answer_during_shutdown(choice, active, true).await?;
-        }
-        answer_during_shutdown("allow", active, false).await?;
-    }
-    Ok(())
+    Ok(true)
 }
 
-async fn answer_during_shutdown(choice: &'static str, active: bool, complete: bool) -> Result<()> {
+#[derive(Debug)]
+enum Marker {
+    Normal,
+    FailOnce,
+    FailAlways,
+}
+
+async fn answer_during_shutdown(choice: &'static str, active: bool, complete: bool, marker: Marker) -> Result<()> {
     let ask = |items: &[Item]| {
         items.iter().find_map(|i| match &i.body {
             Body::Ask { request, status, answer, .. } => {
@@ -272,10 +295,29 @@ async fn answer_during_shutdown(choice: &'static str, active: bool, complete: bo
         })
         .await?;
     }
+    // FAIL preserves the trigger's counter even when it rejects the update. Only marker writes fail.
+    let fault = if matches!(marker, Marker::Normal) {
+        None
+    } else {
+        let sql = rusqlite::Connection::open(&db)?;
+        let once = matches!(marker, Marker::FailOnce);
+        sql.execute_batch(&format!(
+            "CREATE TABLE refused(n INTEGER);
+             CREATE TRIGGER reject_marker BEFORE UPDATE ON threads WHEN NEW.answer_unconfirmed = 1
+             AND (NOT {once} OR NOT EXISTS (SELECT 1 FROM refused))
+             BEGIN INSERT INTO refused VALUES (1); SELECT RAISE(FAIL, 'marker refused'); END;"
+        ))?;
+        Some(sql)
+    };
     drop(held);
     closing.await;
     assert_eq!(tokio::time::timeout(soon, answer).await??.is_ok(), complete);
     drop((live, hub));
+    if let Some(sql) = fault {
+        let count = sql.query_row("SELECT count(*) FROM refused", [], |row| row.get::<_, i64>(0))?;
+        assert!(count > 0, "{marker:?} did not reject a marker");
+        sql.execute_batch("DROP TRIGGER reject_marker")?;
+    }
     let read = receipts()?;
     assert_eq!(read.lines().filter(|line| line.ends_with(choice)).count(), usize::from(complete));
     let status = match (complete, choice) {
@@ -295,7 +337,7 @@ async fn answer_during_shutdown(choice: &'static str, active: bool, complete: bo
             })
             .collect();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].contains("cannot tell if it got your answer"), complete, "{choice}, active={active}: {notes:?}");
+        assert_eq!(notes[0].contains("cannot tell if it got your answer"), complete, "{choice}, active={active}, {marker:?}: {notes:?}");
         assert_eq!(back.list().await[0].state, State::Failed);
         assert!(back.answer(&id, &request, choice, None, None).await.is_err());
         assert!(!back.has_engine(&id).await);
