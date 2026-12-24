@@ -1,34 +1,40 @@
 <!-- What the agent asked and what the user said, left in the thread to look back at. -->
 <script lang="ts">
   import type { AskItem } from "../lib/types";
+  import { found } from "../lib/found.svelte";
   import { answered } from "../lib/words";
   import Icon from "./Icon.svelte";
   import Reply from "./Reply.svelte";
 
   let { ask, alone }: { ask: AskItem; alone?: boolean } = $props();
-  let open = $state(false);
+  let opened = $state(false);
+  const open = $derived(opened || found.id === ask.id);
   const long = $derived(String(ask.input.plan ?? "").split("\n").length > 10);
+  function fold() {
+    opened = !open;
+    if (found.id === ask.id) found.id = 0;
+  }
   const questions = $derived<{ question: string }[]>(ask.input.questions ?? []);
 </script>
 
 {#if ask.what === "question"}
   <div class="card">
     {#each questions as q (q.question)}
-      <p>{q.question}</p>
+      <p data-find>{q.question}</p>
       {#if ask.answer?.answers?.[q.question]}
-        <p class="said"><span>{ask.status === "gone" ? "Your answer" : "You replied"}</span> {ask.answer.answers[q.question]}</p>
+        <p class="said" data-find><span>{ask.status === "gone" ? "Your answer" : "You replied"}</span> {ask.answer.answers[q.question]}</p>
       {/if}
     {/each}
-    {#if answered(ask)}<p class="said"><span>{answered(ask)}</span></p>{/if}
+    {#if answered(ask)}<p class="said" data-find><span>{answered(ask)}</span></p>{/if}
   </div>
 {:else if ask.what === "plan"}
   <div class="card">
-    {#if long}<button onclick={() => (open = !open)} aria-expanded={open}><span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>Agent’s plan</button>{/if}
+    {#if long}<button onclick={fold} aria-expanded={open}><span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>Agent’s plan</button>{/if}
     <div class={["plan", { open: open || !long }]}><Reply text={ask.input.plan ?? ""} /></div>
-    <p class="said"><span>{answered(ask)}</span></p>
+    <p class="said" data-find><span>{answered(ask)}</span></p>
   </div>
 {:else}
-  <p class="note">{answered(ask, alone)}</p>
+  <p class="note" data-find>{answered(ask, alone)}</p>
 {/if}
 
 <style>

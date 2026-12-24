@@ -15,6 +15,7 @@ const elsewhere = {
   "tests/decision-race.test.cjs": "opt-in: a browser, a built window and a private server",
   "tests/deny-reflow.test.cjs": "opt-in: browsers",
   "tests/duplicate-picture.cjs": "opt-in: prepared preview and full Chromium with extension support",
+  "tests/find-in-thread.test.cjs": "opt-in: browsers and a private server",
   "tests/interrupt-focus.test.cjs": "opt-in: a browser, a built window and a private server",
   "tests/message-order.test.cjs": "opt-in: browsers and a built window",
   "tests/narrow-window.test.cjs": "opt-in: withdraw-recovery --narrow",

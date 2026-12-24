@@ -1,11 +1,18 @@
 <!-- What the user wrote, and how far it has come until the agent has read it. -->
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import { found } from "../lib/found.svelte";
   import Picture from "./Picture.svelte";
 
-  let { text, images = [], sources = [], receipt }: { text: string; images?: number[]; sources?: string[]; receipt?: Snippet } = $props();
-  let long = $state(false);
+  let { text, images = [], sources = [], receipt, whole = false }: { text: string; images?: number[]; sources?: string[]; receipt?: Snippet; whole?: boolean } = $props();
+  let open = $state(false);
+  /** A search can show all of it. */
+  const long = $derived(open || whole);
   const cut = $derived(text.length > 1500 || text.split("\n").length > 18);
+  function fold() {
+    open = !long;
+    if (whole) found.id = 0;
+  }
 </script>
 
 <div class="mine">
@@ -16,8 +23,8 @@
         {#each images as id (id)}<Picture {id} />{/each}
       </div>
     {/if}
-    {#if text}<p class={{ cut: cut && !long }}>{text}</p>{/if}
-    {#if cut}<button onclick={() => (long = !long)}>{long ? "Show less" : "Show all"}</button>{/if}
+    {#if text}<p data-find class={{ cut: cut && !long }}>{text}</p>{/if}
+    {#if cut}<button onclick={fold}>{long ? "Show less" : "Show all"}</button>{/if}
   </div>
   {#if receipt}<div class="receipt">{@render receipt()}</div>{/if}
 </div>
