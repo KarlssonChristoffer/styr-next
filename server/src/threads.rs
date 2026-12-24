@@ -1116,6 +1116,10 @@ impl Threads {
         let mut waiting: Vec<_> = kept.map(|(uuid, item)| (*item, uuid.clone())).collect();
         waiting.sort_unstable();
         self.drop_engine(live);
+        // This stop discards the agent's exit event. Tell the user here if a local answer may still be in the pipe.
+        if live.unconfirmed > 0 && !live.thread.cwd.starts_with("ssh://") {
+            self.add(live, Body::Note { text: ANSWER_AT_CRASH.into() });
+        }
         self.end_turn(live, "stopped", None);
         waiting.into_iter().map(|(_, uuid)| uuid).collect()
     }
