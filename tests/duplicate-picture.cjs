@@ -21,12 +21,16 @@ async function save(page, text) {
   await box(page).fill(text);
   await page.waitForFunction(t => Object.keys(localStorage).some(k => k.endsWith(":chat") && JSON.parse(localStorage[k]).text === t), text);
 }
+const files = list => list.map((buffer, i) => ({ name: "test" + i + ".gif", mimeType: "image/gif", buffer }));
 async function verify(page, bytes) {
+  const list = [bytes].flat();
   await box(page).waitFor();
   assert.equal(await page.locator(".recovery pre").innerText(), "local");
-  assert.equal(await picture(page).count(), 1, "Missing picture");
-  assert(await picture(page).evaluate((el, expected) => el.src.split(",")[1] === expected, bytes.toString("base64")), "Changed bytes");
+  assert.equal(await picture(page).count(), list.length, "Missing picture");
+  assert(await picture(page).evaluateAll((all, expected) => all.every((el, i) => el.src.split(",")[1] === expected[i]),
+    list.map(b => b.toString("base64"))), "Changed bytes");
   assert(await page.locator("main button.send").isDisabled());
+  await box(page).press("Enter");
 }
 async function dismiss(page) {
   await page.getByRole("button", { name: "Dismiss local copy" }).click();
@@ -51,8 +55,15 @@ async function counts(page, seed = false) {
     open.onerror = () => reject(open.error);
   }), { scope, seed });
 }
+// Attach pictures to a stale draft, so only this tab's recovery holds them.
+async function attach(page, list) {
+  await box(page).fill("local");
+  await page.locator(".composer input[type=file]").setInputFiles(files(list));
+  await page.waitForFunction(n => Object.keys(sessionStorage).some(k => k.endsWith(":copy:chat") && JSON.parse(sessionStorage[k]).images.length === n), list.length);
+}
 async function run(order, dir, crowded) {
   let bytes = attachment();
+  let posts = 0;
   const ext = path.join(dir, "worker");
   mkdirSync(ext);
   writeFileSync(path.join(ext, "manifest.json"), JSON.stringify({ manifest_version: 3, name: "Test tab duplication",
@@ -65,12 +76,31 @@ async function run(order, dir, crowded) {
   ctx.setDefaultTimeout(10000);
   try {
     const worker = ctx.serviceWorkers()[0] || await ctx.waitForEvent("serviceworker");
-    await ctx.route("**/*", route => {
+    // Set before duplicating to keep the duplicate's own document from loading.
+    let held;
+    await ctx.route("**/*", async route => {
       const url = new URL(route.request().url());
+      if (held && route.request().isNavigationRequest()) {
+        const { reached, wait } = held;
+        held = undefined;
+        reached();
+        await wait;
+      }
       if (url.origin !== origin) return route.abort();
       if (["/prior", "/away"].includes(url.pathname)) return route.fulfill({ contentType: "text/html", body: "<p>Paused</p>" });
       const file = path.resolve(root, "." + (url.pathname === "/" ? "/index.html" : url.pathname));
       return file.startsWith(root + path.sep) && existsSync(file) ? route.fulfill({ path: file }) : route.abort();
+    });
+    // The preview answers in the page, so count sends there instead of on the network.
+    await ctx.exposeFunction("countPost", url => {
+      if (/\/api\/threads(\/\w+\/send)?$/.test(new URL(url).pathname)) posts++;
+    });
+    await ctx.addInitScript(() => {
+      let inner = window.fetch;
+      Object.defineProperty(window, "fetch", { set(f) { inner = f; }, get: () => (url, options) => {
+        if (options?.method === "POST") void window.countPost(String(url));
+        return inner(url, options);
+      } });
     });
     const [original] = ctx.pages();
     const writer = await ctx.newPage();
@@ -116,6 +146,67 @@ async function run(order, dir, crowded) {
       await dismiss(page);
       await page.close();
       return collect();
+    }
+    // The running original dismisses and closes, and another tab cleans up,
+    // before the duplicate has run any script.
+    async function delayedDuplicate(source) {
+      let release;
+      const reached = new Promise(resolve => {
+        held = { reached: resolve, wait: new Promise(done => { release = done; }) };
+      });
+      try {
+        await source.bringToFront();
+        await worker.evaluate(async () => {
+          const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+          await chrome.tabs.duplicate(tab.id);
+        });
+        await reached;
+        await verify(source, bytes);
+        await dismiss(source);
+        const collector = await ctx.newPage();
+        await source.close();
+        await show(collector);
+        assert((await counts(collector, true)).control);
+        await collector.reload();
+        await box(collector).waitFor();
+        assert(!(await counts(collector)).control, "Cleanup did not run");
+        // The held duplicate is only announced once its document arrives.
+        const opened = ctx.pages().find(p => p !== collector) ?? ctx.waitForEvent("page");
+        release();
+        const copy = await opened;
+        await verify(copy, bytes);
+        await copy.reload();
+        await verify(copy, bytes);
+        await collector.close();
+        assert.equal(posts, 0, "Recovery must never send");
+        await dismiss(copy);
+        // The shared draft still goes out, once, when the user sends it.
+        const text = await box(copy).inputValue();
+        await box(copy).press("Enter");
+        await copy.locator("main .row.mine").filter({ hasText: text }).waitFor();
+        await copy.reload();
+        await box(copy).waitFor();
+        assert.equal(posts, 1);
+        await copy.close();
+        return collect();
+      } finally { release(); }
+    }
+    if (order === "running" || order === "running-two") {
+      if (order === "running-two") {
+        // Two of these never fit in one tab's session storage, crowded or not.
+        bytes = [bytes, attachment()];
+        await dismiss(original);
+        const other = await ctx.newPage();
+        await original.reload();
+        await show(other);
+        await save(other, "newer shared");
+        await other.close();
+        await attach(original, bytes);
+        await original.reload();
+      }
+      const left = await delayedDuplicate(original);
+      console.log(order, "exact bytes,", left.count, "pictures", left.pins, "pins remain,", posts, "send");
+      return;
     }
     if (order === "cycles") {
       // One tab, never duplicated. Each round leaves with a new picture.
@@ -265,7 +356,7 @@ async function run(order, dir, crowded) {
 }
 
 const orders = ["fresh", "clone-only", "original-only", "original-first", "clone-first", "reset",
-  "address", "address-clone", "later", "live", "three", "cycles", "interrupted"];
+  "address", "address-clone", "later", "live", "running", "running-two", "three", "cycles", "interrupted"];
 // Optional filters let independent cases run in separate processes.
 const [wanted, room] = process.argv.slice(2);
 if ((wanted && !orders.includes(wanted)) || (room && !["normal", "crowded"].includes(room))) {
@@ -275,11 +366,6 @@ if ((wanted && !orders.includes(wanted)) || (room && !["normal", "crowded"].incl
 (async () => {
   for (const crowded of [false, true]) for (const order of orders) {
     if ((wanted && order !== wanted) || (room && crowded !== (room === "crowded"))) continue;
-    // Three dormant tabs without private room are a documented limit.
-    if (crowded && order === "three") {
-      console.log("crowded three skipped: documented limit");
-      continue;
-    }
     const dir = mkdtempSync(path.join(require("node:os").tmpdir(), "hub-styr-duplicate-"));
     console.log(crowded ? "crowded" : "normal", order);
     try { await run(order, dir, crowded); }
