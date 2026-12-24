@@ -170,7 +170,7 @@ test("the installer requires shell, startup and shutdown tests before upload", (
   const { settings, steps } = requiredJob("installer");
   assert.match(settings, /^    runs-on: windows-latest$/m);
   assert.ok(steps.includes("run: npm ci --prefix app"));
-  const build = steps.indexOf("run: bash build.sh");
+  const build = steps.indexOf(`run: '"$BASH" build.sh'`);
   const shellTest = steps.indexOf("run: cargo test --release --locked -p styr --features tauri/custom-protocol");
   const lifecycle = steps.indexOf(`run: |
           set -euo pipefail
