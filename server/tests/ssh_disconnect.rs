@@ -1099,3 +1099,97 @@ async fn completed_work_with_a_start_error_preserves_prior_uncertainty() -> Resu
     )?;
     Ok(())
 }
+
+/// The turn is done, and something left running asks. The local `ssh` takes the answer, but it never gets to the agent.
+/// Returns the connection, what the user saw then, and the question.
+async fn answered_between_turns(lab: &Lab, styr: &Styr, choice: &str) -> Result<(Link, View, String)> {
+    styr.begin(lab, "kvar").await?;
+    let link = lab.accept(1, usize::MAX).await?;
+    link.agent_said("that it is done with the message", |v| v["state"] == "completed").await?;
+    // What the agent says to this comes after that, so Styr has heard both when it shows.
+    let thread = styr.view().await?.thread;
+    let to = format!("{}/threads/{}", styr.base, thread["id"].as_str().context("no thread")?);
+    styr.http.patch(to).bearer_auth(&styr.token).json(&json!({ "mode": "plan" })).send().await?.error_for_status()?;
+    let asked = styr.until("the mode", |v| v.thread["mode_now"] == "plan").await?;
+    let request = asked.asks()[0].0.clone();
+    assert_eq!((asked.asks()[0].1, asked.of("turn")[0]["result"].as_str()), ("open", Some("done")));
+
+    link.wire.up.store(false, SeqCst);
+    styr.tell("v1/answer", json!({ "request": request, "choice": choice })).await?;
+    link.styr_wrote("the answer", |v| v["type"] == "control_response").await?;
+    let answered = styr.view().await?;
+    assert_eq!(answered.thread["state"], "idle");
+    Ok((link, answered, request))
+}
+
+/// The next message starts a new agent, which gets that message and never the old answer.
+async fn goes_on_without_the_answer(lab: &Lab, styr: &Styr, request: &str) -> Result<()> {
+    styr.waits_for_the_user(lab).await?;
+    styr.stale(request).await?;
+    styr.send("vidare").await?;
+    let link = lab.accept(2, usize::MAX).await?;
+    let done = styr.idle().await?;
+    assert_eq!((link.messages(), link.decisions()), (vec!["vidare".to_string()], vec![]));
+    assert_eq!((&done.thread["error"], lab.links()), (&Value::Null, 2));
+    Ok(())
+}
+
+/// "Allowed" says only that the local `ssh` has the answer, so the user must be told that the connection went.
+async fn answer_lost_with_the_connection(choice: &str, killed: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    let (link, answered, request) = answered_between_turns(&lab, &styr, choice).await?;
+    link.cut()?;
+    link.client_ended().await?;
+    styr.waits_for_the_user(&lab).await?;
+    let lost = styr.view().await?;
+    ensure!(lost.lost(), "nothing tells that the connection went: {}, error {}", lost.thread["state"], lost.thread["error"]);
+    assert_eq!(lost.asks(), answered.asks(), "the choice was changed");
+    assert_eq!(lost.of("turn").len(), 2);
+
+    let styr = styr.restart(&lab, killed).await?;
+    let back = styr.view().await?;
+    assert_eq!((back.told(), &back.items), (lost.told(), &lost.items), "the restart changed what the user is told");
+    goes_on_without_the_answer(&lab, &styr, &request).await?;
+    assert!(link.decisions().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_between_turns_lost_with_the_connection_is_told_and_not_sent_again() -> Result<()> {
+    tokio::try_join!(answer_lost_with_the_connection("allow", false), answer_lost_with_the_connection("deny", true))?;
+    Ok(())
+}
+
+/// The server goes away instead, and takes the connection with it.
+async fn answer_lost_with_the_server(killed: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    let (link, answered, request) = answered_between_turns(&lab, &styr, "allow").await?;
+    if !killed {
+        lab.linger()?;
+    }
+    let styr = styr.restart(&lab, killed).await?;
+    link.client_ended().await?;
+    let back = styr.view().await?;
+    let notes: Vec<_> = back.of("note").iter().filter_map(|n| n["text"].as_str()).collect();
+    ensure!(
+        back.thread["state"] == "failed" && notes.len() == 1 && notes[0].contains("your answer"),
+        "nothing tells that the answer may be lost: {}, {notes:?}",
+        back.thread["state"]
+    );
+    assert_eq!(back.asks(), answered.asks(), "the choice was changed");
+
+    let styr = styr.restart(&lab, killed).await?;
+    let twice = styr.view().await?;
+    assert_eq!((twice.told(), &twice.items), (back.told(), &back.items), "a second restart changed something");
+    goes_on_without_the_answer(&lab, &styr, &request).await?;
+    assert!(link.decisions().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_between_turns_lost_with_the_server_is_told_once_and_not_sent_again() -> Result<()> {
+    tokio::try_join!(answer_lost_with_the_server(false), answer_lost_with_the_server(true))?;
+    Ok(())
+}
