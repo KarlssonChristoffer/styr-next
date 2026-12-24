@@ -85,7 +85,7 @@
 
 <header>
   <div class="names">
-    {#if naming}<input class="title" value={thread.title} aria-label="Thread title" {@attach ready} onblur={rename} onkeydown={nameKey} />
+    {#if naming}<input class="title" value={thread.title} maxlength="200" aria-label="Thread title" {@attach ready} onblur={rename} onkeydown={nameKey} />
     {:else}<button class="title" onclick={() => (naming = true)} title="Rename"><h1>{thread.title}</h1></button>{/if}
     <p>
       {#if canPickFolder && !sshFolder(thread.cwd)}<button class="folder" onclick={() => openFolder(thread.cwd).catch((e) => styr.say(String(e)))} title="Open {thread.cwd}">{folderLabel}</button>{:else}<span title={thread.cwd}>{folderLabel}</span>{/if}

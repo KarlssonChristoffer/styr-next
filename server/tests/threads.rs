@@ -753,6 +753,9 @@ async fn a_name_the_user_gives_a_thread_is_kept_whole() {
     let name = "Checkout page v2. Test the receipt";
     styr.patch(&t, json!({ "title": name })).await;
     assert_eq!(styr.thread(&t).await["title"], name);
+    let long = "A name longer than the seventy characters a new thread gets from its first message";
+    styr.patch(&t, json!({ "title": format!("  {long} ") })).await;
+    assert_eq!(styr.thread(&t).await["title"], long);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

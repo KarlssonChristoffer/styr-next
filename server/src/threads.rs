@@ -1388,7 +1388,8 @@ impl Threads {
         let (model, mode) = (choice("model"), choice("mode"));
         check_choice(model.as_ref().and_then(|m| m.as_deref()), mode.as_ref().and_then(|m| m.as_deref()))?;
         if let Some(title) = patch["title"].as_str().filter(|t| !t.trim().is_empty()) {
-            live.thread.title = title_of(title);
+            // Only a new thread is named after a part of its text. This name is the user's own.
+            live.thread.title = title.trim().into();
         }
         if patch["seen"] == true {
             live.thread.unread = false;
