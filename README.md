@@ -11,7 +11,7 @@ Styr is a Windows app for working with Claude Code. Start a thread in a project 
 3. **If you’re upgrading**, this preview shares its app identity and data folder with earlier Styr Next builds. Before installing, follow these steps in order.
 
    - Finish active work and close the window. The server keeps running.
-   - From the current installation folder, run `.\styr.exe --quit` in PowerShell. If you use `STYR_HOME`, keep it set to the same folder so you stop the right server. Confirm that server has stopped. For 0.2.0, use the 0.2.0 executable.
+   - From the current installation folder, run `(Start-Process .\styr.exe --quit -Wait -PassThru).ExitCode` in PowerShell. If you use `STYR_HOME`, keep it set to the same folder so you stop the right server. Any result other than 0 means the server may still be running, so wait and try again. Older builds can show 0 too early. Confirm that server has stopped. For 0.2.0, use the 0.2.0 executable.
    - [Back up the entire data folder](docs/DRIFT.md#återställning) to private storage and keep the previous installer.
 4. Run the extracted `.exe` and open Styr.
 
