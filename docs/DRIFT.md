@@ -59,4 +59,12 @@ Devkit’s `check` runs separately. Shared checks still need Rust support in the
 
 ## Taking back messages
 
-If you switch threads while taking back a message, Styr returns it to the original thread’s draft when the server confirms the withdrawal. Existing draft text should stay intact. Images in drafts last only while the window stays open. You cannot approve a request after its agent has stopped.
+If you switch threads while taking back a message, Styr returns it to the original thread’s draft when the server confirms the withdrawal. Existing draft text should stay intact. You cannot approve a request after its agent has stopped.
+
+## Keeping draft images
+
+Saved images can return when you reopen Styr with the same profile and local key. A recovery copy marked **Local edits from this tab** belongs to that tab. Save the text and original images elsewhere before closing it. Closing a tab can leave image data on your device even if you can no longer open the copy.
+
+If Styr is still saving or warns that storage is full, keep the window open. Copy the text and keep the original image files before reloading or leaving. Free some space and check that all attachments are present before sending. Text can survive even when an image is missing.
+
+Before switching to an older version, finish or copy your drafts and check messages waiting to be sent. Older versions may be unable to read saved images.

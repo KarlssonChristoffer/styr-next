@@ -209,7 +209,7 @@
         r.readAsDataURL(file);
       });
       const data = url.slice(url.indexOf(",") + 1);
-      await stagePicture(data);
+      await stagePicture(data, copies.some(Boolean) || recovery !== undefined);
       if (!box?.isConnected) throw new Error();
       images.push({ media: file.type, data });
     }

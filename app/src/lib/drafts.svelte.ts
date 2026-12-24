@@ -1,3 +1,4 @@
+import { expandCopy } from "./pictureCopy";
 import { checkpoint, forgetCheckpoint, MissingPicture, openPictures, pack, stagePicture, unpack } from "./pictureStore";
 import type { Picture } from "./styr.svelte";
 import type { Item } from "./types";
@@ -16,6 +17,8 @@ let prefix = "";
 let creating: Content | undefined;
 let attempt: Attempt | undefined;
 const unsaved = new Set<string>();
+// Only the checkpoint restored into the editable box can be retired by a save.
+const resumed = new Map<string, string>();
 // A successful write can still lose a race with a different browser process.
 const edited = new Set<string>();
 const stored = new Map<string, { raw: string; revision: string }>();
@@ -72,7 +75,14 @@ export function preserveConflict(id: string, leaving = false) {
       if (pack(draft) === pack({ text, images })) return true;
     }
     if (localCopies[id]) return false;
-    checkpoint(copyKey(id), draft);
+    try {
+      if (checkpoint(copyKey(id), draft) === false) return false;
+    } catch (error) {
+      // Keep the text separate from an earlier incomplete edit. Never offer
+      // this as a complete draft when the pictures could not be saved.
+      if (leaving && draft.images.length) checkpoint(copyKey(id), { text: draft.text, incomplete: true });
+      throw error;
+    }
     return true;
   } catch {
     return false;
@@ -178,7 +188,7 @@ function takeClears() {
   return edits;
 }
 
-function resumeEdits() {
+async function resumeEdits() {
   const edits = takeClears();
   // pagehide is too late to update history. A matching marker without a
   // completed checkpoint means the tab could not save the image edit.
@@ -209,10 +219,12 @@ function resumeEdits() {
       const { revision, text, images, incomplete: partial } = unpack(raw, true);
       if (typeof text !== "string") continue;
       if (partial) {
-        incomplete[id] = text;
+        if (copy) localCopies[id] = { text, missing: true, images: [] };
+        else incomplete[id] = text;
         continue;
       }
       if (!Array.isArray(images)) continue;
+      if (copy) await expandCopy(images);
       const base = stored.get(id);
       // An index can only address a picture in the exact revision it came from.
       const stale = !copy && (revision !== (base?.revision ?? null) || draftChanged(id));
@@ -236,14 +248,8 @@ function resumeEdits() {
       delete incomplete[id];
       markEdit(id, "styrImages", false);
       edits.delete(id);
-      void keep(id, text, available).then(saved => {
-        if (!saved) return;
-        try {
-          if (sessionStorage.getItem(key) === raw) forgetCheckpoint(key);
-        } catch {
-          // A repeated startup can offer the copy again.
-        }
-      });
+      resumed.set(id, raw);
+      void keep(id, text, available);
     } catch {
       // Ignore damaged data without discarding the original record.
     }
@@ -286,7 +292,7 @@ export async function openDrafts(token: string) {
       // A damaged record must not prevent other threads opening or be silently overwritten.
     }
   }
-  resumeEdits();
+  await resumeEdits();
   return scope;
 }
 
@@ -343,6 +349,16 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
     edited.delete(id);
   }
   unsaved.delete(id);
+  const checkpoint = resumed.get(id);
+  if (checkpoint !== undefined) {
+    const key = prefix + id;
+    try {
+      if (sessionStorage.getItem(key) === checkpoint) forgetCheckpoint(key);
+      resumed.delete(id);
+    } catch {
+      // Keep the comparison for another save if session storage is blocked.
+    }
+  }
   if (!Object.hasOwn(incomplete, id)) markEdit(id, "styrImages", false);
   if (waiting.length) pending.set(id, waiting);
   else pending.delete(id);

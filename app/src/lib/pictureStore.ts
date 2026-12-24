@@ -1,3 +1,4 @@
+import { prepareCopy, privateCopy } from "./pictureCopy";
 // Large attachments need one durable copy across the draft -> outbox handoff.
 // Only storage uses references. The network, editor and comparison code see full data.
 const byData = new Map<string, string>();
@@ -14,6 +15,43 @@ export function pack(value: unknown) {
 // A tab cannot see another tab's sessionStorage. Publish only picture IDs
 // before saving references there, so startup collection can respect both.
 let pinPrefix = "";
+// History belongs to the navigation entry. A new tab can inherit session
+// storage even when the owner has navigated away and released its locks.
+let owner: string | undefined;
+function entryOwner() {
+  if (typeof history === "undefined") return;
+  if (typeof history.state?.styrPictureOwner === "string") return history.state.styrPictureOwner;
+  try {
+    const id = crypto.randomUUID();
+    history.replaceState({ ...history.state, styrPictureOwner: id }, "");
+    return id;
+  } catch {
+    // Without proof of ownership a new navigation must keep inherited pins.
+  }
+}
+
+// A fixed, content-free allowance for emergency pins across this origin.
+// Replenish only on startup. It never grows with the number of tabs or edits.
+const reserveKey = "styr-picture-reserve-v1";
+const allowance = " ".repeat(1024);
+function reserveSpace() {
+  try {
+    if (localStorage.getItem(reserveKey) === null) localStorage.setItem(reserveKey, allowance);
+    return localStorage.getItem(reserveKey) === allowance;
+  } catch {
+    return false;
+  }
+}
+
+function publish(pin: string, ids: string) {
+  try {
+    localStorage.setItem(pin, ids);
+  } catch (error) {
+    if (localStorage.getItem(reserveKey) !== allowance) throw error;
+    localStorage.removeItem(reserveKey);
+    localStorage.setItem(pin, ids);
+  }
+}
 
 function pinOf(raw: string | null) {
   if (!raw) return;
@@ -30,13 +68,31 @@ function pinOf(raw: string | null) {
 const owned = new Map<string, () => void>();
 const references = (raw: string) => [...raw.matchAll(/"picture":"([0-9a-f-]+)"/g)].map(m => m[1]);
 
+// A history traversal may be the first of two indistinguishable native
+// duplicates. Only a second claimant can prove the other copy was accounted
+// for. Repeated reloads alone never count as a second claimant.
+type PinState = "traversed" | "parked" | "separate";
+type Pin = { ids: string[]; state?: PinState };
+
+function readPin(raw: string | null): Pin {
+  const value = JSON.parse(raw ?? "[]");
+  const ids = Array.isArray(value) ? value : value?.ids;
+  if (!Array.isArray(ids) || !ids.every(id => typeof id === "string")) throw new Error("Invalid picture pin");
+  return { ids, state: value.state };
+}
+
 function releasePin(pin?: string) {
   if (!pin) return;
   const release = owned.get(pin);
   if (!release) return;
   owned.delete(pin);
-  release();
-  localStorage.removeItem(pin);
+  try {
+    const record = readPin(localStorage.getItem(pin));
+    if (record.state === "traversed") {
+      // The dormant copy still names this exact key. Do not fork another.
+      publish(pin, JSON.stringify({ ids: record.ids, state: "parked" }));
+    } else localStorage.removeItem(pin);
+  } finally { release(); }
 }
 
 async function ownPin(pin: string) {
@@ -57,14 +113,32 @@ async function restorePins(scope: string) {
     const raw = sessionStorage.getItem(key);
     const pin = pinOf(raw);
     if (!raw || !pin) continue;
-    const ids = JSON.stringify(references(raw));
-    if (await ownPin(pin)) {
-      if (localStorage.getItem(pin) !== ids) localStorage.setItem(pin, ids);
+    const ids = references(raw);
+    owner ??= entryOwner();
+    const checkpoint = JSON.parse(raw);
+    const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+    const historyReturn = navigation?.type === "back_forward";
+    // A fresh address in the same tab changes history.state. A popup, on
+    // the other hand, can inherit session storage from a different owner.
+    const inherited = window.opener && checkpoint.pictureOwner !== owner;
+    if (!inherited && await ownPin(pin)) {
+      const current = localStorage.getItem(pin);
+      const { state } = readPin(current);
+      const nextState = state === "parked" ? "separate" : state ?? (historyReturn ? "traversed" : undefined);
+      const next = JSON.stringify(nextState ? { ids, state: nextState } : ids);
+      if (current !== next) publish(pin, next);
     } else {
       const picturePin = crypto.randomUUID();
       const next = pinPrefix + picturePin;
-      localStorage.setItem(next, ids);
-      sessionStorage.setItem(key, JSON.stringify({ ...JSON.parse(raw), picturePin }));
+      const split = JSON.stringify({ ids, state: "separate" });
+      publish(next, split);
+      try {
+        publish(pin, split);
+        sessionStorage.setItem(key, JSON.stringify({ ...checkpoint, picturePin, pictureOwner: owner }));
+      } catch (error) {
+        localStorage.removeItem(next);
+        throw error;
+      }
       await ownPin(next);
     }
   }
@@ -79,30 +153,63 @@ export function forgetCheckpoint(key: string) {
 export function checkpoint(key: string, value: object) {
   const old = pinOf(sessionStorage.getItem(key));
   const raw = JSON.stringify(value);
-  let saved = raw;
-  let pin;
-  if (raw.length >= 5 * 1024 * 1024) {
-    const picturePin = crypto.randomUUID();
-    saved = pack({ ...value, picturePin });
-    const ids = references(saved);
-    if (ids.length) {
-      pin = pinPrefix + picturePin;
-      localStorage.setItem(pin, JSON.stringify(ids));
+  // A second inline image may exceed the remaining quota even below 5 MiB.
+  if (raw.length < 5 * 1024 * 1024) {
+    try {
+      sessionStorage.setItem(key, raw);
+      releasePin(old);
+      return;
+    } catch (error) {
+      if (!byData.size && !key.includes(":copy:")) throw error;
     }
+  }
+  if (privateCopy(key, value)) {
+    releasePin(old);
+    return;
+  }
+  // Text-only changes can keep a pin even when shared storage is full.
+  const picturePin = old && owned.has(old) ? old.slice(pinPrefix.length) : crypto.randomUUID();
+  let saved = pack({ ...value, picturePin, pictureOwner: owner });
+  const ids = references(saved);
+  if (!ids.length) {
+    sessionStorage.setItem(key, raw);
+    releasePin(old);
+    return;
+  }
+  let pin = pinPrefix + picturePin;
+  if (pin === old) {
+    if (JSON.stringify(readPin(localStorage.getItem(pin)).ids) === JSON.stringify(ids)) {
+      sessionStorage.setItem(key, saved);
+      return;
+    }
+    const next = crypto.randomUUID();
+    saved = pack({ ...value, picturePin: next, pictureOwner: owner });
+    pin = pinPrefix + next;
+  }
+  try {
+    publish(pin, JSON.stringify(ids));
+  } catch {
+    // A best-effort record may still recover the bytes on return, but must
+    // never tell the editor that it is safe to leave.
+    sessionStorage.setItem(key, saved);
+    releasePin(old);
+    return false;
   }
   try {
     sessionStorage.setItem(key, saved);
   } catch (error) {
-    if (pin) localStorage.removeItem(pin);
+    localStorage.removeItem(pin);
     throw error;
   }
-  if (pin) {
-    void ownPin(pin).then(held => {
-      if (held && pinOf(sessionStorage.getItem(key)) !== pin) releasePin(pin);
-    }).catch(() => {
-      // Retain the reference if ownership cannot be established.
-    });
-  }
+  // This random pin was just created by this document. It can be replaced
+  // synchronously in pagehide before the first lock callback ever runs.
+  owned.set(pin, () => {});
+  void ownPin(pin).then(held => {
+    if (!held) owned.delete(pin);
+    else if (pinOf(sessionStorage.getItem(key)) !== pin) releasePin(pin);
+  }).catch(() => {
+    owned.delete(pin);
+  });
   releasePin(old);
 }
 
@@ -118,6 +225,8 @@ export function unpack(raw: string, allowMissing = false) {
 }
 
 function cache(id: string, data: string) {
+  // Establish ownership before pagehide, only for staged picture bytes.
+  owner ??= entryOwner();
   byData.set(data, id);
   byId.set(id, data);
 }
@@ -131,8 +240,9 @@ function transaction(db: IDBDatabase, run: (store: IDBObjectStore) => void) {
   });
 }
 
-export async function stagePicture(data: string) {
+export async function stagePicture(data: string, recovering = false) {
   if (data.length < 1024 * 1024 || byData.has(data)) return;
+  if (recovering) await prepareCopy(data);
   if (!database) return;
   const id = crypto.randomUUID();
   try {
@@ -154,6 +264,8 @@ export async function openPictures(scope: string) {
     collect = false;
   }
   if (typeof indexedDB === "undefined") return;
+  // Do not collect while another tab might have been unable to publish.
+  if (!reserveSpace()) collect = false;
   const name = "styr-pictures:" + scope;
   try {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -170,10 +282,7 @@ export async function openPictures(scope: string) {
       for (const storage of [localStorage, sessionStorage]) for (const key of Object.keys(storage)) {
         if (key.startsWith(pinPrefix)) {
           try {
-            const ids = JSON.parse(storage.getItem(key) ?? "[]");
-            if (Array.isArray(ids) && ids.every(id => typeof id === "string")) {
-              for (const id of ids) pinned.add(id);
-            } else collect = false;
+            for (const id of readPin(storage.getItem(key)).ids) pinned.add(id);
           } catch {
             collect = false;
           }
