@@ -1,6 +1,6 @@
 <!-- The agent's text. Drawn block by block, so only the last one changes while it writes. -->
 <script lang="ts">
-  import { blocks, html } from "../lib/markdown";
+  import { blocks, html, settled } from "../lib/markdown";
   import { openUrl } from "../lib/native";
 
   let { text, done = true }: { text: string; done?: boolean } = $props();
@@ -29,7 +29,7 @@
 <div class={["reply", { writing: !done }]} onclick={click}>
   {#each parts as part, i (i)}
     <!-- eslint-disable-next-line svelte/no-at-html-tags -- html() has made it safe -->
-    <div class="block">{@html html(part, done || i < parts.length - 1)}</div>
+    <div class="block">{@html html(done || i < parts.length - 1 ? part : settled(part), done || i < parts.length - 1)}</div>
   {/each}
 </div>
 

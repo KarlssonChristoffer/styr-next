@@ -33,6 +33,10 @@ pub struct Thread {
     pub id: String,
     pub title: String,
     pub cwd: String,
+    /// Its engine starts in a working copy of the folder, on a branch of its own. False again once it is there: then `cwd`
+    /// is that copy.
+    #[serde(default)]
+    pub copy: bool,
     /// None means what the user's own Claude Code settings say.
     pub model: Option<String>,
     pub mode: Option<String>,
@@ -51,6 +55,9 @@ pub struct Thread {
     /// What it waits for: `what` as in `Body::Ask`, and `text` in the agent's words.
     #[serde(default)]
     pub wants: Option<Value>,
+    /// Why the last turn failed.
+    #[serde(default)]
+    pub error: Option<String>,
     /// The question the last answer ended with. Gone when the user writes.
     #[serde(default)]
     pub question: Option<String>,
@@ -124,6 +131,12 @@ pub enum Body {
     },
 }
 
+/// A picture on its way to the agent.
+pub struct Image {
+    pub media: String,
+    pub bytes: Vec<u8>,
+}
+
 /// Cuts long strings inside a value, so one huge file does not make a thread heavy.
 pub fn clip(value: &Value, max: usize) -> Value {
     match value {
@@ -168,11 +181,6 @@ pub fn title_of(text: &str) -> String {
     let cut: String = first.chars().take(LONG).collect();
     let whole_words = cut.rsplit_once(' ').map_or(cut.as_str(), |(words, _)| words);
     format!("{whole_words}…")
-}
-
-pub struct Image {
-    pub media: String,
-    pub bytes: Vec<u8>,
 }
 
 #[cfg(test)]

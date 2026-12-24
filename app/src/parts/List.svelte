@@ -4,7 +4,7 @@
   import { drafts } from "../lib/drafts.svelte";
   import { styr } from "../lib/styr.svelte";
   import type { Thread } from "../lib/types";
-  import { base, byNeed, limit, shelf, status, when } from "../lib/words";
+  import { byNeed, limit, project, shelf, status, when } from "../lib/words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
 
@@ -16,6 +16,17 @@
     return () => clearInterval(beat);
   });
 
+  let width = $state(Number(localStorage.list) || 304);
+  function size(to: number) {
+    width = Math.min(480, Math.max(232, Math.round(to)));
+    localStorage.list = width;
+  }
+  function drag(e: PointerEvent) {
+    const el = e.currentTarget as HTMLElement;
+    el.setPointerCapture(e.pointerId);
+    el.onpointermove = (m) => size(m.clientX);
+    el.onpointerup = () => (el.onpointermove = null);
+  }
   let field: HTMLInputElement;
   let at = $state(0);
   /** Threads where the words were said, and the line they are on. */
@@ -72,12 +83,15 @@
     e.stopPropagation();
   }
   const into = (el: HTMLElement) => el.scrollIntoView({ block: "nearest" });
-  /** A thread the user has read stays where it was until they leave it, but no longer counts. */
+  /** A thread the user has read stays where it is until they leave it. */
   const read = (t: Thread) => t.id === styr.held && shelf(t) === "rest";
+  const lost = (t: Thread) => styr.outbox[t.id]?.some((o) => o.error);
   const mark = (t: Thread) => (t.archived ? "done" : t.state === "needs_you" ? "you" : t.state === "failed" ? "failed" : t.state === "working" ? "working" : t.unsent ? "you" : t.unread || t.question ? "unread" : "rest");
 </script>
 
-<nav aria-label="Trådar">
+<nav aria-label="Trådar" style:width="{width}px">
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="edge" onpointerdown={drag} ondblclick={() => size(304)} title="Dra för att ändra bredden"></div>
   <button class={["new", { here: !styr.current }]} onclick={() => styr.open(null)} title="Ny tråd (Ctrl+N)"><Icon name="plus" />Ny tråd</button>
   <label class="search" title="Sök i namn och innehåll (Ctrl+K)"><Icon name="search" /><input bind:this={field} bind:value={query} placeholder="Sök" aria-label="Sök bland trådar" onkeydown={key} /></label>
   <div class="scroll">
@@ -85,13 +99,14 @@
       {#if g.threads.length}
         {#if g.id === "done"}
           <button class="head" onclick={() => (done = !done)} aria-expanded={done || !!query}><span class={["turn", { open: done || !!query }]}><Icon name="chevron" size={12} /></span>{g.name} <i>{g.threads.length}</i></button>
-        {:else}{const n = $derived(g.threads.filter((t) => !read(t)).length)}<h2 class={["head", { you: g.id === "you" }]} title={g.id === "you" ? "Ctrl+J går till nästa" : undefined}>{g.name} {#if n}<i>{n}</i>{/if}{#if g.id === "you" && n > 1}<kbd>Ctrl J</kbd>{/if}</h2>{/if}
+        {:else}<h2 class={["head", { you: g.id === "you" }]} title={g.id === "you" ? "Ctrl+J går till nästa" : undefined}>{g.name} <i>{g.threads.length}</i>{#if g.id === "you" && g.threads.length > 1}<kbd>Ctrl J</kbd>{/if}</h2>{/if}
         {#if g.id !== "done" || done || query}
           {#each g.threads as t (t.id)}
-            <button class={["thread", { here: t.id === styr.current, strong: g.id === "you" && !read(t), at: !!query && flat[at] === t }]} {@attach (query ? flat[at] === t : t.id === styr.current) && into} aria-current={t.id === styr.current} onclick={() => go(t)} title={t.cwd}>
+            <button class={["thread", { here: t.id === styr.current, strong: g.id === "you" && !read(t), at: !!query && flat[at] === t }]} {@attach (query ? flat[at] === t : t.id === styr.current) && into} aria-current={t.id === styr.current} onclick={() => go(t)} title={[t.title, status(t), t.cwd].filter(Boolean).join("\n")}>
               <Mark state={mark(t)} />
               <span class="title">{t.title}{#if twins.has(t.title)}<i>{when(t.created, now)}</i>{/if}</span>
-              <span class="meta">{#if lines[t.id] && !named(t)}<span>{lines[t.id]}</span>{:else}<span class="where">{base(t.cwd)}</span>{#if status(t)}<span class={[mark(t), { ask: !t.archived && t.state === "idle" && !!t.question }]} title={status(t)}>{status(t)}</span>{/if}{#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Utkast</span>{/if}{/if}<time>{when(t.updated, now)}</time></span>
+              <time>{when(t.state === "working" && t.activity ? t.activity.since : t.updated, now)}</time>
+              <span class={["meta", { roomy: t.state === "needs_you" }]}>{#if lines[t.id] && !named(t)}{lines[t.id]}{:else}{project(t.cwd)}{#if lost(t)}<span class="you">Meddelandet kom inte fram</span>{:else if status(t)}<span class={[mark(t), { ask: !t.archived && t.state === "idle" && !!t.question }]}>{status(t)}</span>{/if}{#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Utkast</span>{/if}{/if}</span>
             </button>
           {/each}
         {/if}
@@ -107,7 +122,9 @@
 
 <style>
   @media (max-width: 960px) { nav { width: 232px !important; } }
-  nav { display: flex; flex-direction: column; width: 304px; flex: none; padding: 12px 8px 0; background: var(--side); }
+  .edge { position: absolute; top: 0; bottom: 0; right: -3px; z-index: 5; width: 6px; cursor: col-resize; touch-action: none; }
+  .edge:hover, .edge:active { background: rgb(165 171 238 / 25%); }
+  nav { position: relative; display: flex; flex-direction: column; flex: none; padding: 12px 8px 0; background: var(--side); }
   .new { display: flex; align-items: center; gap: 12px; height: 36px; padding: 0 12px; border-radius: var(--r-m); font-weight: 500; }
   .new:hover, .thread:hover { background: rgb(236 232 226 / 5%); }
   .new.here, .thread.here, .thread.at { background: rgb(236 232 226 / 9%); }
@@ -115,26 +132,27 @@
   .search input { flex: 1; min-width: 0; background: none; border: 0; color: var(--text); }
   .search input::placeholder { color: var(--muted); }
   .scroll { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 16px; }
-  .head { display: flex; align-items: center; gap: 6px; padding: 20px 12px 6px; font-size: 12px; line-height: 16px; font-weight: 500; color: var(--muted); }
+  .head { display: flex; align-items: center; gap: 6px; padding: 16px 12px 6px; font-size: 12px; line-height: 16px; font-weight: 500; color: var(--muted); }
+  /* A heading stays in sight, at the edge its threads are beyond. */
+  h2.head { position: sticky; top: 0; bottom: 0; z-index: 1; background: var(--side); }
   .head.you { color: var(--text); }
   .head i { font-style: normal; font-weight: 400; color: var(--muted); }
   .head kbd { margin-left: auto; font-size: 11px; font-weight: 400; color: var(--muted); }
   .turn { transition: transform 120ms; }
   .turn.open { transform: rotate(90deg); }
   .title i { margin-left: 8px; font-style: normal; font-weight: 400; font-size: 12px; color: var(--muted); }
-  .thread { scroll-margin-top: 48px; display: grid; grid-template-columns: 13px minmax(0, 1fr); column-gap: 12px; align-items: center; width: 100%; padding: 8px 12px; border-radius: var(--r-m); }
+  .thread { scroll-margin-top: 48px; display: grid; grid-template-columns: 13px minmax(0, 1fr) auto; column-gap: 12px; align-items: center; width: 100%; padding: 7px 12px; border-radius: var(--r-m); }
   .thread:focus-visible { outline-offset: -2px; }
   .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
   .strong .title, .here .title { color: var(--text); }
   .strong .title { font-weight: 500; }
-  .meta { grid-column: 2; display: flex; gap: 8px; font-size: 13px; line-height: 16px; color: var(--muted); white-space: nowrap; }
-  .meta > span { overflow: hidden; text-overflow: ellipsis; }
-  .meta .where { flex: none; max-width: 45%; }
+  .meta { grid-column: 2 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 18px; color: var(--muted); }
+  .meta.roomy { display: -webkit-box; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; -webkit-line-clamp: 2; line-clamp: 2; }
+  .meta > span::before { content: " · "; color: var(--muted); }
   .meta .you { color: var(--amber); }
-  .meta .ask { color: var(--text-2); }
-  .meta .failed { color: var(--red); flex: none; }
-  .draft { flex: none; color: var(--text-2); }
-  time { margin-left: auto; flex: none; font-variant-numeric: tabular-nums; }
+  .meta .ask, .draft { color: var(--text-2); }
+  .meta .failed { color: var(--red); }
+  time { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .toast { display: flex; align-items: baseline; gap: 12px; margin: 8px 0 12px; padding: 10px 12px; border-radius: var(--r-m); background: var(--raised); border: 1px solid var(--line-strong); }
   .toast span { flex: 1; overflow-wrap: anywhere; }
   .toast button { color: var(--accent); font-weight: 500; }

@@ -15,6 +15,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  const delay=new Promise(r=>release=r);
  await page.route("**/*",async route=>{
  const url=new URL(route.request().url());
+ if (url.pathname==="/api/trust") return route.fulfill({json:{trusted:false,git:false}});
  if (url.pathname==="/api/state") return route.fulfill({json:{folders:[],threads:[],claude:true,limit:null}});
  if (url.pathname==="/api/threads") {await delay;return route.fulfill({status:503,json:{error:"Provfel"}})}
  if(url.pathname.startsWith("/api/")) return route.fulfill({json:{}});
@@ -38,6 +39,8 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await ok.click();
  const box=page.locator("textarea").first();
  assert.equal(await box.inputValue(), "Avbrutet");
+ await page.getByText("Litar du på example.invalid · test?",{exact:true}).waitFor();
+ await page.getByRole("button",{name:"Ja, jag litar på den"}).click();
  await box.fill("Första");
  const sent=page.waitForRequest("**/api/threads");
  await box.press("Enter");

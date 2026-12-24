@@ -27,7 +27,7 @@ export function diff(before: string, after: string): Line[] {
 /** What an edit tool changed, or null when it is not one. */
 export function changes(name: string, input: any): Line[] | null {
   if (name === "Edit") return diff(String(input?.old_string ?? ""), String(input?.new_string ?? ""));
-  if (name === "MultiEdit") return (input?.edits ?? []).flatMap((e: any) => diff(String(e.old_string ?? ""), String(e.new_string ?? "")));
+  if (name === "MultiEdit") return (Array.isArray(input?.edits) ? input.edits : []).flatMap((e: any) => diff(String(e.old_string ?? ""), String(e.new_string ?? "")));
   if (name === "Write") return diff("", String(input?.content ?? ""));
   return null;
 }

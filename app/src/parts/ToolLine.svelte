@@ -3,19 +3,14 @@
   import { changes } from "../lib/diff";
   import type { ToolItem } from "../lib/types";
   import { styr } from "../lib/styr.svelte";
-  import { inside, took, tool } from "../lib/words";
+  import { inside, result, took, tool } from "../lib/words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
 
   let { item, leave }: { item: ToolItem; leave?: string } = $props();
   let open = $state(false);
   const said = $derived(tool(item.name, item.input));
-  /** The last thing a command said, when it is short enough to be the result: "12 tester gick igenom". */
-  const result = $derived.by(() => {
-    if (tool(item.name, item.input).group !== "run" || item.status !== "ok") return "";
-    const last = item.output.trim().split("\n").at(-1)?.trim() ?? "";
-    return last.length <= 60 ? last : "";
-  });
+  const came = $derived(result(item));
   const path = (p: string) => inside(p, styr.thread?.cwd ?? "");
   const running = $derived(item.status === "running");
   const no = $derived(leave === "du nekade");
@@ -40,14 +35,14 @@
     <span class={["sign", !no && item.status]}>
       {#if asks}<Mark state="you" />{:else if running}<Mark state="working" />{:else if item.status === "failed" && !no}<Icon name="x" size={14} />{:else}<span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>{/if}
     </span>
-    <span class="said">{running || no ? said.now : said.done} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
+    <span class="said">{running || no ? said.now : said.done} {#if said.what}<span class={{ code: said.code }}>{running || no ? said.what : (said.did ?? said.what)}</span>{/if}</span>
     {#if lines}<span class="count"><b>+{plus}</b> <s>−{minus}</s></span>{/if}
     {#if no || asks}<span>· {leave}</span>
     {:else}
-      {#if item.status === "failed"}<span class="bad">· gick inte</span>{:else if item.status === "stopped"}<span>· stoppades</span>{:else if item.status === "ok" && !said.done && !result}<span>· klart</span>{/if}
+      {#if item.status === "failed"}<span class="bad">· gick inte</span>{:else if item.status === "stopped"}<span>· stoppades</span>{:else if item.status === "ok" && !said.done && said.did === said.what && !came}<span>· klart</span>{/if}
       {#if leave}<span>· {leave}</span>{/if}
     {/if}
-    {#if result}<span class="result">· {result}</span>{/if}
+    {#if came}<span class="result">· {came}</span>{/if}
     {#if time}<span>· {time}</span>{/if}
   </button>
   {#if inner && running}<p class="inner">{inner.now} <span class={{ code: inner.code }}>{inner.what}</span>{#if item.steps > 1}<span> · {item.steps} steg</span>{/if}</p>{/if}

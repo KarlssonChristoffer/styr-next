@@ -1,7 +1,7 @@
 <!-- What the agent did between two texts. One sentence when it is done, line by line while it happens. -->
 <script lang="ts">
   import type { ToolItem } from "../lib/types";
-  import { sum } from "../lib/words";
+  import { outcome, sum } from "../lib/words";
   import Icon from "./Icon.svelte";
   import Picture from "./Picture.svelte";
   import ToolLine from "./ToolLine.svelte";
@@ -12,8 +12,9 @@
   // While it works the last few steps show; the rest are a click away.
   const hidden = $derived(open ? 0 : live ? Math.max(0, items.length - 4) : items.length);
   const allowed = $derived(items.filter((i) => leave.get(i.tool_id)?.startsWith("du tillät")).length);
-  const pictures = $derived(items.flatMap((i) => i.images ?? []));
   const single = $derived(items.length === 1);
+  const came = $derived(live || !items.length || single ? "" : outcome(items));
+  const pictures = $derived(items.flatMap((i) => i.images ?? []));
 </script>
 
 <div class="tools">
@@ -21,6 +22,7 @@
     <button class="sum" onclick={() => (open = !open)} aria-expanded={open}>
       <span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>
       <span class="text">{live && !open ? `${hidden} steg till` : sum(items)}</span>
+      {#if came}<span class="came">· {came}</span>{/if}
       {#if allowed && !live}<span class="yes">· du tillät {allowed}</span>{/if}
       {#if failed && !live}<span class="bad">· {failed} gick inte</span>{/if}
     </button>
@@ -38,6 +40,7 @@
   .turn.open { transform: rotate(90deg); }
   .text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bad { font-size: 12px; color: var(--red); }
+  .came { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .yes { font-size: 12px; }
   .pictures { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 0 4px 24px; }
   .inset { padding-left: 24px; }

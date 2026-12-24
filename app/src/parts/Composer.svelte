@@ -1,7 +1,7 @@
 <!-- The message box: text, pasted pictures, Claude Code's own commands after `/`, and the folder's files after `@`. -->
 <script lang="ts">
   import { tick, untrack, type Snippet } from "svelte";
-  import { drafts, keep } from "../lib/drafts.svelte";
+  import { drafts, keep, pictures } from "../lib/drafts.svelte";
   import { styr, type Picture } from "../lib/styr.svelte";
   import { base } from "../lib/words";
   import Icon from "./Icon.svelte";
@@ -21,7 +21,7 @@
   } = $props();
 
   let text = $state(untrack(() => drafts[name] ?? ""));
-  let images = $state<Picture[]>([]);
+  let images = $state<Picture[]>(untrack(() => pictures[name] ?? []));
   let box: HTMLTextAreaElement;
   let picker: HTMLInputElement;
   let at = $state(0);
@@ -70,6 +70,7 @@
     box.style.height = `${Math.min(box.scrollHeight, Math.floor((innerHeight * 0.4) / 24) * 24)}px`;
   });
   $effect(() => keep(name, text));
+  $effect(() => void (pictures[name] = $state.snapshot(images)));
 
   export function focus() {
     box?.focus();
@@ -152,6 +153,11 @@
       }
     }
   }
+  function drop(e: DragEvent) {
+    e.preventDefault();
+    over = false;
+    void add(e.dataTransfer?.files ?? []);
+  }
   function paste(e: ClipboardEvent) {
     const files = [...(e.clipboardData?.files ?? [])];
     if (!files.length) return;
@@ -160,13 +166,13 @@
   }
 </script>
 
-<svelte:window onkeydown={stray} onpaste={strayPaste} />
+<!-- A file dropped beside the box would otherwise open in place of the whole window. -->
+<svelte:window onkeydown={stray} onpaste={strayPaste} ondragover={(e) => (e.preventDefault(), (over = true))} ondragleave={(e) => e.relatedTarget || (over = false)} ondrop={drop} />
 
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class={["composer", { over }]} ondragover={(e) => (e.preventDefault(), (over = true))} ondragleave={() => (over = false)} ondrop={(e) => (e.preventDefault(), (over = false), add(e.dataTransfer?.files ?? []))}>
+<div class={["composer", { over }]}>
   {#if commands.length}
     <div class="commands" role="listbox" aria-label={slash === undefined ? "Filer" : "Kommandon"}>
-      {#each commands as c, i (c.name)}
+      {#each commands as c, i (i)}
         <button role="option" aria-selected={i === at} class={{ at: i === at }} {@attach i === at && into} onpointermove={() => (at = i)} onclick={() => use(c)}><b>{c.name}</b><span>{c.about}</span></button>
       {/each}
     </div>

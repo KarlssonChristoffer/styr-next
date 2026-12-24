@@ -11,7 +11,7 @@
   import Reply from "./Reply.svelte";
   import Tools from "./Tools.svelte";
 
-  let { thread }: { thread: Thread } = $props();
+  let { thread, ontakeback }: { thread: Thread; ontakeback: (text: string) => void } = $props();
   const items = $derived(styr.talks[thread.id]?.items);
   const out = $derived(styr.outbox[thread.id] ?? []);
 
@@ -84,6 +84,11 @@
       end = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
     });
   });
+  let focused = $state(document.hasFocus());
+  // Read means that its end has been on the screen, not that it was opened.
+  $effect(() => {
+    if (inner && end && focused && thread.unread) untrack(() => styr.seen());
+  });
   $effect(() => {
     const words = styr.seek;
     if (!inner || !words) return;
@@ -112,6 +117,7 @@
       end = false;
       view.scrollTop += box.top - view.getBoundingClientRect().top - view.clientHeight / 3;
       top = view.scrollTop;
+      end = view.scrollHeight - top - view.clientHeight < 48;
       // Older browsers have no highlights; the place is still right.
       CSS.highlights?.set("hit", new Highlight(...hits));
       setTimeout(() => CSS.highlights?.delete("hit"), 4000);
@@ -132,14 +138,17 @@
   });
   let copied = $state(0);
   async function copy(row: number) {
-    const start = rows.findLastIndex((r, i) => i < row && "item" in r && r.item.kind === "user");
-    const text = rows.slice(start + 1, row).flatMap((r) => ("item" in r && r.item.kind === "text" ? [r.item.text.trim()] : []));
+    // What it said last, as it looks: not its remarks on the way, and no marks for bold and code.
+    const start = rows.findLastIndex((r, i) => i < row && !("item" in r && r.item.kind === "text"));
+    const text = rows.slice(start + 1, row).map((r) => inner?.querySelector<HTMLElement>(`[data-key="${r.key}"]`)?.innerText.trim() ?? "");
     await navigator.clipboard.writeText(text.join("\n\n"));
     copied = rows[row].key;
     setTimeout(() => (copied = 0), 1400);
   }
   const receipts = { sending: "Skickar", queued: "Väntar", failed: "Inte läst av agenten" } as Record<string, string>;
 </script>
+
+<svelte:window onfocus={() => (focused = true)} onblur={() => (focused = false)} />
 
 <div class="view" bind:this={view} onscroll={scrolled}>
   {#if !items}
@@ -151,7 +160,7 @@
         {#if "tools" in row}
           <div class="row tools"><Tools items={row.tools} {leave} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
         {:else if row.item.kind === "user" && row.item.text === GO_ON}
-          <p class="row note">Du bad agenten fortsätta</p>
+          <p class="row note">Du försökte igen</p>
         {:else if row.item.kind === "user"}
           {const m = $derived(row.item)}
           <div class="row mine" data-key={row.key}>
@@ -160,7 +169,7 @@
                 {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} meddelanden läses` : "Läses"} så fort agenten är klar med steget</span>{/if}
                 {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Läs nu</button>{/if}
                 {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Skicka nu</button>{/if}
-                {#if m.status !== "sending"}<button onclick={() => styr.withdraw(thread.id, m.uuid)}>Ta bort</button>{/if}{/snippet}</Mine>
+                {#if m.status !== "sending"}<button onclick={async () => (await styr.withdraw(thread.id, m.uuid)) && ontakeback(m.text)}>Ta bort</button>{/if}{/snippet}</Mine>
             {:else}<Mine text={m.text} images={m.images} />{/if}
           </div>
         {:else if row.item.kind === "text"}
@@ -195,7 +204,7 @@
     </div>
   {/if}
 </div>
-{#if !end}<button class="to-end" onclick={() => toEnd(true)} aria-label="Till slutet" title="Till slutet (Ctrl+End)"><Icon name="down" />{thread.state === "working" ? "Skriver mer" : "Till slutet"}</button>{/if}
+{#if !end}<button class="to-end" onclick={() => toEnd(true)} aria-label="Till slutet" title="Till slutet (Ctrl+End)"><Icon name="down" />{thread.state === "working" ? "Skriver mer" : thread.unread ? "Klart, till slutet" : "Till slutet"}</button>{/if}
 
 <style>
   .view { height: 100%; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable both-edges; }

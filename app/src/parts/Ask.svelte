@@ -1,7 +1,14 @@
 <!-- The agent waits for the user: a question, a plan, or leave to do something. Sits above the message box, so it is
      never scrolled away. Writing in the box below answers it in the user's own words. -->
+<script lang="ts" module>
+  /** Answers to the first of several questions, kept while the user looks at another thread. */
+  const begun: Record<string, Record<string, string>> = {};
+</script>
+
 <script lang="ts">
+  import { untrack } from "svelte";
   import { changes } from "../lib/diff";
+  import { drafts } from "../lib/drafts.svelte";
   import { styr } from "../lib/styr.svelte";
   import type { AskItem } from "../lib/types";
   import { base, rule } from "../lib/words";
@@ -24,7 +31,9 @@
     options: { label: string; description?: string }[];
   }
   const questions = $derived<Question[]>(ask.what === "question" ? (ask.input.questions ?? []) : []);
-  let given = $state<Record<string, string>>({});
+  let given = $state<Record<string, string>>(untrack(() => begun[ask.request] ?? {}));
+  /** A click meant for the card before this one must not answer it. */
+  const born = performance.now();
   let picked = $state<string[]>([]);
   let sending = $state(false);
   /** The option a digit or an arrow points at. Enter takes it. */
@@ -44,30 +53,44 @@
   );
 
   const covers = $derived(rule(ask.rules));
-  const command = $derived(ask.input.command as string | undefined);
+  const command = $derived(/^(Bash|PowerShell)$/.test(ask.tool) ? String(ask.input.command ?? "") : "");
+  const written = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
+  /** Whatever else a command was asked to run with. Never left out: it can be the part that matters. */
+  const extra = $derived(command ? Object.entries(ask.input).filter(([k]) => !/^(command|description|timeout)$/.test(k)) : []);
+  /** The user is answering in their own words, so no button is the obvious one. */
+  const typing = $derived(!!drafts[thread]?.trim());
   const file = $derived((ask.input.file_path ?? ask.input.notebook_path) as string | undefined);
   const lines = $derived(changes(ask.tool, ask.input));
   const title = $derived(
     ask.what === "plan" ? "Så här vill agenten göra" : command ? "Får agenten köra det här?" : lines ? `Får agenten ändra ${base(file ?? "")}?` : ask.tool === "WebFetch" ? "Får agenten läsa den här webbsidan?" : `Får agenten använda ${ask.tool}?`,
   );
 
-  async function answer(choice: string, message?: string, answers?: Record<string, string>) {
+  async function answer(choice: string, message?: string, answers?: Record<string, string>): Promise<boolean> {
+    if (performance.now() - born < 400) return false;
     sending = true;
-    await styr.answer(thread, { request: ask.request, choice, message, answers });
+    // Once it is answered the card is on its way out, and `ask` with it.
+    const { request } = ask;
+    const ok = await styr.answer(thread, { request, choice, message, answers });
     sending = false;
+    if (ok) delete begun[request];
     onanswer();
+    return ok;
   }
-  function reply(text: string) {
-    given[q.question] = text;
+  async function reply(text: string): Promise<boolean> {
+    const to = q.question;
+    given[to] = text;
+    begun[ask.request] = $state.snapshot(given);
     picked = [];
     mark = -1;
     typed = "";
-    if (questions.every((x) => x.question in given)) void answer("allow", undefined, $state.snapshot(given));
+    if (!questions.every((x) => x.question in given)) return true;
+    const ok = await answer("allow", undefined, $state.snapshot(given));
+    if (!ok) delete given[to];
+    return ok;
   }
   /** What the user wrote in the message box, taken as the answer. */
-  export function words(text: string) {
-    if (ask.what === "question") reply(text);
-    else void answer("deny", text);
+  export function words(text: string): Promise<boolean> {
+    return ask.what === "question" ? reply(text) : answer("deny", text);
   }
   function key(e: KeyboardEvent) {
     const el = e.target as HTMLElement;
@@ -141,20 +164,21 @@
       {:else if command}
         {#if ask.input.description}<p class="why">{ask.input.description}</p>{/if}
         <pre>{command}</pre>
+        {#if extra.length}<pre class="extra">{extra.map(([k, v]) => `${k}: ${written(v)}`).join("\n")}</pre>{/if}
       {:else if lines}
         <p>{file}</p>
         <pre class="diff">{#each lines as l, i (i)}<span class={l.sign === "+" ? "plus" : l.sign === "-" ? "minus" : ""}>{l.sign} {l.text}{"\n"}</span>{/each}</pre>
       {:else}
-        <pre>{Object.entries(ask.input).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v, null, 2)}`).join("\n")}</pre>
+        <pre>{Object.entries(ask.input).map(([k, v]) => `${k}: ${written(v)}`).join("\n")}</pre>
       {/if}
-      {#if ask.reason}<p>{ask.reason}</p>{/if}
+      {#if ask.reason && !/requires approval/i.test(ask.reason)}<p>{ask.reason}</p>{/if}
     </div>
     <footer>
       {#each acts as a, i (a.name)}
-        <button class={["btn", { main: i === 0, quiet: i === acts.length - 1, marked: mark === i }]} disabled={sending} onclick={a.run}>{a.name}<kbd>{i + 1}</kbd></button>
+        <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1, marked: mark === i }]} disabled={sending} onclick={a.run}>{a.name}<kbd>{i + 1}</kbd></button>
       {/each}
-      {#if mark >= 0}<span class="covers">Enter väljer</span>{/if}
-      {#if ask.what === "permission" && covers && mark < 0}<span class="covers">Hela tråden: {covers}</span>{/if}
+      {#if typing}<span class="hint">Enter skickar ditt svar i stället</span>{:else if mark >= 0}<span class="hint">Enter väljer</span>{/if}
+      {#if ask.what === "permission" && covers}<p class="covers">Hela tråden betyder: {covers}</p>{/if}
     </footer>
   {/if}
 </section>
@@ -181,6 +205,8 @@
   .minus { background: var(--red-bg); color: var(--red); }
   footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 16px; }
   footer kbd { width: auto; height: auto; background: none; color: inherit; opacity: 0.55; font-size: 11px; }
-  .btn.marked { box-shadow: 0 0 0 2px var(--accent); }
-  .covers { margin-left: auto; min-width: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .btn.marked { box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--accent); }
+  .extra { margin-top: 4px; color: var(--amber); }
+  .hint { margin-left: auto; font-size: 12px; color: var(--muted); }
+  .covers { width: 100%; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 </style>

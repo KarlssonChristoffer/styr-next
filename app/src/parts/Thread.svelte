@@ -1,9 +1,10 @@
 <!-- One thread: its name, what has been said, and the message box with whatever the agent waits for above it. -->
 <script lang="ts">
-  import { openUrl } from "../lib/native";
+  import { drafts } from "../lib/drafts.svelte";
+  import { canPickFolder, openFolder, openUrl } from "../lib/native";
   import { styr, type Picture } from "../lib/styr.svelte";
   import type { AskItem, Thread } from "../lib/types";
-  import { base } from "../lib/words";
+  import { inCopy, project, TESTS } from "../lib/words";
   import Ask from "./Ask.svelte";
   import Choices from "./Choices.svelte";
   import Composer from "./Composer.svelte";
@@ -29,12 +30,20 @@
 
   $effect(() => composer.focus());
 
-  function send(text: string, images: Picture[]) {
-    if (ask && card && !images.length) card.words(text);
-    else {
-      styr.send(thread.id, text, images);
-      transcript.toEnd();
-    }
+  function send(text: string, images: Picture[]): void | Promise<boolean> {
+    if (ask && card && !images.length) return card.words(text);
+    styr.send(thread.id, text, images);
+    transcript.toEnd();
+  }
+  function finish() {
+    if (thread.archived || thread.state === "working") return;
+    if (loose && !sure) sure = true;
+    else void styr.finish(thread.id);
+  }
+  /** What the user takes back goes to the box, to be changed and sent again. */
+  function takeBack(text: string) {
+    if (!drafts[thread.id]) composer.type(text);
+    else styr.say("Meddelandet är borttaget", () => styr.send(thread.id, text, []));
   }
   function rename(e: Event) {
     naming = false;
@@ -63,26 +72,27 @@
     if (!page && !(edge && e.ctrlKey)) return;
     e.preventDefault();
     transcript.scroll(page ?? 0, edge ?? 0);
-  }} onkeydown={(e) => e.key === "Escape" && !e.defaultPrevented && thread.state !== "idle" && thread.state !== "failed" && styr.stop(thread.id)} />
+  }} onkeydown={(e) => e.ctrlKey && e.key === "e" ? (e.preventDefault(), finish()) : e.key === "Escape" && !e.defaultPrevented && thread.state !== "idle" && thread.state !== "failed" && styr.stop(thread.id)} />
 
 <header>
   <div class="names">
     {#if naming}<input class="title" value={thread.title} aria-label="Trådens namn" {@attach ready} onblur={rename} onkeydown={nameKey} />
     {:else}<button class="title" onclick={() => (naming = true)} title="Byt namn"><h1>{thread.title}</h1></button>{/if}
     <p>
-      <span title={thread.cwd}>{base(thread.cwd)}</span>
+      {#if canPickFolder}<button class="folder" onclick={() => openFolder(thread.cwd).catch((e) => styr.say(String(e)))} title="Öppna {thread.cwd}">{project(thread.cwd)}{inCopy(thread.cwd) ? ", egen kopia" : ""}</button>{:else}<span title={thread.cwd}>{project(thread.cwd)}{inCopy(thread.cwd) ? ", egen kopia" : ""}</span>{/if}
       {#if thread.branch}<span class="branch"><Icon name="branch" size={12} />{thread.branch}</span>{/if}
-      {#if thread.pr}<button onclick={() => openUrl(thread.pr!.url)} title={thread.pr.title}>Pull request {thread.pr.number ?? thread.pr.url.split("/").pop()}{thread.pr.state === "MERGED" ? ", inlagd" : thread.pr.state === "CLOSED" ? ", stängd" : thread.pr.isDraft ? ", utkast" : ""}</button>{/if}
+      {#if thread.pr}<button onclick={() => openUrl(thread.pr!.url)} title={thread.pr.title}>Pull request {thread.pr.number ?? thread.pr.url.split("/").pop()}{thread.pr.state === "MERGED" ? ", inlagd" : thread.pr.state === "CLOSED" ? ", stängd" : thread.pr.isDraft ? ", utkast" : ""}</button>
+        {#if thread.pr.state === "OPEN" && thread.pr.checks}<span class={thread.pr.checks}>{TESTS[thread.pr.checks]}</span>{/if}{/if}
     </p>
   </div>
   {#if thread.archived}
     <button class="btn quiet" onclick={() => styr.change(thread.id, { archived: false })}>Avslutad<span class="back">Ta tillbaka</span></button>
   {:else}
-    <button class="btn quiet" disabled={thread.state === "working"} onclick={() => (loose && !sure ? (sure = true) : styr.finish(thread.id))} onblur={() => (sure = false)} title={thread.state === "working" ? "Stoppa agenten först, så går tråden att avsluta" : "Lägg undan tråden. Den finns kvar under Avslutade."}>{#if sure && loose}<span class="loose">{loose}</span>Avsluta ändå{:else}<Icon name="check" />Avsluta{/if}</button>
+    <button class="btn quiet" disabled={thread.state === "working"} onclick={finish} onblur={() => (sure = false)} title={thread.state === "working" ? "Stoppa agenten först, så går tråden att avsluta" : "Lägg undan tråden (Ctrl+E). Den finns kvar under Avslutade."}>{#if sure && loose}<span class="loose">{loose}</span>Avsluta ändå{:else}<Icon name="check" />Avsluta{/if}</button>
   {/if}
 </header>
 
-<div class="talk"><Transcript {thread} bind:this={transcript} /></div>
+<div class="talk"><Transcript {thread} ontakeback={takeBack} bind:this={transcript} /></div>
 
 <div class="foot">
   {#if working || ask}<Now {thread} />{/if}
@@ -104,7 +114,10 @@
   header p { display: flex; gap: 16px; font-size: 12px; line-height: 16px; color: var(--muted); white-space: nowrap; overflow: hidden; }
   header p button { color: var(--accent); }
   header p button:hover { text-decoration: underline; }
+  header p .folder { color: inherit; }
   .branch { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
+  .passed { color: var(--green); }
+  .failed { color: var(--red); }
   .loose { color: var(--amber); }
   .back { color: var(--accent); }
   .talk { position: relative; flex: 1; min-height: 0; }

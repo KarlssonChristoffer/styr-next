@@ -30,7 +30,9 @@ impl Styr {
         let port = listener.local_addr().unwrap().port();
         let app = api::App { threads: threads.clone(), token: TOKEN.into(), port, dev: None, quit: Default::default() };
         let server = tokio::spawn(async move { axum::serve(listener, api::router(app)).await.unwrap() });
-        Self { dir: dir.path().into(), base: format!("http://127.0.0.1:{port}"), http: reqwest::Client::new(), threads, server }
+        let styr = Self { dir: dir.path().into(), base: format!("http://127.0.0.1:{port}"), http: reqwest::Client::new(), threads, server };
+        assert_eq!(styr.post("/api/trust", json!({ "cwd": styr.dir })).await.0, 200);
+        styr
     }
 
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
@@ -233,12 +235,13 @@ async fn the_list_says_what_is_wanted_and_the_clock_leaves_out_the_wait() {
 async fn search_finds_what_was_said() {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
-    let t = styr.begin("Hej\nden gröna knappen på 100% bredd").await;
+    let t = styr.begin("Hej\nÄndra den gröna knappen på 100% bredd").await;
     styr.done(&t).await;
     styr.begin("något helt annat").await;
     let found = styr.get("/api/search?q=100%25%20bredd").await;
     assert_eq!(found.as_object().unwrap().len(), 1);
     assert_eq!(found[&t], "…röna knappen på 100% bredd");
+    assert_eq!(styr.get("/api/search?q=%C3%A4ndra").await.as_object().unwrap().len(), 1, "å, ä and ö have small letters too");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -352,7 +355,9 @@ async fn an_unused_engine_stops_and_comes_back() {
     let styr = Styr::start(&dir).await;
     let t = styr.begin("hej").await;
     styr.done(&t).await;
+    assert!(styr.threads.has_engine(&t).await);
     styr.threads.stop_idle(-1).await;
+    assert!(!styr.threads.has_engine(&t).await);
     styr.send(&t, "igen").await;
     styr.until(&t, "two turns", |_, i| of(i, "turn").len() == 2).await;
 }
@@ -462,4 +467,62 @@ async fn nobody_gets_in_without_the_token_or_from_another_page() {
     let (mut ws, _) = tokio_tungstenite::connect_async(styr.base.replace("http", "ws") + "/ws").await.unwrap();
     futures::SinkExt::send(&mut ws, Message::Text("fel".into())).await.unwrap();
     assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))), "a wrong token hears nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_agent_starts_in_a_folder_the_user_has_not_said_yes_to() {
+    let (mine, theirs) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let styr = Styr::start(&mine).await;
+    let there = json!({ "cwd": theirs.path(), "text": "hej", "uuid": id() });
+    assert_eq!(styr.post("/api/prepare", there.clone()).await.0, 400);
+    assert_eq!(styr.post("/api/threads", there.clone()).await.0, 400);
+    assert_eq!(styr.get("/api/state").await["threads"], json!([]));
+    assert_eq!(styr.post("/api/trust", there.clone()).await.0, 200);
+    assert_eq!(styr.post("/api/threads", there).await.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn going_back_to_the_usual_mode_starts_an_engine_that_never_had_the_other() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("hej").await;
+    styr.done(&t).await;
+    let patch = |body: Value| styr.http.patch(format!("{}/api/threads/{t}", styr.base)).bearer_auth(TOKEN).json(&body).send();
+    patch(json!({ "mode": "plan" })).await.unwrap();
+    styr.until(&t, "plan", |t, _| t["mode_now"] == "plan").await;
+    patch(json!({ "mode": null })).await.unwrap();
+    assert!(!styr.threads.has_engine(&t).await);
+    styr.send(&t, "igen").await;
+    styr.until(&t, "usual", |t, i| of(i, "turn").len() == 2 && t["mode_now"] == "auto").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_counts_what_was_never_read() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("långsamt").await;
+    styr.until(&t, "tool runs", |t, _| t["activity"]["tool"]["input"].is_object()).await;
+    styr.send(&t, "sen").await;
+    styr.until(&t, "waits", |_, i| i.iter().any(|i| i["status"] == "queued")).await;
+    styr.threads.shut_down().await;
+    drop(styr);
+    let styr = Styr::start(&dir).await;
+    assert_eq!(styr.thread(&t).await["unsent"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thread_in_a_copy_of_its_own_stays_in_the_same_copy() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let (_, made) = styr.post("/api/threads", json!({ "cwd": styr.dir, "text": "hej", "uuid": id(), "copy": true })).await;
+    let t = made["id"].as_str().unwrap().to_string();
+    styr.done(&t).await;
+    let copy = styr.thread(&t).await["cwd"].as_str().unwrap().to_string();
+    assert!(copy.contains("worktrees"), "{copy}");
+    let folders = styr.get("/api/state").await["folders"].clone();
+    assert_eq!(folders[0].as_str().map(PathBuf::from), Some(styr.dir.clone()), "new threads start from the project, not the copy");
+    styr.threads.stop_idle(-1).await;
+    styr.send(&t, "igen").await;
+    styr.until(&t, "two turns", |_, i| of(i, "turn").len() == 2).await;
+    assert_eq!(styr.thread(&t).await["cwd"], copy.as_str());
 }

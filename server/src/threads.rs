@@ -1,8 +1,9 @@
 //! Runs the threads. One lock per thread: everything that changes a thread happens under it, is saved, and goes to the
 //! window as a numbered message, so a window that missed one notices and reads the thread again.
 use crate::claude::{self, Out, Proc, Start};
-use crate::model::{Activity, Body, Item, State, Thread, clip, clip_str, last_question, now, title_of};
+use crate::model::{Activity, Body, Image, Item, State, Thread, clip, clip_str, last_question, now, title_of};
 use crate::store::Store;
+use crate::trust;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -53,6 +54,10 @@ pub struct Live {
     /// The last whole text it wrote.
     said: String,
     stopping: bool,
+    /// Counts the stops, so the clock of one never ends a later one.
+    stops: u64,
+    /// The engine runs with a choice the user took back. It is started anew as soon as it rests.
+    stale: bool,
     /// Stopped only to read what the user wrote meanwhile.
     read_now: bool,
     /// Last sign of use, for `IDLE_STOP`.
@@ -83,14 +88,14 @@ impl Live {
             waited: 0,
             said: String::new(),
             stopping: false,
+            stops: 0,
+            stale: false,
             read_now: false,
             used: now(),
             spare: false,
         }
     }
 }
-
-pub use crate::model::Image;
 
 pub struct Threads {
     pub store: Store,
@@ -134,6 +139,7 @@ impl Threads {
                 }
                 let text = "Styr startade om mitt i arbetet. Skriv \"fortsätt\" så tar agenten vid där den var.".to_string();
                 store.add_item(&thread.id, &mut Item { id: 0, ts: now(), body: Body::Note { text } })?;
+                thread.unsent = store.unsent(&thread.id)?;
                 store.save_thread(&thread)?;
             }
             lives.insert(thread.id.clone(), Arc::new(Mutex::new(Live::new(thread))));
@@ -153,6 +159,7 @@ impl Threads {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 let Some(hub) = tidy.upgrade() else { return };
                 hub.stop_idle(IDLE_STOP).await;
+                hub.follow_checks().await;
             }
         });
         Ok(hub)
@@ -269,14 +276,33 @@ impl Threads {
         self.changed(live);
     }
 
+    pub fn trusts(&self, folder: &str) -> Result<bool> {
+        if crate::ssh::parse(folder)?.is_some() {
+            return Ok(self.store.trusted()?.iter().any(|entry| entry == folder));
+        }
+        let folder = trust::name(folder).with_context(|| format!("Mappen finns inte: {folder}"))?;
+        Ok(trust::covers(&self.store.trusted()?, &folder) || trust::covers(&trust::by_claude(), &folder))
+    }
+
+    pub fn trust(&self, folder: &str) -> Result<()> {
+        if crate::ssh::parse(folder)?.is_some() {
+            return self.store.trust(folder);
+        }
+        self.store.trust(&trust::name(folder).with_context(|| format!("Mappen finns inte: {folder}"))?)
+    }
+
     fn new_live(&self, cwd: &str, model: Option<String>, mode: Option<String>) -> Result<Live> {
         crate::ssh::check_folder(cwd)?;
         check_choice(model.as_deref(), mode.as_deref())?;
+        if !self.trusts(cwd)? {
+            bail!("Du har inte sagt att du litar på mappen {cwd}");
+        }
         let ts = now();
         Ok(Live::new(Thread {
             id: uuid::Uuid::now_v7().to_string(),
             title: String::new(),
             cwd: cwd.into(),
+            copy: false,
             model,
             mode,
             model_now: None,
@@ -289,6 +315,7 @@ impl Threads {
             archived: false,
             unread: false,
             wants: None,
+            error: None,
             question: None,
             asked: false,
             unsent: 0,
@@ -332,13 +359,27 @@ impl Threads {
         Ok(())
     }
 
-    pub async fn create(self: &Arc<Self>, cwd: &str, model: Option<String>, mode: Option<String>, title: &str) -> Result<Thread> {
-        let live = match self.take_spare(cwd, &model, &mode).await {
+    /// A new thread. With `copy` it gets a working copy of the folder, so it never meets another agent's changes.
+    pub async fn create(
+        self: &Arc<Self>,
+        cwd: &str,
+        model: Option<String>,
+        mode: Option<String>,
+        copy: bool,
+        title: &str,
+    ) -> Result<Thread> {
+        if copy && crate::ssh::parse(cwd)?.is_some() {
+            bail!("Välj en lokal Git-mapp för en egen kopia.");
+        }
+        // The one started ahead stands in the folder itself.
+        let ready = if copy { None } else { self.take_spare(cwd, &model, &mode).await };
+        let live = match ready {
             Some(ready) => ready,
             None => Arc::new(Mutex::new(self.new_live(cwd, model, mode)?)),
         };
         let mut l = live.lock().await;
         l.spare = false;
+        l.thread.copy = copy;
         l.thread.title = title_of(title);
         l.thread.created = now();
         l.thread.updated = now();
@@ -364,9 +405,12 @@ impl Threads {
         }
         let t = &live.thread;
         crate::ssh::check_folder(&t.cwd)?;
+        if !self.trusts(&t.cwd)? {
+            bail!("Godkänn mappen i Ny tråd innan du fortsätter.");
+        }
         let run = self.runs.fetch_add(1, Ordering::Relaxed) + 1;
         let (hub, id) = (Arc::downgrade(self), t.id.clone());
-        let start = Start { cwd: &t.cwd, model: t.model.as_deref(), mode: t.mode.as_deref(), resume: t.session.as_deref() };
+        let start = Start { cwd: &t.cwd, model: t.model.as_deref(), mode: t.mode.as_deref(), resume: t.session.as_deref(), copy: t.copy };
         let proc = claude::start(&start, move |out| {
             let (hub, id) = (hub.clone(), id.clone());
             Box::pin(async move {
@@ -383,6 +427,7 @@ impl Threads {
             })
         })?;
         live.run = run;
+        live.stale = false;
         live.proc = Some(proc);
         Ok(())
     }
@@ -393,11 +438,17 @@ impl Threads {
             bail!("Meddelandet är tomt");
         }
         let live = self.get(id)?;
-        let mut live = live.lock().await;
-        let Some(item) = self.store.accept(id, uuid, text, &images)? else { return Ok(()) };
-        self.announce(&mut live, &item);
+        self.send_in(&mut *live.lock().await, uuid, text, &images)
+    }
+
+    fn send_in(self: &Arc<Self>, live: &mut Live, uuid: &str, text: &str, images: &[Image]) -> Result<()> {
+        let body = Body::User { uuid: uuid.into(), text: text.into(), images: vec![], status: "sending".into() };
+        let mut item = Item { id: 0, ts: now(), body };
+        if !self.store.take_message(&live.thread.id, &mut item, images)? {
+            return Ok(());
+        }
         let mut content = vec![];
-        for image in &images {
+        for image in images {
             use base64::Engine;
             let data = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
             content.push(json!({ "type": "image", "source": { "type": "base64", "media_type": image.media, "data": data } }));
@@ -406,18 +457,22 @@ impl Threads {
             content.push(json!({ "type": "text", "text": text }));
         }
         let item_id = item.id;
+        self.announce(live, &item);
         live.open.insert(item_id, item);
         live.thread.updated = now();
         live.thread.question = None;
         live.thread.asked = false;
+        live.thread.error = None;
         live.thread.archived = false;
         let cold = live.proc.is_none();
-        if let Err(e) = self.ensure(&mut live) {
-            self.edit(&mut live, item_id, false, |b| set_status(b, "failed"));
-            self.add(&mut live, Body::Turn { ms: 0, result: "failed".into(), error: Some(format!("{e:#}")) });
+        if let Err(e) = self.ensure(live) {
+            self.edit(live, item_id, false, |b| set_status(b, "failed"));
+            self.add(live, Body::Turn { ms: 0, result: "failed".into(), error: Some(format!("{e:#}")) });
+            live.thread.error = Some(clip_str(&format!("{e:#}"), 300));
+            live.thread.unsent = self.store.unsent(&live.thread.id)?;
             live.thread.state = State::Failed;
             live.thread.activity = None;
-            self.changed(&mut live);
+            self.changed(live);
             return Ok(());
         }
         live.sent.insert(uuid.into(), item_id);
@@ -425,9 +480,9 @@ impl Threads {
             live.turn = Some(now());
             live.first = item_id;
             live.thread.activity = None;
-            self.doing(&mut live, if cold { "starting" } else { "waiting" }, None);
+            self.doing(live, if cold { "starting" } else { "waiting" }, None);
         } else {
-            self.changed(&mut live);
+            self.changed(live);
         }
         if let Some(proc) = &live.proc {
             proc.send(claude::user(uuid, content));
@@ -447,7 +502,7 @@ impl Threads {
         }
         let (item, _) = self.unread(&live.thread.id, uuid)?;
         self.remove(&mut live, item);
-        live.thread.unsent = live.thread.unsent.saturating_sub(1);
+        live.thread.unsent = self.store.unsent(id)?;
         self.changed(&mut live);
         Ok(())
     }
@@ -455,20 +510,20 @@ impl Threads {
     /// Sends a message the agent never read once more, with its pictures.
     pub async fn again(self: &Arc<Self>, id: &str, uuid: &str) -> Result<()> {
         let live = self.get(id)?;
-        let (text, images) = {
-            let mut live = live.lock().await;
-            let (item, body) = self.unread(&live.thread.id, uuid)?;
-            let Body::User { text, images, .. } = body else { bail!("Meddelandet finns inte") };
-            let mut pictures = vec![];
-            for image in images {
-                let (media, bytes) = self.store.image(image)?.context("Bilden finns inte längre")?;
-                pictures.push(Image { media, bytes });
-            }
-            self.remove(&mut live, item);
-            live.thread.unsent = live.thread.unsent.saturating_sub(1);
-            (text, pictures)
-        };
-        self.send(id, &uuid::Uuid::new_v4().to_string(), &text, images).await
+        let mut live = live.lock().await;
+        let (item, body) = self.unread(id, uuid)?;
+        let Body::User { text, images, .. } = body else { bail!("Meddelandet finns inte") };
+        let mut pictures = vec![];
+        for image in images {
+            let (media, bytes) = self.store.image(image)?.context("Bilden finns inte längre")?;
+            pictures.push(Image { media, bytes });
+        }
+        self.send_in(&mut live, &uuid::Uuid::new_v4().to_string(), &text, &pictures)?;
+        // The old one goes last: whatever fails before this, the words are still there.
+        self.remove(&mut live, item);
+        live.thread.unsent = self.store.unsent(id)?;
+        self.changed(&mut live);
+        Ok(())
     }
 
     fn unread(&self, thread: &str, uuid: &str) -> Result<(i64, Body)> {
@@ -481,13 +536,20 @@ impl Threads {
     pub async fn stop(self: &Arc<Self>, id: &str, read: bool, one: Option<&str>) -> Result<()> {
         let live = self.get(id)?;
         let mut live = live.lock().await;
+        if live.turn.is_none() && !live.asks.is_empty() {
+            // Something it left running asked. There is no turn to stop, only a question to say no to.
+            self.refuse_asks(&mut live);
+            self.after_ask(&mut live);
+            return Ok(());
+        }
         if live.turn.is_none() || live.stopping {
             return Ok(());
         }
         self.doing(&mut live, "stopping", None);
         live.stopping = true;
+        live.stops += 1;
         live.read_now = read && !live.sent.is_empty();
-        let run = live.run;
+        let (run, stop) = (live.run, live.stops);
         for (uuid, item) in &live.sent {
             let waits = !matches!(live.open.get(item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
             if waits && !read && Some(uuid.as_str()) != one {
@@ -503,12 +565,34 @@ impl Threads {
             tokio::time::sleep(STOP_GRACE).await;
             let Ok(live) = hub.get(&id) else { return };
             let mut live = live.lock().await;
-            if live.run == run && live.stopping {
-                hub.drop_engine(&mut live);
-                hub.end_turn(&mut live, "stopped", None);
+            if live.run != run || live.stops != stop || !live.stopping {
+                return;
+            }
+            // It did not stop by itself. What the user wanted read goes to the next engine instead.
+            let read = live.read_now;
+            let mut waiting: Vec<_> = live.sent.iter().map(|(uuid, item)| (*item, uuid.clone())).collect();
+            waiting.sort_unstable();
+            hub.drop_engine(&mut live);
+            hub.end_turn(&mut live, "stopped", None);
+            drop(live);
+            for (_, uuid) in waiting.into_iter().filter(|_| read) {
+                // Those it did read are not found, and stay as they are.
+                hub.again(&id, &uuid).await.ok();
             }
         });
         Ok(())
+    }
+
+    /// Says no to every open question, so nothing waits for an answer that will not come.
+    fn refuse_asks(&self, live: &mut Live) {
+        for (request, item) in std::mem::take(&mut live.asks) {
+            if let Some(proc) = &live.proc {
+                proc.send(claude::answer(&request, json!({ "behavior": "deny", "message": "The user stopped this." })));
+            }
+            self.edit(live, item, false, |b| {
+                close(b, "stopped");
+            });
+        }
     }
 
     /// Ends the engine now. What it still says is ignored.
@@ -561,15 +645,18 @@ impl Threads {
 
     fn after_ask(&self, live: &mut Live) {
         live.thread.wants = wants(live);
-        if live.asks.is_empty() {
-            live.waited += live.asked_at.take().map_or(0, |t| now() - t);
-        } else {
-            self.changed(live);
+        if !live.asks.is_empty() {
+            return self.changed(live);
         }
-        if live.asks.is_empty() && live.turn.is_some() {
+        let waited = live.asked_at.take().map_or(0, |t| now() - t);
+        if live.turn.is_some() {
+            live.waited += waited;
             live.thread.state = State::Working;
             live.thread.activity = None;
             self.doing(live, "waiting", None);
+        } else {
+            live.thread.state = State::Idle;
+            self.changed(live);
         }
     }
 
@@ -593,11 +680,14 @@ impl Threads {
             live.thread.model = model;
         }
         if let Some(mode) = mode {
-            if let (Some(proc), Some(mode)) = (&live.proc, &mode) {
+            live.stale = mode.is_none() && live.proc.is_some();
+            if let Some(proc) = &live.proc {
+                // Only a new start brings back what the user's own settings say. Until then it asks about everything.
+                let mode = mode.as_deref().unwrap_or("default");
                 proc.send(claude::control("mode", json!({ "subtype": "set_permission_mode", "mode": mode })));
-                live.thread.mode_now = Some(mode.clone());
             }
             live.thread.mode = mode;
+            self.renew(&mut live);
         }
         if let Some(archived) = patch["archived"].as_bool() {
             if archived && live.turn.is_some() {
@@ -618,6 +708,28 @@ impl Threads {
         Ok(())
     }
 
+    /// Lets go of an engine with a choice that was taken back. The next message starts one that never had it.
+    fn renew(&self, live: &mut Live) {
+        if live.stale && live.turn.is_none() && live.sent.is_empty() && live.background.is_empty() {
+            live.stale = false;
+            live.proc = None;
+            live.run = 0;
+            live.thread.mode_now = None;
+        }
+    }
+
+    /// Looks again at pull requests whose tests are still going, so the window tells when they are done.
+    async fn follow_checks(self: &Arc<Self>) {
+        let all: Vec<_> = held(&self.lives).values().cloned().collect();
+        for live in all {
+            let live = live.lock().await;
+            let going = live.thread.pr.as_ref().is_some_and(|p| p["checks"] == "running" && p["state"] == "OPEN");
+            if going && !live.thread.archived && live.turn.is_none() {
+                self.look_at_git(&live);
+            }
+        }
+    }
+
     pub async fn stop_idle(&self, after: i64) {
         let all: Vec<_> = held(&self.lives).values().cloned().collect();
         for live in all {
@@ -631,6 +743,11 @@ impl Threads {
                 }
             }
         }
+    }
+
+    pub async fn has_engine(&self, id: &str) -> bool {
+        let Ok(live) = self.get(id) else { return false };
+        live.lock().await.proc.is_some()
     }
 
     pub async fn shut_down(&self) {
@@ -650,8 +767,14 @@ impl Threads {
         match m["type"].as_str().unwrap_or("") {
             "control_response" if m["response"]["request_id"] == "init" => {
                 let r = &m["response"]["response"];
-                let about = json!({ "models": r["models"], "commands": r["commands"], "mode": r["current_permission_mode"] });
-                *held(&self.engine) = about.clone();
+                let mut about = json!({ "models": r["models"], "commands": r["commands"], "mode": r["current_permission_mode"] });
+                let mut engine = held(&self.engine);
+                if live.thread.mode.is_some() {
+                    // Started with a choice of its own, so this says nothing about what is usual.
+                    about["mode"] = engine["mode"].clone();
+                }
+                *engine = about.clone();
+                drop(engine);
                 self.say(json!({ "t": "engine", "data": about }));
             }
             "control_response" if m["response"]["subtype"] == "error" => {
@@ -729,6 +852,8 @@ impl Threads {
                     if live.turn.is_some() && live.first != item {
                         live.left.push(unread);
                     }
+                    live.thread.unsent = self.store.unsent(&live.thread.id).unwrap_or(live.thread.unsent);
+                    self.changed(live);
                 }
             }
             _ => {}
@@ -742,6 +867,10 @@ impl Threads {
                 live.thread.session = text("session_id").or(live.thread.session.take());
                 live.thread.model_now = text("model");
                 live.thread.mode_now = text("permissionMode");
+                if let (true, Some(cwd)) = (live.thread.copy, text("cwd")) {
+                    live.thread.cwd = cwd;
+                    live.thread.copy = false;
+                }
                 // The engine can start a turn of its own, when something it left running is done.
                 live.turn.get_or_insert(now());
                 live.thread.activity = None;
@@ -879,7 +1008,7 @@ impl Threads {
                 }
             }
             if let Some(url) = opened_pull_request(live.open.get(&item).map(|i| &i.body), &said) {
-                live.thread.pr = Some(json!({ "url": url }));
+                live.thread.pr = Some(json!({ "url": url, "mine": true }));
             }
             let status = match (block["is_error"] == true, live.stopping) {
                 (true, true) => "stopped",
@@ -968,13 +1097,16 @@ impl Threads {
         live.stopping = false;
         let result = if std::mem::take(&mut live.read_now) && result == "stopped" { "interrupted" } else { result };
         live.tools.clear();
-        live.asks.clear();
+        // Something it left running in the background may still wait for its answer when the turn is done.
+        if result != "done" || live.proc.is_none() {
+            self.refuse_asks(live);
+        }
         // Messages it has not read yet start the next turn, or are given back when there is no engine to read them.
         let engine = live.proc.is_some();
         let waiting: HashSet<i64> = live.sent.values().copied().collect();
         let open: Vec<i64> = live.open.keys().copied().collect();
         for id in open {
-            if engine && waiting.contains(&id) {
+            if engine && waiting.contains(&id) || live.asks.values().any(|a| *a == id) {
                 continue;
             }
             self.edit(live, id, false, |b| {
@@ -988,6 +1120,7 @@ impl Threads {
             live.sent.clear();
             live.withdrawn.clear();
         }
+        live.thread.error = error.as_deref().map(|e| clip_str(e, 300));
         self.add(live, Body::Turn { ms, result: result.into(), error });
         let first = live.first;
         let unread = |i: &&Item| matches!(&i.body, Body::User { status, .. } if status != "read") && i.id != first;
@@ -1000,18 +1133,22 @@ impl Threads {
             if let (true, Body::User { uuid, .. }) = (waits, &moved.body) {
                 live.sent.insert(uuid.clone(), moved.id);
                 live.open.insert(moved.id, moved);
-            } else {
-                live.thread.unsent += 1;
             }
         }
-        live.thread.wants = None;
+        live.thread.unsent = self.store.unsent(&live.thread.id).unwrap_or(live.thread.unsent);
+        live.thread.wants = wants(live);
         live.thread.question = last_question(&std::mem::take(&mut live.said)).filter(|_| result == "done");
         live.thread.asked = live.thread.question.is_some();
-        live.thread.state = if result == "failed" { State::Failed } else { State::Idle };
+        live.thread.state = match result {
+            "failed" => State::Failed,
+            _ if live.asks.is_empty() => State::Idle,
+            _ => State::NeedsYou,
+        };
         live.thread.activity = None;
         // Whoever stopped it knows already.
         live.thread.unread = !matches!(result, "stopped" | "interrupted");
         live.thread.updated = now();
+        self.renew(live);
         self.changed(live);
         // A failed SSH startup must not immediately trigger another connection.
         if engine || !live.thread.cwd.starts_with("ssh://") {
@@ -1046,20 +1183,36 @@ impl Threads {
     /// itself is followed by its address: agents often work in a copy of the folder, on another branch than the folder's.
     fn look_at_git(self: &Arc<Self>, live: &Live) {
         let (hub, id, cwd) = (self.clone(), live.thread.id.clone(), live.thread.cwd.clone());
-        let known = live.thread.pr.as_ref().and_then(|p| p["url"].as_str()).map(String::from);
+        let known = live.thread.pr.as_ref().filter(|p| p["mine"] == true).and_then(|p| p["url"].as_str()).map(String::from);
         tokio::spawn(async move {
+            if !hub.trusts(&cwd).unwrap_or(false) {
+                return;
+            }
             let Some(mut branch) = run(&cwd, "git", &["branch", "--show-current"]).await.filter(|b| !b.is_empty()) else { return };
             let mut ask = vec!["pr", "view"];
             ask.extend(known.as_deref());
-            ask.extend(["--json", "number,title,url,state,isDraft,headRefName"]);
-            let found = run(&cwd, "gh", &ask).await.and_then(|p| serde_json::from_str::<Value>(&p).ok());
+            ask.extend(["--json", "number,title,url,state,isDraft,headRefName,statusCheckRollup"]);
+            let mut found = run(&cwd, "gh", &ask).await.and_then(|p| serde_json::from_str::<Value>(&p).ok());
+            if let Some(pr) = &mut found {
+                pr["checks"] = checks(&pr["statusCheckRollup"]).into();
+                pr["statusCheckRollup"].take();
+                if known.is_some() {
+                    pr["mine"] = true.into();
+                }
+            }
             if let Some(of_pr) = found.as_ref().and_then(|p| p["headRefName"].as_str()) {
                 branch = of_pr.into();
             }
             let Ok(live) = hub.get(&id) else { return };
             let mut live = live.lock().await;
-            // No answer about a known one means no network, not that it is gone.
-            let pr = found.or(live.thread.pr.clone());
+            let old = live.thread.pr.clone();
+            // The agent opened one while this was looked up.
+            if old.as_ref().is_some_and(|p| p["mine"] == true && p["url"].as_str() != known.as_deref()) {
+                return;
+            }
+            // No answer means no network, not that it is gone, as long as the folder is on the same branch.
+            let same = known.is_some() || live.thread.branch.as_ref() == Some(&branch);
+            let pr = found.or(old.filter(|_| same));
             if live.thread.branch.as_ref() != Some(&branch) || live.thread.pr != pr {
                 live.thread.branch = Some(branch);
                 live.thread.pr = pr;
@@ -1067,6 +1220,19 @@ impl Threads {
             }
         });
     }
+}
+
+/// What the tests on a pull request have come to: failed as soon as one has, running, passed, or nothing when it has none.
+fn checks(all: &Value) -> Option<&'static str> {
+    let all = all.as_array().filter(|a| !a.is_empty())?;
+    // A test run says how it went in `conclusion`, other services in `state`.
+    let of = |c: &Value| ["conclusion", "state", "status"].iter().find_map(|k| c[*k].as_str().filter(|s| !s.is_empty()).map(String::from));
+    let said: Vec<String> = all.iter().filter_map(of).collect();
+    let any = |words: &[&str]| said.iter().any(|s| words.contains(&s.as_str()));
+    if any(&["FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "CANCELLED", "ACTION_REQUIRED"]) {
+        return Some("failed");
+    }
+    Some(if said.iter().all(|s| ["SUCCESS", "NEUTRAL", "SKIPPED"].contains(&s.as_str())) { "passed" } else { "running" })
 }
 
 /// The address `gh pr create` answered with.
@@ -1157,6 +1323,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tests_on_a_pull_request_are_told_as_one() {
+        let run = |status: &str, conclusion: &str| json!({ "status": status, "conclusion": conclusion });
+        let (ok, going, bad) = (run("COMPLETED", "SUCCESS"), run("IN_PROGRESS", ""), run("COMPLETED", "FAILURE"));
+        assert_eq!(checks(&json!([])), None);
+        assert_eq!(checks(&json!([ok, { "state": "SUCCESS" }, run("COMPLETED", "SKIPPED")])), Some("passed"));
+        assert_eq!(checks(&json!([ok, going])), Some("running"));
+        assert_eq!(checks(&json!([going, bad])), Some("failed"));
+        assert_eq!(checks(&json!([{ "state": "PENDING" }])), Some("running"));
+    }
+
+    #[test]
     fn finds_the_pull_request_the_agent_opened() {
         let tool = |command: &str| Body::Tool {
             tool_id: "t".into(),
@@ -1182,7 +1359,8 @@ mod tests {
         let path = dir.path().join("test.db");
         let threads = Threads::new(Store::open(&path)?)?;
         let folder = tempfile::tempdir()?;
-        let thread = threads.create(&folder.path().to_string_lossy(), None, None, "test").await?;
+        threads.trust(&folder.path().to_string_lossy())?;
+        let thread = threads.create(&folder.path().to_string_lossy(), None, None, false, "test").await?;
         folder.close()?; // No agent may start, even if a broken implementation gets past the write.
         let db = rusqlite::Connection::open(path)?;
         db.execute_batch("CREATE TRIGGER reject_item BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT, 'full'); END;")?;
@@ -1207,7 +1385,8 @@ mod tests {
         let cwd = "ssh://example.invalid/tmp";
         let before = threads.runs.load(Ordering::Relaxed);
         threads.prepare(cwd, None, None).await?;
-        let thread = threads.create(cwd, None, None, "test").await?;
+        threads.trust(cwd)?;
+        let thread = threads.create(cwd, None, None, false, "test").await?;
         threads.warm(&thread.id).await?;
         assert_eq!(threads.runs.load(Ordering::Relaxed), before);
         Ok(())

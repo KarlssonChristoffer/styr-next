@@ -20,6 +20,8 @@ pub struct Start<'a> {
     pub model: Option<&'a str>,
     pub mode: Option<&'a str>,
     pub resume: Option<&'a str>,
+    /// Lets Claude Code make a working copy of the folder and start in it.
+    pub copy: bool,
 }
 
 pub enum Out {
@@ -101,6 +103,9 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
             let program = find().context("Claude Code finns inte på datorn. Installera det och logga in, och försök igen.")?;
             let mut local = std::process::Command::new(program);
             local.args(args).current_dir(s.cwd);
+            if s.copy {
+                local.arg("--worktree");
+            }
             local
         }
     };
@@ -140,10 +145,13 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
         last.into_iter().collect::<Vec<_>>().join("\n")
     });
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut stdout = BufReader::new(stdout);
+        let mut line = vec![];
+        while stdout.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
+            let said = serde_json::from_str(&String::from_utf8_lossy(&line));
+            line.clear();
             // Anything that is not JSON is a stray print from a hook or a plugin.
-            if let Ok(value) = serde_json::from_str(&line) {
+            if let Ok(value) = said {
                 out(Out::Line(value)).await;
             }
         }

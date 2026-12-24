@@ -18,11 +18,11 @@
     const m = /claude-([a-z]+)-(\d+)(?:-(\d+))?/.exec(id);
     return m ? `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] && m[3].length < 3 ? `.${m[3]}` : ""}` : id;
   };
-  const usual = (now: string) => (now ? `Som i Claude Code (${now})` : "Som i Claude Code");
+  const usual = (now: string) => ({ value: null as string | null, name: "Som vanligt", about: now ? `Det du har valt i Claude Code, nu ${now}` : "Det du har valt i Claude Code" });
   const listed = $derived(styr.engine?.models ?? []);
-  const models = $derived([{ value: null as string | null, name: usual(modelNow && !model ? short(modelNow) : ""), about: "Det du har valt i dina egna inställningar" }, // The older ones, listed by their full name, would only make the choice longer.
+  const models = $derived([usual(modelNow && !model ? short(modelNow) : ""), // The older ones, listed by their full name, would only make the choice longer.
     ...listed.filter((m) => m.value !== "default" && (!m.value.startsWith("claude-") || m.value === model)).map((m) => ({ value: m.value as string | null, name: m.displayName, about: m.description }))]);
-  const modes = $derived([{ value: null as string | null, name: usual(MODES[(mode ? null : modeNow) ?? styr.engine?.mode ?? ""]?.name ?? ""), about: "Det du har valt i dina egna inställningar" }, ...Object.entries(MODES).map(([value, m]) => ({ value: value as string | null, ...m }))]);
+  const modes = $derived([usual(MODES[(mode ? null : modeNow) ?? styr.engine?.mode ?? ""]?.name ?? ""), ...Object.entries(MODES).map(([value, m]) => ({ value: value as string | null, ...m }))]);
   const modelName = $derived(model ? (listed.find((m) => m.value === model)?.displayName ?? short(model)) : modelNow ? short(modelNow) : (/(Opus|Sonnet|Haiku|Fable)( \d[\d.]*)?/.exec(listed.find((m) => m.value === "default")?.description ?? "")?.[0] ?? "Standardmodell"));
   const modeName = $derived(MODES[modeNow ?? mode ?? styr.engine?.mode ?? ""]?.name ?? "Som i Claude Code");
 </script>

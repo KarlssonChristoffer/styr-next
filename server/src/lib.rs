@@ -6,3 +6,4 @@ pub mod model;
 mod ssh;
 pub mod store;
 pub mod threads;
+pub mod trust;

@@ -24,14 +24,21 @@ fn ask(port: u16, method: &str, path: &str, token: &str) -> Option<String> {
     Some(said)
 }
 
-/// The port the server wrote down, when something that says it is Styr answers there.
+/// The port the server wrote down, when it runs and answers there.
 fn running(dir: &Path) -> Option<u16> {
+    // Styr's server holds this file. Without that, whatever answers on the port is something else.
+    if std::fs::File::options().write(true).open(dir.join("lock")).ok()?.try_lock().is_ok() {
+        return None;
+    }
     let port: u16 = std::fs::read_to_string(dir.join("port")).ok()?.trim().parse().ok()?;
     ask(port, "GET", "/health", "")?.contains("\"styr\"").then_some(port)
 }
 
-/// Stops the server, for the installer. Its file is free when this returns.
+/// Closes the window and stops the server, for the installer. Their files are free when this returns.
 fn quit(dir: &Path) {
+    // The window first: it starts the server again when it loses it.
+    #[cfg(windows)]
+    close_windows();
     let Some(port) = running(dir) else { return };
     let token = std::fs::read_to_string(dir.join("token")).unwrap_or_default();
     ask(port, "POST", "/api/quit", token.trim());
@@ -147,6 +154,39 @@ fn open_url(url: String) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+fn close_windows() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+    let class: Vec<u16> = "StyrWindow".encode_utf16().chain([0]).collect();
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(5) {
+        // SAFETY: the class name ends with a zero; the window handle is only used when it is one.
+        unsafe {
+            let window = FindWindowW(class.as_ptr(), std::ptr::null());
+            if window.is_null() {
+                return;
+            }
+            PostMessageW(window, WM_CLOSE, 0, 0);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Shows a folder in the computer's own file manager. Only folders: a file could be a program.
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    let path = std::fs::canonicalize(&path).ok().filter(|p| p.is_dir()).ok_or("Mappen finns inte längre")?;
+    let path = path.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program).arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Brings forward the window that is already open. False when there is none.
 #[cfg(windows)]
 fn show_open_window() -> bool {
@@ -177,7 +217,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .invoke_handler(tauri::generate_handler![server, open_url])
+        .invoke_handler(tauri::generate_handler![server, open_url, open_folder])
         .setup(|app| {
             use tauri::Manager;
             if let Some(window) = app.get_webview_window("main") {

@@ -17,10 +17,13 @@ test("a message that did not get through stays, says why, and can be sent again 
   vi.stubGlobal("fetch", answer(false, { error: "trasigt" }));
   styr.send("b", "hej", []);
   await vi.waitFor(() => expect(styr.outbox.b[0].error).toBe("trasigt"));
+  const saved = "outgoing:" + styr.outbox.b[0].uuid;
+  expect(JSON.parse(localStorage.getItem(saved)!).message.text).toBe("hej");
   const again = answer(true);
   vi.stubGlobal("fetch", again);
   await styr.deliver("b", styr.outbox.b[0].uuid);
   expect(styr.outbox.b[0].error).toBeNull();
+  expect(localStorage.getItem(saved)).toBeNull();
   const sent = JSON.parse((again.mock.calls[0] as unknown as [string, { body: string }])[1].body);
   expect(sent.uuid).toBe(styr.outbox.b[0].uuid);
 });

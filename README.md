@@ -2,7 +2,7 @@
 
 Ett fönster på min Windows-dator där jag startar en kodagent, ser vems tur det är och kan fortsätta i samma tråd. Första målet är en hel arbetsdag utan att behöva öppna en terminal för att förstå vad agenten gör.
 
-**Provversion 0.2.0.** [Min första arbetsdag](docs/PROJECT.md) · [Drift och säkerhet](docs/DRIFT.md) · [SSH](docs/STYR-SSH.md) · [För agenter](AGENTS.md)
+**Provversion 0.3.0.** [Min första arbetsdag](docs/PROJECT.md) · [Drift och säkerhet](docs/DRIFT.md) · [SSH](docs/STYR-SSH.md) · [För agenter](AGENTS.md)
 
 ## Prova på Windows
 
@@ -12,7 +12,7 @@ Ett fönster på min Windows-dator där jag startar en kodagent, ser vems tur de
 
 ## Första leveransen
 
-Den privata historiken börjar med en plan. Koden utgår från `ny-styr` vid `57b54c8`, SSH-servern `b83224c`, SSH-fönstret `0cd3c19` och uppföljningen `9c76242` i KarlssonChristoffer/styr. Gamla Hub ingår inte. Senare ändringar i det gamla repot förs inte över automatiskt.
+Den privata historiken börjar med en plan. Koden utgår från `ny-styr` vid `57b54c8`, SSH-servern `b83224c`, SSH-fönstret `0cd3c19` och uppföljningarna till och med `97a2145` i KarlssonChristoffer/styr. Gamla Hub ingår inte. Senare ändringar i det gamla repot förs inte över automatiskt.
 
 ## Utveckling
 

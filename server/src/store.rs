@@ -1,7 +1,8 @@
 //! Threads and what was said in them, in one SQLite file.
-use crate::model::{Body, Item, Thread, now};
+use crate::model::{Body, Image, Item, Thread};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -18,6 +19,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS items_by_thread ON items (thread, id);
              CREATE TABLE IF NOT EXISTS sent (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY AUTOINCREMENT, media TEXT NOT NULL, bytes BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS trusted (folder TEXT PRIMARY KEY);
              PRAGMA user_version = 1;",
         )?;
         Ok(Self(Mutex::new(db)))
@@ -76,34 +78,57 @@ impl Store {
         Ok(())
     }
 
-    /// The newest text in each thread that holds these words, as (thread, text).
+    /// The newest text in each thread that holds these words, given in small letters, as (thread, text).
     pub fn search(&self, words: &str) -> Result<Vec<(String, String)>> {
         let db = self.db();
-        let like = format!("%{}%", words.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-        let mut q = db.prepare_cached(
-            "SELECT thread, data ->> 'text', MAX(id) FROM items
-             WHERE data ->> 'kind' IN ('user', 'text') AND data ->> 'text' LIKE ?1 ESCAPE '\\' GROUP BY thread LIMIT 100",
-        )?;
-        let rows = q.query_map([like], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        // Compared here and not by SQLite, which only knows that A and a are the same letter, not Å and å.
+        let mut q =
+            db.prepare_cached("SELECT thread, data ->> 'text' FROM items WHERE data ->> 'kind' IN ('user', 'text') ORDER BY id DESC")?;
+        let mut rows = q.query([])?;
+        let mut found = vec![];
+        let mut seen = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let (thread, text): (String, String) = (row.get(0)?, row.get(1)?);
+            if !seen.contains(&thread) && text.to_lowercase().contains(words) {
+                seen.insert(thread.clone());
+                found.push((thread, text));
+            }
+        }
+        Ok(found)
     }
 
-    /// A retry only counts as a duplicate once the whole message is on disk.
-    pub fn accept(&self, thread: &str, uuid: &str, text: &str, pictures: &[crate::model::Image]) -> Result<Option<Item>> {
+    /// Messages in a thread that the agent never read.
+    pub fn unsent(&self, thread: &str) -> Result<usize> {
+        let count = "SELECT COUNT(*) FROM items WHERE thread = ?1 AND data ->> 'kind' = 'user' AND data ->> 'status' = 'failed'";
+        Ok(self.db().prepare_cached(count)?.query_row([thread], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    /// Takes in a message with its pictures, all of it or nothing. False when it is here already: the window sent it twice.
+    pub fn take_message(&self, thread: &str, item: &mut Item, pictures: &[Image]) -> Result<bool> {
         let mut db = self.db();
-        let tx = db.transaction()?;
-        if tx.execute("INSERT INTO sent (uuid, thread) VALUES (?1, ?2) ON CONFLICT(uuid) DO NOTHING", [uuid, thread])? == 0 {
-            return Ok(None);
+        let all = db.transaction()?;
+        let Body::User { uuid, images, .. } = &mut item.body else { return Ok(false) };
+        if all.execute("INSERT OR IGNORE INTO sent (uuid, thread) VALUES (?1, ?2)", params![*uuid, thread])? == 0 {
+            return Ok(false);
         }
-        let mut images = Vec::with_capacity(pictures.len());
-        for picture in pictures {
-            images.push(Self::insert_image(&tx, &picture.media, &picture.bytes)?);
+        for p in pictures {
+            images.push(Self::insert_image(&all, &p.media, &p.bytes)?);
         }
-        let body = Body::User { uuid: uuid.into(), text: text.into(), images, status: "sending".into() };
-        let mut item = Item { id: 0, ts: now(), body };
-        Self::insert_item(&tx, thread, &mut item)?;
-        tx.commit()?;
-        Ok(Some(item))
+        Self::insert_item(&all, thread, item)?;
+        all.commit()?;
+        Ok(true)
+    }
+
+    pub fn trust(&self, folder: &str) -> Result<()> {
+        self.db().execute("INSERT OR IGNORE INTO trusted (folder) VALUES (?1)", [folder])?;
+        Ok(())
+    }
+
+    pub fn trusted(&self) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut q = db.prepare_cached("SELECT folder FROM trusted")?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn add_image(&self, media: &str, bytes: &[u8]) -> Result<i64> {

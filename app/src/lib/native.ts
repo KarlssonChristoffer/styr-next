@@ -37,3 +37,6 @@ export async function notify(title: string, body: string) {
   await getCurrentWindow().requestUserAttention(2);
   if ((await isPermissionGranted()) || (await requestPermission()) === "granted") sendNotification({ title, body });
 }
+
+/** Shows a folder in the computer's own file manager. */
+export const openFolder = (path: string) => invoke<void>("open_folder", { path });

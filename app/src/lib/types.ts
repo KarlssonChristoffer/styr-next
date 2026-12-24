@@ -24,13 +24,15 @@ export interface Thread {
   unread: boolean;
   /** What it waits for. */
   wants?: { what: "permission" | "question" | "plan"; tool: string; text: string } | null;
+  /** Why the last turn failed. */
+  error?: string | null;
   /** The question the last answer ended with. */
   question?: string | null;
   /** Messages the agent never read. */
   unsent?: number;
   branch: string | null;
   /** Only `url` until GitHub has been asked. */
-  pr: { url: string; number?: number; title?: string; state?: string; isDraft?: boolean } | null;
+  pr: { url: string; number?: number; title?: string; state?: string; isDraft?: boolean; checks?: "running" | "passed" | "failed" | null } | null;
 }
 
 interface Base {

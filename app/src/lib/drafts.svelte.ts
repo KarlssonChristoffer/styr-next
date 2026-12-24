@@ -1,3 +1,8 @@
+import type { Picture } from "./styr.svelte";
+
+/** Pictures added but not sent, per thread. Kept while the window is open. */
+export const pictures: Record<string, Picture[]> = {};
+
 const PREFIX = "draft:";
 /** What is written but not sent, per thread. Survives closing the window. */
 export const drafts = $state<Record<string, string>>(

@@ -3,7 +3,7 @@ import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread } from "./types";
 import { drafts, keep, recoveredFirst } from "./drafts.svelte";
-import { byNeed, shelf, wants } from "./words";
+import { byNeed, shelf, TESTS, wants } from "./words";
 
 export interface Picture {
   media: string;
@@ -17,6 +17,7 @@ export interface Outgoing {
   images: Picture[];
   error: string | null;
 }
+const AWAY = "Styrs server svarar inte just nu";
 type InThread = Extract<News, { thread: string }>;
 
 class Styr {
@@ -32,7 +33,7 @@ class Styr {
   current = $state<string | null>(null);
   talks = $state<Record<string, Talk>>({});
   outbox = $state<Record<string, Outgoing[]>>(restore());
-  /** Keeps the open thread where it was in the list when opening it marks it as read. */
+  /** Keeps the open thread where it is in the list until the user leaves it. */
   held = $state<string | null>(null);
   /** Set while a thread is opened to read an answer nobody has seen, so it opens at its start. */
   fresh: string | null = null;
@@ -47,6 +48,8 @@ class Styr {
 
   #server = { port: 0, token: "" };
   #ready = false;
+  /** The thread from last time has been opened again. */
+  #opened = false;
   #queue: News[] = [];
   #loading = new Map<string, InThread[]>();
   #more: InThread[] = [];
@@ -62,7 +65,6 @@ class Styr {
     }
     this.#connect(200);
     if (recoveredFirst) this.say("Utkastet är tillbaka. Kontrollera om tråden redan skapades innan du skickar igen.");
-    addEventListener("focus", () => this.#seen());
   }
 
   // ---- The line to the server ----
@@ -105,6 +107,8 @@ class Styr {
     this.link = "on";
     for (const news of this.#queue.splice(0)) this.hear(news);
     if (this.current) await this.#read(this.current);
+    else if (!this.#opened && this.threads[localStorage.open] && !this.threads[localStorage.open].archived) this.open(localStorage.open);
+    this.#opened = true;
   }
 
   async call(method: string, path: string, body?: unknown): Promise<any> {
@@ -113,7 +117,7 @@ class Styr {
       headers: { authorization: `Bearer ${this.#server.token}`, ...(body ? { "content-type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     }).catch(() => {
-      throw new Error("Styrs server svarar inte just nu");
+      throw new Error(AWAY);
     });
     const said = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(said.error ?? `Styr svarade ${r.status}`);
@@ -161,8 +165,7 @@ class Styr {
     if (news.t === "engine") {
       this.engine = news.data;
       localStorage.setItem("engine", JSON.stringify(news.data));
-    }
-    else if (news.t === "limit") this.limit = news.data;
+    } else if (news.t === "limit") this.limit = news.data;
     else if (news.t === "thread" || news.t === "item" || news.t === "drop") {
       if (news.t === "thread") this.#changed(news.data);
       this.#put(news);
@@ -190,8 +193,9 @@ class Styr {
   #changed(t: Thread) {
     const before = this.threads[t.id];
     this.threads[t.id] = t;
-    const looking = t.id === this.current && document.hasFocus();
-    if (looking && t.unread) this.#seen();
+    if (t.id === this.current && before && shelf(before) === "working") this.held = t.id;
+    const tests = t.pr?.checks;
+    if (before?.pr?.checks === "running" && (tests === "passed" || tests === "failed")) void native.notify(t.title, TESTS[tests]).catch(() => {});
     if (before && shelf(before) === "working" && shelf(t) === "you") {
       const body = t.state === "needs_you" ? wants(t) : t.state === "failed" ? "Avbröts av ett fel" : "Klar, det finns ett svar att läsa";
       void native.notify(t.title, body).catch(() => {});
@@ -229,17 +233,21 @@ class Styr {
     this.held = id && shelf(this.threads[id]) === "you" ? id : null;
     this.fresh = id && this.threads[id].unread && this.threads[id].state !== "needs_you" ? id : null;
     this.current = id;
-    if (!id) return;
-    if (!this.talks[id]) void this.#read(id);
-    this.#seen();
+    localStorage.open = id ?? "";
+    if (id && !this.talks[id]) void this.#read(id);
   }
 
-  #seen() {
+  /** The end of the open thread is on the screen, in a window the user has in front. */
+  seen() {
     const t = this.thread;
-    if (!t?.unread || t.state === "needs_you" && !document.hasFocus()) return;
+    if (!t?.unread) return;
     t.unread = false;
     void this.call("PATCH", `/api/threads/${t.id}`, { seen: true }).catch(() => {});
   }
+
+  /** Whether the user has said that agents may start in a folder, and whether it has git. Null when nobody could answer. */
+  folder = (cwd: string): Promise<{ trusted: boolean; git: boolean } | null> => this.call("GET", `/api/trust?${new URLSearchParams({ cwd })}`).catch(() => null);
+  trust = (cwd: string) => this.#ask("POST", "/api/trust", { cwd });
 
   /** Starts Claude Code while the user is still writing, so the answer comes sooner. */
   warm(id: string) {
@@ -251,17 +259,18 @@ class Styr {
     void this.call("POST", "/api/prepare", { cwd, model, mode }).catch(() => {});
   }
 
-  async create(cwd: string, text: string, images: Picture[], model: string | null, mode: string | null): Promise<boolean> {
+  async create(cwd: string, text: string, images: Picture[], model: string | null, mode: string | null, copy = false): Promise<boolean> {
     try {
       localStorage.setItem("creating", text);
-      const { id } = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, uuid: crypto.randomUUID() });
+      const { id } = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, copy, uuid: crypto.randomUUID() });
       await this.#read(id);
-      this.held = null;
+      this.held = id;
       // What was written while the thread was being made belongs in it.
       keep(id, drafts.new ?? "");
       keep("new", "");
       this.fresh = null;
       this.current = id;
+      localStorage.open = id;
       this.folders = [cwd, ...this.folders.filter((f) => f !== cwd)];
       return true;
     } catch (e) {
@@ -273,7 +282,6 @@ class Styr {
   }
 
   send(id: string, text: string, images: Picture[]) {
-    if (this.held === id) this.held = null;
     const out: Outgoing = { uuid: crypto.randomUUID(), text, images, error: null };
     if (!remember(id, out)) this.say("Utrymmet är slut. Håll fönstret öppet tills meddelandet kommit fram.");
     this.outbox[id] = [...(this.outbox[id] ?? []), out];
@@ -302,14 +310,13 @@ class Styr {
   withdraw = (id: string, uuid: string) => this.#ask("POST", `/api/threads/${id}/withdraw`, { uuid });
   again = (id: string, uuid: string) => this.#ask("POST", `/api/threads/${id}/again`, { uuid });
   answer(id: string, body: { request: string; choice: string; message?: string; answers?: Record<string, string> }) {
-    if (this.held === id) this.held = null;
     return this.#ask("POST", `/api/threads/${id}/answer`, body);
   }
   change = (id: string, patch: Json) => this.#ask("PATCH", `/api/threads/${id}`, patch);
 
   async finish(id: string) {
     if (!(await this.change(id, { archived: true }))) return;
-    if (this.current === id) this.open(this.waiting().find((t) => t.id !== id && !t.archived)?.id ?? null);
+    if (this.current === id) this.open(null);
     this.say(`"${this.threads[id].title}" är avslutad`, async () => {
       if (await this.change(id, { archived: false })) this.open(id);
     });

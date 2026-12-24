@@ -1,6 +1,6 @@
 //! The only way in. Every call shows the token, comes from this computer and, from a browser, from Styr's own window.
-use crate::model::Item;
-use crate::threads::{self, Image, Threads};
+use crate::model::{Image, Item};
+use crate::threads::{self, Threads};
 use anyhow::{Context, Result};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -42,6 +42,7 @@ pub fn router(app: App) -> Router {
         .route("/api/state", get(state))
         .route("/api/threads", post(create))
         .route("/api/prepare", post(prepare))
+        .route("/api/trust", get(trusts).post(trust))
         .route("/api/threads/{id}", get(read).patch(change))
         .route("/api/threads/{id}/send", post(send))
         .route("/api/threads/{id}/stop", post(stop))
@@ -111,7 +112,7 @@ type Answer = Result<Json<Value>, Failed>;
 async fn state(State(app): State<App>) -> Json<Value> {
     let t = &app.threads;
     let threads = t.list().await;
-    let folders = folders(&threads.iter().map(|t| t.cwd.clone()).collect::<Vec<_>>());
+    let folders = folders(&threads.iter().map(|t| project(&t.cwd)).collect::<Vec<_>>());
     let engine = t.engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let limit = t.limit.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Json(json!({
@@ -122,6 +123,15 @@ async fn state(State(app): State<App>) -> Json<Value> {
         "claude": crate::claude::find().is_some(),
         "version": env!("CARGO_PKG_VERSION"),
     }))
+}
+
+/// The project a folder belongs to: a working copy that Claude Code made lies inside its project.
+fn project(cwd: &str) -> String {
+    if cwd.starts_with("ssh://") {
+        return cwd.into();
+    }
+    let slashes = cwd.replace('\\', "/");
+    slashes.find("/.claude/worktrees/").map_or(cwd, |at| &cwd[..at]).into()
 }
 
 /// Folders to pick from: those with threads first, then those Claude Code has been used in.
@@ -160,6 +170,8 @@ fn recent_folders(used: &[String], known: &[String]) -> Vec<String> {
 
 #[test]
 fn remote_folders_preserve_case_and_slashes() {
+    let remote = "ssh://box/tmp/Repo/.claude/worktrees/test";
+    assert_eq!(project(remote), remote);
     let paths = ["ssh://box/tmp/Repo", "ssh://box/tmp/repo", "ssh://box/tmp/Repo"].map(String::from);
     assert_eq!(recent_folders(&paths, &[]), paths[..2]);
 }
@@ -194,13 +206,16 @@ struct New {
     cwd: String,
     model: Option<String>,
     mode: Option<String>,
+    /// In a working copy of its own.
+    #[serde(default)]
+    copy: bool,
     #[serde(flatten)]
     first: Sent,
 }
 
 async fn create(State(app): State<App>, Json(new): Json<New>) -> Answer {
     let pictures = images(new.first.images)?;
-    let thread = app.threads.create(&new.cwd, new.model, new.mode, &new.first.text).await?;
+    let thread = app.threads.create(&new.cwd, new.model, new.mode, new.copy, &new.first.text).await?;
     app.threads.send(&thread.id, &new.first.uuid, &new.first.text, pictures).await?;
     Ok(Json(json!({ "id": thread.id })))
 }
@@ -218,15 +233,35 @@ async fn prepare(State(app): State<App>, Json(s): Json<Soon>) -> Answer {
 }
 
 #[derive(Deserialize)]
+struct Folder {
+    cwd: String,
+}
+
+/// Whether agents may start in a folder without asking the user first, and whether git can make copies of it.
+async fn trusts(State(app): State<App>, Query(f): Query<Folder>) -> Answer {
+    let git = crate::ssh::parse(&f.cwd)?.is_none() && std::path::Path::new(&f.cwd).ancestors().any(|a| a.join(".git").exists());
+    Ok(Json(json!({ "trusted": app.threads.trusts(&f.cwd)?, "git": git })))
+}
+
+async fn trust(State(app): State<App>, Json(f): Json<Folder>) -> Answer {
+    app.threads.trust(&f.cwd)?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
 struct Find {
     cwd: String,
     q: String,
 }
 
 /// Files in a folder that git knows or would add, best match first, for `@` in the message box.
-async fn files(Query(f): Query<Find>) -> Json<Value> {
-    let listed =
-        threads::run(&f.cwd, "git", &["-c", "core.quotepath=off", "ls-files", "-co", "--exclude-standard"]).await.unwrap_or_default();
+async fn files(State(app): State<App>, Query(f): Query<Find>) -> Json<Value> {
+    if !app.threads.trusts(&f.cwd).unwrap_or(false) {
+        return Json(json!([]));
+    }
+    // A folder can name a program of its own for git to run here (`core.fsmonitor`). Not for a list of files.
+    let args = ["-c", "core.fsmonitor=false", "-c", "core.quotepath=off", "ls-files", "-co", "--exclude-standard"];
+    let listed = threads::run(&f.cwd, "git", &args).await.unwrap_or_default();
     let q = f.q.to_lowercase().replace('\\', "/");
     let mut found: Vec<(usize, usize, &str)> = listed
         .lines()

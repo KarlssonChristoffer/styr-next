@@ -15,7 +15,7 @@ export function steps(items: Item[]): Step[] {
   for (const t of items) {
     if (t.kind !== "tool" || t.status === "failed") continue;
     if (t.name === "TodoWrite") {
-      list = new Map((t.input?.todos ?? []).map((x: any, i: number) => [String(i), { text: String(x.content ?? ""), state: x.status ?? "pending" }]));
+      list = new Map((Array.isArray(t.input?.todos) ? t.input.todos : []).map((x: any, i: number) => [String(i), { text: String(x.content ?? ""), state: x.status ?? "pending" }]));
     } else if (t.name === "TaskCreate") {
       // A new list after a finished one starts over.
       if (list.size && [...list.values()].every((s) => s.state === "completed")) list.clear();

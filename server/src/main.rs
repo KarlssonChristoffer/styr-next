@@ -44,6 +44,20 @@ fn tie_children() -> Result<()> {
     Ok(())
 }
 
+/// Held as long as this server runs. The window looks at it before it gives anyone its key: a stranger can answer on the
+/// port, but not hold a file in the user's folder.
+async fn hold(dir: &Path) -> Result<std::fs::File> {
+    let file = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join("lock"))?;
+    for _ in 0..40 {
+        // A window that looks holds it for a blink.
+        if file.try_lock().is_ok() {
+            return Ok(file);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("En annan av Styrs servrar använder {}", dir.display())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let dir = home()?;
@@ -60,6 +74,7 @@ async fn serve(dir: &Path) -> Result<()> {
     // First of all: a second server stops here, before it touches the threads of the first.
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("Port {port} är upptagen"))?;
     let port = listener.local_addr()?.port();
+    let _held = hold(dir).await?;
     #[cfg(windows)]
     if let Err(e) = tie_children() {
         eprintln!("styrd: {e:#}");

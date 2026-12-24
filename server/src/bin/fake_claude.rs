@@ -19,6 +19,7 @@ struct Fake {
     waiting: VecDeque<Value>,
     session: String,
     mode: String,
+    cwd: String,
     n: u32,
     /// Slows everything down to a human pace, for looking at the window.
     pace: u64,
@@ -225,6 +226,16 @@ fn words(m: &Value) -> String {
     m["message"]["content"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(" ")
 }
 
+/// Its folder, or with `--worktree` a new one inside it, as the real one makes.
+fn cwd() -> String {
+    let mut dir = std::env::current_dir().unwrap_or_default();
+    if std::env::args().any(|a| a == "--worktree") {
+        dir = dir.join(".claude").join("worktrees").join(format!("kopia-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+    }
+    dir.to_string_lossy().into()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
@@ -247,6 +258,7 @@ fn main() {
         waiting: VecDeque::new(),
         session: resumed.unwrap_or_else(|| format!("fake-{}", std::process::id())),
         mode: after("--permission-mode").unwrap_or_else(|| "auto".into()),
+        cwd: cwd(),
         n: 0,
         pace,
     };
@@ -261,7 +273,7 @@ fn main() {
         };
         say(json!({"type":"command_lifecycle","command_uuid":m["uuid"],"state":"started"}));
         say(
-            json!({"type":"system","subtype":"init","session_id":me.session,"model":after("--model").unwrap_or_else(|| "claude-fake".into()),"permissionMode":me.mode}),
+            json!({"type":"system","subtype":"init","session_id":me.session,"model":after("--model").unwrap_or_else(|| "claude-fake".into()),"permissionMode":me.mode,"cwd":me.cwd}),
         );
         say(json!({"type":"system","subtype":"status","status":"requesting"}));
         let failed = words(&m).to_lowercase().contains("fel");
