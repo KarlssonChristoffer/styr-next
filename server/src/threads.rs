@@ -2,6 +2,7 @@
 //! window as a numbered message, so a window that missed one notices and reads the thread again.
 use crate::claude::{self, Answer, Out, Proc, Stage, Start};
 use crate::copy::{self, Copying};
+use crate::identity;
 use crate::model::{Activity, Body, Image, Item, State, Thread, clip, clip_str, last_question, now, title_of};
 use crate::store::Store;
 use crate::trust;
@@ -138,6 +139,14 @@ pub struct Live {
 }
 
 impl Live {
+    /// A failed spawn also leaves a planned copy. Never adopt the project now at that path.
+    fn copy_project(&self) -> Result<&str> {
+        self.thread.project.as_deref().context(
+            "Nothing was sent. Styr cannot be sure this is the original project. Check the folder and any earlier work in \
+             .claude/worktrees, then start a new thread.",
+        )
+    }
+
     /// Resolve a window decision only among this thread's open requests, under the thread lock.
     fn decision(&self, decision: &str) -> Option<(String, i64)> {
         self.asks.iter().find_map(|(engine_id, &id)| {
@@ -545,6 +554,7 @@ impl Threads {
             cwd: cwd.into(),
             copy: false,
             copying: None,
+            project: None,
             model,
             mode,
             model_now: None,
@@ -638,13 +648,13 @@ impl Threads {
         let beginning = match self.beginning.try_lock() {
             Ok(guard) => guard,
             Err(_) => {
-                if let Some(thread) = self.store.thread_of_message(uuid)? {
+                if let Some(thread) = self.store.thread_of_message(uuid, text, &images)? {
                     return Ok(thread);
                 }
                 self.beginning.lock().await
             }
         };
-        if let Some(thread) = self.store.thread_of_message(uuid)? {
+        if let Some(thread) = self.store.thread_of_message(uuid, text, &images)? {
             return Ok(thread);
         }
         let mut live = self.new_thread(cwd, model, mode, copy, text).await?;
@@ -691,6 +701,7 @@ impl Threads {
         l.spare = false;
         l.thread.copy = copy;
         l.thread.copying = copy.then_some(Copying::Planned);
+        l.thread.project = if copy { identity::of(cwd) } else { None };
         l.thread.title = title_of(title);
         l.thread.created = now();
         l.thread.updated = now();
@@ -786,7 +797,7 @@ impl Threads {
             return Ok(None);
         }
         let name = copy::name(&live.thread.id);
-        if let Some(found) = copy::left(&live.thread.cwd, &name, live.thread.copying).await? {
+        if let Some(found) = copy::left(&live.thread.cwd, &name, live.thread.copying, live.copy_project()?).await? {
             // From disk, since their locks may be held. One that is put away has no agent.
             let others = self.store.threads()?;
             if others.iter().any(|t| t.id != live.thread.id && !t.archived && copy::inside(&t.cwd, &found)) {
@@ -799,6 +810,7 @@ impl Threads {
             live.thread.cwd = found.to_string_lossy().into();
             live.thread.copy = false;
             live.thread.copying = None;
+            live.thread.project = None;
             let text = "Styr continues in the separate copy from the interrupted start. The agent may already have worked there.";
             self.add(live, Body::Note { text: text.into() });
             self.changed(live);
@@ -908,6 +920,10 @@ impl Threads {
         let mut live = live.lock().await;
         self.still_open()?;
         let (item, body) = self.unread(id, uuid)?;
+        if live.thread.copy {
+            // Reject before replacing the original message and its receipt.
+            copy::is_own(&live.thread.cwd, &copy::name(id), live.copy_project()?)?;
+        }
         let Body::User { text, images, .. } = body else { bail!("Message not found.") };
         let mut pictures = vec![];
         for &image in &images {
@@ -917,7 +933,7 @@ impl Threads {
         let next = uuid::Uuid::new_v4().to_string();
         let body = Body::User { uuid: next.clone(), text: text.clone(), images, status: "sending".into() };
         let mut replacement = Item { id: 0, ts: now(), body };
-        live.thread.unsent = self.store.retry_message(id, item, &mut replacement)?;
+        live.thread.unsent = self.store.retry_message(id, item, uuid, &mut replacement)?;
         live.left.retain(|pending| pending.id != item);
         self.say_in(&mut live, json!({ "t": "drop", "id": item }));
         self.deliver(&mut live, &next, &text, &pictures, replacement).await
@@ -1411,6 +1427,7 @@ impl Threads {
                     live.thread.cwd = cwd;
                     live.thread.copy = false;
                     live.thread.copying = None;
+                    live.thread.project = None;
                 }
                 // The engine can start a turn of its own, when something it left running is done.
                 live.turn.get_or_insert(now());

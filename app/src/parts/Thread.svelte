@@ -33,9 +33,9 @@
 
   $effect(() => composer.focus());
 
-  function send(text: string, images: Picture[]): void | Promise<boolean> {
+  function send(text: string, images: Picture[], uuid?: string): void | false | Promise<boolean> {
     if (ask && card && !images.length) return card.words(text);
-    styr.send(thread.id, text, images);
+    if (!styr.send(thread.id, text, images, uuid)) return false;
     transcript.toEnd();
   }
   function finish() {

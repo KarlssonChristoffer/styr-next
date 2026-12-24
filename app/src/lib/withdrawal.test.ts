@@ -76,7 +76,7 @@ test("no receipt means no copy in the composer after a retry replaced the UUID",
 
 test("a full store keeps an interrupted first message until the draft can be saved", async () => {
   const first = await boot();
-  await first.beginCreation("B", b.images);
+  await first.beginCreation("B", b.images, []);
   await first.keep("new", "C", c);
   const original = Object.keys(localStorage).find(k => k.endsWith(":new"))!;
   const before = localStorage.getItem(original);
@@ -172,7 +172,10 @@ test("a second first send cannot replace an in-flight creation, and edits during
   } } });
   let accepted!: (r: Response) => void;
   const fetch = vi.fn().mockReturnValueOnce(new Promise<Response>(resolve => accepted = resolve))
-    .mockResolvedValue(Response.json({ rev: 1, items: [] }));
+    .mockImplementation(async () => {
+      const first = JSON.parse(fetch.mock.calls[0][1].body);
+      return Response.json({ rev: 1, items: [{ ...first, kind: "user" }] });
+    });
   vi.stubGlobal("fetch", fetch);
   const started = styr.create("/tmp/example", "A", [], null, null);
   await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
@@ -374,6 +377,22 @@ test("an edit waiting for its lock resumes only for its server and keeps pending
   expect(after.hasWithdrawals("a")).toBe(false);
 });
 
+test("two acknowledged edits based on the same saved revision survive a delayed storage update", async () => {
+  const a = await boot();
+  await a.keep("a", "base", c);
+  const key = Object.keys(localStorage).find(k => k.endsWith(":a"))!;
+  const base = localStorage.getItem(key)!;
+  const other = await boot();
+  expect(await a.keep("a", "mine", b.images)).toBe(true);
+  localStorage.setItem(key, base);
+  expect(await other.keep("a", "theirs", c)).toBe(true);
+  a.checkpointDrafts();
+  const resumed = await boot();
+  expect(resumed.drafts.a).toBe("theirs");
+  expect(resumed.pictures.a).toEqual(c);
+  expect(resumed.localCopies.a).toEqual({ text: "mine", images: b.images });
+});
+
 test("a newer write from another window beats a reload checkpoint", async () => {
   const first = await boot();
   await first.keep("a", "old");
@@ -463,4 +482,15 @@ test("a partial image checkpoint can be copied but never replaces a newer draft"
   const after = await boot();
   expect(after.incomplete.a).toBeUndefined();
   expect(after.drafts.a).toBe("newer");
+});
+
+test("a second confirmed first send has no unsaved draft when the other window already cleared it", async () => {
+  const first = await boot();
+  await first.keep("new", "start");
+  await first.beginCreation("start", [], []);
+  const second = await boot();
+  first.endCreation(true);
+  await first.keep("new", "");
+  await second.keep("new", "");
+  expect(await second.transferNewDraft("a")).toBe("done");
 });

@@ -40,6 +40,10 @@ pub struct Thread {
     /// How far that has come, while `copy` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copying: Option<crate::copy::Copying>,
+    /// Which project `cwd` was when the thread was made, while `copy` is true. See `identity.rs`. None is from a version that
+    /// did not save it, or from a file system that cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// None means what the user's own Claude Code settings say.
     pub model: Option<String>,
     pub mode: Option<String>,
