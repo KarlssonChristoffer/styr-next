@@ -80,6 +80,15 @@ pub struct Thread {
     /// The user has had the command for going on in a terminal, so somebody else may have the conversation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal: bool,
+    /// How far the user has been told of what others have added to the conversation, by Claude Code's own times. None: since `created`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followed: Option<i64>,
+    /// The user took back a chosen mode, and no agent has started since. The conversation itself may still end in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mode_dropped: bool,
+    /// The agent rests, but something it started still runs or waits. Only true while the agent runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
     pub branch: Option<String>,
     pub pr: Option<Value>,
 }

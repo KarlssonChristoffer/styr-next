@@ -65,6 +65,8 @@ fn places(home: &Path, folder: &str) -> Vec<PathBuf> {
         found.push(projects.join(own));
     }
     let mut seen = std::collections::HashSet::new();
+    // A link could lead to the conversations of any folder, or to files that are none.
+    found.retain(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()));
     // A disk that takes A for a would give the same one twice.
     found.retain(|p| seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone())));
     found
@@ -90,7 +92,7 @@ pub fn list(home: &Path, folder: &str, wanted: &dyn Fn() -> bool) -> (Vec<Conver
             return (told, true);
         }
         if let Some((words, started)) = beginning(&path, folder)
-            && told.iter().all(|c| c.id != id)
+            && told.iter().all(|c| !same(&c.id, &id))
         {
             told.push(Conversation { id, words, started, updated });
         }
@@ -106,8 +108,20 @@ pub fn is_in(home: &Path, folder: &str, id: &str) -> bool {
 /// The size and time of a conversation's file, to tell cheaply that nothing was added.
 pub type Stamp = (u64, SystemTime);
 
-/// When something was last said in a conversation. None when that cannot be told, or when its file still has the stamp given.
-pub fn latest(home: &Path, folder: &str, id: &str, known: Option<Stamp>) -> Option<(i64, Stamp)> {
+/// The end of a conversation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Latest {
+    /// When something was last said.
+    pub said: i64,
+    /// The same, for what does not say that it came from a program. Styr's agent is one, a terminal is not.
+    pub typed: Option<i64>,
+    /// Whether anything says that it came from a program. Without that `typed` proves nothing: Styr's agent may not say it.
+    pub marked: bool,
+    pub stamp: Stamp,
+}
+
+/// None when it cannot be told, or when the file still has the stamp given.
+pub fn latest(home: &Path, folder: &str, id: &str, known: Option<Stamp>) -> Option<Latest> {
     // Goes into a path. The ids of Claude Code are UUIDs, and so is every one a user can choose.
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return None;
@@ -129,7 +143,16 @@ pub fn latest(home: &Path, folder: &str, id: &str, known: Option<Stamp>) -> Opti
         let answer = e["type"] == "assistant" && e["isSidechain"] != true && e["message"]["model"] != "<synthetic>";
         answer || words(e).is_some()
     });
-    Some((said.filter_map(|e| time(e["timestamp"].as_str()?)).max()?, stamp))
+    let mut found = Latest { said: i64::MIN, typed: None, marked: false, stamp };
+    for (at, entry) in said.filter_map(|e| Some((time(e["timestamp"].as_str()?)?, e))) {
+        found.said = found.said.max(at);
+        if program(&entry) {
+            found.marked = true;
+        } else {
+            found.typed = found.typed.max(Some(at));
+        }
+    }
+    (found.said != i64::MIN).then_some(found)
 }
 
 fn file(place: &Path, id: &str) -> PathBuf {
@@ -138,6 +161,15 @@ fn file(place: &Path, id: &str) -> PathBuf {
 
 fn regular(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// Whether two ids are one conversation. A disk can take A for a.
+pub fn same(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn program(entry: &Value) -> bool {
+    entry["entrypoint"].as_str().is_some_and(|e| e.starts_with("sdk"))
 }
 
 pub fn is_id(id: &str) -> bool {
@@ -157,7 +189,7 @@ fn beginning(path: &Path, folder: &str) -> Option<(Option<String>, Option<i64>)>
         read += got as u64;
         let Ok(entry) = serde_json::from_slice::<Value>(&line) else { continue };
         // Programs have conversations too, and Claude Code leaves them out of its own list. Styr's are in Styr.
-        if entry["entrypoint"].as_str().is_some_and(|e| e.starts_with("sdk")) {
+        if program(&entry) {
             return None;
         }
         if let (false, Some(cwd)) = (here, entry["cwd"].as_str()) {
@@ -351,6 +383,16 @@ mod tests {
         std::os::unix::fs::symlink(&moved, &real).expect("a link");
         assert_eq!(made.told(), []);
         assert!(!is_in(&made.home(), &made.folder, ID) && latest(&made.home(), &made.folder, ID, None).is_none());
+        // Nor is one in the place of the project's folder.
+        std::fs::remove_file(&real).expect("no link");
+        std::fs::rename(&moved, &real).expect("back");
+        assert_eq!(made.told().len(), 1);
+        let place = real.parent().expect("a place");
+        let away = made.dir.path().join("away");
+        std::fs::rename(place, &away).expect("a move");
+        std::os::unix::fs::symlink(&away, place).expect("a link");
+        assert_eq!(made.told(), []);
+        assert!(!is_in(&made.home(), &made.folder, ID) && latest(&made.home(), &made.folder, ID, None).is_none());
     }
 
     #[test]
@@ -372,9 +414,13 @@ mod tests {
         talk += &made.user(json!([{ "type": "tool_result", "content": "ok" }])).replace(AT, "2026-01-02T05:00:00Z");
         talk += "{\"type\":\"assistant\",\"timestamp\":\"2026-01-02T06";
         made.write(ID, &talk);
-        let (at, stamp) = get(None).expect("the latest");
-        assert_eq!(Some(at), time("2026-01-02T04:00:00Z"));
-        assert_eq!(get(Some(stamp)), None, "nothing was added");
+        let found = get(None).expect("the latest");
+        assert_eq!((Some(found.said), found.typed, found.marked), (time("2026-01-02T04:00:00Z"), time("2026-01-02T04:00:00Z"), false));
+        assert_eq!(get(Some(found.stamp)), None, "nothing was added");
+        talk += &("\n".to_string() + &answer("2026-01-02T07:00:00Z", json!({ "entrypoint": "sdk-cli" })));
+        made.write(ID, &talk);
+        let found = get(None).expect("the latest");
+        assert_eq!((Some(found.said), found.typed, found.marked), (time("2026-01-02T07:00:00Z"), time("2026-01-02T04:00:00Z"), true));
         for id in ["", "../x", "a/b", r"a\b"] {
             assert_eq!(latest(&made.home(), &made.folder, id, None), None, "{id}");
         }

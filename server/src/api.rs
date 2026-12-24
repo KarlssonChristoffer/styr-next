@@ -108,7 +108,12 @@ impl<E: Into<anyhow::Error>> From<E> for Failed {
 }
 impl IntoResponse for Failed {
     fn into_response(self) -> Response {
-        (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("{:#}", self.0) }))).into_response()
+        let mut said = json!({ "error": format!("{:#}", self.0) });
+        if self.0.is::<threads::Unchecked>() {
+            // The window can offer to send with `closed`.
+            said["unchecked"] = json!("terminal");
+        }
+        (StatusCode::BAD_REQUEST, Json(said)).into_response()
     }
 }
 type Answer = Result<Json<Value>, Failed>;
@@ -190,6 +195,9 @@ struct Sent {
     text: String,
     #[serde(default)]
     images: Vec<SentImage>,
+    /// The user says that no terminal has the conversation, after Styr could not find out.
+    #[serde(default)]
+    closed: bool,
 }
 #[derive(Deserialize)]
 struct SentImage {
@@ -275,7 +283,7 @@ async fn earlier(State(app): State<App>, Query(f): Query<Folder>) -> Answer {
 }
 
 async fn terminal(State(app): State<App>, Path(id): Path<String>) -> Answer {
-    Ok(Json(json!({ "commands": app.threads.hand_over(&id).await? })))
+    Ok(Json(json!({ "commands": to_the_end(async move { app.threads.hand_over(&id).await }).await? })))
 }
 
 #[derive(Deserialize)]
@@ -351,7 +359,7 @@ async fn send(State(app): State<App>, Path(id): Path<String>, Json(m): Json<Sent
     let threads = app.threads.clone();
     let thread = id.clone();
     let uuid = m.uuid.clone();
-    to_the_end(async move { threads.send(&thread, &m.uuid, &m.text, pictures).await }).await?;
+    to_the_end(async move { threads.send_when(&thread, &m.uuid, &m.text, pictures, m.closed).await }).await?;
     receipt(&app, &id, &uuid, json!({}))
 }
 
@@ -414,10 +422,13 @@ struct Retry {
     uuid: String,
     #[serde(default)]
     confirm_uncertain: bool,
+    /// As in `Sent`.
+    #[serde(default)]
+    closed: bool,
 }
 
 async fn again(State(app): State<App>, Path(id): Path<String>, Json(w): Json<Retry>) -> Answer {
-    to_the_end(async move { app.threads.retry(&id, &w.uuid, w.confirm_uncertain).await }).await?;
+    to_the_end(async move { app.threads.retry_when(&id, &w.uuid, w.confirm_uncertain, w.closed).await }).await?;
     Ok(Json(json!({})))
 }
 
