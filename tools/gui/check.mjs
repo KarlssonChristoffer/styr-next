@@ -2,6 +2,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { behaviour } from "./behaviour.mjs";
 import { chrome } from "./browser.mjs";
 import { gallery } from "./scenes.mjs";
@@ -39,15 +40,16 @@ function quiet(command, options) {
   });
 }
 
-/** Runs in the window. Seconds that count and the folder of the examples differ each time, and would hide what a change did. */
-function still([home, seconds]) {
+/** Runs in the window. How long ago things happened and the folder of the examples differ each time, and would look like changes. */
+export function still(home) {
   const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (texts.nextNode()) {
-    const text = texts.currentNode, same = text.data.replaceAll(home, "/examples").replace(new RegExp(seconds, "g"), "0");
+    const text = texts.currentNode;
+    // As lib/words.ts writes them: "12 s" and "1 min 5 s" for how long, "5 min" and "5 min ago" for when. Another way to write them shows.
+    const same = text.data.replaceAll(home, "/examples").replace(/\b(\d+ min )?\d+ s\b/g, "0 s").replace(/^\d+ min( ago)?$/, "now");
     if (same !== text.data) text.data = same;
   }
 }
-const SECONDS = String.raw`\b\d+(?= s\b)`;
 
 /** One picture of every example in every size, from the same page as Christoffer looks at. `only` names some of the examples. */
 export async function photograph({ browser, app, home, programs, wanted, folder, looks, only }) {
@@ -64,6 +66,8 @@ export async function photograph({ browser, app, home, programs, wanted, folder,
   const page = await browser.newPage();
   try {
     await examples.open();
+    // The window says how long an agent has worked after two seconds. From here on it always does.
+    await sleep(2200);
     for (const look of looks) {
       for (const [size, width, height] of SIZES) {
         await page.setViewportSize({ width: Math.max(width, 700), height: height + 100 });
@@ -79,7 +83,7 @@ export async function photograph({ browser, app, home, programs, wanted, folder,
           await page.waitForFunction(id => document.body.dataset.shown === id, id, { timeout: 30_000 });
           // Pictures and fonts arrive after the text, and a lost line is told about after a moment.
           await page.waitForTimeout(id === "offline" ? 1900 : 250);
-          await (await (await frame.elementHandle()).contentFrame()).evaluate(still, [home, SECONDS]);
+          await (await (await frame.elementHandle()).contentFrame()).evaluate(still, home);
           await frame.screenshot({ path: path.join(folder, `${id}-${size}-${look}.png`), animations: "disabled" });
         }
       }
@@ -92,8 +96,11 @@ export async function photograph({ browser, app, home, programs, wanted, folder,
   }
 }
 
-/** More differing pixels than this is a change. What differs by itself is made still first, so one small sign is enough. */
-const FEW = 8;
+/**
+ * More differing pixels than FEW is a change, so one small sign is enough. A pixel differs when red, green and blue together are more
+ * than FAINT apart. Drawing the same thing twice can give 3, and neighbouring greys in app.css are 12 apart.
+ */
+const FEW = 8, FAINT = 6;
 
 /** How many pixels differ between the pictures in `before` and `after`, for those where it is a change. */
 export async function differences(browser, folder, names) {
@@ -101,7 +108,7 @@ export async function differences(browser, folder, names) {
   const data = (when, name) => `data:image/png;base64,${readFileSync(path.join(folder, when, name)).toString("base64")}`;
   const found = {};
   for (const name of names) {
-    const count = await page.evaluate(async sources => {
+    const count = await page.evaluate(async ([sources, faint]) => {
       const [a, b] = await Promise.all(sources.map(async source => {
         const image = await createImageBitmap(await (await fetch(source)).blob());
         const canvas = new OffscreenCanvas(image.width, image.height).getContext("2d");
@@ -109,10 +116,10 @@ export async function differences(browser, folder, names) {
         return canvas.getImageData(0, 0, image.width, image.height).data;
       }));
       let changed = 0;
-      for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 24) changed++;
+      for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > faint) changed++;
       // Another size is a change of the whole picture.
       return a.length === b.length ? changed : Math.max(a.length, b.length) / 4;
-    }, [data("before", name), data("after", name)]);
+    }, [[data("before", name), data("after", name)], FAINT]);
     if (count > FEW) found[name] = count;
   }
   await page.close();

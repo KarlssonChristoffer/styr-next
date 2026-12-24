@@ -1,4 +1,4 @@
-// The pictures from `check` name every example that looks different, however small the difference is, and no other.
+// The pictures from `check` name every example that looks different, also when only a grey or a small sign does, and no other.
 // Needs a browser, Playwright on NODE_PATH and Rust: node --test tools/gui/pictures.test.mjs
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -6,12 +6,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
 import { chrome } from "./browser.mjs";
-import { differences, photograph } from "./check.mjs";
+import { differences, photograph, still } from "./check.mjs";
 import { build, packages } from "./servers.mjs";
 import { copyWindow } from "./window.mjs";
 
 const home = mkdtempSync(path.join(tmpdir(), "styr gui Å-"));
-const only = ["new", "thinking", "command", "permission-long", "done"];
+const only = ["new", "first", "thinking", "command", "permission-long", "done"];
 const names = only.flatMap(id => ["wide", "narrow"].map(size => `${id}-${size}-dark.png`));
 let browser, programs;
 
@@ -48,6 +48,24 @@ test("a window that has not changed has no changed pictures", async () => {
 test("a button that is hard to see in the wide window only is a change there", async () => {
   const found = await compare("deny", "src/parts/Ask.svelte", "  @media (min-width: 800px) { footer .btn.deny { opacity: .25; } }");
   assert.deepEqual(Object.keys(found), ["permission-long-wide-dark.png"]);
+});
+
+test("a neighbouring grey is a change", async () => {
+  // --side beside --bg, the two closest large surfaces.
+  const found = await compare("grey", "src/parts/Ask.svelte", "  .ask { background: var(--bg) !important; }");
+  assert.deepEqual(Object.keys(found).sort(), ["permission-long-narrow-dark.png", "permission-long-wide-dark.png"]);
+});
+
+test("time that passes looks the same, and another way to write it does not", async () => {
+  const page = await browser.newPage();
+  const shown = async words => {
+    await page.setContent(words.map(word => `<p>${word}</p>`).join(""));
+    await page.evaluate(still, "/tmp/x");
+    return page.locator("p").allTextContents();
+  };
+  assert.deepEqual(await shown(["3 s", " after 1 min 0 s", "now", "1 min", "2 min ago", "/tmp/x/web-shop"]), ["0 s", " after 0 s", "now", "now", "now", "/examples/web-shop"]);
+  assert.deepEqual(await shown(["3 sec", "1m", "48 tests"]), ["3 sec", "1m", "48 tests"]);
+  await page.close();
 });
 
 test("a small sign that has another colour is a change in every picture that shows it", async () => {

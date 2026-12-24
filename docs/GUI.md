@@ -59,8 +59,8 @@ Read AGENTS.md and docs/GUI.md. Fetch the branch and make a worktree of its own 
 commit it started from. Then run "node tools/gui.mjs check --before <the commit it started from>".
 
 It tries sending, stopping, questions, permissions, plans, drafts, a lost connection and a restart in the real window, with a real server and
-a pretend agent. It also takes pictures before and after. It names every picture that differs. Open those yourself, wide and narrow,
-and look for anything that changed without being asked for.
+a pretend agent. It also takes pictures before and after. It names the pictures that differ. Open those yourself, wide and narrow,
+and look for anything that changed without being asked for. Pictures don't show animations: read those in the diff.
 
 Say no if anything fails, if a test checks less than before, if something outside app/src has changed, or if a permission is less clear than
 it was. Never change a test to make it pass.
