@@ -45,6 +45,7 @@
     // An open question keeps its place in a low window instead of giving way to the message box.
     document.querySelector<HTMLElement>("main textarea")?.focus({ preventScroll: true });
     shownAt = performance.now();
+    chained = true;
   }
   // Whichever pane has the keyboard stays when the window narrows. A wide one shows both. Decided before either is
   // hidden, since that takes the focus away.
@@ -53,19 +54,38 @@
     else if (alternates() && document.activeElement?.closest("nav")) styr.show(true);
   });
   const stop = (e: Event) => (e.preventDefault(), e.stopImmediatePropagation());
-  /** What was meant for the list must not reach the chat behind it: a held key, a second Enter or Esc, or a double click. */
-  const early = (e: Event) => !styr.listing && e.timeStamp - shownAt < 400;
+  // What was meant for the list must not reach the chat behind it: a held key, a second Enter or Esc, or a double click.
+  const early = (at: number) => !styr.listing && at - shownAt < 400;
+  /** The gesture that brought back the chat may still go on. */
+  let chained = false;
+  /** The latest press, by mouse, touch or pen, and whether it belonged to the list. */
+  let press = { at: -Infinity, x: 0, y: 0, stale: false };
+  /** Under the pointer when the chat takes the place of the list. The bar with the switch stays where it is. */
+  const inChat = (e: Event) => !styr.listing && !!(e.target as Element).closest("main, .toast");
+  function pressed(e: PointerEvent) {
+    // Windows lets users have up to 900 ms between the presses of a double click. Touch and pen may not count them at all.
+    const again = chained && e.timeStamp - press.at <= 1000 && Math.hypot(e.clientX - press.x, e.clientY - press.y) <= 40;
+    press = { at: e.timeStamp, x: e.clientX, y: e.clientY, stale: again };
+  }
+  function mouseDown(e: MouseEvent) {
+    // The system's own count, which knows the time the user has set.
+    if (chained && e.detail > 1) press.stale = true;
+    if (!press.stale && !early(press.at)) chained = false;
+    // Without this a button would take the focus, and the next Enter with it.
+    else if (inChat(e)) stop(e);
+  }
   function guardKey(e: KeyboardEvent) {
     if (!e.repeat) holding = false;
     const acts = e.key === "Enter" || e.key === "Escape";
-    if ((holding && (acts || e.key === " ")) || (acts && early(e))) return stop(e);
+    if ((holding && (acts || e.key === " ")) || (acts && early(e.timeStamp))) return stop(e);
     if (styr.listing && e.key === "Escape" && !(e.target instanceof HTMLInputElement)) {
       stop(e);
       toChat();
     }
   }
   function guardClick(e: MouseEvent) {
-    if (early(e) && (e.target as Element).closest("main")) stop(e);
+    // Judge a click by when its press began. One from the keyboard has none, and no count either.
+    if (inChat(e) && (e.detail ? press.stale || early(press.at) : early(e.timeStamp))) stop(e);
   }
 
   function key(e: KeyboardEvent) {
@@ -88,7 +108,7 @@
   }
 </script>
 
-<svelte:window onkeydowncapture={guardKey} onkeyupcapture={() => (holding = false)} onclickcapture={guardClick} onkeydown={key} onpagehide={checkpointDrafts} />
+<svelte:window onkeydowncapture={guardKey} onkeyupcapture={() => (holding = false)} onpointerdowncapture={pressed} onmousedowncapture={mouseDown} onclickcapture={guardClick} onkeydown={key} onpagehide={checkpointDrafts} />
 
 {#if styr.problem}
   <p class="problem">{styr.problem}</p>

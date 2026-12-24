@@ -1,7 +1,17 @@
 // Run via node tests/withdraw-recovery.test.cjs --narrow with a built window and debug binaries.
 const assert = require("node:assert/strict");
 
-module.exports = async function narrow(page, api, id, cwd) {
+/** What the test was doing, for a failure in the runner, which hides details that could hold the key to the server. */
+let step = "opening the thread";
+module.exports = async function narrow(...args) {
+  try { await run(...args); } catch (error) {
+    console.error("Failed while " + step + (error instanceof assert.AssertionError ? ": " + error.message.split("\n")[0] : ""),
+      error.stack.split("\n").flatMap(s => s.match(/narrow-window\.test\.cjs:\d+/) ?? []).join(" "));
+    throw error;
+  }
+};
+
+async function run(page, api, id, cwd) {
   const panel = page.locator(".decision");
   const actions = page.locator(".ask footer button");
   const rows = page.locator("nav .thread");
@@ -25,7 +35,13 @@ module.exports = async function narrow(page, api, id, cwd) {
     return r.left >= 0 && r.right <= innerWidth && [r.top + 2, r.bottom - 2].every(y =>
       el.contains(document.elementFromPoint(r.left + r.width / 2, y)));
   };
-  const size = (width, height) => page.setViewportSize({ width, height });
+  // A resize reaches the page first. The panes follow with the next frame.
+  const size = async (width, height) => {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(([width, height]) => innerWidth === width && innerHeight === height &&
+      matchMedia("(width < 552px)").matches === width < 552 && (document.querySelector(".app > .switch").offsetWidth > 0) === width < 552, [width, height]);
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done)))));
+  };
   const settle = () => page.waitForTimeout(450); // The window ignores answers this long after a switch or a new card.
 
   await rows.first().click();
@@ -37,6 +53,7 @@ module.exports = async function narrow(page, api, id, cwd) {
   // The minimum desktop window, also at effective 150% and 200% zoom, and both sides of the limit.
   const failures = [];
   for (const [width, height] of [[760,480],[552,349],[551,349],[507,320],[380,240],[320,300],[390,420],[1280,840]]) {
+    step = `reaching everything at ${width}x${height}`;
     await size(width, height);
     for (const selector of [".why", "pre", ".covers"]) {
       if (!await panel.locator(selector).evaluate(reachable, true)) failures.push([width, selector]);
@@ -72,6 +89,7 @@ module.exports = async function narrow(page, api, id, cwd) {
   console.log("Clipped controls", failures);
   assert.deepEqual(failures, []);
 
+  step = "revealing a hidden choice";
   // A choice the chat scrolled out of sight is shown before Enter may take it.
   await size(380, 240);
   await settle();
@@ -83,12 +101,14 @@ module.exports = async function narrow(page, api, id, cwd) {
   assert.ok(await actions.nth(2).evaluate(reachable, false), "Show the choice first");
   assert.deepEqual(settled, []);
 
+  step = "reading a notice in the chat";
   // A notice is seen from the chat, clear of the answers.
   await page.keyboard.press("Escape");
   await page.keyboard.press("Control+j");
   const toast = page.locator(".toast");
   assert.ok(await toast.evaluate(reachable, false), "Read the notice in the chat");
 
+  step = "using keys in the list";
   // Another thread waits as well.
   const second = await api("threads", { cwd, text: "lov två", images: [], uuid: crypto.randomUUID() });
   await bar.getByText("1 other waiting", { exact: true }).waitFor();
@@ -112,6 +132,24 @@ module.exports = async function narrow(page, api, id, cwd) {
   assert.equal(await actions.filter({ has: page.locator(".marked") }).count() + await panel.locator(".marked").count(), 0);
   assert.deepEqual(settled, []);
 
+  // A digit in the list is a search, not a choice in the chat behind it.
+  await threads.click();
+  await page.keyboard.press("1");
+  assert.equal(await search.inputValue(), "1");
+  assert.equal(await page.locator(".ask .marked").count(), 0);
+  await page.keyboard.press("Escape");
+  await settle();
+  await page.keyboard.press("Enter");
+  // One Ctrl+E in the chat only asks. A second in the list does nothing.
+  await page.keyboard.press("Control+e");
+  await page.locator("main > header").getByRole("button", { name: /Archive anyway/ }).waitFor();
+  await threads.click();
+  await page.keyboard.press("Control+e");
+  await page.keyboard.press("Escape");
+  await settle();
+  assert.deepEqual(settled, []);
+
+  step = "holding Enter on a thread";
   // A held or repeated Enter on a thread stops at the chat.
   await threads.focus();
   await page.keyboard.press("Enter");
@@ -126,6 +164,7 @@ module.exports = async function narrow(page, api, id, cwd) {
   await box.fill("");
   assert.deepEqual(settled, []);
 
+  step = "double clicking a thread";
   // The second click of a double click lands where an answer or Stop may be. Try each of them.
   for (const target of [actions.first(), actions.nth(2), page.locator(".stop")]) {
     await target.evaluate(el => el.scrollIntoView({ block: "nearest" }));
@@ -140,6 +179,7 @@ module.exports = async function narrow(page, api, id, cwd) {
   await page.waitForTimeout(100);
   assert.deepEqual(settled, []);
 
+  step = "double clicking slowly";
   // A slow double click is still one gesture that began on the list. Windows allows 500 ms between the presses by default.
   await size(380, 420);
   const pane = page.locator("nav .scroll");
@@ -167,6 +207,32 @@ module.exports = async function narrow(page, api, id, cwd) {
   }
   await size(380, 240);
 
+  // Touch and pen do not count their presses everywhere, and a mouse may be set to wait 900 ms.
+  const again = async (pause, tap) => {
+    step = `pressing twice ${pause} ms apart by ${tap ? "touch" : "mouse"}`;
+    await size(380, 420);
+    await actions.first().evaluate(el => el.scrollIntoView({ block: "nearest" }));
+    const place = await actions.first().boundingBox();
+    const [x, y] = [place.x + place.width / 2, place.y + place.height / 2];
+    await threads.click();
+    await settle();
+    const from = await row.boundingBox();
+    await pane.evaluate((el, by) => { el.style.paddingTop = by + "px"; }, y - from.y - from.height / 2);
+    const press = () => tap ? page.touchscreen.tap(x, y) : page.mouse.click(x, y);
+    await press();
+    assert.ok(await box.isVisible(), "The first press opens the chat");
+    await page.waitForTimeout(pause);
+    await press();
+    await page.waitForTimeout(200);
+    assert.deepEqual(settled, []);
+    assert.ok(await focused(box), "The second press does not move the focus to an answer");
+    await pane.evaluate(el => { el.style.paddingTop = ""; });
+  };
+  await again(600, true);
+  await again(850, false);
+  await size(380, 240);
+
+  step = "using the shortcuts";
   // Letters typed in the list search it. The other shortcuts lead to the chat, with the keyboard in the message box.
   await threads.click();
   await page.keyboard.type("lov");
@@ -189,6 +255,7 @@ module.exports = async function narrow(page, api, id, cwd) {
   await actions.nth(2).waitFor();
   assert.ok(await focused(box));
 
+  step = "changing the size with the list open";
   // Reading place and search survive a change of size. A wide window shows both.
   await page.keyboard.press("Control+k");
   await size(760, 480);
@@ -204,11 +271,12 @@ module.exports = async function narrow(page, api, id, cwd) {
   await chat.click();
   assert.equal(await page.locator("main").evaluate(el => el.scrollTop), 40);
 
+  step = "denying one request by touch";
   await threads.tap();
   await page.locator(`nav .thread:not(.here)`).first().tap();
   await actions.nth(2).waitFor();
   assert.equal(await page.evaluate(() => localStorage.open), id);
-  await settle();
+  await page.waitForTimeout(1100); // A press in the same place sooner than this could belong to the one on the list.
   assert.deepEqual(settled, []);
   await actions.last().tap();
   await page.getByText("Då låter jag bli.", { exact: false }).first().waitFor();

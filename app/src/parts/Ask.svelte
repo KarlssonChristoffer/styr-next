@@ -156,7 +156,7 @@
     return panel.querySelectorAll<HTMLButtonElement>(q ? ".options button" : "footer button")[mark];
   }
   function key(e: KeyboardEvent) {
-    if (!(e.target instanceof HTMLElement)) return;
+    if (styr.listing || !(e.target instanceof HTMLElement)) return;
     let el = e.target;
     const modified = e.ctrlKey || e.altKey || e.metaKey;
     // The digits on the buttons also count with focus elsewhere, such as after a click in the thread or in the details.

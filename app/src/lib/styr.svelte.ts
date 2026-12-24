@@ -437,9 +437,11 @@ class Styr {
   /** Shows the list or the chat in a narrow window. */
   show(list: boolean) {
     this.listing = list;
+    // Ctrl+K asks for the list again when it already shows.
+    if (list) return;
     const covered = this.#covered;
     this.#covered = null;
-    if (!list && covered && covered === this.current) this.seen();
+    if (covered && covered === this.current) this.seen();
   }
 
   /** Whether the user has said that agents may start in a folder, and whether it has git. Null when nobody could answer. */
