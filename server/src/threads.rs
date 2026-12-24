@@ -242,10 +242,20 @@ impl Threads {
     }
 
     /// Shows a message where the agent read it, or after the turn that never did, instead of where it was written.
+    /// When that cannot be saved it stays where it was: a message in the wrong place is better than none.
     fn move_down(&self, live: &mut Live, item: Item) -> Item {
         live.open.remove(&item.id);
-        self.remove(live, item.id);
-        self.add(live, item.body)
+        let moved = match self.store.move_last(&live.thread.id, &Item { ts: now(), ..item.clone() }) {
+            Ok(moved) => moved,
+            Err(e) => {
+                saved(Err(e));
+                return item;
+            }
+        };
+        // Told only now, when both are true on disk.
+        self.say_in(live, json!({ "t": "drop", "id": item.id }));
+        self.announce(live, &moved);
+        moved
     }
 
     fn remove(&self, live: &mut Live, id: i64) {
@@ -1438,6 +1448,103 @@ mod tests {
         let thread = threads.create(cwd, None, None, false, "test").await?;
         threads.warm(&thread.id).await?;
         assert_eq!(threads.runs.load(Ordering::Relaxed), before);
+        Ok(())
+    }
+
+    /// A thread in the middle of a turn, with a message and a picture that the agent has not read.
+    async fn with_waiting(path: &std::path::Path) -> Result<(Arc<Threads>, Arc<Mutex<Live>>, String)> {
+        let threads = Threads::new(Store::open(path)?)?;
+        let folder = tempfile::tempdir()?;
+        threads.trust(&folder.path().to_string_lossy())?;
+        let thread = threads.create(&folder.path().to_string_lossy(), None, None, false, "test").await?;
+        folder.close()?; // Nothing may start there.
+        let live = threads.get(&thread.id)?;
+        let uuid = uuid::Uuid::now_v7().to_string();
+        {
+            let mut live = live.lock().await;
+            live.turn = Some(now());
+            live.first = threads.add(&mut live, Body::Note { text: "first".into() }).id;
+            let body = Body::User { uuid: uuid.clone(), text: "keep me".into(), images: vec![], status: "queued".into() };
+            let mut item = Item { id: 0, ts: now(), body };
+            assert!(threads.store.take_message(&thread.id, &mut item, &[Image { media: "image/png".into(), bytes: vec![7] }])?);
+            live.sent.insert(uuid.clone(), item.id);
+            live.open.insert(item.id, item);
+            threads.add(&mut live, Body::Note { text: "later".into() });
+        }
+        Ok((threads, live, uuid))
+    }
+
+    /// Every message from the user with its place, text, status and picture, as a server that starts now would find them.
+    fn kept(path: &std::path::Path, thread: &str) -> Result<Vec<String>> {
+        let store = Store::open(path)?;
+        let mut found = vec![];
+        for (at, item) in store.items(thread)?.into_iter().enumerate() {
+            let Body::User { text, images, status, .. } = item.body else { continue };
+            let picture = store.image(images[0])?.context("picture")?.1;
+            found.push(format!("{at} {text} {status} {picture:?}"));
+        }
+        Ok(found)
+    }
+
+    fn move_it(threads: &Arc<Threads>, live: &mut Live, uuid: &str, read: bool) {
+        if read {
+            threads.on_line(live, &json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": "started" }));
+        } else {
+            threads.end_turn(live, "stopped", None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_that_cannot_be_moved_stays_where_it_was() -> Result<()> {
+        for (read, status) in [(true, "read"), (false, "failed")] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (threads, live, uuid) = with_waiting(&path).await?;
+            rusqlite::Connection::open(&path)?.execute_batch(
+                "CREATE TRIGGER reject_user BEFORE INSERT ON items WHEN NEW.data ->> 'kind' = 'user'
+                 BEGIN SELECT RAISE(ABORT, 'full'); END;",
+            )?;
+            let mut heard = threads.listen();
+            let mut live = live.lock().await;
+            move_it(&threads, &mut live, &uuid, read);
+            assert_eq!(kept(&path, &live.thread.id)?, [format!("1 keep me {status} [7]")], "read: {read}");
+            while let Ok(m) = heard.try_recv() {
+                let m: Value = serde_json::from_str(&m)?;
+                assert_ne!(m["t"], "drop", "the window must not be told it is gone");
+                assert_ne!(m["item"]["id"], 0, "nor shown one that was never saved");
+            }
+            if read {
+                let id = live.sent[&uuid];
+                assert!(live.open.contains_key(&id) && threads.store.items(&live.thread.id)?.iter().any(|i| i.id == id));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_moved_message_is_there_once_and_last() -> Result<()> {
+        for (read, status) in [(true, "read"), (false, "failed")] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (threads, live, uuid) = with_waiting(&path).await?;
+            let mut heard = threads.listen();
+            let mut live = live.lock().await;
+            let old = live.sent[&uuid];
+            move_it(&threads, &mut live, &uuid, read);
+            let items = threads.store.items(&live.thread.id)?;
+            assert_eq!(kept(&path, &live.thread.id)?, [format!("{} keep me {status} [7]", items.len() - 1)]);
+            let new = items.last().context("message")?.id;
+            let mut told = vec![];
+            while let Ok(m) = heard.try_recv() {
+                let m: Value = serde_json::from_str(&m)?;
+                if m["t"] == "drop" {
+                    told.push(("drop", m["id"].as_i64()));
+                } else if m["item"]["id"] == new {
+                    told.push(("item", Some(new)));
+                }
+            }
+            assert_eq!(told, [("drop", Some(old)), ("item", Some(new))]);
+        }
         Ok(())
     }
 }

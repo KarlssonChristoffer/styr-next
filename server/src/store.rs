@@ -78,6 +78,17 @@ impl Store {
         Ok(())
     }
 
+    /// Puts an item last in its thread, under a new number. All of it or nothing: when it fails the old one is still there.
+    pub fn move_last(&self, thread: &str, item: &Item) -> Result<Item> {
+        let mut moved = item.clone();
+        let mut db = self.db();
+        let all = db.transaction()?;
+        all.prepare_cached("DELETE FROM items WHERE id = ?1")?.execute([item.id])?;
+        Self::insert_item(&all, thread, &mut moved)?;
+        all.commit()?;
+        Ok(moved)
+    }
+
     /// The newest text in each thread that holds these words, given in small letters, as (thread, text).
     pub fn search(&self, words: &str) -> Result<Vec<(String, String)>> {
         let db = self.db();
