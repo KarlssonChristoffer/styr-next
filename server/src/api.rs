@@ -239,8 +239,7 @@ struct Folder {
 
 /// Whether agents may start in a folder without asking the user first, and whether git can make copies of it.
 async fn trusts(State(app): State<App>, Query(f): Query<Folder>) -> Answer {
-    let git = crate::ssh::parse(&f.cwd)?.is_none() && std::path::Path::new(&f.cwd).ancestors().any(|a| a.join(".git").exists());
-    Ok(Json(json!({ "trusted": app.threads.trusts(&f.cwd)?, "git": git })))
+    Ok(Json(json!({ "trusted": app.threads.trusts(&f.cwd)?, "git": crate::threads::can_copy(&f.cwd) })))
 }
 
 async fn trust(State(app): State<App>, Json(f): Json<Folder>) -> Answer {

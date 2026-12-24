@@ -1,5 +1,5 @@
 //! Pretends to be Claude Code, for tests and for trying the window without spending anything. It answers to words in the
-//! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång". Everything else is echoed.
+//! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar". Everything else is echoed.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -136,6 +136,13 @@ impl Fake {
         let has = |w: &str| said.to_lowercase().contains(w);
         say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}));
         self.wait(10)?;
+        if has("kvar") {
+            // Something left in the background asks, and nobody waits for it before the turn is done.
+            self.n += 1;
+            let request = json!({"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git fetch"}});
+            say(json!({"type":"control_request","request_id":format!("ask-{}-{}", std::process::id(), self.n),"request":request}));
+            self.wait(10)?;
+        }
         if has("krasch") {
             eprintln!("fake crash");
             std::process::exit(3);

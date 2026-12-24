@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
 use std::time::Duration;
 use tokio::sync::{Mutex, broadcast};
 
+const FOLLOW_CHECKS: i64 = 6 * 60 * 60 * 1000;
 /// An engine nobody has used for this long is stopped; the next message starts it again.
 const IDLE_STOP: i64 = 30 * 60_000;
 /// How long Stop waits for the agent to stop by itself.
@@ -368,8 +369,8 @@ impl Threads {
         copy: bool,
         title: &str,
     ) -> Result<Thread> {
-        if copy && crate::ssh::parse(cwd)?.is_some() {
-            bail!("Välj en lokal Git-mapp för en egen kopia.");
+        if copy && !can_copy(cwd) {
+            bail!("Det går inte att göra en egen kopia av den mappen. Välj ett projekts översta mapp, med minst en sparad version i git.");
         }
         // The one started ahead stands in the folder itself.
         let ready = if copy { None } else { self.take_spare(cwd, &model, &mode).await };
@@ -492,13 +493,29 @@ impl Threads {
 
     /// Takes back a message the agent has not read.
     pub async fn withdraw(&self, id: &str, uuid: &str) -> Result<()> {
-        let live = self.get(id)?;
-        let mut live = live.lock().await;
+        let thread = self.get(id)?;
+        let mut live = thread.lock().await;
         if live.sent.contains_key(uuid) {
             // It goes when the engine says it let go of it. If it was read in the meantime, it stays.
             live.withdrawn.insert(uuid.into());
             cancel(&live, uuid);
-            return Ok(());
+            for _ in 0..60 {
+                drop(live);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                live = thread.lock().await;
+                if !live.withdrawn.contains(uuid) {
+                    break;
+                }
+            }
+            if live.withdrawn.remove(uuid) {
+                bail!("Agenten svarar inte just nu. Försök igen.");
+            }
+            let same = |i: &Item| matches!(&i.body, Body::User { uuid: u, .. } if u == uuid);
+            match self.store.items(id)?.into_iter().find(same).map(|i| i.body) {
+                None => return Ok(()),
+                Some(Body::User { status, .. }) if status == "read" => bail!("Agenten har redan läst meddelandet"),
+                _ => {}
+            }
         }
         let (item, _) = self.unread(&live.thread.id, uuid)?;
         self.remove(&mut live, item);
@@ -538,7 +555,7 @@ impl Threads {
         let mut live = live.lock().await;
         if live.turn.is_none() && !live.asks.is_empty() {
             // Something it left running asked. There is no turn to stop, only a question to say no to.
-            self.refuse_asks(&mut live);
+            self.refuse_asks(&mut live, "stopped");
             self.after_ask(&mut live);
             return Ok(());
         }
@@ -583,14 +600,15 @@ impl Threads {
         Ok(())
     }
 
-    /// Says no to every open question, so nothing waits for an answer that will not come.
-    fn refuse_asks(&self, live: &mut Live) {
+    /// Says no to every open question, so nothing waits for an answer that will not come. `how` is `stopped` when the
+    /// user stopped it, `gone` when the engine went away.
+    fn refuse_asks(&self, live: &mut Live, how: &str) {
         for (request, item) in std::mem::take(&mut live.asks) {
             if let Some(proc) = &live.proc {
                 proc.send(claude::answer(&request, json!({ "behavior": "deny", "message": "The user stopped this." })));
             }
             self.edit(live, item, false, |b| {
-                close(b, "stopped");
+                close(b, how);
             });
         }
     }
@@ -611,6 +629,7 @@ impl Threads {
         let Some(Body::Ask { what, input, rules, .. }) = live.open.get(&item_id).map(|i| i.body.clone()) else {
             bail!("Frågan är inte öppen längre")
         };
+        let Some(proc) = &live.proc else { bail!("Agenten väntar inte längre på svaret") };
         let mut input = input;
         let (status, response) = match (what.as_str(), choice) {
             ("question", "allow") => {
@@ -628,9 +647,7 @@ impl Threads {
             }
             _ => bail!("Okänt svar"),
         };
-        if let Some(proc) = &live.proc {
-            proc.send(claude::answer(request, response));
-        }
+        proc.send(claude::answer(request, response));
         live.asks.remove(request);
         let given = json!({ "choice": choice, "message": message, "answers": answers });
         self.edit(&mut live, item_id, false, |b| {
@@ -641,6 +658,14 @@ impl Threads {
         });
         self.after_ask(&mut live);
         Ok(())
+    }
+
+    /// Closes what something left in the background asked, when the engine that would hear the answer is gone.
+    fn forget_asks(&self, live: &mut Live) {
+        if !live.asks.is_empty() {
+            self.refuse_asks(live, "gone");
+            self.after_ask(live);
+        }
     }
 
     fn after_ask(&self, live: &mut Live) {
@@ -702,6 +727,7 @@ impl Threads {
             if archived {
                 live.thread.unread = false;
                 self.drop_engine(&mut live);
+                self.forget_asks(&mut live);
             }
         }
         self.changed(&mut live);
@@ -710,7 +736,7 @@ impl Threads {
 
     /// Lets go of an engine with a choice that was taken back. The next message starts one that never had it.
     fn renew(&self, live: &mut Live) {
-        if live.stale && live.turn.is_none() && live.sent.is_empty() && live.background.is_empty() {
+        if live.stale && live.turn.is_none() && live.sent.is_empty() && live.background.is_empty() && live.asks.is_empty() {
             live.stale = false;
             live.proc = None;
             live.run = 0;
@@ -718,13 +744,14 @@ impl Threads {
         }
     }
 
-    /// Looks again at pull requests whose tests are still going, so the window tells when they are done.
+    /// Looks again at pull requests whose tests are not done, so the window tells when they are. GitHub needs a moment before it
+    /// lists them, and a failed run can be started again, so it goes on for a while after the last turn.
     async fn follow_checks(self: &Arc<Self>) {
         let all: Vec<_> = held(&self.lives).values().cloned().collect();
         for live in all {
             let live = live.lock().await;
-            let going = live.thread.pr.as_ref().is_some_and(|p| p["checks"] == "running" && p["state"] == "OPEN");
-            if going && !live.thread.archived && live.turn.is_none() {
+            let open = live.thread.pr.as_ref().is_some_and(|p| p["checks"] != "passed" && (p["state"] == "OPEN" || p["state"].is_null()));
+            if open && now() - live.thread.updated < FOLLOW_CHECKS && !live.thread.archived && live.turn.is_none() {
                 self.look_at_git(&live);
             }
         }
@@ -734,7 +761,8 @@ impl Threads {
         let all: Vec<_> = held(&self.lives).values().cloned().collect();
         for live in all {
             let mut live = live.lock().await;
-            if live.proc.is_some() && live.turn.is_none() && live.background.is_empty() && now() - live.used > after {
+            if live.proc.is_some() && live.turn.is_none() && live.background.is_empty() && live.asks.is_empty() && now() - live.used > after
+            {
                 // Closing its input lets it end by itself.
                 live.proc = None;
                 live.run = 0;
@@ -1099,7 +1127,7 @@ impl Threads {
         live.tools.clear();
         // Something it left running in the background may still wait for its answer when the turn is done.
         if result != "done" || live.proc.is_none() {
-            self.refuse_asks(live);
+            self.refuse_asks(live, if matches!(result, "stopped" | "interrupted") { "stopped" } else { "gone" });
         }
         // Messages it has not read yet start the next turn, or are given back when there is no engine to read them.
         let engine = live.proc.is_some();
@@ -1176,6 +1204,8 @@ impl Threads {
             };
             let error = (!stopped).then(|| format!("Claude Code stängdes oväntat: {}", clip_str(&why, 800)));
             self.end_turn(live, if stopped { "stopped" } else { "failed" }, error);
+        } else {
+            self.forget_asks(live);
         }
     }
 
@@ -1268,6 +1298,17 @@ pub async fn run(cwd: &str, program: &str, args: &[&str]) -> Option<String> {
     let child = start.await.ok()?.ok()?;
     let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()).await.ok()?.ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Whether Claude Code can make a working copy of a folder. It copies the whole project from its last commit, so only a
+/// project's own top folder will do: from a folder inside, the agent would stand somewhere else than the user picked.
+pub fn can_copy(folder: &str) -> bool {
+    if !matches!(crate::ssh::parse(folder), Ok(None)) {
+        return false;
+    }
+    let git = std::path::Path::new(folder).join(".git");
+    let any = |d: &str| std::fs::read_dir(git.join(d)).is_ok_and(|mut d| d.next().is_some());
+    git.is_dir() && (any("refs/heads") || git.join("packed-refs").is_file())
 }
 
 fn check_choice(model: Option<&str>, mode: Option<&str>) -> Result<()> {

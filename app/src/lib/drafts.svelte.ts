@@ -26,3 +26,19 @@ if (interrupted) {
   localStorage.removeItem("creating");
 }
 export const recoveredFirst = Boolean(interrupted);
+
+// A withdrawal or failed send can finish after its original composer has been destroyed.
+type Receiver = (text: string, images: Picture[]) => void;
+const receivers = new Map<string, Receiver>();
+
+export function receiveDraft(id: string, receive: Receiver) {
+  receivers.set(id, receive);
+  return () => { if (receivers.get(id) === receive) receivers.delete(id); };
+}
+
+export function returnDraft(id: string, text: string, images: Picture[]) {
+  const receive = receivers.get(id);
+  if (receive) return receive(text, images);
+  keep(id, [text, drafts[id]].filter(Boolean).join("\n"));
+  pictures[id] = [...images, ...(pictures[id] ?? [])];
+}

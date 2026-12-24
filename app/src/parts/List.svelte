@@ -104,7 +104,7 @@
           {#each g.threads as t (t.id)}
             <button class={["thread", { here: t.id === styr.current, strong: g.id === "you" && !read(t), at: !!query && flat[at] === t }]} {@attach (query ? flat[at] === t : t.id === styr.current) && into} aria-current={t.id === styr.current} onclick={() => go(t)} title={[t.title, status(t), t.cwd].filter(Boolean).join("\n")}>
               <Mark state={mark(t)} />
-              <span class="title">{t.title}{#if twins.has(t.title)}<i>{when(t.created, now)}</i>{/if}</span>
+              <span class="title">{t.title}{#if twins.has(t.title) && when(t.created, now) !== when(t.updated, now)}<i>{when(t.created, now)}</i>{/if}</span>
               <time>{when(t.state === "working" && t.activity ? t.activity.since : t.updated, now)}</time>
               <span class={["meta", { roomy: t.state === "needs_you" }]}>{#if lines[t.id] && !named(t)}{lines[t.id]}{:else}{project(t.cwd)}{#if lost(t)}<span class="you">Meddelandet kom inte fram</span>{:else if status(t)}<span class={[mark(t), { ask: !t.archived && t.state === "idle" && !!t.question }]}>{status(t)}</span>{/if}{#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Utkast</span>{/if}{/if}</span>
             </button>

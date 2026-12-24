@@ -37,6 +37,10 @@ Devkits check körs separat. För den gemensamma granskningen behövs stöd för
 <!-- covers: server/src/trust.rs, server/src/store.rs, app/src/parts/NewThread.svelte, shell/src/main.rs, shell/capabilities/window.json -->
 
 - I en ny lokal mapp frågar Styr om du litar på den, om den inte redan är godkänd i Styr eller Claude Code. Ett lokalt ja gäller också underliggande mappar. Kontrollera därför hela sökvägen. Inställningar i projektet kan köra program vid start.
-- Välj **Egen kopia** i ett lokalt Git-projekt för att låta Claude Code skapa en arbetskopia på en egen gren när du skickar. Den börjar från incheckad kod. Spara egna ändringar först. Nästa meddelande fortsätter i kopian.
+- Välj **Egen kopia** i rotmappen för ett lokalt Git-projekt med minst en sparad version för att låta Claude Code skapa en arbetskopia på en egen gren när du skickar. Den börjar från incheckad kod. Spara egna ändringar först. Nästa meddelande fortsätter i kopian.
 - Klicka på en lokal mapp för att öppna den i Utforskaren. Fjärrmappar visas som text. Ett godkännande av mappen ger inga administratörsrättigheter.
 - Vid uppgradering från 0.2.0 behöver du avsluta den gamla servern med den gamla installationens `--quit` innan du byter version. Stäng fönstret först. Kontrollera att styrd inte längre körs och följ återställningsguiden ovan. Från 0.3.0 låser servern datamappen medan den används.
+
+## Återtagna meddelanden
+
+Byter du tråd medan en återtagning pågår läggs meddelandet i ursprungstrådens utkast när servern bekräftar. Text som redan fanns där ska finnas kvar. Bilder i utkast finns bara kvar medan fönstret är öppet. En fråga från en avslutad agent kan inte godkännas i efterhand.

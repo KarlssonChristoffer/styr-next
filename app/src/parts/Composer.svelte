@@ -1,7 +1,7 @@
 <!-- The message box: text, pasted pictures, Claude Code's own commands after `/`, and the folder's files after `@`. -->
 <script lang="ts">
-  import { tick, untrack, type Snippet } from "svelte";
-  import { drafts, keep, pictures } from "../lib/drafts.svelte";
+  import { onMount, tick, untrack, type Snippet } from "svelte";
+  import { drafts, keep, pictures, receiveDraft, returnDraft } from "../lib/drafts.svelte";
   import { styr, type Picture } from "../lib/styr.svelte";
   import { base } from "../lib/words";
   import Icon from "./Icon.svelte";
@@ -81,6 +81,10 @@
     text = box.value;
     caret = box.selectionStart;
   }
+  onMount(() => receiveDraft(name, (returned, more) => {
+    text = [returned, text].filter(Boolean).join("\n");
+    images = [...more, ...images];
+  }));
   /** Typing never goes nowhere: with no field in focus, it goes here. */
   const elsewhere = (e: Event) => !(e.target as HTMLElement).closest?.("input, textarea, dialog");
   function stray(e: KeyboardEvent) {
@@ -104,11 +108,7 @@
     const ok = await onsend(t, i);
     busy = false;
     // Not taken: the words come back instead of being lost.
-    if (ok === false) {
-      text = [t, text].filter(Boolean).join("\n");
-      images = [...i, ...images];
-      keep(name, text);
-    }
+    if (ok === false) returnDraft(name, t, i);
   }
 
   function key(e: KeyboardEvent) {

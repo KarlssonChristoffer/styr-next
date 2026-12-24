@@ -33,7 +33,7 @@
   const questions = $derived<Question[]>(ask.what === "question" ? (ask.input.questions ?? []) : []);
   let given = $state<Record<string, string>>(untrack(() => begun[ask.request] ?? {}));
   /** A click meant for the card before this one must not answer it. */
-  const born = performance.now();
+  let born = performance.now();
   let picked = $state<string[]>([]);
   let sending = $state(false);
   /** The option a digit or an arrow points at. Enter takes it. */
@@ -77,15 +77,24 @@
     return ok;
   }
   async function reply(text: string): Promise<boolean> {
+    if (performance.now() - born < 400) return false;
     const to = q.question;
     given[to] = text;
-    begun[ask.request] = $state.snapshot(given);
+    const { request } = ask;
+    begun[request] = $state.snapshot(given);
     picked = [];
     mark = -1;
     typed = "";
-    if (!questions.every((x) => x.question in given)) return true;
+    if (!questions.every((x) => x.question in given)) {
+      // The next question takes this one's place, so the same goes for it.
+      born = performance.now();
+      return true;
+    }
     const ok = await answer("allow", undefined, $state.snapshot(given));
-    if (!ok) delete given[to];
+    if (!ok) {
+      delete given[to];
+      begun[request] = $state.snapshot(given);
+    }
     return ok;
   }
   /** What the user wrote in the message box, taken as the answer. */

@@ -18,7 +18,7 @@
   const folder = $derived(cwd || styr.folders[0] || "");
   const PLACES = [
     { value: "here", name: "I mappen", about: "Agenten ändrar direkt i projektets filer" },
-    { value: "copy", name: "Egen kopia", about: "Agenten får en egen kopia av projektet på en egen gren, så att flera kan arbeta samtidigt utan att störa varandra" },
+    { value: "copy", name: "Egen kopia", about: "Agenten arbetar på en egen gren från en sparad version. Lokala ändringar som inte checkats in följer inte med." },
   ];
   const options = $derived([...new Set([folder, ...styr.folders])].filter(Boolean).map((f) => ({ value: f, name: base(f), about: f })));
 

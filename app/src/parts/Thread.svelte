@@ -1,9 +1,9 @@
 <!-- One thread: its name, what has been said, and the message box with whatever the agent waits for above it. -->
 <script lang="ts">
-  import { drafts } from "../lib/drafts.svelte";
+  import { returnDraft } from "../lib/drafts.svelte";
   import { canPickFolder, openFolder, openUrl } from "../lib/native";
   import { styr, type Picture } from "../lib/styr.svelte";
-  import type { AskItem, Thread } from "../lib/types";
+  import type { AskItem, Thread, UserItem } from "../lib/types";
   import { inCopy, project, sshFolder, TESTS } from "../lib/words";
   import Ask from "./Ask.svelte";
   import Choices from "./Choices.svelte";
@@ -41,9 +41,12 @@
     else void styr.finish(thread.id);
   }
   /** What the user takes back goes to the box, to be changed and sent again. */
-  function takeBack(text: string) {
-    if (!drafts[thread.id]) composer.type(text);
-    else styr.say("Meddelandet är borttaget", () => styr.send(thread.id, text, []));
+  async function takeBack(m: UserItem) {
+    const { id } = thread;
+    const images = await Promise.all(m.images.map((i) => styr.pictureData(i))).catch(() => null);
+    if (!images) return styr.say("Bilderna gick inte att hämta, så meddelandet ligger kvar");
+    if (!(await styr.withdraw(id, m.uuid))) return;
+    returnDraft(id, m.text, images);
   }
   function rename(e: Event) {
     naming = false;

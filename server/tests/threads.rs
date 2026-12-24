@@ -40,6 +40,12 @@ impl Styr {
         (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
     }
 
+    async fn patch(&self, thread: &str, body: Value) {
+        let to = format!("{}/api/threads/{thread}", self.base);
+        let r = self.http.patch(to).bearer_auth(TOKEN).json(&body).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+    }
+
     async fn get(&self, path: &str) -> Value {
         self.http.get(format!("{}{path}", self.base)).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap()
     }
@@ -200,8 +206,9 @@ async fn a_waiting_message_can_be_taken_back_or_read_at_once() {
     styr.send(&t, "viktigt").await;
     let items = styr.until(&t, "both wait", |_, i| i.iter().filter(|x| x["status"] == "queued").count() == 2).await;
     let uuid = |text: &str| items.iter().find(|i| i["text"] == text).unwrap()["uuid"].clone();
-    styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": uuid("ångrat") })).await;
-    styr.until(&t, "gone", |_, i| !i.iter().any(|x| x["text"] == "ångrat")).await;
+    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": uuid("ångrat") })).await.0, 200);
+    let left = styr.until(&t, "any", |_, _| true).await;
+    assert!(!left.iter().any(|x| x["text"] == "ångrat"), "it is gone when the server says so, not later");
     styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await;
     let items = styr.until(&t, "read", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
     assert_eq!(of(&items, "turn")[0]["result"], "interrupted");
@@ -515,6 +522,9 @@ async fn a_thread_in_a_copy_of_its_own_stays_in_the_same_copy() {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
     let (_, made) = styr.post("/api/threads", json!({ "cwd": styr.dir, "text": "hej", "uuid": id(), "copy": true })).await;
+    assert!(made["error"].is_string(), "a folder without git has no copies");
+    std::fs::create_dir_all(styr.dir.join(".git/refs/heads/main")).unwrap();
+    let (_, made) = styr.post("/api/threads", json!({ "cwd": styr.dir, "text": "hej", "uuid": id(), "copy": true })).await;
     let t = made["id"].as_str().unwrap().to_string();
     styr.done(&t).await;
     let copy = styr.thread(&t).await["cwd"].as_str().unwrap().to_string();
@@ -531,4 +541,29 @@ async fn a_thread_in_a_copy_of_its_own_stays_in_the_same_copy() {
     styr.send(&t, "igen").await;
     styr.until(&t, "two turns", |_, i| of(i, "turn").len() == 2).await;
     assert_eq!(styr.thread(&t).await["cwd"], copy.as_str());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_does_not_outlive_the_agent_that_asked() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("kvar").await;
+    let items = styr.until(&t, "done and asking", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 1).await;
+    let request = of(&items, "ask")[0]["request"].clone();
+    for archived in [true, false] {
+        styr.patch(&t, json!({ "archived": archived })).await;
+    }
+    let items = styr.until(&t, "idle", |t, _| t["state"] == "idle" && t["wants"].is_null()).await;
+    assert_eq!(of(&items, "ask")[0]["status"], "gone");
+    let (code, _) = styr.post(&format!("/api/threads/{t}/answer"), json!({ "request": request, "choice": "allow" })).await;
+    assert_ne!(code, 200, "a yes that nobody hears is not a yes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_is_not_told_as_the_users_own_stop() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("kvar krasch").await;
+    let items = styr.until(&t, "failed", |t, _| t["state"] == "failed").await;
+    assert_eq!(of(&items, "ask")[0]["status"], "gone");
 }

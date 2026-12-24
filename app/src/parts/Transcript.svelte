@@ -2,7 +2,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { styr } from "../lib/styr.svelte";
-  import type { AskItem, Item, Thread, ToolItem } from "../lib/types";
+  import type { AskItem, Item, Thread, ToolItem, UserItem } from "../lib/types";
   import { keepsList } from "../lib/steps";
   import { ago, GO_ON, plain, took } from "../lib/words";
   import Answered from "./Answered.svelte";
@@ -11,7 +11,7 @@
   import Reply from "./Reply.svelte";
   import Tools from "./Tools.svelte";
 
-  let { thread, ontakeback }: { thread: Thread; ontakeback: (text: string) => void } = $props();
+  let { thread, ontakeback }: { thread: Thread; ontakeback: (message: UserItem) => void } = $props();
   const items = $derived(styr.talks[thread.id]?.items);
   const out = $derived(styr.outbox[thread.id] ?? []);
 
@@ -169,7 +169,7 @@
                 {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} meddelanden läses` : "Läses"} så fort agenten är klar med steget</span>{/if}
                 {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Läs nu</button>{/if}
                 {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Skicka nu</button>{/if}
-                {#if m.status !== "sending"}<button onclick={async () => (await styr.withdraw(thread.id, m.uuid)) && ontakeback(m.text)}>Ta bort</button>{/if}{/snippet}</Mine>
+                {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>Ta bort</button>{/if}{/snippet}</Mine>
             {:else}<Mine text={m.text} images={m.images} />{/if}
           </div>
         {:else if row.item.kind === "text"}

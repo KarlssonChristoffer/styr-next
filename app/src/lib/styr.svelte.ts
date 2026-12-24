@@ -143,10 +143,23 @@ class Styr {
     return this.call("GET", `/api/search?${new URLSearchParams({ q })}`).catch(() => ({}));
   }
 
-  async picture(id: number): Promise<string> {
+  async #picture(id: number): Promise<Blob> {
     const r = await fetch(`http://127.0.0.1:${this.#server.port}/api/images/${id}`, { headers: { authorization: `Bearer ${this.#server.token}` } });
     if (!r.ok) throw new Error("Bilden gick inte att hämta");
-    return URL.createObjectURL(await r.blob());
+    return r.blob();
+  }
+  picture = async (id: number): Promise<string> => URL.createObjectURL(await this.#picture(id));
+
+  /** A sent picture as it was before it was sent, to be sent again. */
+  async pictureData(id: number): Promise<Picture> {
+    const blob = await this.#picture(id);
+    const read = new FileReader();
+    const data = await new Promise<string>((ok, no) => {
+      read.onload = () => ok(read.result as string);
+      read.onerror = () => no(read.error);
+      read.readAsDataURL(blob);
+    });
+    return { media: blob.type, data: data.slice(data.indexOf(",") + 1) };
   }
 
   /** Takes in one message from the server. */
@@ -195,7 +208,7 @@ class Styr {
     this.threads[t.id] = t;
     if (t.id === this.current && before && shelf(before) === "working") this.held = t.id;
     const tests = t.pr?.checks;
-    if (before?.pr?.checks === "running" && (tests === "passed" || tests === "failed")) void native.notify(t.title, TESTS[tests]).catch(() => {});
+    if (before?.pr && before.pr.state !== "MERGED" && before.pr.checks !== tests && (tests === "passed" || tests === "failed")) void native.notify(t.title, TESTS[tests]).catch(() => {});
     if (before && shelf(before) === "working" && shelf(t) === "you") {
       const body = t.state === "needs_you" ? wants(t) : t.state === "failed" ? "Avbröts av ett fel" : "Klar, det finns ett svar att läsa";
       void native.notify(t.title, body).catch(() => {});
@@ -294,7 +307,8 @@ class Styr {
     out.error = null;
     try {
       await this.call("POST", `/api/threads/${id}/send`, { uuid, text: out.text, images: out.images });
-      forgetSaved(uuid);
+      if (this.talks[id]) forgetSaved(uuid);
+      else this.forget(id, uuid);
     } catch (e) {
       out.error = (e as Error).message;
     }

@@ -13,10 +13,16 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await page.routeWebSocket("**/ws", ws=>ws.onMessage(()=>ws.send(JSON.stringify({t:"hello"}))));
  let release;
  const delay=new Promise(r=>release=r);
+ let acceptWithdrawal;
+ const withdrawal=new Promise(r=>acceptWithdrawal=r);
+ const thread={id:"trial",title:"Provtråd",cwd:"/tmp/project",state:"working",created:1,updated:1};
+ const item={kind:"user",uuid:"test",id:1,ts:1,images:[],text:"Återtaget",status:"queued"};
  await page.route("**/*",async route=>{
  const url=new URL(route.request().url());
  if (url.pathname==="/api/trust") return route.fulfill({json:{trusted:false,git:false}});
- if (url.pathname==="/api/state") return route.fulfill({json:{folders:[],threads:[],claude:true,limit:null}});
+ if (url.pathname==="/api/state") return route.fulfill({json:{folders:[],threads:[thread],claude:true,limit:null}});
+ if (url.pathname==="/api/threads/trial") return route.fulfill({json:{rev:1,items:[item]}});
+ if (url.pathname==="/api/threads/trial/withdraw") { await withdrawal; return route.fulfill({json:{}}); }
  if (url.pathname==="/api/threads") {await delay;return route.fulfill({status:503,json:{error:"Provfel"}})}
  if(url.pathname.startsWith("/api/")) return route.fulfill({json:{}});
  if(url.origin!=="http://127.0.0.1:1430")return route.abort();
@@ -43,6 +49,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await page.getByRole("button",{name:"Ja, jag litar på den"}).click();
  await box.fill("Första");
  const sent=page.waitForRequest("**/api/threads");
+ await page.locator("button.send:enabled").first().waitFor();
  await box.press("Enter");
  await sent;
  await box.fill("Andra");
@@ -54,6 +61,19 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await page.reload();
  await box.waitFor();
  assert.equal(await box.inputValue(), text);
+ const openThread = page.locator("button.thread").filter({hasText:"Provtråd"});
+ await openThread.click();
+ await box.fill("Utkast");
+ const withdrawing = page.waitForRequest("**/withdraw");
+ await page.getByRole("button",{name:"Ta bort",exact:true}).click();
+ await withdrawing;
+ await page.locator("button.new").click();
+ await page.locator("div.new").waitFor();
+ acceptWithdrawal();
+ await page.waitForFunction(()=>localStorage.getItem("draft:trial")==="Återtaget\nUtkast",null,{timeout:2500});
+ await openThread.click();
+ assert.equal(await box.inputValue(),"Återtaget\nUtkast");
+ console.log(name,"withdrawal after switching threads passed");
  assert.equal(errors.length,0);
  } catch(e){console.log(name,e.name,String(e.message).split("\n")[0].slice(0,125)); process.exitCode=1}
  finally {await browser?.close()}
