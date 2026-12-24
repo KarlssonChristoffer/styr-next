@@ -24,6 +24,18 @@ type InThread = Extract<News, { thread: string }>;
 
 class Rejected extends Error {}
 
+// A malformed user row must never look like a missing message.
+function withdrawalSnapshot(talk: Talk): Item[] {
+  const error = "Incomplete thread history.";
+  if (!Number.isSafeInteger(talk?.rev) || talk.rev < 0 || !Array.isArray(talk.items)) throw new Error(error);
+  for (const item of talk.items) {
+    if (!Number.isSafeInteger(item?.id) || typeof item.kind !== "string" || !item.kind) throw new Error(error);
+    if (item.kind !== "user") continue;
+    if (typeof item.uuid !== "string" || !item.uuid || typeof item.status !== "string" || !item.status) throw new Error(error);
+  }
+  return [...talk.items];
+}
+
 class Styr {
   threads = $state<Record<string, Thread>>({});
   folders = $state<string[]>([]);
@@ -241,9 +253,8 @@ class Styr {
     let dropped = false;
     try {
       const talk: Talk = await this.call("GET", `/api/threads/${id}`);
-      if (hasWithdrawals(id) && (!Array.isArray(talk.items) || !Number.isInteger(talk.rev))) throw new Error("Incomplete thread history.");
       // The server answers under the thread's lock. `take` below can stop between a move's drop and its item.
-      const snapshot = hasWithdrawals(id) ? [...talk.items] : null;
+      const snapshot = hasWithdrawals(id) ? withdrawalSnapshot(talk) : null;
       for (const news of waiting) {
         if (snapshot && news.t === "drop" && news.rev > talk.rev) {
           dropped ||= talk.items.some((i) => i.id === news.id && i.kind === "user" && hasWithdrawals(id, i.uuid));
@@ -257,6 +268,8 @@ class Styr {
       this.#arrived(id, talk.items);
       if (snapshot) void this.#recover(id, snapshot);
     } catch (e) {
+      // A discarded replay cannot request another read through its buffered drops.
+      dropped = false;
       if (this.link === "on") this.say((e as Error).message);
     } finally {
       this.#loading.delete(id);
