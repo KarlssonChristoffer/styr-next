@@ -321,6 +321,7 @@ async function run(page, api, id, cwd) {
     if (file) data.items.add(new File(["picture"], "a.png", { type: "image/png" }));
     const init = { bubbles: true, cancelable: true };
     const event = type === "paste" ? new ClipboardEvent(type, { ...init, clipboardData: data }) : new DragEvent(type, { ...init, dataTransfer: data });
+    if (type === "paste") Object.defineProperty(event, "clipboardData", { value: data });
     el.dispatchEvent(event);
     return event.defaultPrevented;
   }, [type, text, file]);
