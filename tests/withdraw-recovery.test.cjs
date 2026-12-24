@@ -585,7 +585,7 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
 async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
   const context = await browser.newContext();
   try {
-    const first = scenario === "first";
+    const first = scenario === "first" || scenario === "receipt";
     const { id } = first ? { id: "new" } : await api("threads", { cwd, text: "initial", images: [], uuid: crypto.randomUUID() });
     await serve(context, [origin]);
     let posts = 0;
@@ -619,6 +619,35 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
     const a = await open();
     await box(a).fill("shared");
     await saved(a, "shared");
+    if (scenario === "receipt") {
+      // Opening the same pending draft is a read. It must not invalidate the sender's receipt.
+      let release, accepted;
+      const hold = new Promise(resolve => release = resolve);
+      const ready = new Promise(resolve => accepted = resolve);
+      await a.route("**/api/threads", async route => {
+        if (route.request().method() !== "POST") return route.fallback();
+        const response = await route.fetch();
+        accepted();
+        await hold;
+        await route.fulfill({ response });
+      });
+      await a.locator("main button.send:enabled").click();
+      await ready;
+      try {
+        const observer = await open();
+        assert.equal(await box(observer).inputValue(), "shared");
+        await box(a).fill("next after receipt");
+        await saved(a, "next after receipt");
+      } finally { release(); }
+      await a.locator("main .row.mine").first().waitFor();
+      await a.reload();
+      await a.locator("main .row.mine").first().waitFor();
+      assert.equal(await box(a).inputValue(), "next after receipt");
+      await a.locator("nav button.new").click();
+      assert.equal(await box(a).inputValue(), "");
+      assert.equal(posts, 1);
+      return;
+    }
     const other = await open();
     assert.equal(await box(other).inputValue(), "shared");
     if (scenario === "race" || first) {
@@ -732,7 +761,7 @@ async function runEngine(name, engine) {
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
         if (process.argv.includes("--drafts")) {
-          for (const scenario of ["race", "conflict", "quota", "first"]) {
+          for (const scenario of ["race", "conflict", "quota", "first", "receipt"]) {
             try {
               await competingDrafts(browser, server, cwd, scenario);
               console.log(name, scenario, "passed");

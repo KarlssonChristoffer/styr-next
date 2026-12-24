@@ -78,8 +78,16 @@
     const lines = Math.max(1, Math.floor(height * (height < 480 ? 0.2 : 0.4) / 24));
     box.style.height = `${Math.min(box.scrollHeight, lines * 24)}px`;
   });
+  // Opening a pending first message in another window must not rewrite its creation record.
+  let opening = true;
   $effect(() => {
-    void keep(name, text, $state.snapshot(images)).then(saved => {
+    const value = text;
+    const attachments = $state.snapshot(images);
+    if (opening) {
+      opening = false;
+      if (name === "new") return;
+    }
+    void keep(name, value, attachments).then(saved => {
       if (!saved && draftChanged(name)) {
         conflict = true;
         copyFailed = !preserveConflict(name);
