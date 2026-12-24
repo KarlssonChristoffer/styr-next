@@ -385,6 +385,13 @@ test("the list says what is wanted, most urgent first", () => {
   expect(all.map((x) => x.state)).toEqual(["needs_you", "failed", "idle"]);
 });
 
+// A thread whose work a restart cut off is saved as failed without an error. Nothing went wrong in it.
+test("the list does not call a restart an error", () => {
+  const cut = { state: "failed", error: null, unread: true, archived: false, updated: 1 } as Thread;
+  expect(shelf(cut)).toBe("you");
+  expect(status(cut)).not.toBe("Stopped by an error");
+});
+
 test("paths are told from the thread's folder", () => {
   expect(inside("C:\\proj\\src\\a.ts", "c:\\proj")).toBe("src\\a.ts");
   expect(inside("C:\\project\\a.ts", "C:\\proj")).toBe("C:\\project\\a.ts");
