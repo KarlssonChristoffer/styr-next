@@ -1812,6 +1812,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_distinguishes_a_previous_read_from_work_awaiting_result() -> Result<()> {
+        for previous in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (hub, handle, first) = with_waiting(&path).await?;
+            let id = {
+                let mut live = handle.lock().await;
+                live.first = live.sent[&first];
+                hub.doing(&mut live, "waiting", None);
+                // The other command either awaits a late completion from the last turn,
+                // or starts and completes during this turn before its result arrives.
+                let status = if previous { "read" } else { "queued" };
+                let body = Body::User { uuid: "other".into(), text: "B".into(), images: vec![], status: status.into() };
+                let other = hub.add(&mut live, body);
+                live.sent.insert("other".into(), other.id);
+                live.open.insert(other.id, other);
+                if !previous {
+                    for state in ["started", "completed"] {
+                        hub.on_line(&mut live, &json!({"type":"command_lifecycle","command_uuid":"other","state":state}));
+                    }
+                }
+                live.thread.id.clone()
+            };
+            take_back(&hub, &handle, &id, &first).await?;
+            let mut live = handle.lock().await;
+            if previous {
+                hub.on_line(&mut live, &json!({"type":"command_lifecycle","command_uuid":"other","state":"completed"}));
+            } else {
+                assert!(live.turn.is_some());
+                hub.on_line(&mut live, &json!({"type":"result","subtype":"success"}));
+            }
+            assert!(live.turn.is_none());
+            assert_eq!(live.thread.state, State::Idle);
+            let rows = hub.store.items(&id)?;
+            assert_eq!(rows.iter().filter(|i| matches!(i.body, Body::User { .. })).count(), 1);
+            assert_eq!(rows.iter().filter(|i| matches!(i.body, Body::Turn { .. })).count(), usize::from(!previous));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cancelling_the_first_message_promotes_the_next_until_read_or_withdrawn() -> Result<()> {
         for withdraw_next in [false, true] {
             let dir = tempfile::tempdir()?;
