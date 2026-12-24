@@ -1,10 +1,11 @@
 //! The next agent in a recovered copy, when it asks with the same ID as the one before it.
 use anyhow::{Context, Result, ensure};
+use futures::StreamExt;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// For one case. They run side by side, so this is also about the longest for a whole test. A stop alone takes 8 seconds.
+/// Per case, starting when it gets a slot. A stop alone takes 8 seconds.
 const LONGEST: Duration = Duration::from_secs(60);
 
 struct Styr {
@@ -299,7 +300,9 @@ async fn every_way(recover_by_restart: bool) {
         }
     }
     let mut failed = 0;
-    for (left, end, result) in futures::future::join_all(all).await {
+    // Each case runs Git, a server and several agents. Avoid starting 24 copies at once on Windows.
+    let mut cases = futures::stream::iter(all).buffer_unordered(2);
+    while let Some((left, end, result)) = cases.next().await {
         println!("{left:?} {end:?}: {}", result.as_ref().map_or_else(|e| format!("FAILED {e:#}"), |()| "ok".into()));
         failed += usize::from(result.is_err());
     }
