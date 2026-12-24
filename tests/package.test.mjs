@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync, existsSync } from "node:fs";
+import { globSync, readFileSync, existsSync } from "node:fs";
 
 const workflow = readFileSync(".github/workflows/styr.yml", "utf8");
 const json = path => JSON.parse(readFileSync(path, "utf8"));
@@ -57,6 +57,13 @@ test("the native folder button is registered and allowed only for a local folder
   assert.match(readFileSync("shell/build.rs", "utf8"), /"open_folder"/);
   assert.ok(json("shell/capabilities/window.json").permissions.includes("allow-open-folder"));
   assert.match(readFileSync("app/src/parts/Thread.svelte", "utf8"), /canPickFolder && !sshFolder\(thread.cwd\)/);
+});
+
+test("no button for dictation, and no made-up speech, before there is a real source", () => {
+  assert.match(readFileSync("app/src/lib/speechSource.ts", "utf8"), /^export const source: SpeechSource \| null = null;$/m);
+  for (const file of globSync("{app/src/**/*.{ts,svelte},app/*.{ts,js,html},shell/**/*.{rs,json},build.sh}")) {
+    assert.doesNotMatch(readFileSync(file, "utf8"), /pretend-speech/, file);
+  }
 });
 
 test("an isolated shutdown cannot target the installed window", () => {

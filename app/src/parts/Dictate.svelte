@@ -1,8 +1,9 @@
 <!-- Dictation in the message box: its key, and the sign that says what the microphone is doing. It only ever adds words
      to the draft. Nothing here sends, and nothing here answers a question. -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { flushSync, onMount, tick } from "svelte";
   import type { Dictation } from "../lib/dictation.svelte";
+  import { checkpointDrafts } from "../lib/drafts.svelte";
   import { deliver, insert, showing } from "../lib/spoken";
   import { styr } from "../lib/styr.svelte";
 
@@ -88,31 +89,36 @@
     windows = new BroadcastChannel("styr-dictation");
     windows.onmessage = () => dictation.stop();
     dictation.place = place;
-    const hide = showing(name, place);
-    const element = box();
-    // Before the window saves its drafts, which it does in the same event.
-    window.addEventListener("pagehide", closing, true);
+    // The props already belong to the next thread when this one is cleaned up.
+    const draft = name;
+    const hide = showing(draft, place);
+    // Bound after this, and gone again before the cleanup.
+    let element: HTMLTextAreaElement | undefined;
+    void tick().then(() => (element = box()));
     return () => {
-      window.removeEventListener("pagehide", closing, true);
       windows?.close();
       hide();
       // The microphone closes with the thread. What was said there still goes there.
-      const left = { text: element.value, at: element.selectionEnd };
-      dictation.place = (words) => deliver(name, words, left);
+      const left = { text: element?.value ?? "", at: element?.selectionEnd ?? 0 };
+      dictation.place = (words) => deliver(draft, words, left);
       dictation.stop();
       dictation.flush();
     };
   });
-  /** The window is going away. What can be read on the screen goes to the draft, which is saved right after this. */
+  /** The window is going away. What can be read on the screen goes to the draft. */
   function closing() {
     const rest = [...dictation.waiting, dictation.guess];
     dictation.waiting = [];
     dictation.cancel();
     for (const words of rest) insert(box(), words);
+    if (!rest.some((words) => words.trim())) return;
+    // The window may already have saved its drafts, since the order between listeners on it is not given.
+    flushSync();
+    checkpointDrafts();
   }
 </script>
 
-<svelte:window onkeydowncapture={down} onkeyupcapture={up} onblur={blurred} onfocusout={later}
+<svelte:window onkeydowncapture={down} onkeyupcapture={up} onblur={blurred} onfocusin={later} onfocusout={later} onpagehide={closing}
   oncompositionstart={() => (composing = true)} oncompositionend={() => ((composing = false), later())} />
 <svelte:document onvisibilitychange={() => document.hidden && dictation.stop()} />
 

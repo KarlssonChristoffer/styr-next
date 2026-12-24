@@ -106,12 +106,12 @@ const cases = {
     await t.say("done");
     assert.equal(await t.text(), "Skrivet först sedan talat");
     await t.page.keyboard.press("Control+z");
-    const once = await t.text();
-    assert.equal(once, "Skrivet först");
-    await t.page.keyboard.press("Control+z");
-    assert.equal(await t.text(), "");
-    await t.page.keyboard.press("Control+Shift+z");
-    await t.page.keyboard.press("Control+Shift+z");
+    assert.equal(await t.text(), "Skrivet först");
+    // Typing is undone in steps of the browser's choosing.
+    let steps = 1;
+    for (; steps < 20 && await t.text(); steps++) await t.page.keyboard.press("Control+z");
+    assert.equal(await t.text(), "", "the history from before is still there");
+    for (; steps; steps--) await t.page.keyboard.press("Control+Shift+z");
     assert.equal(await t.text(), "Skrivet först sedan talat");
   },
   async "a selection is kept, not replaced"(t) {
@@ -440,6 +440,7 @@ const plain = {
       return r.json();
     };
     async function run(name) {
+      const errors = [];
       const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
       try {
         const cwd = fs.mkdtempSync(path.join(data, "project-"));
@@ -456,6 +457,7 @@ const plain = {
           const page = await context.newPage();
           page.setDefaultTimeout(8000);
           const acts = [];
+          page.on("pageerror", e => errors.push(e.message));
           page.on("request", r => {
             const what = new URL(r.url()).pathname.match(/\/(send|answer|stop|threads)$/)?.[1];
             if (what && r.method() === "POST") acts.push([what, r.postDataJSON()]);
@@ -468,6 +470,7 @@ const plain = {
         };
         const t = await window();
         await cases[name](Object.assign(t, { api, id, title, thread, window }));
+        assert.deepEqual(errors, [], "no errors in the page");
         console.log("ok  ", name);
       } catch (e) {
         console.log("FAIL", name);
