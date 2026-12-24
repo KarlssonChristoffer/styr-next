@@ -102,6 +102,52 @@ for (const [name, engine] of Object.entries(engines)) {
      [await row.evaluate((current,old)=>current===old,old),await row.getByRole("button",{name:"Show less"}).count()],[true,1]);
    await page.close();
   }
+  // The agent can die before it takes the first message of a turn. The message fails under the same ID.
+  {
+   const sent = {id:2,ts:now,kind:"user",text:"Please wait\n".repeat(30),uuid:"first",status:"sending",images:[]};
+   const {page,item} = await open(browser,[text(1),sent]);
+   const row = page.locator('main .view [data-key="2"]');
+   await row.getByRole("button",{name:"Show all"}).click();
+   await row.getByRole("button",{name:"Show less"}).focus();
+   await row.evaluate(el=>{ window.old = el; getSelection().selectAllChildren(el.querySelector("p")); });
+   item({...sent,status:"failed"});
+   item({id:3,ts:now,kind:"turn",result:"failed",ms:0,error:"Agent exited"});
+   await page.locator('main .view .turn[data-key="3"]').waitFor();
+   await row.getByText("Unread by agent",{exact:true}).waitFor();
+   check("sending to failed", await row.evaluate(el=>({
+     focused: el.contains(document.activeElement),
+     same: el===window.old,
+     selected: getSelection().toString().includes("Please wait"),
+     expanded: el.innerText.includes("Show less"),
+   })), {focused:true,same:true,selected:true,expanded:true});
+   await page.close();
+  }
+  // Opening older history can reveal a failed message earlier in the same range.
+  {
+   const items = Array.from({length:130},(_,i)=>text(i+1));
+   const message = {ts:now,kind:"user",text:"Keep open\n".repeat(30),images:[]};
+   items[4] = {...message,id:5,uuid:"failed",status:"failed"};
+   items[14] = {...message,id:15,uuid:"later",status:"read"};
+   const {page} = await open(browser,items);
+   const row = page.locator('main .view [data-key="15"]');
+   await row.getByRole("button",{name:"Show all"}).click();
+   await page.getByRole("button",{name:"Show earlier messages"}).click();
+   await page.locator('main .view [data-key="5"]').waitFor();
+   check("older failure keeps later message expanded",await row.getByRole("button",{name:"Show less"}).count(),1);
+   await page.close();
+  }
+  // Steps the agent starts while a message is still being sent stay listed, as they do once it is queued.
+  {
+   const running = id => ({...tool(id),status:"running",ended:null});
+   const {page,item} = await open(browser,[text(1),{id:2,ts:now,kind:"user",text:"Next",uuid:"next",status:"sending",images:[]}]);
+   item(running(3));
+   item(running(4));
+   await page.waitForFunction(()=>document.querySelectorAll("main .view .tools .tool").length===2 ||
+     document.querySelector("main .view .tools .sum")!==null);
+   check("both steps remain visible", await page.locator("main .view .tools .tool").count(), 2);
+   check("running steps folded while a message is being sent", await page.locator("main .view .tools .sum").count(), 0);
+   await page.close();
+  }
   // A message being sent keeps the spacing after a tool that it has once the server takes it.
   const {page} = await open(browser, [text(1), tool(2)]);
   const box = page.locator("main textarea").first();
