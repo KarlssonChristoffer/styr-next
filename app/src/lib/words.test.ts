@@ -162,7 +162,7 @@ function told(...items: (Partial<ToolItem> | Partial<AskItem>)[]) {
     alone: all.filter((i): i is AskItem => i.kind === "ask" && !told.has(i.id)).map((a) => answered(a, true)),
   };
 }
-const step = (ts: number, status: ToolItem["status"], over: Partial<ToolItem> = {}) => ({ ...use("same", status), ts, ended: status === "running" ? null : ts + 100, ...over });
+const step = (ts: number, status: ToolItem["status"], over: Partial<ToolItem> = {}) => ({ ...use("same", status, "Bash", { command: "ls" }), ts, ended: status === "running" ? null : ts + 100, ...over });
 const asked = (ts: number, status: AskItem["status"], answer: AskItem["answer"] = null, over: Partial<AskItem> = {}) => ({ ...request("permission", status, answer), ts, tool_id: "same", ...over });
 
 test("one tool and its question belong together", () => {
@@ -197,6 +197,32 @@ test("a decision that could be about several uses is told by itself", () => {
   // What was denied did not succeed, and a question about another tool is not about this one.
   expect(told(no, step(200, "ok"))).toEqual({ rows: [""], alone });
   expect(told(step(100, "failed"), { ...no, tool: "Edit", input: { file_path: "/a/x.ts" } })).toEqual({ rows: [""], alone: ["You denied x.ts"] });
+});
+
+test("an overlapping command omitted by the server keeps its own denial out of the group", () => {
+  const no = asked(30, "denied", deny, { input: { command: "beta" } });
+  const first = step(0, "failed", { input: { command: "alpha" } });
+  const later = step(200, "ok");
+  const alone = ["You denied beta"];
+  expect(told(first, no)).toEqual({ rows: [""], alone });
+  expect(told(first, no, later)).toEqual({ rows: ["", ""], alone });
+  const all = [first, no, later].map((i, id) => ({ ...i, id })) as Item[];
+  const tools = all.filter((i): i is ToolItem => i.kind === "tool");
+  expect(words.tally(tools, words.decisions(all).beside)).toMatchObject({ allowed: 0, denied: 0, failed: 1 });
+});
+
+test("a question about the next command cannot approve a still running earlier command", () => {
+  const input = { command: "two" };
+  const yes = asked(30, "allowed", allow, { input });
+  const first = step(0, "ok", { input: { command: "one" } });
+  const second = step(200, "ok", { input });
+  expect(told(first, yes, second)).toEqual({ rows: ["", ""], alone: ["You allowed two"] });
+  expect(told(first, yes, second, { ...yes, ts: 220 })).toEqual({ rows: ["", "you allowed"], alone: ["You allowed two"] });
+});
+
+test("overlapping identical uses leave a shared decision separate", () => {
+  expect(told(step(0, "failed"), step(10, "failed"), asked(30, "denied", deny)))
+    .toEqual({ rows: ["", ""], alone: ["You denied ls"] });
 });
 
 test("two different decisions about one row are both told, and neither is picked", () => {

@@ -221,12 +221,20 @@ export function decisions(items: Item[]): { beside: Map<number, string>; told: S
   for (const i of items) if (i.kind === "tool") uses.set(i.tool_id, (uses.get(i.tool_id) ?? 0) + 1);
   const only = new Map(items.flatMap((i) => (i.kind === "tool" && uses.get(i.tool_id) === 1 ? [[i.tool_id, i] as const] : [])));
   const latest = new Map<string, ToolItem>();
+  const earlierEnd = new Map<string, number>();
   const about = new Map<ToolItem, AskItem[]>();
   for (const i of items) {
-    if (i.kind === "tool") latest.set(i.tool_id, i);
+    if (i.kind === "tool") {
+      const previous = latest.get(i.tool_id);
+      if (previous) earlierEnd.set(i.tool_id, Math.max(earlierEnd.get(i.tool_id) ?? 0, previous.ended ?? Infinity));
+      latest.set(i.tool_id, i);
+    }
     if (i.kind !== "ask" || i.what !== "permission" || !i.tool_id) continue;
     const t = only.get(i.tool_id) ?? latest.get(i.tool_id);
     if (!t || t.name !== i.tool) continue;
+    // The server can omit an overlapping use of the same ID. Even a single visible row needs matching
+    // arguments. Keep the question separate if another use could still be active or the input was clipped.
+    if (i.ts < (earlierEnd.get(i.tool_id) ?? 0) || JSON.stringify(t.input) !== JSON.stringify(i.input)) continue;
     // A tool is asked about before it ends, and one that was denied cannot succeed.
     if (t.ended ? i.ts >= t.ended : t.status !== "running" && !only.has(i.tool_id)) continue;
     if (t.status === "ok" && leave(i) === "you denied") continue;
