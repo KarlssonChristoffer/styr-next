@@ -92,6 +92,10 @@
     if (!questions.every((x) => x.question in given)) {
       // The next question takes this one's place, so the same goes for it.
       born = performance.now();
+      // An option with the same words would keep focus from the last question without being chosen in this one.
+      // Enter in the message box would send a draft, so with one there nothing gets the focus.
+      const from = document.activeElement;
+      if (from instanceof HTMLElement && panel.contains(from)) typing ? from.blur() : focusComposer();
       return true;
     }
     const ok = await answer("allow", undefined, $state.snapshot(given));
@@ -134,6 +138,12 @@
     }
     if (!(el.closest(".ask") || el.matches(".composer textarea"))) return;
     const onButton = el instanceof HTMLButtonElement;
+    // A held Enter would go on to questions the user has not seen, or send a draft as the answer to one.
+    if (e.repeat && e.key === "Enter" && (onButton || !e.shiftKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     // A held key can activate a newly revealed button. Firefox also clicks on Ctrl+Enter.
     const confirmChoice = !q && mark >= 0 && (e.key === "Enter" || (onButton && e.key === " "));
     if (confirmChoice && (e.repeat || (onButton && modified))) {

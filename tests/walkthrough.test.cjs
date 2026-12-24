@@ -155,6 +155,22 @@ const cases = {
     assert.equal(t.decisions()[0].status, "open", `answered unseen: ${JSON.stringify(t.decisions()[0].answer?.answers)}`);
     assert.equal(await heading(t.page), "Delete the old page?");
   },
+  "a held Enter does not send a draft as the answer to one of several questions": async t => {
+    await asks(t, "fråga");
+    await t.box.fill(OWN);
+    await t.page.locator(".ask .options button").first().focus();
+    await t.page.keyboard.down("Enter");
+    for (let i = 0; i < 25; i++) {
+      await t.page.keyboard.down("Enter");
+      await sleep(33);
+    }
+    await t.page.keyboard.up("Enter");
+    await t.page.keyboard.press("Enter");
+    await sleep(300);
+    assert.equal(await heading(t.page), "Delete the old page?");
+    assert.equal(await t.box.inputValue(), OWN);
+    assert.equal(t.decisions()[0].status, "open");
+  },
   "Ctrl+E asks again before it archives with a later question open": async t => {
     await asks(t, "lov ett");
     await t.page.keyboard.press("Control+e");
