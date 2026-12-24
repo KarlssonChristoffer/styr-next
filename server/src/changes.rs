@@ -588,6 +588,14 @@ impl<'a> Repo<'a> {
         new.truncate(NEW);
         // Another repository inside this one ends with a slash, and Git looks no further.
         let (projects, new): (Vec<&[u8]>, Vec<&[u8]>) = new.into_iter().partition(|n| n.ends_with(b"/"));
+        // The separate copies of other threads are not work in this one.
+        let copy = |n: &&[u8]| {
+            let name = lossy(n);
+            name.trim_end_matches('/')
+                .rsplit_once('/')
+                .is_some_and(|(at, name)| name.starts_with("styr-") && (at == ".claude/worktrees" || at.ends_with("/.claude/worktrees")))
+        };
+        let projects: Vec<&[u8]> = projects.into_iter().filter(|n| !copy(n)).collect();
         let all: HashSet<&[u8]> = new.iter().copied().collect();
         // Git reads a new file to its end only to give it a name. One that is too large is told without Git.
         let huge = if whole { self.large(new.iter().map(|n| n.to_vec()).collect()).await? } else { HashSet::new() };
@@ -738,7 +746,7 @@ impl<'a> Repo<'a> {
         }
         let said: Vec<_> = said.out.split(|b| *b == 0).collect();
         let named = |v: &[u8]| !matches!(v, b"unspecified" | b"unset" | b"set" | b"");
-        Ok(said.chunks_exact(3).filter(|c| named(c[2])).map(|c| c[0].to_vec()).collect())
+        Ok(said.as_chunks::<3>().0.iter().filter(|c| named(c[2])).map(|c| c[0].to_vec()).collect())
     }
 
     async fn patches(&self, commit: &str, files: &mut [File]) -> Look<()> {

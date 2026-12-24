@@ -1,5 +1,6 @@
 <!-- Going back: exactly what will change, and one clear yes. Nothing is changed before that. -->
 <script lang="ts">
+  import { visible } from "../lib/diff";
   import { styr } from "../lib/styr.svelte";
   import { summary } from "../lib/undo.svelte";
 
@@ -35,14 +36,15 @@
       {:else if !look}
         <p class="quiet">Comparing the files</p>
       {:else}
-        {#if !groups.length}<p>Nothing to put back. The files are already as they were then.</p>{/if}
+        {#if !groups.length}<p>Nothing to put back. The files Styr saved are already as they were then.</p>{/if}
         {#each groups as group (group.title)}
           <h3>{group.title} <span>{group.paths.length}</span></h3>
-          <ul>{#each group.paths as path, i (i)}<li>{path}</li>{/each}</ul>
+          <ul>{#each group.paths as path, i (i)}<li>{visible(path)}</li>{/each}</ul>
         {/each}
+        <p class="quiet">Files that Git ignores are not saved. They stay as they are now, also if the agent changed or deleted them.</p>
         {#if look.kept.length}
           <h3>Leave as they are now <span>{look.kept.length}</span></h3>
-          <ul>{#each look.kept as { path, why }, i (i)}<li>{path}<small>{why}</small></li>{/each}</ul>
+          <ul>{#each look.kept as { path, why }, i (i)}<li>{visible(path)}<small>{why}</small></li>{/each}</ul>
         {/if}
       {/if}
     </div>

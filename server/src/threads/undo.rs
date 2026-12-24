@@ -47,7 +47,7 @@ impl Threads {
             // Only now: what the agent does next must not be able to come before the snapshot counts.
             go.send(()).ok();
             if let Some(copy) = Copy::of(&id, &place) {
-                tokio::task::spawn_blocking(move || log(copy.tidy()));
+                aside(move || log(copy.tidy())).ok();
             }
         });
         // A message in the middle of work has nothing to wait for.
@@ -102,7 +102,7 @@ impl Threads {
         // Reading everything can take a while, and changes nothing. The yes is checked again.
         drop(live);
         let point = point.to_string();
-        Ok(json!(tokio::task::spawn_blocking(move || copy.look(&point)).await??))
+        Ok(json!(aside(move || copy.look(&point))?.await??))
     }
 
     /// Puts the files back. The thread is locked until it is done, so no message can start the agent meanwhile and a closing
@@ -209,12 +209,19 @@ async fn take(id: &str, place: &Path, starting: Option<watch::Receiver<bool>>, a
     }
     let copy = Copy::of(id, place).ok_or("The separate copy is no longer there, or no longer belongs to its project.")?;
     // It goes on past the limit, so that the next one has less to read. What it then gives is thrown away.
-    let work = tokio::task::spawn_blocking(move || copy.take(&about));
+    let work = aside(move || copy.take(&about)).map_err(|e| format!("Styr could not save the files. {e:#}"))?;
     match tokio::time::timeout(LIMIT, work).await {
         Ok(Ok(taken)) => taken.map_err(|e| format!("Styr could not save the files. {e:#}")),
         Ok(Err(_)) => Err("Styr could not save the files.".into()),
         Err(_) => Err("Saving the files took too long, and the agent did not wait.".into()),
     }
+}
+
+/// Work that changes nothing the user has. It gets a thread of its own, since closing Styr waits for Tokio's, and Git may never answer.
+fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<oneshot::Receiver<T>> {
+    let (done, said) = oneshot::channel();
+    std::thread::Builder::new().name("undo".into()).spawn(move || done.send(work()).ok())?;
+    Ok(said)
 }
 
 fn log(result: Result<()>) {

@@ -367,3 +367,25 @@ async fn killed_halfway_nothing_is_lost() -> Result<()> {
     assert!(cut > 3, "only {cut} rounds were cut off halfway");
     styr.quit().await
 }
+
+/// A pipe named .gitignore in the copy: the message goes, but can Styr close?
+#[cfg(unix)]
+#[tokio::test]
+async fn styr_can_close_when_git_waits_for_ever() -> Result<()> {
+    let dir = new_project()?;
+    let mut styr = Styr::start(dir.path()).await?;
+    let id = styr.begin(dir.path(), "hej", true).await?;
+    styr.rest(&id, 1).await?;
+    let copy = place(dir.path(), &id);
+    std::fs::create_dir(copy.join("x"))?;
+    ensure!(std::process::Command::new("mkfifo").arg(copy.join("x/.gitignore")).status()?.success());
+    styr.send(&id, "hej").await?;
+    styr.rest(&id, 2).await?;
+    styr.post("/api/quit", json!({})).await?;
+    let ended = tokio::time::timeout(Duration::from_secs(15), styr.process.wait()).await;
+    let alive = ended.is_err();
+    styr.process.kill().await.ok();
+    std::process::Command::new("sh").arg("-c").arg(format!("timeout 1 sh -c 'echo > {}'", copy.join("x/.gitignore").display())).status()?;
+    ensure!(!alive, "Styr did not end in 15 seconds and still holds its data folder");
+    Ok(())
+}

@@ -769,3 +769,17 @@ async fn an_index_too_large_to_copy_is_told() {
     std::fs::File::options().write(true).open(styr.dir.join(".git/index")).unwrap().set_len(1 << 40).unwrap();
     assert_eq!(styr.changes(&t).await, json!({ "no": "large" }));
 }
+
+#[tokio::test]
+async fn the_copy_of_another_thread_is_not_what_this_thread_changed() {
+    let t = Styr::start().await;
+    // Many projects do not ignore the folder with copies.
+    put(&t.dir, ".gitignore", "");
+    git(&t.dir, &["commit", "-qam", "nothing ignored"]);
+    let id = t.begin("hej", false).await;
+    t.done(&id).await;
+    let other = t.begin("hej", true).await;
+    t.done(&other).await;
+    let all = t.changes(&id).await;
+    assert_eq!(all["total"], 0, "{all}");
+}

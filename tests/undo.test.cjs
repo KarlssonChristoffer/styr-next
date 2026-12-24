@@ -237,6 +237,26 @@ const cases = {
     assert.deepEqual(asked, []);
     // With APP_DIST or CARGO_TARGET_DIR from an older build, this case also tries that window or server.
   },
+  "an ignored file that changed is told": async t => {
+    fs.writeFileSync(path.join(t.project, ".git/info/exclude"), ".env\n");
+    t.put(".env", "KEY=the user's");
+    await t.say("hello again");
+    t.put(".env", "overwritten by the agent");
+    await undoAt(t.page, 1).click();
+    await dialog(t.page).getByRole("button", { name: "Close" }).waitFor();
+    await dialog(t.page).getByText("Nothing to put back").waitFor();
+    await picture(t.page, "ignored");
+    const text = await dialog(t.page).innerText();
+    assert.match(text, /Files that Git ignores are not saved/, "the window says: " + text.replaceAll("\n", " | "));
+  },
+  "a name that turns the text around is spelled out": async t => {
+    await t.say("hello again");
+    t.put("safe\u202Egnp.exe", "x");
+    await undoAt(t.page, 1).click();
+    await dialog(t.page).getByRole("button", { name: /Put back 1 file/ }).waitFor();
+    const text = (await listed(t.page)).join();
+    assert.ok(!text.includes("\u202E"), "raw direction character in the list: " + JSON.stringify(text));
+  },
 };
 
 async function run(browser, name) {

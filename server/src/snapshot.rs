@@ -11,10 +11,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A file larger than this is left alone and said to be.
 const LARGE: u64 = 100 * 1024 * 1024;
+/// For one run of Git. A pipe that poses as a list of ignored files, or a disk that is gone, would hold it for ever.
+const PATIENCE: Duration = Duration::from_secs(300);
 /// At `MANY` points all but the newest `KEPT` go.
 const MANY: usize = 40;
 const KEPT: usize = 30;
@@ -466,13 +468,15 @@ impl Copy {
                 Ok(said.split(|b| *b == 0).filter(|name| !name.is_empty()).map(<[u8]>::to_vec).collect())
             }
         };
-        let (tracked, others, ignored, head) = std::thread::scope(|all| {
+        let (tracked, others, ignored, committed, head) = std::thread::scope(|all| {
             let tracked = all.spawn(list(&["ls-files", "-z", "-s"]));
             let others = all.spawn(list(&["ls-files", "-z", "-o", "--exclude-standard"]));
             let ignored = all.spawn(list(&["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"]));
+            // Without a commit there is nothing in it, and Git says that it failed.
+            let committed = all.spawn(list(&["ls-tree", "-r", "-z", "HEAD"]));
             let head = self.head();
             let end = |t: std::thread::ScopedJoinHandle<'_, Result<Vec<Name>>>| t.join().unwrap_or_else(|_| bail!("Git gave no answer."));
-            Ok::<_, anyhow::Error>((end(tracked)?, end(others)?, end(ignored)?, head?))
+            Ok::<_, anyhow::Error>((end(tracked)?, end(others)?, end(ignored)?, end(committed).unwrap_or_default(), head?))
         })?;
         let mut files = Files { head, ..Files::default() };
         let mut names = BTreeSet::new();
@@ -494,6 +498,8 @@ impl Copy {
         // A folder is also listed when only some kinds of files are ignored in it. Then those follow, one by one.
         let in_next = |at: usize| ignored.get(at + 1).is_some_and(|next| ignored[at].ends_with(b"/") && next.starts_with(&ignored[at]));
         files.ignored = (0..ignored.len()).filter(|at| !in_next(*at)).map(|at| ignored[at].clone()).collect();
+
+        let names = if cfg!(any(windows, target_os = "macos")) { self.as_written(names) } else { names };
 
         let known = if cached { self.known() } else { HashMap::new() };
         let mut stamps = BTreeMap::new();
@@ -547,6 +553,7 @@ impl Copy {
             }
             read = again;
         }
+        self.keep_loose(&files, &committed)?;
         self.once(&mut files, &mut stamps);
         // Git does not tell that it ignores a folder where it knows of a file.
         for folder in instead {
@@ -558,6 +565,60 @@ impl Copy {
             self.remember(&files, &stamps, began).ok();
         }
         Ok(Scan { files, stamps })
+    }
+
+    /// The project can have content that nothing there refers to any more, such as what was only staged. Git throws that away
+    /// one day, so only what is in the commit is left to the project.
+    fn keep_loose(&self, files: &Files, committed: &[Name]) -> Result<()> {
+        let id =
+            |line: &Name| Some(String::from_utf8_lossy(line.split(|b| *b == b'\t').next()?.rsplit(|b| *b == b' ').next()?).into_owned());
+        let committed: HashSet<String> = committed.iter().filter_map(id).collect();
+        let loose = files.at.iter().filter_map(|(name, entry)| match entry {
+            Entry::File(id, _) if !committed.contains(id) && !self.object(id).exists() => Some((name, id)),
+            _ => None,
+        });
+        let (names, ids): (Vec<&Name>, Vec<&String>) = loose.unzip();
+        if !names.is_empty() {
+            let stored = self.hash(&self.root, &names, Keep::All)?;
+            ensure!(stored.iter().map(Option::as_ref).eq(ids.into_iter().map(Some)), "The files keep changing.");
+        }
+        Ok(())
+    }
+
+    /// Where Git puts content in our own store.
+    fn object(&self, id: &str) -> PathBuf {
+        self.store.join("objects").join(&id[..2]).join(&id[2..])
+    }
+
+    /// Names as they are on the disk, where Name and name are the same file and Git may know it by the other one.
+    fn as_written(&self, names: BTreeSet<Name>) -> BTreeSet<Name> {
+        let mut folders: HashMap<Name, HashMap<String, Vec<Name>>> = HashMap::new();
+        let mut written = |name: Name| {
+            let mut real: Name = vec![];
+            for part in name.split(|b| *b == b'/') {
+                let there = folders.entry(real.clone()).or_insert_with_key(|folder| {
+                    let mut there: HashMap<String, Vec<Name>> = HashMap::new();
+                    let folder = if folder.is_empty() { self.root.clone() } else { self.at(folder) };
+                    // Never what is behind a link.
+                    let whole = fs::symlink_metadata(&folder).is_ok_and(|about| about.is_dir());
+                    for entry in whole.then(|| fs::read_dir(folder)).into_iter().flatten().flatten().flatten() {
+                        let name = bytes(entry.file_name().into());
+                        there.entry(shown(&name).to_lowercase()).or_default().push(name);
+                    }
+                    there
+                });
+                let part = match there.get(&shown(part).to_lowercase()).map(Vec::as_slice) {
+                    Some([one]) => one,
+                    _ => part,
+                };
+                if !real.is_empty() {
+                    real.push(b'/');
+                }
+                real.extend_from_slice(part);
+            }
+            real
+        };
+        names.into_iter().map(&mut written).collect()
     }
 
     /// Counts everything in a folder that was not listed as ignored.
@@ -770,6 +831,9 @@ impl Copy {
             let mut keep = |why: &str| plan.kept.push(Kept { path: shown(name), why: why.into() });
             match (target.at.get(name), now.files.at.get(name)) {
                 (Some(then), Some(now)) if then == now && !matches!(then, Entry::Left(_, None)) => {}
+                (Some(Entry::Left(why, _)), None) if look_at(&self.at(name))?.is_none() => {
+                    keep(&format!("{why}. It is gone, and Styr did not save it."))
+                }
                 (_, Some(Entry::Left(why, _))) | (Some(Entry::Left(why, _)), _) => keep(why),
                 (Some(_), _) => drop(plan.write.insert(name.clone())),
                 (None, Some(_)) if target.ignores(name) => keep("Styr did not save it then"),
@@ -864,8 +928,7 @@ impl Copy {
         let mut folders = BTreeSet::from([self.store.join("objects")]);
         for name in going {
             let Some(Entry::File(id, _)) = files.at.get(*name) else { continue };
-            let folder = self.store.join("objects").join(&id[..2]);
-            let object = folder.join(&id[2..]);
+            let object = self.object(id);
             // Very large content can be in a pack, which Git does write to the disk itself.
             if look_at(&object)?.is_none() {
                 continue;
@@ -875,7 +938,7 @@ impl Copy {
             set_mode(&object, 0o644)?;
             let file = File::options().read(true).write(cfg!(windows)).open(&object)?;
             file.sync_all().context("Nothing was put back. The files could not be saved first.")?;
-            folders.insert(folder);
+            folders.extend(object.parent().map(Path::to_path_buf));
         }
         folders.iter().for_each(|folder| sync_folder(folder));
         Ok(())
@@ -955,9 +1018,9 @@ impl Copy {
                 fs::create_dir_all(folder)?;
             }
             ensure!(self.in_real_folders(name, &mut HashMap::new())? && look_at(&path)?.is_none(), "{} changed meanwhile.", shown(name));
-            moves.go(&new.join(n.to_string()), &path).with_context(|| format!("{} could not be put back.", shown(name)))?;
+            moves.put(&new.join(n.to_string()), &path).with_context(|| format!("{} could not be put back.", shown(name)))?;
         }
-        for (_, to) in &moves.0 {
+        for (_, to, _) in &moves.0 {
             if let Some(folder) = to.parent().filter(|folder| *folder != old) {
                 sync_folder(folder);
             }
@@ -1003,10 +1066,12 @@ impl Copy {
             return Ok(());
         }
         let (mut needed, mut old) = (HashSet::new(), vec![]);
+        // One that was cut off can still be finished, which takes the point it was on its way to.
+        let half: HashSet<String> = self.points()?.into_iter().filter(|p| p.back && !p.done).filter_map(|p| p.to).collect();
         for (n, id) in points.iter().enumerate() {
             let id = format!("{id:08}");
             let point = self.point(&id)?;
-            if n + KEPT < points.len() && (!point.back || point.done) {
+            if n + KEPT < points.len() && (!point.back || point.done) && !half.contains(&id) {
                 old.push(id);
             } else if point.missing.is_none() {
                 needed.extend(
@@ -1042,25 +1107,34 @@ impl Copy {
 
 /// Everything that was moved, so it can be moved back.
 #[derive(Default)]
-struct Moves(Vec<(PathBuf, PathBuf)>);
+struct Moves(Vec<(PathBuf, PathBuf, bool)>);
 
 impl Moves {
+    /// Out of the copy, into a folder where nobody else puts anything.
     fn go(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
         fs::rename(from, to)?;
-        self.0.push((from.into(), to.into()));
+        self.0.push((from.into(), to.into(), false));
+        Ok(())
+    }
+
+    /// Into the copy.
+    fn put(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        put_new(from, to)?;
+        self.0.push((from.into(), to.into(), true));
         Ok(())
     }
 
     /// Goes on past one that is stuck, so as few as possible are out of place.
     fn back(&mut self) -> Result<()> {
         let mut stuck = Ok(());
-        while let Some((from, to)) = self.0.pop() {
+        while let Some((from, to, was_put)) = self.0.pop() {
             let one = || -> Result<()> {
                 if let Some(folder) = from.parent() {
                     fs::create_dir_all(folder)?;
                 }
                 ensure!(look_at(&from)?.is_none(), "something new is there");
-                Ok(fs::rename(&to, &from)?)
+                if was_put { fs::rename(&to, &from) } else { put_new(&to, &from) }?;
+                Ok(())
             };
             if let Err(e) = one() {
                 stuck = Err(e.context(format!("{}", from.display())));
@@ -1068,6 +1142,24 @@ impl Moves {
         }
         stuck
     }
+}
+
+/// Moves a file to where nothing may be. A plain move would silently replace what another program put there just now.
+fn put_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let link = fs::symlink_metadata(from)?.is_symlink();
+    #[cfg(unix)]
+    let made = if link { std::os::unix::fs::symlink(fs::read_link(from)?, to) } else { fs::hard_link(from, to) };
+    #[cfg(not(unix))]
+    let made = if link { Err(std::io::ErrorKind::Unsupported.into()) } else { fs::hard_link(from, to) };
+    match made {
+        // It is in place. The other name for it is in our own folder and goes with that.
+        Ok(()) => drop(fs::remove_file(from)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+        // Not every disk can give a file two names.
+        Err(_) if fs::symlink_metadata(to).is_err() => fs::rename(from, to)?,
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 fn remove_empty(folder: &Path) -> std::io::Result<()> {
@@ -1121,8 +1213,13 @@ fn answer(git: Command, input: Vec<u8>) -> Result<(Vec<u8>, Option<String>)> {
         err.read_to_end(&mut said).ok();
         String::from_utf8_lossy(&said).trim().to_string()
     });
-    let mut said = vec![];
-    out.read_to_end(&mut said)?;
+    let (done, whole) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut said = vec![];
+        done.send(out.read_to_end(&mut said).map(|_| said)).ok();
+    });
+    // It is ended when this gives up.
+    let said = whole.recv_timeout(PATIENCE).context("Git gave no answer.")??;
     let ok = git.0.wait()?.success();
     let error = errors.join().unwrap_or_default();
     // Git only warns about a folder it cannot read, and then the list is not whole.

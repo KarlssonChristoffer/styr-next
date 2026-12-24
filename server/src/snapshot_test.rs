@@ -276,7 +276,8 @@ fn strange_and_long_names() {
         fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
         fs::write(path, format!("in {name}")).expect("a file");
     }
-    #[cfg(unix)]
+    // Other systems only take names that are text.
+    #[cfg(target_os = "linux")]
     fs::write(place.root.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff\xfe")), "no words").expect("a file");
     let first = all(&place.copy.root);
     let id = place.take();
@@ -635,4 +636,82 @@ mod unix {
         }
         assert_eq!(all(&outside), theirs, "seed {seed}: outside the copy");
     }
+}
+
+/// Content the project had, but that nothing there refers to when Git cleans up.
+#[test]
+fn a_point_has_what_it_says_after_git_cleaned_up() {
+    for clean in [&["gc", "--quiet", "--prune=now"][..], &["prune", "--expire=now"]] {
+        gone_from_git(clean);
+    }
+}
+
+fn gone_from_git(clean: &[&str]) {
+    let place = place(&[("a.txt", "a")]);
+    put(&place.root, "work.txt", "uncommitted work of the user");
+    git(&place.root, &["add", "work.txt"]);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    place.take(); // The project has the content, so it is not stored
+    git(&place.root, &["reset", "--quiet"]);
+    git(&place.root, clean);
+    let id = place.take(); // The file is there, unchanged, and the point is made without a word
+    assert!(place.copy.points().expect("points").last().expect("one").missing.is_none());
+    fs::remove_file(place.root.join("work.txt")).expect("the agent deletes it");
+    place.back(&id).expect("back");
+    assert_eq!(fs::read(place.root.join("work.txt")).expect("there"), b"uncommitted work of the user");
+}
+
+/// Another program can be faster than the move. What it wrote is all there is of it.
+#[test]
+fn nothing_is_put_where_something_is() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let [ours, theirs] = ["ours", "theirs"].map(|name| dir.path().join(name));
+    let hers = || fs::read(&theirs).expect("still there") == b"theirs";
+    put(dir.path(), "theirs", "theirs");
+    put(dir.path(), "ours", "ours");
+    let mut moves = Moves::default();
+    assert!(moves.put(&ours, &theirs).is_err() && hers());
+    // Neither on the way back out.
+    let aside = dir.path().join("aside");
+    moves.go(&ours, &aside).expect("aside");
+    put(dir.path(), "ours", "theirs");
+    assert!(moves.back().is_err());
+    assert_eq!((fs::read(&ours).expect("there"), fs::read(&aside).expect("kept")), (b"theirs".to_vec(), b"ours".to_vec()));
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("anywhere", &link).expect("a link");
+        assert!(moves.put(&link, &theirs).is_err() && hers());
+        moves.put(&link, &dir.path().join("moved")).expect("moved");
+        assert_eq!(fs::read_link(dir.path().join("moved")).expect("a link"), Path::new("anywhere"));
+        assert!(fs::symlink_metadata(&link).is_err());
+    }
+}
+
+#[test]
+fn what_could_not_be_saved_and_is_gone_is_told() {
+    let place = place(&[("a.txt", "a")]);
+    File::create(place.root.join("huge")).and_then(|f| f.set_len(LARGE + 1)).expect("large");
+    let id = place.take();
+    fs::remove_file(place.root.join("huge")).expect("gone");
+    let look = place.copy.look(&id).expect("a look");
+    assert!(look.kept.len() == 1 && look.kept[0].why.contains("gone"), "{look:?}");
+}
+
+/// Finishing one that was cut off takes the point it was on its way to, however old.
+#[test]
+fn a_way_back_that_was_cut_off_can_still_be_finished_after_many_messages() {
+    let place = place(&[("a.txt", "a")]);
+    put(&place.root, "work.txt", "first");
+    let id = place.take();
+    put(&place.root, "work.txt", "second");
+    let look = place.copy.look(&id).expect("a look");
+    place.copy.back(&id, &look.seen, 1).expect("back, but never finished");
+    put(&place.root, "work.txt", "third");
+    for _ in 0..MANY {
+        place.take();
+    }
+    place.copy.tidy().expect("tidy");
+    place.back(&id).expect("finished");
+    assert_eq!(fs::read(place.root.join("work.txt")).expect("there"), b"first");
 }
