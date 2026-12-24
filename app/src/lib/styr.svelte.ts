@@ -52,6 +52,7 @@ class Styr {
   #opened = false;
   #queue: News[] = [];
   #loading = new Map<string, InThread[]>();
+  #refresh = new Set<string>();
   #more: InThread[] = [];
   #frame = 0;
   #toastTimer = 0;
@@ -215,19 +216,25 @@ class Styr {
     }
   }
 
-  async #read(id: string) {
+  async #read(id: string, retryGap = true) {
     if (this.#loading.has(id)) return;
     const waiting: InThread[] = [];
     this.#loading.set(id, waiting);
     try {
       const talk: Talk = await this.call("GET", `/api/threads/${id}`);
-      for (const news of waiting) take(talk, news);
+      for (const news of waiting) {
+        if (take(talk, news) !== "gap") continue;
+        if (!retryGap) throw new Error("Tråden är inte synkroniserad. Öppna fönstret igen.");
+        this.#refresh.add(id);
+        return;
+      }
       this.talks[id] = talk;
       this.#arrived(id, talk.items);
     } catch (e) {
       if (this.link === "on") this.say((e as Error).message);
     } finally {
       this.#loading.delete(id);
+      if (this.#refresh.delete(id)) await this.#read(id, false);
     }
   }
 
@@ -304,11 +311,17 @@ class Styr {
   async deliver(id: string, uuid: string) {
     const out = this.outbox[id]?.find((o) => o.uuid === uuid);
     if (!out) return;
+    const retry = !!out.error;
     out.error = null;
     try {
       await this.call("POST", `/api/threads/${id}/send`, { uuid, text: out.text, images: out.images });
-      if (this.talks[id]) forgetSaved(uuid);
-      else this.forget(id, uuid);
+      if (!this.talks[id]) this.forget(id, uuid);
+      else if (retry && this.outbox[id]?.some((m) => m.uuid === uuid)) {
+        // A duplicate POST succeeds without a new socket event. Read after the receipt.
+        if (this.#loading.has(id)) this.#refresh.add(id);
+        else await this.#read(id);
+        if (this.outbox[id]?.some((m) => m.uuid === uuid)) out.error = "Kontrollera tråden innan du försöker igen";
+      } else forgetSaved(uuid);
     } catch (e) {
       out.error = (e as Error).message;
     }

@@ -108,6 +108,7 @@ test("a lost confirmation, a reload and a retry give one message with the same i
   const { styr } = await reload();
   expect(styr.outbox.a).toEqual([{ ...said(uuid, "en gång"), error: CHECK_FIRST }]);
   expect(posts).toHaveLength(1);
+  styr.talks.a = { rev: 0, items: [] };
   await styr.deliver("a", uuid);
   expect(posts).toEqual([{ thread: "a", uuid }, { thread: "a", uuid }]);
   expect(items.a).toEqual([{ uuid, text: "en gång" }]);
@@ -180,4 +181,24 @@ test("damaged records and other keys are passed over", () => {
   localStorage.setItem("outgoing:z", JSON.stringify({ thread: "b", message: said("another") }));
   expect(Object.keys(restore())).toEqual(["a"]);
   expect(restore().a.map((o) => o.uuid)).toEqual(["1"]);
+});
+
+test("a damaged thread key cannot stop recovery of other conversations", () => {
+  for (const key of ["constructor", "__proto__", "toString"]) remember(key, said(key));
+  remember("normal", said("keep"));
+  expect(restore().normal.map(m => m.uuid)).toEqual(["keep"]);
+});
+
+test("a missing revision during a pending snapshot triggers a fresh read without another event", async () => {
+  const { styr } = await reload();
+  const reply = (data: unknown) => ({ ok: true, json: async () => data });
+  const fetch = vi.fn().mockResolvedValueOnce(reply({ threads: [{ id: "a", state: "idle" }], folders: [], limit: null, claude: true }))
+    .mockResolvedValueOnce(reply({ rev: 2, items: [] }))
+    .mockResolvedValueOnce(reply({ rev: 4, items: [] }));
+  vi.stubGlobal("fetch", fetch);
+  await styr.load();
+  styr.open("a");
+  styr.hear({ t: "drop", thread: "a", rev: 4, id: 1 });
+  await vi.waitFor(() => expect(styr.talks.a?.rev).toBe(4));
+  expect(fetch).toHaveBeenCalledTimes(3);
 });

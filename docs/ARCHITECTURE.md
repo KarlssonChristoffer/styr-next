@@ -8,6 +8,12 @@ The Svelte window owns drafts, pending receipts and rendering. Tauri owns native
 
 A send is accepted after one SQLite transaction for its UUID, pictures and item. Only then announce it and start the agent. This protects retries of accepted messages, not exactly-once execution by the remote process. The initial thread creation and the subsequent send are separate. Lost acknowledgement of creation needs human reconciliation. Do not retry automatically. Backward compatibility covers legacy stop requests and the asked flag. Keep the 30-day support window, review dated fallbacks before removal.
 
+## Pending messages and resync
+
+The reactive outbox stores a per-record order. Old records without an order precede newer records. Ignore inherited object keys when restoring malformed storage. A successful manual retry can be a duplicate without a WebSocket notification, so reconcile the loaded thread after that receipt. If a revision is missing during snapshot replay, fetch once more before showing a synchronization error. See app/src/lib/outbox.test.ts and talk.test.ts.
+
+The optional SQLite benchmark uses synthetic data. Run `cargo test --release --locked -p styrd --lib history_speed -- --ignored --nocapture`. It excludes HTTP, the webview and rendering.
+
 ## Evidence
 
 - server/tests/threads.rs uses real HTTP and WebSocket on ephemeral loopback with a fake engine. Ask before opening local ports. Never attach a test to an installed Styr. server/tests/ssh.rs checks persisted remote paths. Unit tests in threads.rs force a SQLite rollback and check that typing never launches SSH.
