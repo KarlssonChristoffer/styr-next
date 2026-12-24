@@ -37,7 +37,7 @@ test("the Windows installer uses English", () => {
   assert.deepEqual(nsis.languages, ["English"]);
 });
 
-test("the installer leaves Styr alone unless its server has stopped", () => {
+test("the installer stops if it cannot confirm the server has stopped", () => {
   const code = readFileSync("shell/installer.nsh", "utf8").replace(/\r\n/g, "\n").replace(/^\s*;.*$/gm, "");
   const macro = name => code.match(new RegExp(`!macro ${name}\\n([\\s\\S]*?)!macroend`))?.[1] ?? "";
   // Installing and uninstalling go through the same check, and nothing else runs the program.
@@ -57,5 +57,7 @@ test("the installer leaves Styr alone unless its server has stopped", () => {
   assert.match(stop, /\$\{If\} \$0 == 0\s+\$\{ExitDo\}/);
   // Only a person is asked. Silent and passive runs stop by themselves.
   assert.match(stop, /\$\{If\} \$\{Silent\}[\s\S]*?Abort\s+\$\{ElseIf\} \$PassiveMode = 1\s+Abort [\s\S]*?\$\{ElseIfNot\} \$\{Cmd\} `MessageBox MB_RETRYCANCEL/);
-  assert.match(code, /!define STYR_NOT_STOPPED "The Styr server could not be stopped, so Styr's files were left as they are\./);
+  const message = code.match(/^!define STYR_NOT_STOPPED "([^"]+)"/m)?.[1] ?? "";
+  assert.doesNotMatch(message, /left as they are|unchanged|untouched/i);
+  assert.match(message, /^Could not confirm that the Styr server has stopped\. Close Styr, wait a moment and try again\./);
 });
