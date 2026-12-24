@@ -127,7 +127,8 @@ pub struct Live {
     replies: HashMap<String, Reply>,
     /// The number of the latest reply.
     replied: u64,
-    /// The number of the latest answer behind `Thread::answer_unconfirmed`.
+    /// The number of the latest answer given between two turns that the engine is not known to have, or 0. Over SSH it is also on
+    /// disk, as `Thread::answer_unconfirmed`.
     unconfirmed: u64,
     /// Messages the engine is not known to have, by uuid, with the latest reply sent before each. It reads in order, so
     /// having the message means having those replies.
@@ -227,6 +228,7 @@ impl Live {
         if let Some(read) = self.after_reply.remove(uuid) {
             self.replies.retain(|_, reply| reply.number > read);
             if read >= self.unconfirmed {
+                self.unconfirmed = 0;
                 self.thread.answer_unconfirmed = false;
             }
             self.forget_finished();
@@ -321,6 +323,8 @@ const SHARED_TOOL_NOTE: &str = "The agent used the same ID for overlapping tool 
 
 const UNREADABLE: &str = "Styr cannot read the thread history. The thread is still here. Restore its history before continuing.";
 
+const ANSWER_AT_CRASH: &str = "The agent ended. Styr cannot tell if it got your answer and will not send it again. Check what ran before \
+                               continuing.";
 const INTERRUPTED: &str = "Styr restarted while the agent was working. Type \"continue\" to resume.";
 const ANSWER_AT_RESTART: &str = "The SSH connection closed when Styr restarted. Styr cannot tell if the agent got your answer and will not \
                                  send it again. Check what ran on the remote computer before continuing.";
@@ -861,6 +865,7 @@ impl Threads {
         live.proc = Some(proc);
         live.results.clear();
         live.owed = Owed::default();
+        live.unconfirmed = 0;
         live.thread.answer_unconfirmed = false;
         live.replies.clear();
         live.after_reply.clear();
@@ -1231,11 +1236,14 @@ impl Threads {
         if arrived && live.run == run {
             // A cancellation may already have seen Written while we waited to regain the lock.
             live.remember_reply(&engine_id);
-            if between && live.thread.cwd.starts_with("ssh://") {
-                // In a turn, losing the connection fails the turn. Here nothing else would tell. On disk before the answer reads as given.
+            if between {
+                // In a turn, losing the engine fails the turn. Here nothing else would tell.
                 live.unconfirmed = live.replied;
-                live.thread.answer_unconfirmed = true;
-                saved(self.store.save_thread(&live.thread));
+                if live.thread.cwd.starts_with("ssh://") {
+                    // On disk before the answer reads as given.
+                    live.thread.answer_unconfirmed = true;
+                    saved(self.store.save_thread(&live.thread));
+                }
             }
         }
         self.edit(&mut live, item, false, |b| {
@@ -1980,8 +1988,11 @@ impl Threads {
             }
         }
         // An answer of the user's that the agent may never have got. Its question can already read as answered.
-        let unheard = live.thread.cwd.starts_with("ssh://")
-            && (live.thread.answer_unconfirmed || live.asks.values().any(|item| live.answering.contains_key(item)));
+        let ssh = live.thread.cwd.starts_with("ssh://");
+        // A local agent that ends by itself without an error is no failure. One still on its way is told by `settle`.
+        let crashed = !ssh && code != Some(0) && live.unconfirmed > 0;
+        let unheard =
+            crashed || ssh && (live.thread.answer_unconfirmed || live.asks.values().any(|item| live.answering.contains_key(item)));
         live.proc = None;
         live.run = 0;
         live.background.clear();
@@ -1991,6 +2002,9 @@ impl Threads {
             let text = "Claude Code can no longer find this conversation. Your next message will start a new conversation without the history above.";
             self.add(live, Body::Note { text: text.into() });
             self.changed(live);
+        }
+        if crashed {
+            self.add(live, Body::Note { text: ANSWER_AT_CRASH.into() });
         }
         if live.turn.is_some() || !live.sent.is_empty() || unheard {
             let stopped = live.stopping;
