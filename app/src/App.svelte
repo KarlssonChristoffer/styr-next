@@ -4,6 +4,7 @@
   import { checkpointDrafts } from "./lib/drafts.svelte";
   import { styr } from "./lib/styr.svelte";
   import { asksUser, byNeed, shelf } from "./lib/words";
+  import FileView from "./parts/FileView.svelte";
   import List from "./parts/List.svelte";
   import NewThread from "./parts/NewThread.svelte";
   import Thread from "./parts/Thread.svelte";
@@ -113,6 +114,8 @@
 {#if styr.problem}
   <p class="problem">{styr.problem}</p>
 {:else}
+  <!-- Before the rest: its keys must be heard first while a file is open. -->
+  <FileView />
   <div class={["app", { listing: styr.listing }]}>
     <div class="switch" bind:this={bar}>
       <button onclick={() => (styr.listing ? toChat() : toList())} aria-describedby="waiting">{styr.listing ? "Chat" : "Threads"}</button>

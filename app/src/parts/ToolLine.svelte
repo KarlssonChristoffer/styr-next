@@ -3,15 +3,19 @@
   import { changes } from "../lib/diff";
   import type { ToolItem } from "../lib/types";
   import { styr } from "../lib/styr.svelte";
-  import { inside, lasted, result, silent, tool, UNCLEAR, verb } from "../lib/words";
+  import { inside, lasted, result, silent, sshFolder, tool, UNCLEAR, verb } from "../lib/words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
+  import OpenFile from "./OpenFile.svelte";
 
   let { item, leave, waited }: { item: ToolItem; leave?: string; waited: [number, number][] } = $props();
   let open = $state(false);
   const said = $derived(tool(item.name, item.input));
   const came = $derived(result(item));
   const path = (p: string) => inside(p, styr.thread?.cwd ?? "");
+  /** The file it read or wrote, which can be looked at here. */
+  const file = $derived(["Read", "Write", "Edit", "MultiEdit", "NotebookEdit"].includes(item.name) ? String(item.input?.file_path ?? item.input?.notebook_path ?? "") : "");
+  const remote = $derived(!!sshFolder(styr.thread?.cwd ?? ""));
   const running = $derived(item.status === "running" && !item.outcome_unknown);
   const no = $derived(leave === "you denied");
   const asks = $derived(leave === "waiting for you" && running);
@@ -33,23 +37,26 @@
 </script>
 
 <div class="tool">
-  <button class="line" onclick={() => (open = !open)} aria-expanded={open}>
-    <span class={["sign", !no && !item.outcome_unknown && item.status]}>
-      {#if asks}<Mark state="you" />{:else if running && !no && !unclear}<Mark state="working" />{:else if item.status === "failed" && !no}<Icon name="x" size={14} />{:else}<span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>{/if}
-    </span>
-    <span class="said">{verb(item, leave)} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
-    {#if lines}<span class="count"><b>+{plus}</b> <s>−{minus}</s></span>{/if}
-    {#if item.outcome_unknown}
-      <span>· outcome unknown</span>
-      {#if leave && leave !== UNCLEAR}<span>· {leave}</span>{/if}
-    {:else if no || asks}<span>· {leave}</span>
-    {:else}
-      {#if item.status === "failed"}<span class="bad">· failed</span>{:else if item.status === "stopped"}<span>· stopped</span>{:else if item.status === "ok" && !said.done && said.group === "run" && !came}<span>· done</span>{/if}
-      {#if leave}<span>· {leave}</span>{/if}
-    {/if}
-    {#if came}<span class="result">· {came}</span>{/if}
-    {#if time}<span>· {time}</span>{/if}
-  </button>
+  <div class="top">
+    <button class="line" onclick={() => (open = !open)} aria-expanded={open}>
+      <span class={["sign", !no && !item.outcome_unknown && item.status]}>
+        {#if asks}<Mark state="you" />{:else if running && !no && !unclear}<Mark state="working" />{:else if item.status === "failed" && !no}<Icon name="x" size={14} />{:else}<span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>{/if}
+      </span>
+      <span class="said">{verb(item, leave)} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
+      {#if lines}<span class="count"><b>+{plus}</b> <s>−{minus}</s></span>{/if}
+      {#if item.outcome_unknown}
+        <span>· outcome unknown</span>
+        {#if leave && leave !== UNCLEAR}<span>· {leave}</span>{/if}
+      {:else if no || asks}<span>· {leave}</span>
+      {:else}
+        {#if item.status === "failed"}<span class="bad">· failed</span>{:else if item.status === "stopped"}<span>· stopped</span>{:else if item.status === "ok" && !said.done && said.group === "run" && !came}<span>· done</span>{/if}
+        {#if leave}<span>· {leave}</span>{/if}
+      {/if}
+      {#if came}<span class="result">· {came}</span>{/if}
+      {#if time}<span>· {time}</span>{/if}
+    </button>
+    {#if file && !remote && item.status !== "running"}<OpenFile name={file} since={item.ended ?? item.ts} />{/if}
+  </div>
   {#if inner && running}<p class="inner">{inner.now} <span class={{ code: inner.code }}>{inner.what}</span>{#if item.steps > 1}<span> · {item.steps} steps</span>{/if}</p>{/if}
   {#if open}
     <div class="more">
@@ -62,12 +69,14 @@
         {:else if asked}<pre class="command">{asked}</pre>{/if}
         {#if output}<pre class={{ bad: item.status === "failed" }}>{output}</pre>{:else if !running}<p class="path">{silent(item, leave)}</p>{/if}
       {/if}
+      {#if file && remote}<p class="path">Files on another machine cannot be opened here yet.</p>{/if}
     </div>
   {/if}
 </div>
 
 <style>
-  .line { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 28px; padding: 4px 8px 4px 0; border-radius: var(--r-s); color: var(--muted); font-size: 13px; }
+  .top { display: flex; align-items: center; gap: 8px; }
+  .line { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; min-height: 28px; padding: 4px 8px 4px 0; border-radius: var(--r-s); color: var(--muted); font-size: 13px; }
   .line:hover, .line[aria-expanded=true] { color: var(--text-2); }
   .sign { display: grid; place-items: center; width: 16px; flex: none; }
   .sign.failed, .bad { color: var(--red); }

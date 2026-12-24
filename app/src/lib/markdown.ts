@@ -20,6 +20,19 @@ export function settled(block: string): string {
 
 const SAFE = /^(?:https?:|mailto:|#)/i;
 
+// A link to a file goes nowhere as an address, so it is taken away. What it said is kept, for whoever can open the file.
+// Tests without a page have no hooks.
+DOMPurify.addHook?.("uponSanitizeAttribute", (el, { attrName, attrValue }) => {
+  if (attrName !== "href" || el.nodeName !== "A" || SAFE.test(attrValue)) return;
+  let file = attrValue.replace(/#(?!L\d).*$/, "");
+  try {
+    file = decodeURIComponent(file);
+  } catch {
+    // A name with a lone % in it.
+  }
+  el.setAttribute("data-file", file);
+});
+
 /** Safe HTML for one block. `colour` waits until the code is all there. */
 export function html(block: string, colour: boolean): string {
   const raw = marked.parse(block, { async: false, gfm: true, breaks: true });

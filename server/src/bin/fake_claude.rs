@@ -6,6 +6,7 @@
 //! Only as the whole message: "cancel and hold" asks with the ID "shared", reads nothing after the next message, cancels the question
 //! when there is a file named `cancel` in its folder, and never asks again. "hold half" does the same with a question so long that
 //! only the beginning of a yes gets through. "reuse request" asks twice with that ID.
+//! "write file " and a name writes that file in its folder with the Write tool, and names it in the reply.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -345,6 +346,13 @@ impl Fake {
             // One answer cannot say which of the two it was for. The other still waits when the ID is used again.
             let third = self.ask_with_id("shared", "Bash", json!({"command":"echo THIRD"}), json!({}))?;
             return self.text(if third["behavior"] == "allow" { "third allowed" } else { "third denied" });
+        }
+        if let Some(name) = said.strip_prefix("write file ") {
+            let path = std::path::Path::new(&self.cwd).join(name);
+            let text = "# A plan\n\nFirst **this**, then `that`.\n";
+            std::fs::create_dir_all(path.parent().expect("a folder")).and_then(|()| std::fs::write(&path, text)).expect("a file");
+            self.tool("Write", json!({"file_path":path,"content":text}), "File created successfully", 5)?;
+            return self.text(&format!("I wrote {name}, and nothing in missing/{name}. See line 3 in `{name}:3`."));
         }
         if has("kvar") {
             // Something left in the background asks, and nobody waits for it before the turn is done.
