@@ -18,6 +18,8 @@ export interface Outgoing {
   error: string | null;
 }
 const AWAY = "Styrs server svarar inte just nu";
+// The server supplies error text only. Never dismiss a different archive error.
+const WAITING_TO_ARCHIVE = "Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.";
 type InThread = Extract<News, { thread: string }>;
 
 class Styr {
@@ -41,7 +43,7 @@ class Styr {
   places = new Map<string, number>();
   /** Words to go to in the thread that opens, after a search. */
   seek = $state("");
-  toast = $state<{ text: string; undo?: () => void } | null>(null);
+  toast = $state<{ text: string; undo?: () => void; archiveQueue?: string } | null>(null);
 
   thread = $derived(this.current ? this.threads[this.current] : undefined);
   list = $derived(Object.values(this.threads).sort((a, b) => b.updated - a.updated));
@@ -126,12 +128,13 @@ class Styr {
   }
 
   /** Like `call`, for a button: what went wrong is shown to the user. */
-  async #ask(method: string, path: string, body?: unknown): Promise<boolean> {
+  async #ask(method: string, path: string, body?: unknown, archiveId?: string): Promise<boolean> {
     try {
       await this.call(method, path, body ?? {});
       return true;
     } catch (e) {
-      this.say((e as Error).message);
+      const message = (e as Error).message;
+      this.say(message, undefined, message === WAITING_TO_ARCHIVE ? archiveId : undefined);
       return false;
     }
   }
@@ -334,12 +337,23 @@ class Styr {
 
   /** With `read` the agent goes on at once with the messages that wait. Without, they are given back. */
   stop = (id: string, read = false) => this.#ask("POST", `/api/threads/${id}/stop`, { read });
-  withdraw = (id: string, uuid: string) => this.#ask("POST", `/api/threads/${id}/withdraw`, { uuid });
+  async withdraw(id: string, uuid: string) {
+    const notice = this.toast;
+    if (!(await this.#ask("POST", `/api/threads/${id}/withdraw`, { uuid }))) return false;
+    if (notice?.archiveQueue === id && this.toast === notice) {
+      // The WebSocket removal can arrive on either side of the HTTP response.
+      const items = this.talks[id]?.items;
+      if (items && !items.some(i => i.kind === "user" && i.uuid !== uuid && (i.status === "sending" || i.status === "queued"))) {
+        this.toast = null;
+      }
+    }
+    return true;
+  }
   again = (id: string, uuid: string) => this.#ask("POST", `/api/threads/${id}/again`, { uuid });
   answer(id: string, body: { request: string; choice: string; message?: string; answers?: Record<string, string> }) {
     return this.#ask("POST", `/api/threads/${id}/answer`, body);
   }
-  change = (id: string, patch: Json) => this.#ask("PATCH", `/api/threads/${id}`, patch);
+  change = (id: string, patch: Json) => this.#ask("PATCH", `/api/threads/${id}`, patch, patch.archived === true ? id : undefined);
 
   async finish(id: string) {
     if (!(await this.change(id, { archived: true }))) return;
@@ -361,9 +375,9 @@ class Styr {
     else this.say("Ingen annan tråd väntar på dig");
   }
 
-  say(text: string, undo?: () => void) {
+  say(text: string, undo?: () => void, archiveQueue?: string) {
     clearTimeout(this.#toastTimer);
-    this.toast = { text, undo };
+    this.toast = { text, undo, archiveQueue };
     this.#toastTimer = window.setTimeout(() => (this.toast = null), 7000);
   }
 }

@@ -124,7 +124,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await openThread.click();
  await box.fill("Utkast");
  const withdrawing = page.waitForRequest("**/withdraw");
- await page.getByRole("button",{name:"Ta bort",exact:true}).click();
+ await page.getByRole("button",{name:"Ta tillbaka",exact:true}).click();
  await withdrawing;
  await page.locator("button.new").click();
  await page.locator("div.new").waitFor();
