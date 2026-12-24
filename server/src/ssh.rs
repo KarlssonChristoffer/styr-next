@@ -70,12 +70,6 @@ impl Remote<'_> {
     }
 }
 
-/// Whether `ssh` ended without telling how the program there did. It uses 255 for its own errors, before and after it has connected,
-/// and has no code when something here killed it.
-pub(crate) fn lost(code: Option<i32>) -> bool {
-    matches!(code, None | Some(255))
-}
-
 pub(crate) fn reason(code: Option<i32>, stderr: String) -> String {
     match code {
         Some(124) if stderr.lines().any(|line| line == MISSING_AGENT) => {
@@ -150,12 +144,6 @@ mod tests {
         assert!(reason(Some(255), "Permission denied".into()).contains("SSH key"));
         assert!(reason(Some(255), "Host key verification failed".into()).contains("host key"));
         assert_eq!(reason(Some(1), "No conversation found".into()), "No conversation found");
-    }
-
-    #[test]
-    fn only_a_code_from_the_other_computer_tells_how_the_agent_ended() {
-        assert!(lost(None) && lost(Some(255)));
-        assert!([0, 1, 124, 125, 127].iter().all(|&code| !lost(Some(code))));
     }
 
     #[test]

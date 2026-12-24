@@ -141,8 +141,6 @@ pub struct Live {
     stale: bool,
     /// Stopped only to read what the user wrote meanwhile.
     read_now: bool,
-    /// The engine ended by itself and all it said got here. Over SSH a lost or closed connection is not that.
-    exited: bool,
     /// Last sign of use, for `IDLE_STOP`.
     used: i64,
     /// Started ahead of its first message. Nobody sees it and nothing is saved until then.
@@ -301,7 +299,6 @@ impl Live {
             stops: 0,
             stale: false,
             read_now: false,
-            exited: false,
             used: now(),
             spare: false,
         }
@@ -848,7 +845,6 @@ impl Threads {
         live.after_reply.clear();
         live.finished.clear();
         live.run = run;
-        live.exited = false;
         live.stale = false;
         Ok(())
     }
@@ -1087,7 +1083,7 @@ impl Threads {
 
     async fn read_next(self: Arc<Self>, id: String, waiting: Vec<String>) {
         for uuid in waiting {
-            // Those it did read are not found, and stay as they are. So do those it may have read, until the user says yes.
+            // Those it did read are not found, and stay as they are.
             self.again(&id, &uuid).await.ok();
         }
     }
@@ -1868,17 +1864,12 @@ impl Threads {
         // Messages it has not read yet start the next turn, or are given back when there is no engine to read them.
         let engine = live.proc.is_some();
         let waiting: HashSet<i64> = live.sent.values().copied().collect();
-        // Without the connection nobody knows whether the agent there read them. It may even still be working on them.
-        let unsure = !engine && !live.exited && live.thread.cwd.starts_with("ssh://");
         let open: Vec<i64> = live.open.keys().copied().collect();
         for id in open {
             if engine && waiting.contains(&id) || live.unsaved.contains(&id) || live.asks.values().any(|a| *a == id) {
                 continue;
             }
             self.edit(live, id, false, |b| {
-                if unsure && matches!(b, Body::User { status, .. } if matches!(status.as_str(), "sending" | "queued")) {
-                    return set_status(b, "uncertain");
-                }
                 close(b, if matches!(result, "stopped" | "interrupted") { "stopped" } else { "gone" });
             });
             if waiting.contains(&id) && id != live.first {
@@ -1933,7 +1924,6 @@ impl Threads {
         }
         live.proc = None;
         live.run = 0;
-        live.exited = !crate::ssh::lost(code);
         live.background.clear();
         if said.contains("No conversation found") {
             // Its memory of the talk is gone from disk; the next message starts a fresh one.
