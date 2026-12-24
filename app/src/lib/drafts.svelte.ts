@@ -363,6 +363,9 @@ export async function claimDraft(id: string, expected: Content, ready: () => boo
  */
 export function retireSent(id: string, uuid: string, sent: Content) {
   return write(id, waiting => {
+    // A queued edit may not have a new revision yet. Trimming it for the
+    // wire can hide a new line the user just started in this window.
+    if (edited.has(id)) return false;
     const draft = current(id);
     const text = draft.text.trim();
     if (incomplete[id] !== undefined || !sameDraft({ ...draft, text }, sent) || savedId(id, { ...draft, text }) !== uuid) return false;

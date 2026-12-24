@@ -955,7 +955,19 @@ async function closedAfterEnter(browser, { origin, token, api }, cwd, scenario) 
       await first.close();
 
       // "refused" and "edited" keep the leftover draft on the screen, as when its cleanup cannot be saved.
-      const page = await open(scenario === "real" || scenario === "closed" ? undefined : id => {
+      const page = await open(scenario === "pending-edit" ? id => {
+        if (sessionStorage.heldOnce) return;
+        sessionStorage.heldOnce = "1";
+        const request = LockManager.prototype.request;
+        LockManager.prototype.request = function(name, ...rest) {
+          if (!name.endsWith(":" + id) || window.releaseDraft) return request.call(this, name, ...rest);
+          return request.call(this, name, async lock => {
+            window.draftKey = name;
+            await new Promise(resolve => window.releaseDraft = resolve);
+            return rest[0](lock);
+          });
+        };
+      } : scenario === "real" || scenario === "closed" ? undefined : id => {
         const request = LockManager.prototype.request;
         let refused = false;
         LockManager.prototype.request = function(name, ...rest) {
@@ -969,6 +981,21 @@ async function closedAfterEnter(browser, { origin, token, api }, cwd, scenario) 
       if (scenario !== "real") assert(collided, "Both records must survive the close");
       if (scenario === "refused" || scenario === "edited") assert.equal(await box(page).inputValue(), "shared");
       await sleep(50);
+      if (scenario === "pending-edit") {
+        await page.waitForFunction(() => !!window.releaseDraft);
+        await box(page).fill("shared\n");
+        await page.evaluate(() => {
+          window.releaseDraft();
+          return navigator.locks.request(window.draftKey, () => {});
+        });
+        assert.equal(await box(page).inputValue(), "shared\n");
+        await page.reload();
+        await box(page).waitFor();
+        assert.equal(await box(page).inputValue(), "shared\n");
+        assert.equal((await sent()).length, 0);
+        await page.close();
+        continue;
+      }
       if (scenario === "edited") await box(page).fill("newer edit");
       // What the user would do: the draft is back, so send it.
       const offered = await box(page).inputValue();
@@ -1438,7 +1465,7 @@ async function runEngine(name, engine) {
           return;
         }
         if (process.argv.includes("--close")) {
-          for (const scenario of ["closed", "refused", "edited", "real"]) {
+          for (const scenario of ["pending-edit", "closed", "refused", "edited", "real"]) {
             try {
               await closedAfterEnter(browser, server, cwd, scenario);
               console.log(name, scenario, "passed");

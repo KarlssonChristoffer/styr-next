@@ -178,3 +178,16 @@ test("a lost picture edit and a message being taken back keep what they need", a
   expect(again.d.incomplete.a).toBe("shared with a new picture");
   expect(again.d.drafts.a).toBe("shared");
 });
+
+test("a newline typed before the cleanup lock is granted is a new edit", async () => {
+  seed();
+  queue = [];
+  const { d } = await start();
+  const saved = d.keep("a", "shared\n", images);
+  release();
+  expect(await saved).toBe(true);
+  await settle();
+  expect(d.drafts.a).toBe("shared\n");
+  expect(JSON.parse(localStorage.getItem(draftKey)!).revision).not.toBe(uuid);
+  expect(posts).toEqual([]);
+});
