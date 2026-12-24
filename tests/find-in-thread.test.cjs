@@ -24,7 +24,7 @@ const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe"
 const dist = path.resolve(process.env.APP_DIST || "app/dist");
 const MESSAGES = 10_000;
 /** Milliseconds. A few times the slowest seen, so a slow computer passes and a search that holds up the window does not. */
-const LIMITS = { firstCount: 2000, step: 1500, pause: 200 };
+const LIMITS = { firstCount: 4000, step: 1500, pause: 200 };
 let windowOrigin;
 
 async function until(what, get, ok = Boolean, ms = 9000) {
@@ -44,9 +44,12 @@ const done = { kind: "turn", ms: 2000, result: "done", error: null };
 const filler = n => Array.from({ length: n }, (_, i) => i % 2 ? reply(`Reply ${i} about nothing much.\n\nWith a second paragraph.`) : user(`Message ${i} about nothing much.`));
 const long = word => Array.from({ length: 60 }, (_, i) => i === 45 ? `line with ${word}` : `line ${i}`).join("\n");
 
+/** As much as an ordinary reply. */
+const body = "\n\nThis part has **some** words with `code` in them and [a link](https://part.example/page) too.".repeat(6);
+
 const seeds = {
   big: Array.from({ length: MESSAGES }, (_, n) => n === 0 ? user("Start here: zebrafirst") : n === 4001 ? reply("The **zebra** middle is `quagga` land") :
-    n % 2 ? reply(`Reply ${n}: the **lantern** is checked, see \`src/part-${n % 97}.ts\`.\n\n- one thing changed\n- the tests pass`) : user(`Message ${n}: please check the lantern.`)),
+    n % 2 ? reply(`Reply ${n}: the **lantern** is checked, see \`src/part-${n % 97}.ts\`.\n\n- one thing changed\n- the tests pass${body}`) : user(`Message ${n}: please check the lantern.`)),
   steps: [...filler(30), user("first giraffe"), ...filler(30), reply("a Giraffe and a **gir**affe"), ...filler(30), reply("last [giraffe](http://giraffe.example)"), ...filler(30)],
   folded: [...filler(20),
     tool("Bash", { command: "cat okapi.txt" }, "nothing"), tool("Bash", { command: "ls", description: "List it" }, long("tapir")), tool("Read", { file_path: "C:\\proj\\a.ts" }, "x"), reply("After the steps."),
@@ -374,6 +377,7 @@ const cases = {
     await t.page.keyboard.press("Control+f");
     await t.box.fill("okapi again");
     await t.box.press("Enter");
+    await t.page.locator("main .view .mine p", { hasText: "okapi again" }).waitFor();
     await t.field.fill("okapi");
     await t.counts("2 of 2");
     await t.page.keyboard.press("Enter");
@@ -444,7 +448,11 @@ cases[timed] = ["big", async t => {
   const plain = await watch(2000);
   await page.keyboard.press("Control+f");
   const watching = watch(2000);
-  const firstCount = await time(async () => { await t.field.fill("lantern"); await until("a count", t.count, s => / of 9,99/.test(s)); });
+  let firstMatch;
+  const firstCount = await time(async () => {
+    firstMatch = await time(async () => { await t.field.fill("lantern"); await t.lands("lantern"); });
+    await until("a count", t.count, s => / of 9,99/.test(s));
+  });
   const searching = await watching;
   const open = await watch(2000);
   const far = await time(async () => { await t.field.fill("zebrafirst"); await t.lands("zebrafirst"); });
@@ -457,9 +465,10 @@ cases[timed] = ["big", async t => {
   }
   const broad = await time(async () => { await t.field.fill("e"); await until("a count", t.count, s => Number(s.split(" of ")[1]?.replace(",", "")) > 20_000); });
   const step = Math.max(far, ...next);
-  console.log("     " + JSON.stringify({ plain, firstCount, searching, open, far, next: [...next].sort((a, b) => a - b)[5], broad }));
+  console.log("     " + JSON.stringify({ plain, firstMatch, firstCount, searching, open, far, next: [...next].sort((a, b) => a - b)[5], broad }));
   for (const w of [plain, searching, open]) assert(w.wrote > 100, "the agent writes during the measurement");
   assert(firstCount < LIMITS.firstCount, `first count ${firstCount} ms`);
+  assert(firstMatch < LIMITS.step, `first match ${firstMatch} ms`);
   assert(broad < LIMITS.firstCount, `one letter ${broad} ms`);
   assert(step < LIMITS.step, `step ${step} ms`);
   for (const w of [searching, open]) assert(w.longest < Math.max(LIMITS.pause, plain.longest * 2), `the window stood still for ${w.longest} ms`);

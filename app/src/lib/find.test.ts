@@ -78,6 +78,24 @@ test("only a message that changed is read again", () => {
   expect(finder.read).toBe(3);
 });
 
+test("a reply that cannot have the words is not taken apart, and no match is missed", () => {
+  const texts = ["plain words", "gir**affe**", "`gir`affe", "[gir](http://x)affe", "gir[affe](http://x)", "[gir](http://x)[affe](http://y)", "gir<b>affe</b>", "&#103;iraffe", "see [the giraffe](http://x) here", "http and giraf fe", "gir\\affe"];
+  const rows = texts.map((text, i) => row(i, { kind: "text", text, done: true }));
+  const right = texts.flatMap((t, i) => (places(fold(prose(t)), "giraffe").length ? [[i, 1]] : []));
+  expect(right).toHaveLength(8);
+  const finder = new Finder();
+  expect(find(rows, "giraffe", finder)).toEqual(right);
+  expect(finder.read).toBeLessThan(texts.length);
+  expect(find(rows, "=>")).toEqual([]);
+});
+
+test("the nearest match comes first, onwards and then back", () => {
+  const rows = ["a lantern", "nothing", "a lantern", "here", "nothing", "a lantern", "a lantern"].map((text, i) => row(i, { kind: "user", text }));
+  const order = (start: number) => [...new Finder().look(rows, "lantern", "", new Set(), start)].flatMap((h) => (h ? [h.id] : []));
+  expect(order(3)).toEqual([5, 6, 2, 0]);
+  expect(find(rows, "lantern").map(([id]) => id)).toEqual([0, 2, 5, 6]);
+});
+
 test("the line around a match is short enough to be read out", () => {
   expect(around("first\nthe match here\nlast", 10)).toBe("the match here");
   const long = around("x".repeat(500) + " match " + "y".repeat(500), 501);

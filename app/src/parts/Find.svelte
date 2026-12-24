@@ -38,15 +38,33 @@
   const matches = $derived(!total ? "No matches" : number ? `${count(number)} of ${count(total)}` : total === 1 ? "1 match" : `${count(total)} matches`);
 
   let turn = 0;
-  /** Counts the matches, a few milliseconds at a time so that nothing waits for it. False when a later count took over. */
-  async function look(): Promise<boolean> {
+  /** Lets the window draw and take keys. A timer would wait longer than that. */
+  const pause = () =>
+    new Promise<void>((ok) => {
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = () => (port1.close(), ok());
+      port2.postMessage(0);
+    });
+  /**
+   * Counts the matches, a few milliseconds at a time so that nothing waits for it. False when a later count took over.
+   * `first` gets the nearest match as soon as it is found.
+   */
+  async function look(first?: (hit: Hit, nth: number) => void): Promise<boolean> {
     const mine = ++turn;
     const { rows, told } = transcript().searched();
-    const work = finder.look(rows, words, thread.cwd, told);
+    const work = finder.look(rows, words, thread.cwd, told, from.at);
     let step = work.next();
     for (let since = performance.now(); !step.done; step = work.next()) {
+      if (step.value && first) {
+        const hit = step.value;
+        const nth = hit.at > from.at ? 0 : hit.at < from.at ? hit.n - 1 : offsets(hit).all.findIndex((o) => o >= from.offset);
+        if (nth >= 0) {
+          first(hit, nth);
+          first = undefined;
+        }
+      }
       if (performance.now() - since < 8) continue;
-      await new Promise((ok) => setTimeout(ok));
+      await pause();
       if (mine !== turn) return false;
       since = performance.now();
     }
@@ -62,12 +80,15 @@
       [hits, here, told, found.id] = [[], undefined, "", 0];
       return;
     }
-    if (!(await look())) return;
-    counting = false;
     here = undefined;
-    if (total && go) return nearest(1);
-    told = matches;
+    let there: Promise<void> | undefined;
+    if (!(await look(go ? (hit, nth) => (there = visit(hit, nth)) : undefined))) return;
+    counting = false;
+    // The only matches can be before the place in the item where the search went on from.
+    if (total && go && !there) there = nearest(1);
     if (!total) found.id = 0;
+    await there;
+    tell();
   }
   // What an agent writes is counted now and then, and never moves the user.
   let [due, busy] = [false, false];
@@ -97,7 +118,8 @@
     const at = by > 0 ? next : next < 0 ? -1 : next - 1;
     const hit = hits.at(at)!;
     const nth = by < 0 || next < 0 ? hit.n - 1 : hit.at > from.at ? 0 : offsets(hit).all.findIndex((o) => o >= from.offset);
-    await go(hit, nth);
+    await visit(hit, nth);
+    tell();
   }
   function step(by: number) {
     asked = asked.then(async () => {
@@ -105,19 +127,22 @@
       const i = hits.findIndex((h) => h.id === here?.hit.id);
       if (i < 0) return nearest(by);
       const nth = Math.min(here!.nth, hits[i].n - 1) + by;
-      if (nth >= 0 && nth < hits[i].n) return go(hits[i], nth);
-      const next = hits[(i + by + hits.length) % hits.length];
-      return go(next, by > 0 ? 0 : next.n - 1);
+      const next = nth >= 0 && nth < hits[i].n ? hits[i] : hits[(i + by + hits.length) % hits.length];
+      await visit(next, next === hits[i] && nth >= 0 && nth < next.n ? nth : by > 0 ? 0 : next.n - 1);
+      tell();
     });
   }
-  async function go(hit: Hit, nth: number) {
+  let line = "";
+  function tell() {
+    told = here ? `Match ${matches}. ${line}` : matches;
+  }
+  async function visit(hit: Hit, nth: number) {
     const { text, all } = offsets(hit);
     const offset = all[Math.min(nth, all.length - 1)] ?? 0;
     here = { hit, nth };
     from = { at: hit.at, offset };
     found.id = hit.id;
-    const who = { user: "You: ", text: "Agent: " }[hit.item.kind as string] ?? "";
-    told = `Match ${matches}. ${who}${around(text, offset)}`;
+    line = ({ user: "You: ", text: "Agent: " }[hit.item.kind as string] ?? "") + around(text, offset);
     const row = await transcript().draw(hit.row, true);
     if (!open || here?.hit !== hit || !row) return;
     transcript().bring(paint() ?? row);

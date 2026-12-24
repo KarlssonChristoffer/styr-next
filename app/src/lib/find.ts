@@ -67,33 +67,70 @@ export function shown(i: Item, cwd: string, alone: boolean): string {
   return [...(i.input.questions ?? []).flatMap((q: { question: string }) => [q.question, replied(i, q.question)]), answered(i)].join("\n");
 }
 
+interface Kept {
+  /** The text, or whether an answer stands alone. Another value means that the item has to be read again. */
+  state: unknown;
+  /** What a reply is written as, without the marks that can split a word. */
+  raw?: string;
+  /** Something else in it can split a word: a link, a tag or a letter by its number. */
+  split?: boolean;
+  low?: string;
+  words?: string;
+  n: number;
+}
+
 /** Counts matches in a thread, and reads only what has changed since the last time. */
 export class Finder {
-  #kept = new WeakMap<Item, { state: unknown[]; low: string; words?: string; n: number }>();
-  /** How many items had to be read. */
+  #kept = new WeakMap<Item, Kept>();
+  /** How many items had to be read in full. */
   read = 0;
 
-  /** Pauses after each item, so that whoever asks can leave time for the window. `told` as in `decisions`. */
-  *look(rows: Row[], words: string, cwd: string, told: Set<number>): Generator<void, Hit[]> {
+  /**
+   * Goes on from item number `start` to the end, and then back from there to the beginning, so the nearest match comes first.
+   * Pauses after each item, so that whoever asks can leave time for the window. `told` as in `decisions`.
+   */
+  *look(rows: Row[], words: string, cwd: string, told: Set<number>, start = 0): Generator<Hit | undefined, Hit[]> {
+    const all = rows.flatMap((row) => ("tools" in row ? row.tools : [row.item]).map((item) => ({ row: row.key, item })));
+    const parts = words.match(/[\p{L}\p{N}]+/gu) ?? [];
     const hits: Hit[] = [];
-    let at = 0;
-    for (const row of rows) {
-      for (const item of "tools" in row ? row.tools : [row.item]) {
-        const alone = !told.has(item.id);
-        // A new version of an item replaces it, except for text being written.
-        const state = item.kind === "text" ? [item.text] : [alone];
-        let kept = this.#kept.get(item);
-        if (!kept || kept.state.some((s, i) => s !== state[i])) {
-          this.#kept.set(item, (kept = { state, low: fold(shown(item, cwd, alone)), n: 0 }));
-          this.read++;
-        }
-        if (kept.words !== words) Object.assign(kept, { words, n: places(kept.low, words).length });
-        if (kept.n) hits.push({ row: row.key, id: item.id, item, at, n: kept.n });
-        at++;
-        yield;
+    for (let i = 0; i < all.length; i++) {
+      const at = i < all.length - start ? start + i : all.length - 1 - i;
+      const { row, item } = all[at];
+      const kept = this.#keep(item, cwd, !told.has(item.id));
+      if (kept.words !== words) {
+        // Taking a reply apart is slow, above all in WebKit. Most cannot have the words.
+        const may = kept.low !== undefined || kept.split || parts.every((p) => kept.raw!.includes(p));
+        Object.assign(kept, { words, n: may ? places(this.#low(item, kept, cwd), words).length : 0 });
       }
+      const hit = kept.n ? { row, id: item.id, item, at, n: kept.n } : undefined;
+      if (hit) hits.push(hit);
+      yield hit;
     }
-    return hits;
+    return hits.sort((a, b) => a.at - b.at);
+  }
+
+  #keep(item: Item, cwd: string, alone: boolean): Kept {
+    // A new version of an item replaces it, except for text being written.
+    const state = item.kind === "text" ? item.text : alone;
+    let kept = this.#kept.get(item);
+    if (kept?.state === state) return kept;
+    kept = { state, n: 0 };
+    if (item.kind === "text") {
+      kept.raw = fold(item.text).replace(/[*_`~\\]/g, "");
+      kept.split = /<|&#|[\p{L}\p{N})\]]!?\[|[)\]][\p{L}\p{N}]/u.test(kept.raw);
+    } else {
+      this.read++;
+      kept.low = fold(shown(item, cwd, alone));
+    }
+    this.#kept.set(item, kept);
+    return kept;
+  }
+  #low(item: Item, kept: Kept, cwd: string): string {
+    if (kept.low === undefined) {
+      this.read++;
+      kept.low = fold(shown(item, cwd, true));
+    }
+    return kept.low;
   }
 }
 
