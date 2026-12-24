@@ -27,6 +27,7 @@ test("the window job checks the whole app and delivery workflow", () => {
   for (const command of [
     "npm ci --prefix app",
     "node --test tests/package.test.mjs tests/delivery.test.mjs",
+    "node --test tests/recovery-options.test.cjs",
     "python3 tools/preview/switch.test.py",
     "bash tools/browser-probes.test.sh",
     "npm run check --prefix app",
