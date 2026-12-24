@@ -381,7 +381,7 @@
   }
   /** Written while the thread waits for the usage limit. */
   const later = (m: UserItem) => !!thread.limit?.wait && m.status === "failed" && thread.limit.held.includes(m.uuid);
-  let reviewing = $state<UserItem | null>(null);
+  let reviewing = $state.raw<UserItem | null>(null);
   const receipts = {
     sending: "Sending", queued: "Waiting", failed: "Unread by agent",
     uncertain: "Delivery uncertain. The agent may already have read this message. Check the work before sending again.",
@@ -478,6 +478,8 @@
   .loading { padding: 32px; text-align: center; color: var(--muted); animation: late 0.4s 0.3s both; }
   @keyframes late { from { opacity: 0; } }
   .older { display: flex; justify-content: center; padding-bottom: 16px; }
+  /* A paint layer of its own. A new word makes the browser go through every row in its layer. */
+  .page { isolation: isolate; }
   .row { margin-top: 20px; }
   .author { display: none; }
   .page[data-last="user"] + .page > .answer:first-child .author,

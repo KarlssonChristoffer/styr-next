@@ -1,5 +1,6 @@
 import { forgetSaved, isSaved, remember, restart, restore } from "./outbox";
 import * as native from "./native";
+import { live } from "./live.svelte";
 import { take, type Talk } from "./talk";
 import type { Conversation, Engine, Item, Json, News, Thread, UserItem } from "./types";
 import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft, settleAnswers } from "./drafts.svelte";
@@ -202,7 +203,7 @@ class Styr {
     this.canMove = s.terminal === 1;
     // Kept on the screen until it is read again. No message follows on -1, so none is taken for old or added to it.
     const kept = this.current && this.talks[this.current];
-    this.talks = this.current && kept ? { [this.current]: { rev: -1, items: kept.items } } : {};
+    this.talks = this.current && kept ? { [this.current]: live({ rev: -1, items: kept.items }) } : {};
     this.historyIssue = {};
     this.#ready = true;
     this.link = "on";
@@ -381,7 +382,7 @@ class Styr {
         this.#refresh.add(id);
         return;
       }
-      this.talks[id] = talk;
+      this.talks[id] = live(talk);
       delete this.historyIssue[id];
       // Image checks can take a network round trip. Let new socket events apply meanwhile.
       if (snapshot) void this.#recover(id, snapshot);

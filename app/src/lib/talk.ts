@@ -13,8 +13,8 @@ export function take(talk: Talk, news: Extract<News, { thread: string }>): "ok" 
   talk.rev = news.rev;
   if (news.t === "item") {
     const at = talk.items.findLastIndex((i) => i.id === news.item.id);
-    if (at < 0) talk.items.push(news.item);
-    else talk.items[at] = news.item;
+    // A new list, since the window follows the list and not each place in it.
+    talk.items = at < 0 ? [...talk.items, news.item] : talk.items.with(at, news.item);
   } else if (news.t === "drop") {
     talk.items = talk.items.filter((i) => i.id !== news.id);
   } else if (news.t === "more") {
