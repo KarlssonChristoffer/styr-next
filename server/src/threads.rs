@@ -555,6 +555,7 @@ impl Threads {
         }
         let t = &live.thread;
         crate::ssh::check_folder(&t.cwd)?;
+        copy::stays_inside(&t.cwd, t.copy)?;
         if !self.trusts(&t.cwd)? {
             bail!("Approve the folder in New thread before continuing.");
         }

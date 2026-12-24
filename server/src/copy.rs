@@ -1,7 +1,7 @@
 //! Keeps a thread to one separate copy of its folder. The agent makes the copy as it starts, but tells where it is only when it
 //! reads the first message. A start that was cut off in between is found again here, or nothing is started at all.
 use crate::threads::run;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,6 +25,61 @@ pub enum Copying {
 /// ever have the same, the first start finds it taken.
 pub fn name(thread: &str) -> String {
     format!("styr-{}", thread.rsplit('-').next().unwrap_or(thread))
+}
+
+/// Whether the separate copies stay inside their project, for a folder that is in one or, with `making`, is to get one. A link
+/// on the way there could lead the agent and Git anywhere, also to where the user trusts something else. Only looks.
+pub fn stays_inside(folder: &str, making: bool) -> Result<()> {
+    if crate::ssh::parse(folder)?.is_some() {
+        return Ok(());
+    }
+    let folder = Path::new(folder);
+    if making {
+        holds_copies(folder)?;
+    }
+    // A copy can be a project with copies of its own, so every one on the way counts.
+    for copies in folder.ancestors().skip(1).filter(|a| copy_root(a)) {
+        let Some(project) = copies.parent().and_then(Path::parent) else { continue };
+        let real = holds_copies(project)?;
+        // One that is gone is told about when its trust is checked.
+        if folder.canonicalize().is_ok_and(|f| !f.starts_with(&real)) {
+            bail!(outside(folder));
+        }
+    }
+    Ok(())
+}
+
+/// Recognize the two fixed names even when a Windows agent reports different capitalization.
+fn copy_root(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        path.file_name().is_some_and(|s| s.eq_ignore_ascii_case("worktrees"))
+            && path.parent().and_then(Path::file_name).is_some_and(|s| s.eq_ignore_ascii_case(".claude"))
+    }
+    #[cfg(not(windows))]
+    path.ends_with(".claude/worktrees")
+}
+
+/// The real folder of a project whose copies would lie inside it. What is not there yet is made there.
+fn holds_copies(project: &Path) -> Result<PathBuf> {
+    let real = project.canonicalize().with_context(|| format!("Folder not found: {}", project.display()))?;
+    let settings = project.join(".claude");
+    for at in [settings.clone(), settings.join("worktrees")] {
+        if !there(&at)? {
+            break;
+        }
+        // A link to nothing has no real folder, but could get one at any time.
+        ensure!(at.canonicalize().is_ok_and(|to| to.starts_with(&real)), outside(&at));
+    }
+    Ok(real)
+}
+
+fn outside(at: &Path) -> String {
+    format!(
+        "Nothing was started. A link leads outside this project, or to nothing: {}. Separate copies must stay inside the project. \
+         Check the link, or start a new thread without a separate copy.",
+        at.display()
+    )
 }
 
 /// The copy an earlier start left, or None when it never came to that and one can be made. An error means that neither is
