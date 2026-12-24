@@ -535,6 +535,8 @@ async fn overlapping_request_ids_leave_no_decision_open() {
     let first = of(&items, "ask")[0]["request"].clone();
     let items = styr.done(&t).await;
     assert!(said(&items).contains("second denied"));
+    let reason = "Styr refused both questions because the agent used the same ID for both.";
+    assert!(of(&items, "note").iter().any(|note| note["text"] == reason));
     assert!(open_ask(&items).is_none());
     assert_eq!(styr.post(&format!("/api/threads/{t}/answer"), json!({"request":first,"choice":"allow"})).await.0, 400);
 }
@@ -954,7 +956,8 @@ async fn a_busy_agent_that_dies_leaves_the_choice_that_was_on_its_way() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         on_its_way(&styr, &t, &request).await;
         std::fs::write(dir.path().join("die"), "").unwrap();
-        assert_eq!(within(30, "the answer is refused", first).await.unwrap().0, 400);
+        let (status, body) = within(30, "the answer is refused", first).await.unwrap();
+        assert_eq!(status, 400);
         let items = styr.until(&t, "failed", |t, i| t["state"] == "failed" && of(i, "turn").len() == 1).await;
         let ask = of(&items, "ask")[0];
         let read = (ask["status"].as_str().unwrap().into(), ask["answer"]["choice"].as_str().map(String::from));
@@ -963,11 +966,24 @@ async fn a_busy_agent_that_dies_leaves_the_choice_that_was_on_its_way() {
         drop(styr);
         let styr = Styr::start(&dir).await;
         assert!(!styr.threads.has_engine(&t).await);
-        [read, saved, on_disk(&dir)]
+        ([read, saved, on_disk(&dir)], body["error"].clone())
     };
     let all = futures::future::join_all((0..8).map(|_| one())).await;
     let kept = ("gone".to_string(), Some("allow".to_string()));
-    let lost = all.iter().filter(|run| run.iter().any(|found| *found != kept)).count();
+    let stopped = all.iter().filter(|(_, error)| error == "The agent was stopped before it got your answer.").count();
+    assert_eq!(stopped, 0, "no Stop was requested in {} crashes", all.len());
+    for (_, error) in &all {
+        assert!(
+            matches!(
+                error.as_str(),
+                Some(
+                    "The agent ended. Styr could not confirm delivery of your answer." | "Styr could not confirm delivery of your answer."
+                )
+            ),
+            "{error}"
+        );
+    }
+    let lost = all.iter().filter(|(run, _)| run.iter().any(|found| *found != kept)).count();
     assert_eq!(lost, 0, "of {}: {all:?}", all.len());
 }
 
@@ -1063,7 +1079,8 @@ async fn failed_turn_takes_back_a_queued_approval() {
     styr.until(&t, "choice saved", |_, _| on_disk(&dir).1.is_some()).await;
     on_its_way(&styr, &t, &request).await;
     fail_then_read(&styr, &t).await;
-    assert_eq!(within(10, "answer refused", first).await.unwrap().0, 400);
+    let (status, body) = within(10, "answer refused", first).await.unwrap();
+    assert_eq!((status, &body["error"]), (400, &json!("Styr could not confirm delivery of your answer.")));
     let items = styr
         .until(&t, "queue read and request refused", |t, i| {
             t["state"] == "idle"

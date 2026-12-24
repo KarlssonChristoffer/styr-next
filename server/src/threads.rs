@@ -2069,7 +2069,12 @@ mod tests {
 
     /// `then` happens before `settle` can know how the answer went. Returns what the windows read and what a server that
     /// starts now finds.
-    async fn answer_overtaken(turn: bool, choice: &str, full: bool, then: fn(&Arc<Threads>, &mut Live)) -> Result<(Outcome, Outcome)> {
+    async fn answer_overtaken(
+        turn: bool,
+        choice: &str,
+        full: bool,
+        then: fn(&Arc<Threads>, &mut Live),
+    ) -> Result<(Outcome, Outcome, String)> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("test.db");
         let OnItsWay { hub, id, line, answer } = answered_unread(&path, turn, choice).await?;
@@ -2082,7 +2087,7 @@ mod tests {
         then(&hub, &mut *handle.lock().await);
         drop(line);
         let late = tokio::time::timeout(Duration::from_secs(10), answer).await??;
-        assert!(late.is_err(), "nobody is told that it was delivered");
+        let error = late.expect_err("nobody is told that it was delivered");
         while let Ok(m) = heard.try_recv() {
             let m: Value = serde_json::from_str(&m)?;
             assert_ne!(m["item"]["status"], "allowed");
@@ -2095,7 +2100,7 @@ mod tests {
         db.execute_batch("DROP TRIGGER IF EXISTS full")?;
         drop((hub, handle));
         let after = Threads::new(Store::open(&path)?)?;
-        Ok((read, outcome(after.read(&id).await?.1)))
+        Ok((read, outcome(after.read(&id).await?.1), error.to_string()))
     }
 
     /// The agent ends with an answer on its way, and that is heard before the answer is known to be lost.
@@ -2105,8 +2110,9 @@ mod tests {
             for choice in ["allow", "allow_thread", "deny"] {
                 for full in [false, true] {
                     let kept: Outcome = ("gone".into(), Some(choice.into()));
-                    let found = answer_overtaken(turn, choice, full, |hub, live| hub.on_gone(live, Some(3), "")).await?;
-                    assert_eq!(found, (kept.clone(), kept), "turn: {turn}, disk full: {full}");
+                    let (read, saved, error) = answer_overtaken(turn, choice, full, |hub, live| hub.on_gone(live, Some(3), "")).await?;
+                    assert_eq!(error, "The agent ended. Styr could not confirm delivery of your answer.");
+                    assert_eq!((read, saved), (kept.clone(), kept), "turn: {turn}, disk full: {full}");
                 }
             }
         }
@@ -2123,7 +2129,7 @@ mod tests {
                 hub.on_gone(live, Some(3), "");
             });
             let stopped: Outcome = ("denied".into(), None);
-            assert_eq!(found.await?, (stopped.clone(), stopped));
+            assert_eq!(found.await?, (stopped.clone(), stopped, "The agent was stopped before it got your answer.".into()));
         }
         Ok(())
     }
