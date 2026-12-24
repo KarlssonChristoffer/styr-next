@@ -38,7 +38,9 @@
   const history = $derived.by(() => {
     const all: Row[] = [];
     // Messages the agent has not read yet stay last, whatever it does meanwhile.
-    const waiting: Row[] = [];
+    const pending: Row[] = [];
+    let waiting = 0;
+    let lastQueued: Row | undefined;
     for (const item of items ?? []) {
       const last = all.at(-1);
       if (item.kind === "tool" && keepsList(item)) continue;
@@ -49,23 +51,28 @@
       else {
         const row = single(item);
         if (row.blank) continue;
-        if (item.kind === "user" && item.status === "queued") waiting.push(row);
-        else all.push(row);
+        if (item.kind === "user" && (item.status === "sending" || item.status === "queued")) {
+          pending.push(row);
+          if (item.status === "queued") {
+            waiting++;
+            lastQueued = row;
+          }
+        } else all.push(row);
       }
     }
-    return { rows: all.concat(waiting), waiting: waiting.length };
+    return { rows: all.concat(pending), waiting, lastQueued, pendingCount: pending.length };
   });
-  const { rows, waiting } = $derived(history);
+  const { rows, waiting, lastQueued, pendingCount } = $derived(history);
   const shown = $derived(rows.slice(-most));
 
   // Group by persistent item ID, not visible position. Revealing an answered
-  // question must not remount later rows. Queued messages stay together at
-  // the end even when new agent output has a higher ID.
+  // question must not remount later rows. Sending and queued messages share
+  // one group so an acknowledgement keeps the same element.
   const groups = $derived.by(() => {
     const result: { page: number | "queue"; start: number; rows: Row[] }[] = [];
-    const queued = shown.length - waiting;
+    const queueStart = shown.length - pendingCount;
     for (const [index, row] of shown.entries()) {
-      const page = index >= queued ? "queue" : Math.floor((row.key - 1) / 128);
+      const page = index >= queueStart ? "queue" : Math.floor((row.key - 1) / 128);
       const last = result.at(-1);
       if (last?.page === page) last.rows.push(row);
       else result.push({ page, start: index, rows: [row] });
@@ -278,8 +285,8 @@
               <div class="row mine" data-key={row.key} {@attach m.images?.length && watchPictures}>
                 {#if receipts[m.status]}
                   <Mine text={m.text} images={m.images}>{#snippet receipt()}
-                    {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
-                    {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
+                    {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === lastQueued}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
+                    {#if m.status === "queued" && row === lastQueued}<button onclick={() => styr.stop(thread.id, true)} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
                     {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
                     {#if m.status === "uncertain" && reviewing === m}
                       <button onclick={() => reviewing = null}>Cancel retry</button>

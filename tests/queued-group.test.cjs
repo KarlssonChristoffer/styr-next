@@ -29,7 +29,8 @@ async function open(browser, items) {
  await page.goto("http://127.0.0.1:1430/#port=1430&token=fixture");
  await page.locator("button.thread").filter({hasText:"Long thread"}).click();
  await page.locator("main .view .row").first().waitFor();
- return {page, stops, item: item=>socket.send(JSON.stringify({t:"item",thread:"long",rev:1,item}))};
+ let rev = 0;
+ return {page, stops, item: item=>socket.send(JSON.stringify({t:"item",thread:"long",rev:++rev,item}))};
 }
 
 (async()=>{
@@ -41,11 +42,33 @@ for (const [name, engine] of Object.entries(engines)) {
   // 126 is a control away from the boundary. With 127 and 9983 the waiting message is last in its group.
   for (const before of [126, 127, 9983]) {
    const id = before+1;
-   const {page, item, stops} = await open(browser, [...Array.from({length:before}, (_, i)=>text(i+1)),
-     {id,ts:now,kind:"user",text:"Please wait\n".repeat(30),uuid:"waiting",status:"queued",images:[]}]);
+   const sent = {id,ts:now,kind:"user",text:"Please wait\n".repeat(30),uuid:"waiting",status:"sending",images:[]};
+   const history = Array.from({length:before}, (_, i)=>text(i+1));
+   if (before===126) history[before-1] = {...sent,id:before,uuid:"first",text:"First",status:"queued"};
+   const {page, item, stops} = await open(browser, [...history,sent]);
+   if (before===126) await page.locator(`[data-key="${before}"]`).getByRole("button",{name:"Interrupt and send"}).waitFor();
    const row = page.locator(`main .view [data-key="${id}"]`);
    await row.getByRole("button",{name:"Show all"}).click();
+   await row.getByRole("button",{name:"Show less"}).focus();
+   await row.evaluate(el=>{ window.old = el; getSelection().selectAllChildren(el.querySelector("p")); });
+   const view = page.locator("main .view");
+   await view.evaluate(async el=>{
+     el.scrollTop = 500;
+     await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+   });
+   const top = await view.evaluate(el=>el.scrollTop);
+   assert.equal(top,500);
+   item({...sent,status:"queued"});
    const button = row.getByRole("button",{name:"Interrupt and send"});
+   await button.waitFor();
+   check(`sending to queued after ${before} rows`, await row.evaluate(el=>({
+     focused: el.contains(document.activeElement),
+     same: el===window.old,
+     selected: getSelection().toString().includes("Please wait"),
+     expanded: el.innerText.includes("Show less"),
+   })), {focused:true,same:true,selected:true,expanded:true});
+   if (before===126) await row.getByText("2 messages queued",{exact:false}).waitFor();
+   check("reading position", await view.evaluate(el=>el.scrollTop), top);
    await button.focus();
    await row.evaluate(el=>{ window.old = el; getSelection().selectAllChildren(el.querySelector("p")); });
    item(text(id+1, false));
