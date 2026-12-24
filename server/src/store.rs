@@ -33,6 +33,11 @@ impl Store {
              CREATE TABLE IF NOT EXISTS trusted (folder TEXT PRIMARY KEY);
              PRAGMA user_version = 1;",
         )?;
+        // Older servers replace the whole JSON on a rename or a read receipt. They leave other columns alone.
+        let marker = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name = 'answer_unconfirmed')";
+        if !db.query_row(marker, [], |row| row.get::<_, bool>(0))? {
+            db.execute("ALTER TABLE threads ADD COLUMN answer_unconfirmed INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         Ok(Self(Mutex::new(db)))
     }
 
@@ -42,9 +47,15 @@ impl Store {
 
     pub fn threads(&self) -> Result<Vec<Thread>> {
         let db = self.db();
-        let mut q = db.prepare("SELECT data FROM threads")?;
-        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
-        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+        let mut q = db.prepare("SELECT data, answer_unconfirmed FROM threads")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?;
+        rows.map(|row| {
+            let (data, marked) = row?;
+            let mut thread: Thread = serde_json::from_str(&data)?;
+            thread.answer_unconfirmed |= marked; // Also accept earlier JSON-only markers.
+            Ok(thread)
+        })
+        .collect()
     }
 
     /// A background question can reach disk before the thread changes from idle to waiting.
@@ -58,10 +69,19 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    // Keep only one durable marker. Otherwise a JSON-only server could consume it and leave a second warning pending.
+    fn thread_data(thread: &Thread) -> serde_json::Result<String> {
+        if thread.answer_unconfirmed {
+            return serde_json::to_string(&Thread { answer_unconfirmed: false, ..thread.clone() });
+        }
+        serde_json::to_string(thread)
+    }
+
     pub fn save_thread(&self, t: &Thread) -> Result<()> {
         self.db().execute(
-            "INSERT INTO threads (id, data) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET data = ?2",
-            params![t.id, serde_json::to_string(t)?],
+            "INSERT INTO threads (id, data, answer_unconfirmed) VALUES (?1, ?2, ?3)
+             ON CONFLICT (id) DO UPDATE SET data = ?2, answer_unconfirmed = ?3",
+            params![t.id, Self::thread_data(t)?, t.answer_unconfirmed],
         )?;
         Ok(())
     }
@@ -186,7 +206,10 @@ impl Store {
     }
 
     fn update_thread(db: &Connection, thread: &Thread) -> Result<()> {
-        let changed = db.execute("UPDATE threads SET data = ?2 WHERE id = ?1", params![thread.id, serde_json::to_string(thread)?])?;
+        let changed = db.execute(
+            "UPDATE threads SET data = ?2, answer_unconfirmed = ?3 WHERE id = ?1",
+            params![thread.id, Self::thread_data(thread)?, thread.answer_unconfirmed],
+        )?;
         anyhow::ensure!(changed == 1, "Styr could not update the thread.");
         Ok(())
     }
