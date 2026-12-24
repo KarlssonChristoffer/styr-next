@@ -314,3 +314,44 @@ test("a saved withdrawal is settled by the new history, not by a stale one", asy
   expect(d.hasWithdrawals("a")).toBe(false);
   expect(d.drafts.a).toBe("mine");
 });
+
+test("a failed reconnect cannot answer an old permission and retries stop until requested", async () => {
+  const styr = await opened(50, [permission(1)]);
+  hangUp();
+  const line = await dial();
+  line.say({ t: "hello" });
+  await states()[1].reply(state("second"));
+  await history()[1].fail();
+  void styr.answer("a", { request: "r", choice: "allow" });
+  expect(asks("/api/threads/a/answer")).toHaveLength(0);
+  expect(styr.historyReady("a")).toBe(false);
+  expect(styr.historyIssue.a).toBe("failed");
+  line.say(item(2, note(2)));
+  await history()[2].fail();
+  for (let rev = 3; rev < 20; rev++) line.say(item(rev, note(rev)));
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(history()).toHaveLength(3);
+  void styr.retryHistory("a");
+  void styr.retryHistory("a");
+  expect(history()).toHaveLength(4);
+  expect(styr.historyIssue.a).toBe("retrying");
+  await history()[3].reply({ rev: 19, items: [note(2)] });
+  expect(styr.historyIssue.a).toBeUndefined();
+  expect(styr.historyReady("a")).toBe(true);
+  expect(styr.talks.a.items).toEqual([note(2)]);
+});
+
+test("after a failed history read only the fresh permission can be answered", async () => {
+  const styr = await opened(50, [permission(1)]);
+  hangUp();
+  const line = await dial();
+  line.say({ t: "hello" });
+  await states()[1].reply(state("second"));
+  await history()[1].fail();
+  void styr.retryHistory("a");
+  await history()[2].reply({ rev: 1, items: [{ ...permission(2), request: "fresh" }] });
+  void styr.answer("a", { request: "r", choice: "allow" });
+  expect(asks("/api/threads/a/answer")).toHaveLength(0);
+  void styr.answer("a", { request: "fresh", choice: "deny" });
+  expect(asks("/api/threads/a/answer")).toHaveLength(1);
+});
