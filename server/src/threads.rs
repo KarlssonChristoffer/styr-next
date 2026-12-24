@@ -205,7 +205,16 @@ impl Threads {
                     }
                     Err(error) => return Err(error),
                 };
-                let closed = items.into_iter().filter_map(|mut item| close(&mut item.body, "gone").then_some(item));
+                let closed = items.into_iter().filter_map(|mut item| {
+                    if let Body::User { status, .. } = &mut item.body {
+                        if !matches!(status.as_str(), "sending" | "queued") {
+                            return None;
+                        }
+                        *status = "uncertain".into();
+                        return Some(item);
+                    }
+                    close(&mut item.body, "gone").then_some(item)
+                });
                 let text = "Styr restarted while the agent was working. Type \"continue\" to resume.".to_string();
                 store.recover_interrupted(&mut thread, closed, Item { id: 0, ts: now(), body: Body::Note { text } })?;
             }
@@ -754,7 +763,7 @@ impl Threads {
         Ok(())
     }
 
-    /// Takes back a message the agent has not read.
+    /// Restores a pending, failed or uncertain message to the window. This cannot undo work.
     pub async fn withdraw(&self, id: &str, uuid: &str) -> Result<()> {
         let thread = self.get(id)?;
         let mut live = thread.lock().await;
@@ -775,7 +784,7 @@ impl Threads {
                 bail!("The agent is not responding. Try again.");
             }
         }
-        let (item, _) = self.unread(id, uuid)?;
+        let (item, _) = self.recoverable(id, uuid)?;
         let remaining = self.store.unsent(id)?.saturating_sub(1);
         self.store.withdraw_message(id, uuid, item).context("Styr could not take back the message.")?;
         live.left.retain(|pending| pending.id != item);
@@ -785,13 +794,20 @@ impl Threads {
         Ok(())
     }
 
-    /// Sends a message the agent never read once more, with its pictures.
+    /// Legacy callers have not confirmed a possible duplicate.
     pub async fn again(self: &Arc<Self>, id: &str, uuid: &str) -> Result<()> {
+        self.retry(id, uuid, false).await
+    }
+
+    pub async fn retry(self: &Arc<Self>, id: &str, uuid: &str, confirm_uncertain: bool) -> Result<()> {
         let live = self.get(id)?;
         let mut live = live.lock().await;
         self.still_open()?;
-        let (item, body) = self.unread(id, uuid)?;
-        let Body::User { text, images, .. } = body else { bail!("Message not found.") };
+        let (item, body) = self.recoverable(id, uuid)?;
+        let Body::User { text, images, status, .. } = body else { bail!("Message not found.") };
+        if status == "uncertain" && !confirm_uncertain {
+            bail!("Delivery uncertain. Check the work before confirming a retry. The agent may already have read this message.");
+        }
         let mut pictures = vec![];
         for &image in &images {
             let (media, bytes) = self.store.image(image)?.context("This image is no longer available.")?;
@@ -806,8 +822,9 @@ impl Threads {
         self.deliver(&mut live, &next, &text, &pictures, replacement).await
     }
 
-    fn unread(&self, thread: &str, uuid: &str) -> Result<(i64, Body)> {
-        let mine = |b: &Body| matches!(b, Body::User { uuid: u, status, .. } if u == uuid && status == "failed");
+    fn recoverable(&self, thread: &str, uuid: &str) -> Result<(i64, Body)> {
+        let mine =
+            |b: &Body| matches!(b, Body::User { uuid: u, status, .. } if u == uuid && matches!(status.as_str(), "failed" | "uncertain"));
         let found = self.store.items(thread)?.into_iter().find(|i| mine(&i.body));
         found.map(|i| (i.id, i.body)).context("The agent has already read this message.")
     }

@@ -208,11 +208,15 @@ impl Styr {
         Self::start(&self.dir).await
     }
 
-    async fn quit_and_start(mut self) -> Result<Self> {
+    async fn quit(mut self) -> Result<PathBuf> {
         self.post("/api/quit", json!({})).await?;
         let status = tokio::time::timeout(Duration::from_secs(15), self.process.wait()).await??;
         ensure!(status.success(), "{status}");
-        Self::start(&self.dir).await
+        Ok(self.dir)
+    }
+
+    async fn quit_and_start(self) -> Result<Self> {
+        Self::start(&self.quit().await?).await
     }
 
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
@@ -342,7 +346,7 @@ impl Styr {
         }
         let all = "SELECT COUNT(*) FROM items WHERE data ->> 'kind' = 'user'";
         ensure!(db.query_row(all, [], |r| r.get::<_, i64>(0))? as usize == users.len(), "rows that no window sees");
-        let unsent = users.iter().filter(|i| i["status"] == "failed").count();
+        let unsent = users.iter().filter(|i| matches!(i["status"].as_str(), Some("failed" | "uncertain"))).count();
         ensure!(self.thread().await?["unsent"] == unsent, "the list does not say {unsent} unsent");
         Ok(())
     }
@@ -459,7 +463,7 @@ async fn waiting_at_the_end_of_a_turn_is_kept_through_a_crash() -> Result<()> {
         ensure!(window.told(&two) == [(b, "sending"), (b, "queued")], "{:?}", window.told(&two));
 
         let styr = styr.crash_and_start().await?;
-        let kept = [(&one, a, "read"), (&two, b, "failed")];
+        let kept = [(&one, a, "read"), (&two, b, "uncertain")];
         styr.holds(&t, 1, &kept).await?;
         styr.takes_no_second(&t, [&one, &two]).await?;
         Fault::end(dir)?;
@@ -468,7 +472,7 @@ async fn waiting_at_the_end_of_a_turn_is_kept_through_a_crash() -> Result<()> {
 
         // The user sends it once more. It gets a new name, and is still the only one.
         let mut window = styr.window(&t).await?;
-        styr.post(&format!("/api/threads/{t}/again"), json!({ "uuid": two.uuid })).await?;
+        styr.post(&format!("/api/threads/{t}/again"), json!({ "uuid": two.uuid, "confirm_uncertain": true })).await?;
         let items = styr.until_done(&t, 2).await?;
         window.catch_up(&styr).await?;
         ensure!(window.dropped() == [b], "told to drop {:?}", window.dropped());
@@ -577,9 +581,15 @@ async fn given_back_by_a_stop_is_kept_and_can_be_sent_again() -> Result<()> {
     .await
 }
 
-/// The agent reads the message that starts a turn and one that waits, and neither can be marked as read. Offering them again
-/// would make the agent do the same work twice.
-async fn read_but_not_saved_as_read(quit: bool) -> Result<()> {
+enum Recovery {
+    Quit,
+    NextTurn,
+    Minute,
+    StillBlocked,
+}
+
+async fn read_but_not_saved_as_read(recovery: Recovery) -> Result<()> {
+    let started = std::time::Instant::now();
     let dir = tempfile::tempdir()?;
     let dir = dir.path();
     let (one, two) = (Wrote::new("långsamt", "image/png", 1), Wrote::new("two", "image/gif", 2));
@@ -606,9 +616,50 @@ async fn read_but_not_saved_as_read(quit: bool) -> Result<()> {
         ensure!(again.is_err(), "it could be sent once more");
     }
 
-    // The disk works again. What was read is saved when the server closes, or with the next turn.
+    let disk_reads = || {
+        database(dir)?
+            .query_row(
+                "SELECT COUNT(*) FROM items WHERE data ->> 'uuid' IN (?1, ?2) AND data ->> 'status' = 'read'",
+                (&one.uuid, &two.uuid),
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(anyhow::Error::from)
+    };
+    ensure!(disk_reads()? == 0, "the failed writes must still be pending");
+    if matches!(recovery, Recovery::StillBlocked) {
+        styr.quit().await?;
+        ensure!(disk_reads()? == 0, "the final attempt must fail too");
+        Fault::end(dir)?;
+        for _ in 0..2 {
+            let restarted = Styr::start(dir).await?;
+            for message in [&one, &two] {
+                let shown = restarted.items(&t).await?;
+                let row = shown.iter().find(|i| i["uuid"] == message.uuid.as_str()).context("missing message")?;
+                ensure!(row["status"] == "uncertain", "unconfirmed delivery was shown as {}", row["status"]);
+                let retry = restarted.post(&format!("/api/threads/{t}/again"), json!({"uuid":message.uuid})).await;
+                ensure!(retry.expect_err("ordinary retry must be refused").to_string().contains("Delivery uncertain"));
+                ensure!(heard_by_agent(&shown, &message.text) == 1, "work was repeated");
+            }
+            ensure!(restarted.thread().await?["unsent"] == 2);
+            ensure!((rows(dir, "sent")?, rows(dir, "images")?) == (3, 2));
+            restarted.quit().await?;
+        }
+        return Ok(());
+    }
+    let others = if matches!(recovery, Recovery::NextTurn) { 2 } else { 1 };
     Fault::end(dir)?;
-    let styr = if quit {
+    let styr = if matches!(recovery, Recovery::Minute) {
+        // No API calls, new turns or orderly shutdown can help the periodic save.
+        tokio::time::timeout(Duration::from_secs(80), async {
+            while disk_reads()? != 2 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        ensure!(started.elapsed() >= Duration::from_secs(59), "saved before the one-minute tick");
+        styr.crash_and_start().await?
+    } else if matches!(recovery, Recovery::Quit) {
         styr.quit_and_start().await?
     } else {
         styr.post(&format!("/api/threads/{t}/send"), json!({ "text": "hej", "uuid": uuid::Uuid::new_v4().to_string() })).await?;
@@ -617,17 +668,27 @@ async fn read_but_not_saved_as_read(quit: bool) -> Result<()> {
     };
     let id = |message: &Wrote| items.iter().find(|i| i["uuid"] == message.uuid.as_str()).and_then(|i| i["id"].as_i64());
     let kept = [(&one, id(&one).context("one")?, "read"), (&two, id(&two).context("two")?, "read")];
-    styr.holds(&t, if quit { 1 } else { 2 }, &kept).await?;
-    ensure!((rows(dir, "sent")?, rows(dir, "images")?) == (if quit { 3 } else { 4 }, 2), "receipts or pictures were added or lost");
+    styr.holds(&t, others, &kept).await?;
+    ensure!((rows(dir, "sent")?, rows(dir, "images")?) == (others as i64 + 2, 2), "receipts or pictures were added or lost");
     Ok(())
 }
 
 #[tokio::test]
 async fn read_but_not_saved_as_read_is_saved_when_the_server_closes() -> Result<()> {
-    read_but_not_saved_as_read(true).await
+    read_but_not_saved_as_read(Recovery::Quit).await
 }
 
 #[tokio::test]
 async fn read_but_not_saved_as_read_is_saved_with_the_next_turn() -> Result<()> {
-    read_but_not_saved_as_read(false).await
+    read_but_not_saved_as_read(Recovery::NextTurn).await
+}
+
+#[tokio::test]
+async fn blocked_at_shutdown_requires_confirmation_after_restart() -> Result<()> {
+    read_but_not_saved_as_read(Recovery::StillBlocked).await
+}
+
+#[tokio::test]
+async fn idle_minute_saves_read_receipts_before_a_crash() -> Result<()> {
+    read_but_not_saved_as_read(Recovery::Minute).await
 }
