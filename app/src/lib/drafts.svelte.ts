@@ -26,6 +26,8 @@ const edited = new Set<string>();
 const stored = new Map<string, { raw: string; revision: string }>();
 const pending = new Map<string, Withdrawal[]>();
 const begun = new Map<string, Begun[]>();
+// Words moved from an answer to the draft in this window only. The shared record still has them as an answer.
+const moved = new Set<string>();
 const receivers = new Map<string, (text: string, images: Picture[]) => void>();
 
 export function valid(content: Content) {
@@ -164,11 +166,11 @@ export function checkpointDrafts() {
   for (const id of candidates) {
     try {
       const key = prefix + id;
-      const base = stored.get(id);
-      if (localStorage.getItem(key) !== (base?.raw ?? null)) {
+      if (draftChanged(id)) {
         preserveConflict(id, true);
         continue;
       }
+      const base = stored.get(id);
       if (!unsaved.has(id)) continue;
       const draft = id === "new" && creating ? prepend(creating, current(id)) : current(id);
       // Keep references to unchanged images, never a copy of the previous draft.
@@ -187,7 +189,7 @@ export function checkpointDrafts() {
       }
       const revision = base?.revision ?? null;
       try {
-        checkpoint(key, { revision, text: draft.text, images });
+        checkpoint(key, { revision, text: draft.text, images, ...(moved.has(id) ? { answers: begun.get(id) ?? [] } : {}) });
       } catch {
         if (images.length) checkpoint(key, { revision, text: draft.text, incomplete: true });
       }
@@ -247,7 +249,7 @@ async function resumeEdits() {
     try {
       const raw = sessionStorage.getItem(key);
       if (!raw) continue;
-      const { revision, text, images, incomplete: partial } = unpack(raw, true);
+      const { revision, text, images, incomplete: partial, answers } = unpack(raw, true);
       if (typeof text !== "string") continue;
       if (partial) {
         if (copy) localCopies[id] = { text, missing: true, images: [] };
@@ -282,6 +284,10 @@ async function resumeEdits() {
       markEdit(id, "styrImages", false);
       edits.delete(id);
       resumed.set(id, raw);
+      if (Array.isArray(answers) && answers.every(validAnswer)) {
+        begun.set(id, answers);
+        moved.add(id);
+      }
       void keep(id, text, available);
     } catch {
       // Ignore damaged data without discarding the original record.
@@ -336,10 +342,31 @@ export async function openDrafts(token: string) {
 export function draftChanged(id: string) {
   if (!prefix) return false;
   try {
-    return localStorage.getItem(prefix + id) !== (stored.get(id)?.raw ?? null);
+    const raw = localStorage.getItem(prefix + id);
+    return raw !== (stored.get(id)?.raw ?? null) && !takeAnswers(id, raw);
   } catch {
     return true;
   }
+}
+
+/**
+ * Another window that answers a question changes the record but not the draft. Takes in such a record, so that this window
+ * can go on. False when anything else in it is different.
+ */
+function takeAnswers(id: string, raw: string | null) {
+  const rest = (raw?: string | null) => {
+    const { text = "", images = [], pending = [], creating, attempt }: Partial<Saved> = raw ? JSON.parse(raw) : {};
+    return JSON.stringify([text, images, pending, creating, attempt]);
+  };
+  if (moved.has(id) || rest(raw) !== rest(stored.get(id)?.raw)) return false;
+  const { revision, answers = [] }: Partial<Saved> = raw ? JSON.parse(raw) : {};
+  if (!Array.isArray(answers) || !answers.every(validAnswer)) return false;
+  if (raw === null) stored.delete(id);
+  else if (typeof revision === "string") stored.set(id, { raw, revision });
+  else return false;
+  if (answers.length) begun.set(id, answers);
+  else begun.delete(id);
+  return true;
 }
 
 // Serialize competing windows and compare the entire last observed record under the lock.
@@ -385,6 +412,7 @@ function save(id: string, content: Content, waiting: Withdrawal[], answers = beg
     edited.delete(id);
   }
   unsaved.delete(id);
+  moved.delete(id);
   const checkpoint = resumed.get(id);
   if (checkpoint !== undefined) {
     const key = prefix + id;
@@ -567,6 +595,11 @@ export async function reconcileWithdrawals(id: string, items: Item[], receipt: (
 }
 
 export const answersTo = (id: string, request: string) => begun.get(id)?.find(b => b.request === request);
+/** The user's own words from another window would be gone if this answer took their place. */
+const dropsWords = (id: string, { request, given }: Begun) => {
+  const before = answersTo(id, request);
+  return !!before?.own.some(q => given[q] !== before.given[q]);
+};
 const otherAnswers = (id: string, request: string) => (begun.get(id) ?? []).filter(b => b.request !== request);
 
 /**
@@ -574,6 +607,7 @@ const otherAnswers = (id: string, request: string) => (begun.get(id) ?? []).filt
  * False leaves the draft and the earlier answers as they were.
  */
 export function claimAnswer(id: string, answer: Begun) {
+  if (dropsWords(id, answer)) return false;
   try {
     return save(id, { text: "", images: [] }, pending.get(id) ?? [], [...otherAnswers(id, answer.request), answer]);
   } catch {
@@ -581,10 +615,11 @@ export function claimAnswer(id: string, answer: Begun) {
   }
 }
 
-/** Keeps a chosen option. This window remembers it even if it cannot be saved. */
+/** Keeps a chosen option. This window remembers it even if it cannot be saved, but never in place of another window's words. */
 export function keepAnswer(id: string, answer: Begun) {
-  begun.set(id, [...otherAnswers(id, answer.request), answer]);
-  return write(id, waiting => save(id, current(id), waiting));
+  if (!dropsWords(id, answer)) begun.set(id, [...otherAnswers(id, answer.request), answer]);
+  // The write can first take in what another window has answered.
+  return write(id, waiting => !dropsWords(id, answer) && save(id, current(id), waiting, [...otherAnswers(id, answer.request), answer]));
 }
 
 /** Drops answers and gives the user's own words among them back to the draft, in one storage operation. */
@@ -598,17 +633,31 @@ function giveBack(id: string, words: string[], waiting: Withdrawal[], answers: B
   return true;
 }
 
-/** The answer to one question was not taken. The answers before it stay. */
-export function returnAnswer(id: string, request: string, question: string) {
-  return write(id, waiting => {
+/** The answer to one question was not taken. Its words are in the message box afterwards. The answers before it stay. */
+export async function returnAnswer(id: string, request: string, question: string) {
+  const without = () => {
     const answer = answersTo(id, request);
     // Settled already, when the request closed.
-    if (!answer || !Object.hasOwn(answer.given, question)) return true;
+    if (!answer || !Object.hasOwn(answer.given, question)) return;
     const { [question]: words, ...given } = answer.given;
     const left = { request, given, own: answer.own.filter(q => q !== question) };
-    return giveBack(id, answer.own.includes(question) ? [words] : [], waiting,
-      [...otherAnswers(id, request), ...(Object.keys(given).length ? [left] : [])]);
+    return {
+      words: answer.own.includes(question) ? [words] : [],
+      answers: [...otherAnswers(id, request), ...(Object.keys(given).length ? [left] : [])],
+    };
+  };
+  const saved = await write(id, waiting => {
+    const next = without();
+    return !next || giveBack(id, next.words, waiting, next.answers);
   });
+  const next = without();
+  if (saved || !next) return true;
+  // Move them in this window all the same, like any edit that could not be saved. An answer left
+  // here would give its words back a second time when the request closes.
+  begun.set(id, next.answers);
+  moved.add(id);
+  if (next.words.length) await returnDraft(id, next.words[0], []);
+  return true;
 }
 
 /**

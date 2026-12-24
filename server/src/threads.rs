@@ -160,6 +160,8 @@ pub struct Live {
     withdrawn: HashSet<String>,
     /// Messages that a stop gives back although the engine may already have begun with them. Then that turn is stopped too.
     halted: HashSet<String>,
+    /// The interrupt for those was held back, since it could have hit the message the user chose to have read.
+    interrupt_later: bool,
     /// Messages for the next engine, since this one had to be ended before it read them. A stop empties this.
     next: VecDeque<String>,
     background: HashSet<String>,
@@ -359,6 +361,7 @@ impl Live {
             thread_unsaved: false,
             withdrawn: HashSet::new(),
             halted: HashSet::new(),
+            interrupt_later: false,
             next: VecDeque::new(),
             background: HashSet::new(),
             turn: None,
@@ -396,6 +399,8 @@ const TOO_MUCH_UNFINISHED: &str = "The agent left more unfinished than Styr can 
 const NEWS: usize = 64 * 1024 * 1024;
 const UNSAVABLE: &str = "Styr cannot save this thread, so the agent was stopped. Check that the disk has free space and that Styr may write to \
                          it.";
+
+const MISSING_PICTURE: &str = "A tool gave the agent a picture that Styr could not save, so it is not shown here.";
 
 const UNREADABLE: &str = "Styr cannot read the thread history. The thread is still here. Restore its history before continuing.";
 
@@ -1195,7 +1200,8 @@ impl Threads {
         live.sent.insert(uuid.into(), item_id);
         if live.turn.is_none() {
             live.turn = Some(now());
-            live.first = item_id;
+            // One that already waited is read before this one.
+            live.first = live.first_pending_message().unwrap_or(item_id);
             live.thread.activity = None;
             self.doing(live, if cold { "starting" } else { "waiting" }, None);
         } else {
@@ -1323,6 +1329,9 @@ impl Threads {
             // Something it left running asked. There is no turn to stop, only a question to say no to.
             self.refuse_asks(&mut live, "stopped");
             self.after_ask(&mut live);
+            if !read {
+                self.halt_waiting(&mut live, one);
+            }
             return Ok(());
         }
         if live.turn.is_none() || live.stopping {
@@ -1362,16 +1371,21 @@ impl Threads {
     }
 
     /// Gives back every message the engine has not read, except `one`. It may just have begun with the first of them, and then the
-    /// interrupt ends that turn. See `halted`.
+    /// interrupt ends that turn. See `halted`. While `one` is in line it could be the one the interrupt hits, so then it is not
+    /// sent until one of the others is known to have begun.
     fn halt_waiting(self: &Arc<Self>, live: &mut Live, one: Option<&str>) {
         let read = |item: &i64| matches!(live.open.get(item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
         let unread = live.sent.iter().filter(|(uuid, item)| !read(item) && Some(uuid.as_str()) != one);
         let unread: Vec<String> = unread.map(|(uuid, _)| uuid.clone()).collect();
+        let one_waits = one.and_then(|uuid| live.sent.get(uuid)).is_some_and(|item| !read(item));
         let Some(proc) = live.proc.as_ref().filter(|_| !unread.is_empty()) else { return };
         for uuid in &unread {
             cancel(live, uuid);
         }
-        proc.send(claude::control("stop", json!({ "subtype": "interrupt" })));
+        if !one_waits {
+            proc.send(claude::control("stop", json!({ "subtype": "interrupt" })));
+        }
+        live.interrupt_later = one_waits;
         live.halted.extend(unread);
         self.replace_unless_done(live, |live| live.halted.iter().any(|uuid| live.sent.contains_key(uuid)));
     }
@@ -1858,6 +1872,9 @@ impl Threads {
                 }
                 if live.halted.remove(uuid) && !live.stopping {
                     self.begin_stop(live);
+                    if let Some(proc) = live.proc.as_ref().filter(|_| live.interrupt_later) {
+                        proc.send(claude::control("stop", json!({ "subtype": "interrupt" })));
+                    }
                 }
             }
             Some("completed" | "cancelled") => {
@@ -2100,11 +2117,14 @@ impl Threads {
                 });
                 continue;
             }
-            let mut pictures = vec![];
+            let (mut pictures, mut missing) = (vec![], false);
             for part in block["content"].as_array().into_iter().flatten().filter(|p| p["type"] == "image") {
                 match self.keep_picture(&part["source"]) {
                     Ok(id) => pictures.push(id),
-                    Err(e) => eprintln!("styrd: en bild gick inte att spara: {e:#}"),
+                    Err(e) => {
+                        eprintln!("styrd: could not save a picture from a tool: {e:#}");
+                        missing = true;
+                    }
                 }
             }
             if let Some(url) = opened_pull_request(live.open.get(&item).map(|i| &i.body), &said) {
@@ -2124,6 +2144,9 @@ impl Threads {
                     *inside = None;
                 }
             });
+            if missing {
+                self.add(live, Body::Note { text: MISSING_PICTURE.into() });
+            }
         }
     }
 

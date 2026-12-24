@@ -150,8 +150,11 @@ impl Body {
     pub fn size(&self) -> usize {
         match self {
             Body::Text { text, .. } => text.len(),
-            Body::Tool { name, input, output, .. } => name.len() + size(input) + output.len(),
-            Body::Ask { tool, input, rules, .. } => tool.len() + size(input) + rules.iter().map(size).sum::<usize>(),
+            Body::Tool { name, input, output, inside, .. } => name.len() + size(input) + output.len() + inside.as_ref().map_or(0, size),
+            Body::Ask { tool, tool_id, input, rules, reason, .. } => {
+                let names = tool.len() + tool_id.as_ref().map_or(0, String::len) + reason.as_ref().map_or(0, String::len);
+                names + size(input) + rules.iter().map(size).sum::<usize>()
+            }
             Body::User { .. } | Body::Note { .. } | Body::Turn { .. } => 0,
         }
     }

@@ -46,6 +46,7 @@ The manual results above were reported in #3 and #4. They were not repeated duri
 | From question to pull request | The server recognizes a PR address and its status | The whole flow in a separate test repo |
 | SSH | A real remote agent through a test server in #3 | Decisions, stopping and connection loss from the Windows window |
 | Dictation | No such feature at the base version | The whole flow |
+| Another agent than Claude Code | None. Claude Code is the only engine | Decide how other agents are reached, then run a thread with one |
 
 <a name="senare-utkast-som-inte-ingår-i-basen"></a>
 
