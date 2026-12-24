@@ -142,6 +142,21 @@ Before upload, Windows CI runs both ignored loopback probes separately. Each cop
 
 To run the same-port test locally with permission for loopback, prepare the debug sidecar as above on Windows. On other platforms run `cargo build --locked -p styrd`. Then run `cargo test --locked -p styr --bin styr quit_tests::two_real_servers_in_a_row_on_one_port_are_both_stopped -- --ignored --exact`.
 
+## Dictation
+
+<!-- covers: app/src/lib/speech.ts, app/src/lib/speechSource.ts, app/src/lib/dictation.svelte.ts, app/src/lib/spoken.ts, app/src/parts/Dictate.svelte, app/src/parts/Microphone.svelte, app/src/parts/Composer.svelte, tests/dictation.test.cjs, tests/pretend-speech.ts, tests/package.test.mjs -->
+[DICTATION.md](DICTATION.md) compares the ways to hear speech and has the test plan for a real PC. No way is chosen, so `speechSource.ts` exports `null`, and then the composer has no button, key handler or sign. A package test fails if it exports anything else or if shipped code names the made-up source. Change that test together with the real source.
+
+A `SpeechSource` gives words and never sound. `stop` and `cancel` must close the microphone before they return. After `stop` the last words and `done` may still come. After `cancel` nothing counts. `Dictation` numbers each recording, so a late reply cannot reach the next one.
+
+Speech only adds text to the draft through `insert`. It uses `execCommand("insertText")`, since setting the value would empty the box's undo history. That command writes wherever the focus is, so the box takes the focus for the moment and gives it back, also when nothing had it. Otherwise the next Enter could reach something the user did not choose. Words wait while the user composes text, writes in another field or has the list over the chat.
+
+`busy` holds back sending until every word is in the box. The capture handler takes Enter, Esc and Ctrl+D before the question card and the composer see them, held repeats included, so none of them can answer, send or stop the agent while they control the microphone.
+
+When a thread's box goes away, its recording stops and later words go through `deliver` to the draft they were spoken for, or to its box if it is back. Read the draft's name when the box appears: at cleanup the props already belong to the next thread. On pagehide, save again after adding the words, since the order between listeners on the window is not given.
+
+A BroadcastChannel makes the other windows let go when one starts. It is not a lock, so both can be open for a moment.
+
 ## Evidence
 
 <!-- covers: tools/test-server.sh, tools/test-server.test.sh, tools/test-server-windows.test.sh, tests/delivery.test.mjs, .github/workflows/styr.yml -->
@@ -219,6 +234,8 @@ Run `node tests/deny-reflow.test.cjs` separately with the same workshop build an
 Run `node tests/queued-group.test.cjs` separately to check keyboard interruption, selection, reading position and expansion when a message becomes queued or fails, earlier history opens, agent output arrives or a late answer appears, and spacing between a tool and an outgoing message. It uses the built window with intercepted requests.
 
 Run `node tests/interrupt-focus.test.cjs` separately to check that focus follows Interrupt and send when another message is queued, and that Enter and Space cause one interrupt and nothing else. It also covers long messages, withdrawals from another client, an emptied queue, a new turn, a stop on its way, a decision before or after focus follows, held keys, intentional denial and interruption, a decision another client answers, another thread and focus moved elsewhere. It needs the built app, the debug server and fake agent (`cargo build -p styrd`), installed Chrome, playwright-core on NODE_PATH and permission for two temporary loopback ports. CARGO_TARGET_DIR and APP_DIST select other builds.
+
+Run `node tests/dictation.test.cjs` in the same setup for dictation. It builds a window of its own in a scratch folder, with `tests/pretend-speech.ts` in place of `speechSource.ts`, and opens no microphone. It also runs the ordinary window in `app/dist` to check that no button shows there and that text without key presses, as Win+H sends it, lands in the message box without sending or answering. CHROMIUM_EXE picks another Chromium, and words after the command choose cases.
 
 Run `node tests/walkthrough.test.cjs` separately in the same setup, on Linux or macOS with Node 22.13 or later. Each case is a fault found by using the window as its user does or an edge of its fix, checked against the test database. Give a case's name to run only that.
 

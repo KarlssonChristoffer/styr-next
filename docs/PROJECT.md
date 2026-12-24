@@ -24,7 +24,7 @@ This repository contains only the new Styr. The old Hub remains in the public re
 - [ ] Continue a thread after Styr or the computer has restarted.
 - [ ] A real task goes from prompt to pull request on Windows.
 - [ ] Threads on another machine over regular SSH. Nothing about a particular machine or network is written into the code.
-- [ ] Dictation.
+- [ ] Dictation. [The message box is ready, and one choice remains](DICTATION.md).
 
 **Left out on purpose:** self-updating, sharing keys between machines, custom background agents, statistics, themes, the phone app.
 

@@ -14,10 +14,12 @@ const probes = ["window", "read-thread", "approval-style", "take-back", "reply-r
 const elsewhere = {
   "tests/decision-race.test.cjs": "opt-in: a browser, a built window and a private server",
   "tests/deny-reflow.test.cjs": "opt-in: browsers",
+  "tests/dictation.test.cjs": "opt-in: a browser, a built window and private servers",
   "tests/duplicate-picture.cjs": "opt-in: prepared preview and full Chromium with extension support",
   "tests/interrupt-focus.test.cjs": "opt-in: a browser, a built window and a private server",
   "tests/narrow-window.test.cjs": "opt-in: withdraw-recovery --narrow",
   "tests/outbox-withdrawn.test.cjs": "opt-in: browsers and a private server",
+  "tests/pretend-speech.ts": "helper: the made-up speech in dictation.test.cjs",
   "tests/probe-result.cjs": "helper: browser probes",
   "tests/queued-group.test.cjs": "opt-in: browsers and a built window",
   "tests/reading-jump.test.cjs": "opt-in: browsers and a built window",
