@@ -354,6 +354,13 @@ class Styr {
     return (await this.#receipt(id, uuid)).withdrawn;
   }
 
+  /** Sending a message again in its thread gives it a new ID. Only that one's own receipt tells that it was taken back. */
+  async #firstWithdrawn(id: string, uuid: string): Promise<boolean> {
+    const { withdrawn, replacement } = await this.#receipt(id, uuid);
+    if (withdrawn || typeof replacement !== "string" || !replacement.trim()) return withdrawn;
+    return this.#withdrawn(id, replacement);
+  }
+
   async #confirmedRow(id: string, items: Item[], uuid: string, out?: Outgoing) {
     const find = (key: string) => items.find((item): item is UserItem => item.kind === "user" && item.uuid === key);
     const original = find(uuid);
@@ -479,7 +486,7 @@ class Styr {
       const uncertain = "Styr could not confirm delivery. Check the thread list before sending again.";
       if (typeof id !== "string" || !id.trim()) throw new Error(uncertain);
       // The thread can be there without the message, when the user has taken it back in the meantime.
-      if (first.known && await this.#withdrawn(id, first.uuid)) {
+      if (first.known && await this.#firstWithdrawn(id, first.uuid)) {
         // Whoever took it back can have sent it again under another ID, also with other words. Nothing links the two.
         const left = withdrawalSnapshot(await this.call("GET", `/api/threads/${id}`));
         if (left.some(item => item.kind === "user")) {

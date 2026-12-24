@@ -283,6 +283,53 @@ test("a first message that was taken back is not mistaken for sent", async () =>
   expect(ids()[2]).not.toBe(ids()[0]);
 });
 
+test("a first message that was sent again and then taken back is not left unconfirmed for good", async () => {
+  answer = "lost";
+  await (await boot()).submit();
+  answer = "ok";
+  const again = crypto.randomUUID();
+  const receipts: Record<string, object> = { [ids()[0]]: { withdrawn: false, replacement: again }, [again]: { withdrawn: true } };
+  const server = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    const asked = new URL(String(url), "http://localhost").searchParams.get("uuid");
+    if (asked) return Response.json(receipts[asked]);
+    if (init?.method !== "POST" && String(url).endsWith("/thread-0")) return Response.json({ rev: 1, items: [] });
+    return server(url, init);
+  });
+  const w = await boot();
+  expect(await w.submit()).toBe(false);
+  expect(w.styr.toast?.text).toContain("already took this message back");
+  expect(w.styr.current).toBeNull();
+  expect(w.drafts.new).toBe("first");
+  expect(w.pictures.new).toEqual([gif]);
+  expect(threads.size).toBe(1);
+  // The next try is the user's own, and starts over.
+  expect(await w.submit()).toBe(true);
+  expect(ids()[2]).not.toBe(ids()[0]);
+});
+
+test("a receipt that cannot be read for the message sent again settles nothing", async () => {
+  answer = "lost";
+  await (await boot()).submit();
+  answer = "ok";
+  const again = crypto.randomUUID();
+  const server = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    const asked = new URL(String(url), "http://localhost").searchParams.get("uuid");
+    if (asked) return Response.json(asked === again ? {} : { withdrawn: false, replacement: again });
+    if (init?.method !== "POST" && String(url).endsWith("/thread-0")) return Response.json({ rev: 1, items: [] });
+    return server(url, init);
+  });
+  const w = await boot();
+  for (let i = 0; i < 2; i++) {
+    expect(await w.submit()).toBe(false);
+    expect(w.styr.toast?.text).not.toContain("already took");
+    expect(w.drafts.new).toBe("first");
+    expect(w.pictures.new).toEqual([gif]);
+  }
+  expect(new Set(ids()).size).toBe(1);
+});
+
 test.each(["first", "edited in the other window"])("a first message taken back and perhaps sent again is never called unsent: %s", async text => {
   answer = "lost";
   await (await boot()).submit();

@@ -494,7 +494,7 @@ async function compareServers(home, a, cwd) {
 }
 
 // The server takes the first message, but its answer never arrives. Then the window is reloaded, or both start again.
-async function firstMessage(browser, home, cwd, { restart = false, change, withdraw = false, concurrent = false, resent = false }) {
+async function firstMessage(browser, home, cwd, { restart = false, change, withdraw = false, concurrent = false, resent = false, replaced = false }) {
   // "egen tur" queues the first message until another client takes it back.
   const text = withdraw ? "egen tur" : "first message";
   let original, other;
@@ -568,7 +568,7 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
     if (withdraw) {
       const thread = "threads/" + original;
       const { uuid } = posts[0];
-      if (resent) return; // Closing the server leaves the message unread for window B.
+      if (resent || replaced) return; // Closing the server leaves the message unread, so it can be sent again.
       await server.api(thread + "/withdraw", { uuid });
       assert.equal((await messages(server, original)).length, 0);
     } else await answered(server.api, 1);
@@ -657,6 +657,18 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
   };
   const again = async server => {
     const last = resent && await resendInOther(server);
+    if (replaced) {
+      // Another client sends the unread message again in its thread, which gives it a new ID, and then takes that one back.
+      const thread = "threads/" + original;
+      const { uuid } = posts[0];
+      await server.api(thread + "/again", { uuid, confirm_uncertain: true });
+      const { withdrawn, replacement } = await server.api(thread + "/withdraw?uuid=" + uuid);
+      assert.equal(withdrawn, false);
+      assert.notEqual(replacement, uuid);
+      await checkMessage(server, original, replacement, text);
+      await server.api(thread + "/withdraw", { uuid: replacement });
+      assert.equal((await messages(server, original)).length, 0);
+    }
     if (restart) await open(page, server);
     else await page.reload();
     // Both windows remember the open thread in the same place.
@@ -1867,6 +1879,7 @@ async function runEngine(name, engine) {
             live: { concurrent: "live" }, concurrent: { restart: true, concurrent: true }, reload: {}, withdrawn: { withdraw: true },
             restart: { restart: true }, edited: { change: "edited message" }, "edited after restart": { restart: true, change: "edited message" },
             resent: { restart: true, withdraw: true, resent: true },
+            replaced: { restart: true, withdraw: true, replaced: true },
           })) {
             const own = path.join(home, what.replaceAll(" ", "-"));
             fs.mkdirSync(own);
