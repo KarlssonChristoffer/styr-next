@@ -213,6 +213,11 @@ impl Fake {
                     self.decided(command, &told);
                     self.text(&format!("[{}]", told["behavior"].as_str().unwrap_or("error")))?;
                 }
+                // An independent refusal with Styr's exact default wording. No reply was read.
+                ("refused", command) => {
+                    let why = "The user said no to this. Do not try it another way; ask what they want instead.";
+                    self.decided(command, &json!({"behavior":"deny","message":why}));
+                }
                 ("ok", command) => self.decided(command, &json!({"behavior":"allow"})),
                 ("no", command) => self.decided(command, &json!({"behavior":"deny","message":"not now"})),
                 ("result", command) => self.decided(command, &told),
@@ -226,7 +231,7 @@ impl Fake {
                         std::thread::sleep(Duration::from_millis(10));
                     }
                 }
-                ("read", _) => {
+                (step @ ("read" | "read-third"), _) => {
                     let reply = loop {
                         let Ok(v) = self.input.recv() else { std::process::exit(0) };
                         if v["type"] == "control_response" && v["response"]["request_id"] == "shared" {
@@ -238,6 +243,10 @@ impl Fake {
                         }
                     };
                     told = reply["response"]["response"].clone();
+                    if step == "read-third" {
+                        // The server can close the pipe before it hears what the agent read.
+                        std::fs::write("third-read", told["behavior"].as_str().unwrap()).unwrap();
+                    }
                     self.text(&format!("[{}]", told["behavior"].as_str().unwrap_or("error")))?;
                 }
                 _ => panic!("unknown step: {step}"),

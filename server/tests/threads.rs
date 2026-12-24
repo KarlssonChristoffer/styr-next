@@ -857,6 +857,39 @@ async fn a_result_before_the_cancellation_cannot_confirm_a_denial() {
     result_before_cancellation("deny with reason", "no", "denied").await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_independent_refusal_cannot_confirm_a_denial_without_a_reason() {
+    result_before_cancellation("deny", "refused", "denied").await;
+}
+
+/// SECOND can already have taken FIRST's no while it still looks open. A yes to SECOND could then reach
+/// THIRD even if the server never shows that question. Check the agent's read independently of the history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unread_denial_must_not_shift_an_approval_to_a_third_question() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let steps = "one id: ask FIRST, until go, refused FIRST, cancel, ask SECOND, read, until advance, ask THIRD, read-third";
+    let t = styr.begin(steps).await;
+    let path = format!("/api/threads/{t}/v1/answer");
+    let first = open_ask(&styr.until(&t, "FIRST", |_, i| open_ask(i).is_some()).await).unwrap();
+    assert_eq!(styr.post(&path, json!({ "request": first, "choice": "deny" })).await.0, 200);
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    let items = styr.until(&t, "reuse handled", |t, i| t["error"].is_string() || said(i).contains("[deny]")).await;
+    if let Some(second) = open_ask(&items) {
+        assert_eq!(of(&items, "ask")[1]["input"]["command"], "SECOND");
+        assert_ne!(first, second);
+        assert_eq!(styr.post(&path, json!({ "request": second, "choice": "allow" })).await.0, 200);
+        std::fs::write(dir.path().join("advance"), "").unwrap();
+        styr.until(&t, "agent stopped", |t, _| t["state"] == "failed").await;
+    }
+    let history = styr.items(&t).await;
+    assert!(!of(&history, "ask").iter().any(|a| a["input"]["command"] == "THIRD"));
+    let read = std::fs::read_to_string(dir.path().join("third-read"));
+    assert_ne!(read.as_deref().ok(), Some("allow"), "THIRD read the approval for SECOND");
+    assert_eq!(of(&history, "ask").len(), 1, "SECOND must never invite an answer");
+    assert!(!styr.threads.has_engine(&t).await);
+}
+
 /// The same agent, but with a message it has read after the old answer. Now that answer can settle nothing, and the ID is free.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_later_message_frees_the_id_after_a_result_and_a_cancellation() {
