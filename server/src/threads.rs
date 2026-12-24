@@ -3068,6 +3068,29 @@ mod tests {
         Ok(())
     }
 
+    /// The receipt can arrive after the message left the live list. No later thread update need follow.
+    #[tokio::test]
+    async fn a_late_receipt_clears_the_answer_on_disk() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (hub, handle, id, _line) = with_silent_engine(&dir.path().join("test.db")).await?;
+        {
+            let mut live = handle.lock().await;
+            live.reply("first", json!({}));
+            live.unconfirmed = live.replied;
+            live.thread.answer_unconfirmed = true;
+            hub.changed(&mut live);
+        }
+        let uuid = uuid::Uuid::new_v4().to_string();
+        hub.send(&id, &uuid, "hello", vec![]).await?;
+        let mut live = handle.lock().await;
+        hub.on_line(&mut live, &message_state(&uuid, "completed"));
+        assert!(!live.sent.contains_key(&uuid));
+        assert!(hub.store.threads()?[0].answer_unconfirmed);
+        hub.on_line(&mut live, &message_state(&uuid, "started"));
+        assert!(!hub.store.threads()?[0].answer_unconfirmed);
+        Ok(())
+    }
+
     /// Forgetting a finished message never frees an ID, and a late word about one still remembered counts as before.
     #[tokio::test]
     async fn a_late_word_about_a_finished_message_still_counts() -> Result<()> {
