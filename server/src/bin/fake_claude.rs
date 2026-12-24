@@ -338,9 +338,10 @@ impl Fake {
             // Asks, reads no more, and cancels when told, without ever using the ID again. Only its end lets another agent do that.
             BUSY.store(true, Ordering::Relaxed);
             let command = if said == "hold half" { "x".repeat(2_000_000) } else { "echo OLD".into() };
-            say(
-                json!({"type":"control_request","request_id":"shared","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":command}}}),
-            );
+            // The replacement agent uses both IDs again. Neither record belongs to the new process.
+            say(json!({"type":"control_request","request_id":"shared","request":{
+                "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"FIRST","input":{"command":command}
+            }}));
             while !std::path::Path::new("cancel").exists() {
                 self.wait(10)?;
             }
