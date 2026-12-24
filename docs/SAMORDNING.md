@@ -42,7 +42,23 @@ En simulering visar bara det som simulerades. Prova användarflödet på riktigt
 
 En annan agent granskar ändringen. Låt förslaget stå som utkast tills granskning och kontroller är klara.
 För styr-next kräver main ditt ja och en annan person eller agent än författaren som slår ihop ändringen.
-Fråga också innan nya beroenden, öppna portar, systemändringar eller utökade behörigheter.
+Håll antalet beroenden så lågt som möjligt. Fråga innan ett nytt paket läggs till.
+
+## Vem fattar beslut när du är borta?
+
+Den som startar en session ansvarar för leveransen, inklusive granskning, rättningar, tester och kontroll av byggpaketet
+på rätt version. Samordnaren följer upp både Codex och Claude Code. När en agent blir klar eller behöver hjälp ska den
+meddela samordnaren direkt om verktyget tillåter det. Samordnaren kontrollerar även avslutade och blockerade uppdrag.
+En schemalagd kontroll är reservvägen om en signal saknas. Starta nästa relevanta jobb när det föregående är bedömt.
+
+Samordnaren avgör hur vi genomför isolerade tester och återställbara ändringar inne i arbetsmiljön.
+Det inkluderar lokala testportar och den godkända förhandsvisningen bakom befintlig inloggning.
+Behåll den senast granskade versionen med godkänd pipeline och webbläsarprov. Använd bara exempeldata där.
+Flytta aldrig en riktig agentserver eller privata trådar till webbsidan.
+
+Skriv upp frågor för Christoffer i chatten när beslutet gäller själva produkten, en ny kostnad, ett nytt beroende,
+inloggning, utökad åtkomst eller ingrepp på värddatorn. Beskriv vad det gäller, vem som påverkas och vad vi rekommenderar.
+Övriga uppgifter går vidare. Reglerna för installation och godkännande av ändringar på main gäller fortfarande.
 Skriv aldrig ut nycklar eller hela agentloggar.
 
 ## Om en ny chatt tar över
