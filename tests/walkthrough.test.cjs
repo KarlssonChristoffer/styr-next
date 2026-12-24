@@ -294,6 +294,21 @@ const cases = {
     await sleep(300);
     assert.equal(await t.box.inputValue(), "");
   },
+  "a double click on Change takes back one of several answers": async t => {
+    await asks(t, "fråga");
+    const asked = await heading(t.page);
+    await choose(t.page, {}, "first words");
+    await choose(t.page, {}, "second words");
+    // The first press moves the other answer's button to where the second one lands.
+    const { x, y, width, height } = await t.page.getByRole("button", { name: "Change the answer to: " + asked }).boundingBox();
+    await t.page.mouse.click(x + width / 2, y + height / 2);
+    await sleep(200);
+    await t.page.mouse.click(x + width / 2, y + height / 2, { clickCount: 2 });
+    await sleep(500);
+    assert.equal(await heading(t.page), asked);
+    assert.equal(await t.box.inputValue(), "first words");
+    assert.match(await t.page.locator(".ask .given").innerText(), /second words/);
+  },
   "Change in one of several windows leaves a set that another has sent alone": async t => {
     await asks(t, "fråga");
     const chosen = {}, asked = await heading(t.page);

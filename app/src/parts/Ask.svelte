@@ -129,6 +129,8 @@
     [picked, mark, typed] = [[], -1, ""];
   }
   function change(question: string) {
+    // The first press of a double click can move another answer's button to where the second one lands.
+    if (sending || performance.now() - born < 400) return;
     fresh();
     void returnAnswer(thread, ask.request, question).then(focusComposer);
   }
