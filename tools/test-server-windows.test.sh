@@ -7,9 +7,21 @@ scratch=$(mktemp -d)
 export scratch
 runner=
 control=
+
+# Only the two jobs launched by this shell are signal targets. A saved PID
+# alone can refer to a different process after an early exit.
+running() {
+    local job
+    for job in $(jobs -pr); do
+        if [[ $job == "$1" ]]; then return 0; fi
+    done
+    return 1
+}
+
 cleanup() {
+    local pid
     for pid in "$runner" "$control"; do
-        [[ -n $pid ]] || continue
+        running "$pid" || continue
         kill -TERM "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     done
@@ -43,9 +55,11 @@ for signal in TERM INT; do
         sleep 0.05
     done
     [[ -s $scratch/minute && -s $scratch/rest ]] || { echo "$signal: jobs did not start"; exit 1; }
+    running "$runner" || { echo "$signal: runner exited before cancellation"; exit 1; }
     kill -s "$signal" "$runner"
     rc=0
     wait "$runner" || rc=$?
+    if running "$runner"; then echo "$signal: finished runner still selected"; exit 1; fi
     runner=
     expected=143
     if [[ $signal == INT ]]; then expected=130; fi
@@ -63,6 +77,6 @@ for signal in TERM INT; do
             fi
         done
     done
-    kill -0 "$control" || { echo "$signal: unrelated job stopped"; exit 1; }
+    running "$control" || { echo "$signal: unrelated job stopped"; exit 1; }
     echo "$signal: exit $rc, both jobs and children gone, unrelated job alive"
 done
