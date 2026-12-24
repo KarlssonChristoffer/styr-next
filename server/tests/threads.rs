@@ -1196,13 +1196,25 @@ async fn first_message_again_after_the_folder_moved(copy: bool) {
     let dir = TempDir::new().unwrap();
     let mut styr = Styr::start(&dir).await;
     let (project, other) = (styr.dir.join("project"), styr.dir.join("other"));
-    std::fs::create_dir_all(project.join(".git/refs/heads/main")).unwrap();
+    if copy {
+        std::fs::create_dir(&project).unwrap();
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--no-gpg-sign", "--quiet", "--allow-empty", "-m", "one"];
+        for args in [&["init", "--quiet"][..], &commit] {
+            assert!(std::process::Command::new("git").args(args).current_dir(&project).status().unwrap().success());
+        }
+    } else {
+        std::fs::create_dir_all(project.join(".git/refs/heads/main")).unwrap();
+    }
     std::fs::create_dir(&other).unwrap();
     let new = json!({ "cwd": project, "text": "hej", "uuid": id(), "copy": copy });
     let (status, made) = styr.post("/api/threads", new.clone()).await;
     assert_eq!(status, 200, "{made}");
     let t = made["id"].as_str().unwrap().to_string();
     styr.done(&t).await;
+    if copy {
+        // Looked up beside the thread after the turn. It would change the thread and hold the folder further down.
+        styr.until(&t, "the branch", |t, _| t["branch"].is_string()).await;
+    }
     styr.threads.stop_idle(-1).await;
     rename(&project, &styr.dir.join("moved")).await;
 
