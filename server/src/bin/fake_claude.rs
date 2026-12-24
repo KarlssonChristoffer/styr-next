@@ -28,6 +28,8 @@ struct Fake {
     pace: u64,
     /// Queues messages but hears neither an interrupt nor a cancel, so only a kill ends it.
     deaf: bool,
+    #[cfg(windows)]
+    slow_exit: bool,
 }
 
 /// Set when the agent no longer reads what it is sent, until a file named `go` is in its folder.
@@ -167,6 +169,11 @@ impl Fake {
         let has = |w: &str| said.to_lowercase().contains(w);
         say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}));
         // Even the first wait handles incoming commands, including an immediate stop.
+        #[cfg(windows)]
+        if said == "copy worker" {
+            start_worker(std::path::Path::new(&self.cwd));
+            self.slow_exit = true;
+        }
         if has("döv") {
             self.deaf = true;
             loop {
@@ -317,7 +324,8 @@ fn cwd(input: &Receiver<Value>) -> String {
     }
     #[cfg(windows)]
     if how == "worker" {
-        leave_worker(&copy);
+        start_worker(&copy);
+        std::process::exit(3);
     }
     if !how.is_empty() {
         std::fs::write(dir.join("stuck"), "").expect("a file");
@@ -340,7 +348,7 @@ fn stuck(input: &Receiver<Value>, outlive: bool) -> ! {
 
 /// A background worker with no connection to the agent's pipes. The server sees the agent exit immediately.
 #[cfg(windows)]
-fn leave_worker(copy: &std::path::Path) -> ! {
+fn start_worker(copy: &std::path::Path) {
     use std::os::windows::io::AsRawHandle;
     use std::process::{Command, Stdio};
     #[link(name = "kernel32")]
@@ -361,7 +369,6 @@ fn leave_worker(copy: &std::path::Path) -> ! {
         .unwrap();
     // Deliberately leave this child behind. It exits on the test's signal, a deadline or server shutdown.
     drop(worker);
-    std::process::exit(3)
 }
 
 fn main() {
@@ -423,13 +430,23 @@ fn main() {
         n: 0,
         pace,
         deaf: false,
+        #[cfg(windows)]
+        slow_exit: false,
     };
     loop {
         let Some(m) = me.waiting.pop_front() else {
             match me.input.recv() {
                 // An interrupt with nothing to stop is nothing.
                 Ok(v) => drop(me.take(v)),
-                Err(_) => return,
+                Err(_) => {
+                    #[cfg(windows)]
+                    if me.slow_exit {
+                        // A copy agent finishing its own cleanup after stdin closes.
+                        std::thread::sleep(Duration::from_millis(350));
+                        std::fs::write(std::path::Path::new(&me.cwd).join("agent-ended"), "").unwrap();
+                    }
+                    return;
+                }
             }
             continue;
         };
