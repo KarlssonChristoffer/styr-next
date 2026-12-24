@@ -99,3 +99,28 @@ async fn only_the_user_can_read_the_history() -> Result<()> {
     assert!(!readable, "others can open the folder and the history in it");
     Ok(())
 }
+
+/// What a command prints is not proof of where a pull request is. Styr shows the address as the thread's own and looks it up
+/// without asking, so it has to belong to the project. This folder has no project on any server.
+#[tokio::test]
+async fn a_pull_request_belongs_to_the_project() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cwd = dir.path().to_string_lossy().to_string();
+    let hub = threads(dir.path()).await?;
+    hub.trust(&cwd)?;
+    let said = "shared tool: +gh pr create;-https://outside.example/a/b/pull/1";
+    let thread = hub.begin(&cwd, None, None, false, &id(), said, vec![]).await?;
+    let mut ended = false;
+    for _ in 0..400 {
+        ended = hub.read(&thread).await?.1.iter().any(|i| matches!(i.body, Body::Turn { .. }));
+        if ended {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let listed = json!(hub.list().await).to_string();
+    hub.shut_down().await;
+    assert!(ended, "the turn did not end");
+    assert!(!listed.contains("outside.example"), "an address from a command's output became the thread's pull request");
+    Ok(())
+}
