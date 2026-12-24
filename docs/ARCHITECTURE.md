@@ -19,9 +19,9 @@ At server startup an indexed SQLite update marks user items still sending or que
 The optional SQLite benchmark uses synthetic data. Run `cargo test --release --locked -p styrd --lib history_speed -- --ignored --nocapture`. It excludes HTTP, the webview and rendering.
 
 ## Reading the window
-<!-- covers: app/src/app.css, app/src/parts/, tests/take-back.test.cjs, tests/window.test.cjs, tests/approval-style.test.cjs -->
+<!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/take-back.test.cjs -->
 
-Ta tillbaka restores a queued or failed message to the composer after a successful withdrawal. Ta bort discards a local outbox entry. Only the original queue warning for this thread clears when the last waiting message is withdrawn. Run tests/take-back.test.cjs alongside the window probe to verify competing notices.
+Ta tillbaka restores a queued or failed message to the composer after a successful withdrawal. Ta bort discards a local outbox entry. Only the original queue warning for this thread clears when the last waiting message is withdrawn.
 
 Thread rows pair the task with its time, then the project with activity. A command request is summarized in the list and shown in full at the decision. Selection uses the same grey fill in every state. Right-hand lights supplement the text (amber for attention, blue for unread, a hollow ring for work, red for failure). The list scales to the window until resized manually. Double-clicking the divider restores automatic sizing. Permission keyboard shortcuts respond only inside the question card or empty message textarea. On decision buttons, arrow and number keys move focus with the highlight so Enter activates the displayed action. Escape returns focus from a selected button to the composer. Search and menus must never submit a decision. Pending approvals show the thread project beside the request. The folder trust prompt shows its path once and explains why sending is disabled. On short windows section headings scroll with the list and the permission area leaves room for the original instruction. Marks distinguish running from waiting without animation. One-time grants are explicitly labeled. The header, transcript and input line up in a single column. The composer stays at the bottom. Short conversations start under the heading. Decisions follow the explanation while free text stays in the composer. The trust prompt can reopen the same folder picker. Menus choose a side with room and constrain their size to the viewport. A result label separates the last answer from earlier work. Markdown tables fill the reading column and scroll locally if necessary.
 
@@ -29,9 +29,34 @@ Thread rows pair the task with its time, then the project with activity. A comma
 
 - server/tests/threads.rs uses real HTTP and WebSocket on ephemeral loopback with a fake engine. Ask before opening local ports. Never attach a test to an installed Styr. server/tests/ssh.rs checks persisted remote paths. Unit tests in threads.rs force a SQLite rollback, both when a message arrives and when it moves, and check that typing never launches SSH.
 - app/src/lib tests cover state, messages, markdown and remote paths. tests/package.test.mjs checks workspace paths and version agreement.
-- For a port-free UI probe, build the app and copy app/dist and tests/window.test.cjs into a temporary directory in workshop, keeping their paths. Run `NODE_PATH=/usr/local/lib/node_modules/@playwright/cli/node_modules node tests/window.test.cjs`. It intercepts HTTP and WebSocket inside Firefox, Chrome and WebKit. It checks SSH selection, interrupted draft recovery and new text typed while a request fails. It also checks the position of a short conversation, Ctrl+J to a waiting remote thread, compact window controls and search. Set SHOTS to a file prefix to save Chrome screenshots of both fixture conversations. Run tests/approval-style.test.cjs the same way for compact, standard and ultrawide approval views, including keyboard focus and the selected action. It cannot certify native behavior, connectivity or authentication.
 - Before a desktop release use the signed-in engine in a private scratch project. Check actual consent, denied actions, close/reopen, stop, crash and restart. Collect no raw prompts, credentials or profile files. Test upgrade and restore separately. Record the exact commit and outcomes in the PR.
 - CI uses read-only checkout, pinned actions and locked dependencies. Packaging needs the window and both Linux and Windows server tests. macOS remains a separate required review result. Review CI edits and dependency changes manually. Never install a package from an unreviewed branch on a live machine.
+
+### Four browser probes without a listener
+
+From the same clean checkout, run `npm ci --prefix app` and `npm run build --prefix app`. From the repository root,
+pack the built window and tests together with `tar -cf probes.tar app/dist tests`. Copy `probes.tar` into a fresh private
+temporary directory in workshop. In that directory, use the existing Playwright installation and run the entire block
+in a separate shell. A missing file or failed probe must fail the run.
+
+```sh
+tar -xf probes.tar || exit 1
+export NODE_PATH=/usr/local/lib/node_modules/@playwright/cli/node_modules
+for probe in tests/window.test.cjs tests/read-thread.test.cjs tests/approval-style.test.cjs tests/take-back.test.cjs
+do
+    node "$probe" || exit 1
+done
+```
+
+All four probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebKit. Check all three results per file.
+
+- `window` covers SSH selection, draft recovery, withdrawal across thread switches, layout, search and permission decisions.
+- `read-thread` checks the unread list, scroll position, navigation to the next question and live completion.
+- `approval-style` checks permission controls, keyboard focus and status placement at three widths.
+- `take-back` checks competing notices and two confirmed withdrawals before the corresponding WebSocket removals.
+
+Set `SHOTS` to a temporary file prefix for Chrome screenshots of the window fixtures. Remove the archive and temporary
+copies after checking the results. These probes cannot certify native behavior, connectivity or authentication.
 
 ## Folder approval and agent checks
 <!-- covers: server/src/threads.rs, server/src/bin/fake_claude.rs, server/src/trust.rs, server/src/ssh.rs, server/tests/live.rs, server/tests/threads.rs, shell/build.rs, shell/capabilities/window.json -->
