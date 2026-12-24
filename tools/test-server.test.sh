@@ -24,20 +24,22 @@ fi
 
 cargo() {
     local minute=idle_minute_saves_read_receipts_before_a_crash
-    case "$*" in
-        "test --locked -p styrd -- --exact $minute --format pretty")
-            touch "$scratch/timer"
-            case ${scenario:?} in
-                empty) return 0 ;;
-                duplicate) echo "test $minute ... ok" ;;
-                failed) return 101 ;;
-            esac
-            echo "test $minute ... ok" ;;
-        "test --locked -p styrd -- --exact --skip $minute")
-            touch "$scratch/rest"
-            if [[ $scenario == other ]]; then return 42; fi ;;
-        *) return 99 ;;
-    esac
+    [[ $# == 9 || $# == 8 ]] || return 99
+    [[ $1 == test && $2 == --locked && $3 == -p && $4 == styrd && $5 == -- && $6 == --exact ]] || return 99
+    if [[ $# == 9 && $7 == "$minute" && $8 == --format && $9 == pretty ]]; then
+        touch "$scratch/timer"
+        case ${scenario:?} in
+            empty) return 0 ;;
+            duplicate) echo "test $minute ... ok" ;;
+            failed) return 101 ;;
+        esac
+        echo "test $minute ... ok"
+    elif [[ $# == 8 && $7 == --skip && $8 == "$minute" ]]; then
+        touch "$scratch/rest"
+        if [[ $scenario == other ]]; then return 42; fi
+    else
+        return 99
+    fi
 }
 export -f cargo
 
@@ -75,15 +77,20 @@ for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(numb
 os.execvp(sys.argv[1], sys.argv[1:])'
 
 cancel() {
-    local host=$1 signal=$2 expected=$3 rc=0 runner child i
+    local host=$1 signal=$2 expected=$3 rc=0 runner child i attempts=250
     rm -f "$scratch/children" "$scratch/ended"
     OSTYPE=$host python3 -c "$defaults" bash tools/test-server.sh >"$scratch/output" 2>&1 &
     runner=$!
-    for ((i=0; i<250; i++)); do
+    for ((i=0; i<attempts; i++)); do
         if [[ $(lines "$scratch/children") == 2 ]]; then break; fi
         sleep 0.02
     done
-    kill -"$signal" "$runner" 2>/dev/null || true
+    # Never signal a saved PID after a timeout or after the runner has left this shell's job table.
+    if (( i == attempts )) || [[ $(jobs -pr) != "$runner" ]]; then
+        echo "$host $signal expected a running job with two Cargo children" >&2
+        return 1
+    fi
+    kill -"$signal" "$runner"
     wait "$runner" || rc=$?
     if [[ $rc != "$expected" || $(lines "$scratch/children") != 2 ]]; then
         echo "$host $signal expected two Cargo children and exit $expected, got $rc" >&2
