@@ -491,6 +491,155 @@ async fn stopping_closes_an_open_question() {
     assert!(open_ask(&items).is_none());
 }
 
+/// Several windows at once: each call is in line for the thread's lock before the next is made, and none is let in until
+/// all are. That needs a runtime with one thread, see `in_hand`.
+async fn in_line(styr: &Styr, thread: &str, calls: Vec<(&str, Value)>) -> Vec<(u16, Value)> {
+    let live = styr.threads.get(thread).unwrap();
+    let held = live.lock().await;
+    in_hand(&live, 2, "only the list and the test have the thread").await;
+    let mut waiting = vec![];
+    for (n, (what, body)) in calls.into_iter().enumerate() {
+        let call = styr.http.post(format!("{}/api/threads/{thread}/{what}", styr.base)).bearer_auth(TOKEN).json(&body);
+        waiting.push(tokio::spawn(async move {
+            let r = call.send().await.unwrap();
+            (r.status().as_u16(), r.json().await.unwrap())
+        }));
+        in_hand(&live, 3 + n, "the call is in line").await;
+    }
+    drop(held);
+    let mut said = vec![];
+    for call in waiting {
+        said.push(within(30, "the call is answered", call).await.unwrap());
+    }
+    said
+}
+
+/// What the windows have been told since `heard` began to listen.
+fn told(heard: &mut tokio::sync::broadcast::Receiver<String>) -> Vec<Value> {
+    std::iter::from_fn(|| heard.try_recv().ok()).map(|m| serde_json::from_str(&m).unwrap()).collect()
+}
+
+const STOPPING: &str = "The agent is stopping. It no longer takes an answer.";
+
+#[tokio::test(flavor = "current_thread")]
+async fn two_windows_answer_at_once_and_only_the_first_counts() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    for (first, second, status, reply) in [
+        ("allow", "deny", "allowed", "Svar: allow -"),
+        ("deny", "allow", "denied", "Svar: deny -"),
+        ("allow_thread", "deny", "allowed", "Svar: allow session"),
+    ] {
+        let t = styr.begin("lov").await;
+        let request = open_ask(&styr.until(&t, "asks", |_, i| open_ask(i).is_some()).await);
+        let answer = |choice: &str| ("answer", json!({ "request": request, "choice": choice }));
+        let got = in_line(&styr, &t, vec![answer(first), answer(second)]).await;
+        assert_eq!((got[0].0, got[1].0), (200, 400), "{got:?}");
+        assert_eq!(got[1].1["error"], "This question is closed.");
+        let items = styr.done(&t).await;
+        assert_eq!((&of(&items, "ask")[0]["status"], &of(&items, "ask")[0]["answer"]["choice"]), (&json!(status), &json!(first)));
+        assert!(said(&items).starts_with(reply), "{}", said(&items));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn answers_in_line_behind_a_stop_are_refused() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("lov").await;
+    let request = open_ask(&styr.until(&t, "asks", |_, i| open_ask(i).is_some()).await);
+    let answer = |choice: &str| ("answer", json!({ "request": request, "choice": choice }));
+    let mut heard = styr.threads.listen();
+    let got = in_line(&styr, &t, vec![("stop", json!({})), answer("allow"), answer("allow_thread"), answer("deny")]).await;
+    assert_eq!(got[0].0, 200);
+    for (status, body) in &got[1..] {
+        assert_eq!((*status, &body["error"]), (400, &json!(STOPPING)));
+    }
+    let items = styr.done(&t).await;
+    let ask = of(&items, "ask")[0];
+    assert_eq!((&ask["status"], &ask["answer"]), (&json!("denied"), &Value::Null));
+    assert_eq!(of(&items, "tool")[0]["status"], "stopped");
+    assert_eq!(items.last().unwrap()["result"], "stopped");
+    let closed = |m: &Value| m["t"] == "thread" && m["data"]["wants"].is_null() && m["data"]["activity"]["phase"] == "stopping";
+    assert!(told(&mut heard).iter().any(closed), "the windows hear that nothing waits for the user while it stops");
+
+    // The next turn asks and is answered as usual.
+    styr.send(&t, "lov").await;
+    let request = open_ask(&styr.until(&t, "asks again", |_, i| open_ask(i).is_some()).await);
+    let answer = ("answer", json!({ "request": request, "choice": "allow" }));
+    let got = in_line(&styr, &t, vec![answer, ("stop", json!({}))]).await;
+    assert_eq!((got[0].0, got[1].0), (200, 200), "an answer before the stop counts");
+    let items = styr.done(&t).await;
+    assert_eq!(of(&items, "ask")[1]["status"], "allowed");
+}
+
+/// The agent never hears the stop, so it is ended after eight seconds. Until then no window can say yes.
+#[tokio::test(flavor = "current_thread")]
+async fn a_deaf_agent_takes_no_answer_while_it_is_stopped() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("kvar").await;
+    let items = styr.until(&t, "done and asking", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 1).await;
+    let request = open_ask(&items);
+    styr.send(&t, "döv").await;
+    styr.until(&t, "read", |_, i| i.iter().any(|u| u["text"] == "döv" && u["status"] == "read")).await;
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({})).await.0, 200);
+    for choice in ["allow", "allow_thread", "deny"] {
+        let (status, body) = styr.post(&format!("/api/threads/{t}/answer"), json!({ "request": request, "choice": choice })).await;
+        assert_eq!((status, &body["error"]), (400, &json!(STOPPING)));
+    }
+    let items = styr.until(&t, "stopped", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
+    assert_eq!((&of(&items, "ask")[0]["status"], &of(&items, "ask")[0]["answer"]), (&json!("denied"), &Value::Null));
+    assert!(styr.thread(&t).await["wants"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_that_cannot_be_saved_are_refused_and_the_turn_goes_on() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let db = rusqlite::Connection::open(dir.path().join("styr.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_ask BEFORE INSERT ON items WHEN NEW.data ->> 'kind' = 'ask' BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+    let mut heard = styr.threads.listen();
+    let t = styr.begin("kvar lov").await;
+    let items = styr.done(&t).await;
+    assert!(of(&items, "ask").is_empty());
+    assert!(!told(&mut heard).iter().any(|m| m["item"]["kind"] == "ask"), "no window may show a request that was not saved");
+    assert!(said(&items).starts_with("Svar: deny - Styr could not save this request"), "{}", said(&items));
+    assert_eq!(of(&items, "tool")[0]["status"], "failed");
+    assert!(styr.thread(&t).await["wants"].is_null());
+
+    db.execute_batch("DROP TRIGGER reject_ask").unwrap();
+    styr.send(&t, "lov").await;
+    let items = styr.until(&t, "asks", |_, i| open_ask(i).is_some()).await;
+    assert_eq!(styr.post(&format!("/api/threads/{t}/answer"), json!({ "request": open_ask(&items), "choice": "allow" })).await.0, 200);
+    assert!(said(&styr.done(&t).await).contains("Svar: allow -"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_cannot_be_saved_leaves_the_one_beside_it_alone() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let db = rusqlite::Connection::open(dir.path().join("styr.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_one BEFORE INSERT ON items
+         WHEN NEW.data ->> 'kind' = 'ask' AND NEW.data ->> '$.input.command' = 'git fetch'
+         BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+    let t = styr.begin("kvar lov").await;
+    let items = styr.until(&t, "asks", |t, i| t["state"] == "needs_you" && open_ask(i).is_some()).await;
+    let asks = of(&items, "ask");
+    assert_eq!((asks.len(), &asks[0]["input"]["command"]), (1, &json!("git push origin min-gren")));
+    let yes = json!({ "request": open_ask(&items), "choice": "allow_thread" });
+    assert_eq!(styr.post(&format!("/api/threads/{t}/answer"), yes).await.0, 200);
+    let items = styr.done(&t).await;
+    assert!(said(&items).starts_with("Svar: allow session"));
+    assert!(styr.thread(&t).await["wants"].is_null());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crash_and_an_error_are_told_and_the_thread_still_works() {
     let dir = TempDir::new().unwrap();

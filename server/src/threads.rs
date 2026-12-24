@@ -1676,6 +1676,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsaved_requests_never_open_or_share_an_answer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let hub = Threads::new(Store::open(&path)?)?;
+        let cwd = dir.path().to_string_lossy();
+        hub.trust(&cwd)?;
+        let id = hub.create(&cwd, None, None, false, "test").await?.id;
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch("CREATE TRIGGER cut BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT,'full'); END;")?;
+        let ask = |request: &str| json!({ "request_id": request, "request": {"subtype":"can_use_tool","tool_name":"Bash","input":{"command":request}} });
+        let handle = hub.get(&id)?;
+        {
+            let mut live = handle.lock().await;
+            live.turn = Some(now());
+            live.thread.state = State::Working;
+            let rev = live.rev;
+            hub.on_ask(&mut live, &ask("first"));
+            hub.on_ask(&mut live, &ask("second"));
+            assert!(live.asks.is_empty() && live.open.is_empty(), "nothing unsaved may wait for an answer");
+            assert_eq!((live.thread.state, live.rev), (State::Working, rev), "no window hears about it");
+            assert!(live.thread.wants.is_none() && live.asked_at.is_none());
+        }
+        for request in ["first", "second"] {
+            let refused = hub.answer(&id, request, "allow", None, None).await.expect_err("an unsaved request took an answer");
+            assert_eq!(refused.to_string(), "This question is closed.");
+        }
+        db.execute_batch("DROP TRIGGER cut")?;
+        let mut live = handle.lock().await;
+        hub.on_ask(&mut live, &ask("third"));
+        assert_eq!((live.asks.len(), live.thread.state), (1, State::NeedsYou));
+        assert!(live.asks["third"] > 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn background_question_saved_before_thread_status_expires_on_restart() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("test.db");
