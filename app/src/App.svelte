@@ -64,12 +64,13 @@
   const inChat = (e: Event) => !styr.listing && !!(e.target as Element).closest("main, .toast");
   function pressed(e: PointerEvent) {
     // Windows lets users have up to 900 ms between the presses of a double click. Touch and pen may not count them at all.
-    const again = chained && e.timeStamp - press.at <= 1000 && Math.hypot(e.clientX - press.x, e.clientY - press.y) <= 40;
+    // Counted from when the chat appeared, so an ignored press does not make the wait longer.
+    const again = chained && e.timeStamp - shownAt <= 1000 && Math.hypot(e.clientX - press.x, e.clientY - press.y) <= 40;
     press = { at: e.timeStamp, x: e.clientX, y: e.clientY, stale: again };
   }
   function mouseDown(e: MouseEvent) {
-    // The system's own count, which knows the time the user has set.
-    if (chained && e.detail > 1) press.stale = true;
+    // The system's own count, which knows the time the user has set. A third press is no longer part of a double click.
+    if (chained && e.detail === 2) press.stale = true;
     if (!press.stale && !early(press.at)) chained = false;
     // Without this a button would take the focus, and the next Enter with it.
     else if (inChat(e)) stop(e);

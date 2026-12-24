@@ -232,6 +232,66 @@ async function run(page, api, id, cwd) {
   await again(850, false);
   await size(380, 240);
 
+  // Puts the open thread's row where a part of the chat will be, so that every press lands in the same place.
+  const rowOver = async target => {
+    await size(380, 420);
+    await settle();
+    await target.evaluate(el => el.scrollIntoView({ block: "nearest" }));
+    const place = await target.boundingBox();
+    const [x, y] = [place.x + place.width / 2, place.y + place.height / 2];
+    await threads.click();
+    await settle();
+    const from = await row.boundingBox();
+    const down = y - from.y - from.height / 2;
+    assert.ok(down > 0);
+    await pane.evaluate((el, by) => { el.style.paddingTop = by + "px"; }, down);
+    await page.mouse.move(x, y);
+  };
+  const press = async (held, clickCount) => {
+    await page.mouse.down({ clickCount });
+    await page.waitForTimeout(held);
+    await page.mouse.up({ clickCount });
+  };
+  step = "pressing again after a long press";
+  // The chat appears when the first press ends, so that is where the second begins.
+  await rowOver(actions.first());
+  await press(700, 1);
+  assert.ok(await box.isVisible(), "The first press opens the chat");
+  await page.waitForTimeout(420);
+  await press(40, 1);
+  await page.waitForTimeout(200);
+  assert.deepEqual(settled, []);
+  await pane.evaluate(el => { el.style.paddingTop = ""; });
+
+  step = "pressing again and again";
+  // Ignored presses do not make the wait longer, also when the system counts them all together.
+  for (const counted of [false, true]) {
+    await rowOver(actions.first());
+    // Counted right behind the window's own guard, and kept from the answer.
+    await page.evaluate(() => {
+      window.reached = [];
+      window.count = e => {
+        if (!e.target.closest("main")) return;
+        window.reached.push(e.timeStamp);
+        e.stopPropagation();
+      };
+      document.addEventListener("click", window.count, true);
+    });
+    await press(0, 1);
+    const start = await page.evaluate(() => performance.now());
+    for (let i = 2; i < 6; i++) {
+      await page.waitForTimeout(450);
+      await press(0, counted ? i : 1);
+    }
+    const reached = await page.evaluate(() => (document.removeEventListener("click", window.count, true), window.reached));
+    assert.ok(reached.length >= 2, `Only the first second is ignored, counted: ${counted}, reached: ${reached.length}`);
+    assert.ok(reached[0] - start > 850, "The first second is ignored");
+    assert.deepEqual(settled, []);
+    await pane.evaluate(el => { el.style.paddingTop = ""; });
+  }
+  await size(380, 240);
+  await settle();
+
   step = "using the shortcuts";
   // Letters typed in the list search it. The other shortcuts lead to the chat, with the keyboard in the message box.
   await threads.click();
