@@ -13,8 +13,11 @@ const probes = ["window", "read-thread", "approval-style", "take-back", "reply-r
 // Not run by the window job. A new script in tests/, or a new test in tools/, belongs in its commands or here with a reason.
 const elsewhere = {
   "tests/deny-reflow.test.cjs": "opt-in: browsers",
+  "tests/duplicate-picture.cjs": "opt-in: prepared preview and full Chromium with extension support",
   "tests/outbox-withdrawn.test.cjs": "opt-in: browsers and a private server",
   "tests/probe-result.cjs": "helper: browser probes",
+  "tests/queued-group.test.cjs": "opt-in: browsers and a built window",
+  "tests/reading-jump.test.cjs": "opt-in: browsers and a built window",
   "tests/recovery-options.cjs": "helper: withdraw-recovery",
   "tests/response.cjs": "helper: withdraw-recovery --response",
   "tests/scroll-frames.test.cjs": "opt-in: controls for scroll-performance, needs a browser",
