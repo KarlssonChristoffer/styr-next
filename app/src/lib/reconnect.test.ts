@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { Item, News } from "./types";
+// Load it before any test starts its clock. A cold load on a busy machine can take longer than a test may.
+import "./styr.svelte";
 
 vi.mock("./native", () => ({ server: async () => ({ port: 1, token: "test-server" }), notify: async () => {} }));
 
@@ -72,9 +74,19 @@ const permission = (id: number): Item => ({
 });
 const item = (rev: number, item: Item, thread = "a"): News => ({ t: "item", thread, rev, item });
 
+/** Goes up when a test ends. Vitest cannot stop a test that timed out, so a late load must not carry on in the next one. */
+let ended = 0;
+afterEach(() => void ended++);
+function still(mine: number) {
+  if (mine !== ended) throw new Error("This test has already ended");
+}
+
 async function start() {
+  const mine = ended;
   const { styr } = await import("./styr.svelte");
+  still(mine);
   await styr.start();
+  still(mine);
   Line.all[0].say({ t: "hello" });
   await states()[0].reply(state("first", ["a", "b"]));
   return styr;

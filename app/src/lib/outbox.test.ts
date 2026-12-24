@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { forgetSaved, remember, restore } from "./outbox";
 import type { Outgoing } from "./styr.svelte";
+// Load it before any test starts its clock. A cold load on a busy machine can take longer than a test may.
+import "./styr.svelte";
 
 const CHECK_FIRST = "Check the thread before trying again";
 const said = (uuid: string, text = uuid): Outgoing => ({ uuid, text, images: [], error: null });
@@ -21,12 +23,21 @@ function storage() {
   });
 }
 
+/** Goes up when a test ends. Vitest cannot stop a test that timed out, so a late load must not carry on in the next one. */
+let ended = 0;
+afterEach(() => void ended++);
+function still(mine: number) {
+  if (mine !== ended) throw new Error("This test has already ended");
+}
+
 /** The window as it is after a reload: new modules, the same storage. */
 async function reload() {
+  const mine = ended;
   vi.resetModules();
   const { styr } = await import("./styr.svelte");
   expect(styr.outbox).toEqual({});
   const { restore } = await import("./outbox");
+  still(mine);
   styr.outbox = restore(scope);
   return { styr };
 }

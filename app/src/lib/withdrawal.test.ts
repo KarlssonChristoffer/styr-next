@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+// Load it before any test starts its clock. A cold load on a busy machine can take longer than a test may.
+import "./styr.svelte";
 
 const b = { uuid: "b", text: "B", images: [{ media: "image/png", data: "Yg==" }] };
 const c = [{ media: "image/gif", data: "Yw==" }];
@@ -19,10 +21,20 @@ function memoryStore() {
 }
 afterEach(() => vi.unstubAllGlobals());
 
+/** Goes up when a test ends. Vitest cannot stop a test that timed out, so a late load must not carry on in the next one. */
+let ended = 0;
+afterEach(() => void ended++);
+function still(mine: number) {
+  if (mine !== ended) throw new Error("This test has already ended");
+}
+
 async function boot(token = "test-server") {
+  const mine = ended;
   vi.resetModules();
   const d = await import("./drafts.svelte");
+  still(mine);
   await d.openDrafts(token);
+  still(mine);
   return d;
 }
 
