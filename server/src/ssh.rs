@@ -131,7 +131,7 @@ mod tests {
         assert!(script.starts_with(r"cd '/tmp/Åsa'\''s folder' || exit 125;"));
         assert!(script.contains("command -v claude >/dev/null || exit 124;"));
         let git = target.command("git", &["status"])?;
-        assert!(!git.get_args().next_back().expect("script").to_string_lossy().contains("claude"));
+        assert!(!git.get_args().last().expect("script").to_string_lossy().contains("claude"));
         assert!(script.ends_with(r"exec 'claude' '--model' 'a'\''b' '--resume' '$HOME; echo x'"));
         Ok(())
     }
