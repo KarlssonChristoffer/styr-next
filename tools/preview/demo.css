@@ -11,6 +11,10 @@ body #app{height:calc(100% - 44px)}
  /* A full-width list has no neighbouring pane to resize. */
  .show-list nav .edge{display:none}
 }
+@media(max-height:390px) and (orientation:landscape){
+ #app .talk:has(+ .decision) .inner{padding-bottom:5px}
+ #app .talk:has(+ .decision) .author{line-height:18px;margin-bottom:0}
+}
 @media(max-height:360px) and (orientation:landscape){
  /* Leave a scrollable conversation above the command on short phones. */
  #demo{height:36px}

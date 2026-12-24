@@ -34,30 +34,27 @@ const origin="http://127.0.0.1:"+port;
     const label=name+"-"+width;
     async function inspect(stage,targets){
      if(process.env.SHOTS) await page.screenshot({path:process.env.SHOTS+"/"+label+"-"+stage+".png"});
-     // A visible element can still be cut off by a scrolling ancestor.
-     const problems=await page.evaluate(selectors=>{
+     // IntersectionObserver includes clipping by scrolling ancestors.
+     for(const target of targets){
+      const locator=typeof target==="string"?page.locator(target):target;
+      const visible=await locator.evaluate(el=>new Promise(resolve=>{
+       const observer=new IntersectionObserver(([entry])=>{
+        observer.disconnect();
+        resolve(entry.intersectionRatio>=0.99 && el.scrollWidth<=el.clientWidth+1);
+       });
+       observer.observe(el);
+      }));
+      if(!visible) failures.push(label+" "+stage+" "+locator+" clipped");
+     }
+     const problems=await page.evaluate(()=>{
       const errors=[];
-      for(const selector of selectors){
-       const el=Array.from(document.querySelectorAll(selector)).at(-1);
-       if(!el) throw Error(selector);
-       const rect=el.getBoundingClientRect();
-       let left=0,top=0,right=innerWidth,bottom=innerHeight;
-       for(let p=el.parentElement;p;p=p.parentElement){
-        if(getComputedStyle(p).overflow==="visible") continue;
-        const box=p.getBoundingClientRect();
-        left=Math.max(left,box.left);right=Math.min(right,box.right);
-        top=Math.max(top,box.top);bottom=Math.min(bottom,box.bottom);
-       }
-       if(!rect.width || rect.left<left-1 || rect.top<top-1 || rect.right>right+1 || rect.bottom>bottom+1)
-        errors.push(selector+" clipped");
-      }
       for(const el of document.querySelectorAll("html,body,#demo,.app,main,.view,.decision,.what,.composer,nav .scroll")){
        if(el.scrollWidth>el.clientWidth+1) errors.push(el.tagName+" sideways scroll");
       }
       const view=document.querySelector("main .view");
       if(view && document.querySelector(".decision") && view.clientHeight<40) errors.push("conversation collapsed");
       return errors;
-     },targets);
+     });
      for(const issue of problems) failures.push(label+" "+stage+" "+issue);
     }
     if(name==="chrome" && width===390) await page.screenshot({path:"mobile.png"});
@@ -66,18 +63,17 @@ const origin="http://127.0.0.1:"+port;
     if(await nav.isHidden()) await page.locator("#switch").click();
     const row=page.locator("button.thread").filter({hasText:"Granska backupjobbet"}).first();
     await row.waitFor();
-    await inspect("list",["nav .thread.strong .title","#demo span","#reset"]);
+    await inspect("list",[row.locator(".title"),"#demo span","#reset"]);
     await row.click();
     await page.locator("main .ask").waitFor();
     assert.equal(await page.locator(".ask pre").innerText(),"tail -n 20 backup.log");
     // Styr ignores accidental answers for the first 400 ms.
     await page.waitForTimeout(500);
-    await inspect("ask",[".ask pre",".ask footer button:first-child",".ask footer button:last-child",".composer"]);
+    await inspect("ask",[".view .answer .author",".view .answer p",".ask pre",".ask footer button:first-child",".ask footer button:last-child",".composer"]);
     await page.getByRole("button",{name:/Neka kommandot/}).first().click();
     const reply=page.getByText("Inget kommando kördes.",{exact:false}).first();
     await reply.waitFor();
-    await reply.scrollIntoViewIfNeeded();
-    await inspect("reply",[".view .answer p",".composer"]);
+    await inspect("reply",[reply,".composer"]);
     console.log(label,failures.filter(x=>x.startsWith(label)));
    }
    for(const selector of ["#demo","#demo button"]){
