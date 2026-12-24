@@ -667,6 +667,13 @@ async fn read_but_not_saved_as_read(recovery: Recovery) -> Result<()> {
             (&replacement, next["id"].as_i64().context("replacement id")?, "read"),
         ];
         restarted.holds(&t, 1, &kept).await?;
+        expected.retain(|row| row["uuid"] != two.uuid);
+        ensure!(done.starts_with(&expected), "confirmed retry changed earlier history");
+        // Idle can be momentary. Give a delayed duplicate time to reach the agent, then check the saved history too.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        ensure!(restarted.items(&t).await? == done, "history changed after the confirmed delivery");
+        let restarted = restarted.quit_and_start().await?;
+        ensure!(restarted.items(&t).await? == done, "saved history changed after the confirmed delivery");
         restarted.quit().await?;
         ensure!((rows(dir, "sent")?, rows(dir, "images")?) == (4, 2));
         return Ok(());
