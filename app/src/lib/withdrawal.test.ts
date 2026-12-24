@@ -233,9 +233,43 @@ test("a pending edit reuses a saved attachment instead of storing its bytes twic
   void d.keep("a", "last", [...c, ...b.images]);
   d.checkpointDrafts();
   const key = Object.keys(sessionStorage).find(key => key.startsWith("thread-draft:"))!;
-  expect(sessionStorage.getItem(key)!.split(c[0].data)).toHaveLength(2);
+  expect(sessionStorage.getItem(key)).not.toContain(c[0].data);
+  expect(sessionStorage.getItem(key)).not.toContain("old");
   vi.stubGlobal("navigator", { locks });
   const resumed = await boot();
   expect(resumed.drafts.a).toBe("last");
   expect(resumed.pictures.a).toEqual([...c, ...b.images]);
+});
+
+test("an empty draft under quota pressure never clears a newer revision in another window", async () => {
+  const d = await boot();
+  await d.keep("a", "sent");
+  const other = await boot();
+  const locks = navigator.locks;
+  const state = { state: { unrelated: true }, replaceState(value: object) { Object.assign(this, { state: value }); } };
+  vi.stubGlobal("history", state);
+  sessionStorage.setItem = () => { throw Error("full"); };
+  vi.stubGlobal("navigator", { locks: { request: () => new Promise(() => {}) } });
+  void d.keep("a", "");
+  d.checkpointDrafts();
+  expect(state.state.unrelated).toBe(true);
+  vi.stubGlobal("navigator", { locks });
+  await other.keep("a", "a newer edit");
+  await other.keep("a", "sent");
+  expect((await boot()).drafts.a).toBe("sent");
+});
+
+test("a later edit in this tab takes priority over an empty draft marker", async () => {
+  const d = await boot();
+  await d.keep("a", "old", c);
+  const locks = navigator.locks;
+  vi.stubGlobal("history", { state: null, replaceState(value: object) { Object.assign(this, { state: value }); } });
+  vi.stubGlobal("navigator", { locks: { request: () => new Promise(() => {}) } });
+  void d.keep("a", "");
+  void d.keep("a", "replacement", b.images);
+  d.checkpointDrafts();
+  vi.stubGlobal("navigator", { locks });
+  const after = await boot();
+  expect(after.drafts.a).toBe("replacement");
+  expect(after.pictures.a).toEqual(b.images);
 });

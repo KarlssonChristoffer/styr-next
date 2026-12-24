@@ -12,6 +12,55 @@ const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe"
 const b = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
 const c = "R0lGODlhAQABAIAAAAD/AP///ywAAAAAAQABAAACAUwAOw==";
 
+async function reloadWhileSaving(page, scenario, id, read) {
+  const box = page.locator("main .composer textarea");
+  const picker = page.locator("main .composer input[type=file]");
+  const picture = page.locator("main .composer img");
+  const large = data => ({ name: "large.gif", mimeType: "image/gif", buffer: Buffer.concat([Buffer.from(data, "base64"), Buffer.alloc(2 * 1024 * 1024)]) });
+  await box.fill("previous");
+  if (scenario === "replace") await picker.setInputFiles(large(b));
+  await page.waitForFunction(({ id, count }) => Object.keys(localStorage).some(k => {
+    if (!k.endsWith(":" + id)) return false;
+    const draft = JSON.parse(localStorage[k]);
+    return draft.text === "previous" && draft.images.length === count;
+  }), { id, count: Number(scenario === "replace") });
+  await page.evaluate(id => new Promise(resolve => {
+    const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
+    navigator.locks.request(key, () => new Promise(() => resolve(true)));
+  }), id);
+  let posts = 0;
+  page.on("request", r => { if (r.method() === "POST" && r.url().endsWith("/send")) posts++; });
+  if (scenario === "replace") {
+    await page.locator(".composer .images button").click();
+    await box.fill("replacement");
+    await picker.setInputFiles(large(c));
+    await picture.waitFor();
+  } else {
+    await page.evaluate(() => {
+      for (let size = 1024 * 1024; size > 0; size = Math.floor(size / 2)) {
+        try {
+          while (true) sessionStorage.setItem("fill-" + sessionStorage.length, "x".repeat(size));
+        } catch (e) {
+          if (e.name !== "QuotaExceededError") throw e;
+        }
+      }
+    });
+    const sent = page.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
+    await box.press("Enter");
+    assert((await sent).ok());
+    assert.equal((await read()).items.filter(i => i.text === "previous").length, 1);
+  }
+  for (let i = 0; i < 2; i++) {
+    await page.reload();
+    await box.waitFor();
+    assert.equal(await box.inputValue(), scenario === "replace" ? "replacement" : "");
+    if (scenario === "replace") {
+      assert(await picture.evaluate((img, expected) => img.src.split(",")[1] === expected, large(c).buffer.toString("base64")));
+    }
+    assert.equal(posts, Number(scenario === "full"));
+  }
+}
+
 async function probe(browser, scenario, origin, token, api, cwd) {
   const context = await browser.newContext();
   const page = await context.newPage();
@@ -52,6 +101,12 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   const pictures = page.locator("main .composer img");
   const take = page.getByRole("button", { name: "Take back", exact: true });
   await take.waitFor();
+  if (scenario === "replace" || scenario === "full") {
+    await reloadWhileSaving(page, scenario, id, () => api(thread));
+    assert.deepEqual(errors, []);
+    await context.close();
+    return;
+  }
   await box.fill("C");
   await page.locator("main .composer input[type=file]").setInputFiles({ name: "c.gif", mimeType: "image/gif", buffer: Buffer.from(c, "base64") });
   await pictures.first().waitFor();
@@ -126,7 +181,7 @@ async function run() {
     for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) {
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
-        for (const scenario of ["stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
+        for (const scenario of ["replace", "full", "stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
           console.log(name, scenario);
           await probe(browser, scenario, origin, token, api, cwd);
         }

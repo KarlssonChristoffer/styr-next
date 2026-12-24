@@ -3,7 +3,7 @@ import type { Item } from "./types";
 
 type Content = { text: string; images: Picture[] };
 type Withdrawal = Content & { uuid: string };
-type Saved = Content & { pending: Withdrawal[]; creating?: Content };
+type Saved = Content & { revision?: string; pending: Withdrawal[]; creating?: Content };
 
 export const pictures: Record<string, Picture[]> = Object.create(null);
 export const drafts = $state<Record<string, string>>({});
@@ -12,7 +12,7 @@ export let recoveredFirst = false;
 let prefix = "";
 let creating: Content | undefined;
 const unsaved = new Set<string>();
-const stored = new Map<string, string>();
+const stored = new Map<string, { raw: string; revision: string }>();
 const pending = new Map<string, Withdrawal[]>();
 const receivers = new Map<string, (text: string, images: Picture[]) => void>();
 
@@ -41,29 +41,65 @@ export function checkpointDrafts() {
   for (const id of unsaved) {
     try {
       const key = prefix + id;
-      const base = stored.get(id) ?? null;
-      if (localStorage.getItem(key) !== base) continue;
+      const base = stored.get(id);
+      if (localStorage.getItem(key) !== (base?.raw ?? null)) continue;
       const draft = id === "new" && creating ? prepend(creating, current(id)) : current(id);
-      // The exact base is needed for conflict detection. Do not spend the
-      // tab's quota on another copy of attachments it already contains.
-      const saved: Picture[] = base ? JSON.parse(base).images : [];
+      // Keep references to unchanged images, never a copy of the previous draft.
+      const saved: Picture[] = base ? JSON.parse(base.raw).images : [];
       const images = draft.images.map(image => {
         const index = saved.findIndex(p => p.media === image.media && p.data === image.data);
         return index < 0 ? image : index;
       });
-      sessionStorage.setItem(key, JSON.stringify({ base, text: draft.text, images }));
+      sessionStorage.setItem(key, JSON.stringify({ revision: base?.revision ?? null, text: draft.text, images }));
     } catch {
       // Storage can be full or unavailable. Never evict another draft.
     }
   }
 }
 
+// Even a tiny empty checkpoint may exceed sessionStorage quota. Mark the
+// cleared revision while this page is active (history writes during pagehide
+// are unreliable). Keep message contents out of browser history.
+function markCleared(id: string) {
+  const base = stored.get(id);
+  if (!base || typeof history === "undefined") return;
+  try {
+    const key = prefix + id;
+    if (history.state?.styrCleared?.[key] === base.revision) return;
+    const styrCleared = { ...history.state?.styrCleared, [key]: base.revision };
+    history.replaceState({ ...history.state, styrCleared }, "");
+  } catch {
+    // The usual session checkpoint still runs when history is unavailable.
+  }
+}
+
+function takeClears() {
+  const edits = new Map<string, Content>();
+  if (typeof history === "undefined" || !history.state?.styrCleared) return edits;
+  const { styrCleared, ...rest } = history.state;
+  const remaining = { ...styrCleared };
+  for (const [key, revision] of Object.entries(styrCleared)) {
+    if (!key.startsWith(prefix)) continue;
+    delete remaining[key];
+    const id = key.slice(prefix.length);
+    const base = stored.get(id);
+    if (base && revision === base.revision) edits.set(id, { text: "", images: [] });
+  }
+  try {
+    history.replaceState(Object.keys(remaining).length ? { ...rest, styrCleared: remaining } : rest, "");
+  } catch {
+    // A committed write changes the revision, making the marker obsolete.
+  }
+  return edits;
+}
+
 function resumeEdits() {
-  let keys: string[];
+  const edits = takeClears();
+  let keys: string[] = [];
   try {
     keys = Object.keys(sessionStorage);
   } catch {
-    return; // A disabled session store must not block opening shared drafts.
+    // A disabled session store must not block opening shared drafts.
   }
   for (const key of keys) {
     if (!key.startsWith(prefix)) continue;
@@ -72,15 +108,19 @@ function resumeEdits() {
       const raw = sessionStorage.getItem(key);
       sessionStorage.removeItem(key);
       if (!raw || !id || Object.hasOwn(Object.prototype, id)) continue;
-      const { base, text, images } = JSON.parse(raw);
-      // A newer window or withdrawal wins. keep checks again under the lock.
-      if (base !== (stored.get(id) ?? null) || localStorage.getItem(key) !== base) continue;
-      const saved: Picture[] = base ? JSON.parse(base).images : [];
+      const { revision, text, images } = JSON.parse(raw);
+      const base = stored.get(id);
+      if (revision !== (base?.revision ?? null)) continue;
+      const saved: Picture[] = base ? JSON.parse(base.raw).images : [];
       const draft = { text, images: images.map((p: Picture | number) => typeof p === "number" ? saved[p] : p) };
-      if (valid(draft)) void keep(id, draft.text, draft.images);
+      // A later edit supersedes an earlier clear. Issue just one locked save.
+      if (valid(draft)) edits.set(id, draft);
     } catch {
       // Ignore a malformed checkpoint and retain the shared draft.
     }
+  }
+  for (const [id, draft] of edits) {
+    if (localStorage.getItem(prefix + id) === (stored.get(id)?.raw ?? null)) void keep(id, draft.text, draft.images);
   }
 }
 
@@ -98,7 +138,10 @@ export async function openDrafts(token: string) {
       const data: Saved = JSON.parse(raw);
       if (!valid(data) || !Array.isArray(data.pending) || !data.pending.every(p => valid(p) && typeof p.uuid === "string")) continue;
       if (data.creating && (id !== "new" || !valid(data.creating))) continue;
-      stored.set(id, raw);
+      // Older records lack a revision. Identify them without rewriting another window's draft.
+      const revision = typeof data.revision === "string" ? data.revision :
+        Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw)))).join(".");
+      stored.set(id, { raw, revision });
       if (data.creating) recoveredFirst = true;
       update(id, data.creating ? prepend(data.creating, data) : data);
       if (data.pending.length) pending.set(id, data.pending);
@@ -116,7 +159,7 @@ async function write(id: string, change: (waiting: Withdrawal[]) => boolean) {
   const key = prefix + id;
   const commit = () => {
     try {
-      if (localStorage.getItem(key) !== (stored.get(id) ?? null)) return false;
+      if (localStorage.getItem(key) !== (stored.get(id)?.raw ?? null)) return false;
       return change(pending.get(id) ?? []);
     } catch {
       // Firefox also reports exceptions escaping a lock callback as window errors.
@@ -134,9 +177,14 @@ async function write(id: string, change: (waiting: Withdrawal[]) => boolean) {
 function save(id: string, content: Content, waiting: Withdrawal[]) {
   const first = id === "new" ? creating : undefined;
   if (content.text || content.images.length || waiting.length || first) {
-    const raw = JSON.stringify({ ...content, pending: waiting, creating: first });
-    if (raw !== stored.get(id)) localStorage.setItem(prefix + id, raw);
-    stored.set(id, raw);
+    const previous = stored.get(id);
+    const data = { ...content, pending: waiting, creating: first };
+    if (!previous || JSON.stringify({ ...data, revision: previous.revision }) !== previous.raw) {
+      const revision = crypto.randomUUID();
+      const raw = JSON.stringify({ ...data, revision });
+      localStorage.setItem(prefix + id, raw);
+      stored.set(id, { raw, revision });
+    }
   } else {
     localStorage.removeItem(prefix + id);
     stored.delete(id);
@@ -150,6 +198,7 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
 export function keep(id: string, text: string, images: Picture[] = []) {
   update(id, { text, images });
   unsaved.add(id);
+  if (!text && !images.length && !(id === "new" && creating)) markCleared(id);
   return write(id, waiting => save(id, current(id), waiting));
 }
 
