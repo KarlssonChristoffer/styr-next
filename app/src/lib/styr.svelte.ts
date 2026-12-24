@@ -43,7 +43,7 @@ class Styr {
   places = new Map<string, number>();
   /** Words to go to in the thread that opens, after a search. */
   seek = $state("");
-  toast = $state<{ text: string; undo?: () => void; archiveQueue?: string } | null>(null);
+  toast = $state<{ text: string; undo?: () => void; archiveQueue?: { thread: string; withdrawn: string[] } } | null>(null);
 
   thread = $derived(this.current ? this.threads[this.current] : undefined);
   list = $derived(Object.values(this.threads).sort((a, b) => b.updated - a.updated));
@@ -340,12 +340,15 @@ class Styr {
   async withdraw(id: string, uuid: string) {
     const notice = this.toast;
     if (!(await this.#ask("POST", `/api/threads/${id}/withdraw`, { uuid }))) return false;
-    if (notice?.archiveQueue === id && this.toast === notice) {
-      // The WebSocket removal can arrive on either side of the HTTP response.
+    if (notice?.archiveQueue?.thread === id && this.toast === notice) {
+      // Several HTTP confirmations can arrive before their WebSocket removals.
+      const { withdrawn } = notice.archiveQueue;
+      withdrawn.push(uuid);
       const items = this.talks[id]?.items;
-      if (items && !items.some(i => i.kind === "user" && i.uuid !== uuid && (i.status === "sending" || i.status === "queued"))) {
-        this.toast = null;
-      }
+      const waiting = items?.some((i) =>
+        i.kind === "user" && (i.status === "sending" || i.status === "queued") && !withdrawn.includes(i.uuid)
+      );
+      if (waiting === false) this.toast = null;
     }
     return true;
   }
@@ -375,9 +378,9 @@ class Styr {
     else this.say("Ingen annan tråd väntar på dig");
   }
 
-  say(text: string, undo?: () => void, archiveQueue?: string) {
+  say(text: string, undo?: () => void, archiveId?: string) {
     clearTimeout(this.#toastTimer);
-    this.toast = { text, undo, archiveQueue };
+    this.toast = { text, undo, archiveQueue: archiveId ? { thread: archiveId, withdrawn: [] } : undefined };
     this.#toastTimer = window.setTimeout(() => (this.toast = null), 7000);
   }
 }
