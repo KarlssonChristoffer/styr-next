@@ -50,7 +50,7 @@
   const groups = $derived([
     { id: "you", name: "Väntar på dig", threads: found.filter((t) => on(t) === "you").sort(byNeed) },
     { id: "working", name: "Arbetar", threads: found.filter((t) => on(t) === "working") },
-    { id: "rest", name: "Tidigare", threads: found.filter((t) => on(t) === "rest") },
+    { id: "rest", name: "Vilande", threads: found.filter((t) => on(t) === "rest") },
     { id: "done", name: "Avslutade", threads: found.filter((t) => on(t) === "done") },
   ]);
   /** Names more than one thread has. Those also show when they began. */
@@ -109,7 +109,7 @@
               <span class="project"><Mark state={mark(t)} /><span>{project(t.cwd)}</span></span>
               <span class="title">{t.title}{#if twins.has(t.title) && when(t.created, now) !== when(t.updated, now)}<i>{when(t.created, now)}</i>{/if}</span>
               <time>{when(t.state === "working" && t.activity ? t.activity.since : t.updated, now)}</time>
-              <span class={["meta", { roomy: t.state === "needs_you" }]}>{#if lines[t.id] && !named(t)}{lines[t.id]}{:else}{#if lost(t)}<span class="you">Meddelandet kom inte fram</span>{:else if status(t)}<span class={[mark(t), { passed: t.pr?.checks === "passed" && status(t) === TESTS.passed, ask: !t.archived && t.state === "idle" && !!t.question }]}>{status(t)}</span>{/if}{#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Osänt utkast</span>{/if}{/if}</span>
+              <span class={["meta", { roomy: t.state === "needs_you" }]}>{#if lines[t.id] && !named(t)}{lines[t.id]}{:else}{#if lost(t)}<span class="you">Meddelandet kom inte fram</span>{:else if status(t)}<span class={[mark(t), { passed: t.pr?.checks === "passed" && status(t) === TESTS.passed, ask: !t.archived && t.state === "idle" && !!t.question }]}>{status(t)}</span>{/if}{#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Utkast i chatten</span>{/if}{/if}</span>
             </button>
           {/each}
         {/if}
@@ -133,13 +133,13 @@
   strong { gap: 10px; font-size: 21px; letter-spacing: -0.7px; }
   .new { gap: 6px; padding: 9px 12px; border-radius: var(--r-m); background: var(--raised); font-weight: 550; }
   .project { min-width: 0; gap: 8px; color: var(--muted); font-size: 14px; font-weight: 500; }
-  .project span { color: var(--text-2); font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .project span { color: var(--text-2); font-weight: 450; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .search:focus-within { border-color: var(--accent); }
   .search kbd { font-size: 11px; }
   .thread.waiting { background: rgb(243 188 112 / 6%); }
   .thread.waiting.here { background: var(--amber-bg); box-shadow: inset 3px 0 var(--amber); }
   .new:hover { background: var(--hover); }
-  .thread:hover .title { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+  .thread:hover .project span, .thread:hover .title { color: var(--text); }
   .new.here, .thread.here, .thread.at { background: var(--accent-bg); box-shadow: inset 3px 0 var(--accent); }
   .search { border: 1px solid var(--line); border-radius: var(--r-m); background: var(--surface); display: flex; align-items: center; gap: 12px; height: 36px; padding: 0 12px; color: var(--muted); }
   .search input { flex: 1; min-width: 0; background: none; border: 0; color: var(--text); }
@@ -157,9 +157,9 @@
   .title i { margin-left: 8px; font-style: normal; font-weight: 400; font-size: 12px; color: var(--muted); }
   .thread { scroll-margin-top: 48px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 6px; margin-bottom: 3px; align-items: center; width: 100%; padding: 9px 12px; border-radius: var(--r-m); }
   .thread:focus-visible { outline-offset: -2px; }
-  .title { grid-area: 2 / 1 / 3 / -1; font-weight: 520; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+  .title { grid-area: 2 / 1 / 3 / -1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
   .strong .title, .here .title { color: var(--text); }
-  .strong .title { font-weight: 500; }
+  .thread .title { color: var(--text); }
   .meta { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 18px; color: var(--muted); }
   .meta.roomy { display: -webkit-box; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; -webkit-line-clamp: 2; line-clamp: 2; }
   .meta > span + span::before { content: " · "; color: var(--muted); }

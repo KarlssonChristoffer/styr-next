@@ -101,7 +101,7 @@
           <div class="trust">
             <h2>Litar du på {base(folder)}?</h2>
             <p>{folder}</p>
-            <p>En mapp kan ha egna inställningar för Claude Code, och de kan starta program så fort en agent startar där. Säg ja till dina egna projekt. Har du hämtat mappen från någon annan, titta i den först.</p>
+            <p>Mappens inställningar för Claude Code kan starta program när agenten börjar arbeta. Lita bara på mappen om du känner till innehållet.</p>
             <button class="btn main" onclick={trust}>Ja, jag litar på den</button>
             <button class="btn quiet" onclick={() => folders.show()}>Välj en annan mapp</button>
             <small>Du kan skicka när du har valt en mapp du litar på.</small>

@@ -34,6 +34,9 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  const item={kind:"user",uuid:"test",id:1,ts:1,images:[],text:"Återtaget",status:"queued"};
  await page.route("**/*",async route=>{
  const url=new URL(route.request().url());
+ if (url.pathname==="/api/threads/rules") return route.fulfill({json:{rev:1,items:[
+   messages[0],{...messages[1],text:"Ett längre svar.\n\n".repeat(80)+"Sista raden"}
+ ]}});
  if (url.pathname==="/api/threads/chat") return route.fulfill({json:{rev:1,items:messages}});
  if (url.pathname==="/api/threads/review") return route.fulfill({json:{rev:1,items:[
    {...messages[0],text:"Kontrollera nattens säkerhetskopia utan att ändra några filer."},
@@ -132,6 +135,24 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await page.keyboard.press("Escape");
  assert.equal(await page.locator("nav .thread").count(),4);
  console.log(name,"conversation, next question, small window and search passed");
+ await page.getByText(thread.title,{exact:true}).click();
+ await page.getByRole("button",{name:"Modell",exact:true}).click();
+ const menu = await page.getByRole("listbox").boundingBox();
+ assert(menu.x + menu.width <= 760,"Model menu fits the compact window");
+ await page.keyboard.press("Escape");
+ await page.getByRole("button",{name:"Hur fritt agenten arbetar"}).click();
+ const modes = await page.getByRole("listbox").boundingBox();
+ assert(modes.y >= 0,"Permission menu stays on screen");
+ await page.keyboard.press("Escape");
+ await page.getByText("Kontrollera namngivning",{exact:true}).click();
+ const view = page.locator("main .view");
+ await page.getByText("Sista raden",{exact:true}).waitFor();
+ await page.waitForFunction(()=>document.querySelector("main .view").scrollTop > 0);
+ assert(await view.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight < 2));
+ await page.keyboard.press("Control+Home");
+ assert.equal(await view.evaluate(el=>el.scrollTop),0);
+ await page.keyboard.press("Control+End");
+ assert(await view.evaluate(el=>el.scrollTop > 0));
  assert.equal(errors.length,0);
  } catch(e){console.log(name,e.name,String(e.message).split("\n")[0].slice(0,125)); process.exitCode=1}
  finally {await browser?.close()}

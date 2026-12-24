@@ -215,7 +215,7 @@
   .commands b { flex: none; font: 500 13px/20px var(--mono); }
   .commands span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @media (max-height: 640px) {
-    textarea { margin-block: 8px; }
+    textarea { margin: 8px 12px; width: calc(100% - 24px); }
     .row { padding: 4px; }
   }
 </style>

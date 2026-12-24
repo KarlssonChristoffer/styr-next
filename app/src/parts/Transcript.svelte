@@ -8,6 +8,7 @@
   import Answered from "./Answered.svelte";
   import Icon from "./Icon.svelte";
   import Mine from "./Mine.svelte";
+  import Mark from "./Mark.svelte";
   import Reply from "./Reply.svelte";
   import Tools from "./Tools.svelte";
 
@@ -166,15 +167,20 @@
           <div class="row mine" data-key={row.key}>
             {#if receipts[m.status]}
               <Mine text={m.text} images={m.images}>{#snippet receipt()}
-                {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} meddelanden läses` : "Läses"} så fort agenten är klar med steget</span>{/if}
-                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Avbryt steget och läs nu</button>{/if}
+                {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} meddelanden läses` : "I kö. Agenten läser det"} efter pågående steg</span>{/if}
+                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Avbryt steget och skicka nu</button>{/if}
                 {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Skicka nu</button>{/if}
                 {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>Ta bort</button>{/if}{/snippet}</Mine>
             {:else}<Mine text={m.text} images={m.images} />{/if}
           </div>
         {:else if row.item.kind === "text"}
           <div class="row answer" data-key={row.key}>
-            <div class="author">Agenten</div>
+            {const next = $derived(shown[i + 1])}
+            {#if next && "item" in next && next.item.kind === "turn" && next.item.result === "done"}
+              <div class="result"><Icon name="check" />Resultat</div>
+            {:else}
+              <div class="author"><Mark state="rest" />Agenten</div>
+            {/if}
             <Reply text={row.item.text} done={row.item.done} /></div>
         {:else if row.item.kind === "ask"}
           <div class="row"><Answered ask={row.item} /></div>
@@ -209,19 +215,20 @@
 {#if !end}<button class="to-end" onclick={() => toEnd(true)} aria-label="Till slutet" title="Till slutet (Ctrl+End)"><Icon name="down" />{thread.state === "working" ? "Skriver mer" : thread.unread ? "Klart, till slutet" : "Till slutet"}</button>{/if}
 
 <style>
-  .view { min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable both-edges; }
+  .view { min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: auto; }
   .inner { display: flex; flex-direction: column; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 24px 24px 20px; }
   .loading { padding: 32px; text-align: center; color: var(--muted); animation: late 0.4s 0.3s both; }
   @keyframes late { from { opacity: 0; } }
   .older { display: flex; margin: 0 auto 16px; }
   .row { margin-top: 20px; }
   .author { display: none; }
-  .mine + .answer .author, .answer:first-child .author { display: block; font-size: 13px; font-weight: 600; color: var(--accent); margin-bottom: 6px; }
+  .mine + .answer .author, .answer:first-child .author { display: flex; gap: 8px; align-items: center; font-size: 13px; font-weight: 550; color: var(--text-2); margin-bottom: 8px; }
   .row:first-child { margin-top: 0; }
   .tools { margin-top: 8px; }
   .tools + .row { margin-top: 20px; }
-  .answer:has(~ .answer):has(+ .tools) { color: var(--text-2); }
-  .answer:has(+ .turn) { padding-top: 16px; border-top: 1px solid var(--line); }
+  .answer:has(+ .tools) { color: var(--text-2); }
+  .result { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; color: var(--green); font-size: 14px; font-weight: 550; }
+  .result::after { content: ""; flex: 1; height: 1px; background: var(--line-strong); }
   .mine { margin-top: 32px; }
   .mine button { color: var(--text-2); font-weight: 500; }
   .mine button:hover { color: var(--text); }
@@ -238,7 +245,7 @@
   .to-end { position: absolute; left: 50%; bottom: 12px; translate: -50%; display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px 0 8px; border-radius: 16px; font-size: 13px; background: var(--raised); border: 1px solid var(--line-strong); color: var(--text-2); }
   .to-end:hover { background: var(--hover); color: var(--text); }
   @media (max-height: 640px) {
-    .inner { padding: 12px; }
+    .inner { padding: 12px 16px; }
     .row { margin-top: 8px; }
     .answer .author { margin-bottom: 0; }
   }

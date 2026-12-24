@@ -91,7 +91,7 @@
   {#if thread.archived}
     <button class="btn quiet" onclick={() => styr.change(thread.id, { archived: false })}>Avslutad<span class="back">Ta tillbaka</span></button>
   {:else if thread.state !== "working"}
-    <button class="btn quiet" onclick={finish} onblur={() => (sure = false)} title="Lägg undan tråden (Ctrl+E). Den finns kvar under Avslutade.">{#if sure && loose}<span class="loose">{loose}</span>Avsluta ändå{:else}<Icon name="check" />Avsluta tråd{/if}</button>
+    <button class="btn quiet" onclick={finish} onblur={() => (sure = false)} title="Lägg undan tråden (Ctrl+E). Den finns kvar under Avslutade.">{#if sure && loose}<span class="loose">{loose}</span>Avsluta ändå{:else}<Icon name="check" />Flytta till Avslutade{/if}</button>
   {/if}
 </header>
 

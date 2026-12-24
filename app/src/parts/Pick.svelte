@@ -50,6 +50,27 @@
     else return;
     e.preventDefault();
   }
+  // Position relative to the trigger even as the transcript grows behind the menu.
+  function fit(menu: HTMLElement) {
+    const place = () => {
+      const rect = trigger.getBoundingClientRect();
+      const above = rect.top - 12;
+      const below = innerHeight - rect.bottom - 12;
+      const upwards = up ? above >= 280 || above >= below : below < 220 && above > below;
+      menu.classList.toggle("up", upwards);
+      menu.style.maxHeight = Math.max(80, upwards ? above : below) + "px";
+      menu.style.left = Math.min(0, innerWidth - 8 - rect.left - menu.offsetWidth) + "px";
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(document.querySelector("main") ?? document.body);
+    observer.observe(trigger);
+    window.addEventListener("resize", place);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+    };
+  }
   const focus = (el: HTMLElement) => el.focus();
   const into = (el: HTMLElement) => el.scrollIntoView({ block: "nearest" });
 </script>
@@ -58,11 +79,11 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="pick" bind:this={root} onkeydown={key}>
-  <button class="trigger" bind:this={trigger} onclick={show} aria-label={label} aria-haspopup="listbox" aria-expanded={open} title={label}>
+  <button class={["trigger", { "with-arrow": up }]} bind:this={trigger} onclick={show} aria-label={label} aria-haspopup="listbox" aria-expanded={open} title={label}>
     {@render button()}
   </button>
   {#if open}
-    <div class={["menu", { up }]}>
+    <div class="menu" {@attach fit}>
       {#if search}
         <input bind:value={query} oninput={() => (at = 0)} placeholder="Sök" aria-label="Sök" {@attach focus} />
       {/if}
@@ -87,12 +108,14 @@
 <style>
   .pick { position: relative; }
   .trigger { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 8px; border-radius: var(--r-m); color: var(--muted); max-width: 100%; }
+  .trigger[aria-haspopup] { color: var(--text-2); }
+  .trigger.with-arrow::after { content: ""; width: 6px; height: 6px; border-right: 1px solid; border-bottom: 1px solid; transform: translateY(-2px) rotate(45deg); margin-left: 4px; }
   .trigger:hover, .trigger[aria-expanded="true"] { background: var(--hover); color: var(--text); }
   .menu {
-    position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; width: 320px; padding: 4px;
+    display: flex; flex-direction: column; overflow-y: auto; position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; width: 320px; padding: 4px;
     background: var(--raised); border: 1px solid var(--line-strong); border-radius: var(--r-l); box-shadow: 0 12px 32px rgb(0 0 0 / 40%);
   }
-  .menu.up { top: auto; bottom: calc(100% + 4px); }
+  .menu:global(.up) { top: auto; bottom: calc(100% + 4px); }
   .options { max-height: 320px; overflow-y: auto; }
   .options:has(+ .more) { max-height: min(320px, 26vh); }
   input { width: 100%; height: 36px; padding: 0 12px; background: none; border: 0; border-bottom: 1px solid var(--line); margin-bottom: 4px; }
