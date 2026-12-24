@@ -43,6 +43,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS withdrawn (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY AUTOINCREMENT, media TEXT NOT NULL, bytes BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS trusted (folder TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS paid_usage (which TEXT PRIMARY KEY, until INTEGER NOT NULL, told INTEGER NOT NULL) WITHOUT ROWID;
              PRAGMA user_version = 1;",
         )?;
         // Older servers replace the whole JSON on a rename or a read receipt. They leave other columns alone.
@@ -494,6 +495,25 @@ impl Store {
         let mut q = db.prepare_cached("SELECT folder FROM trusted")?;
         let rows = q.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Which limits Claude Code has said that paid extra usage goes past, until when, and whether it told that time.
+    pub(crate) fn paid_usage(&self) -> Result<HashMap<String, (i64, bool)>> {
+        let db = self.db();
+        let mut q = db.prepare("SELECT which, until, told FROM paid_usage")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn save_paid_usage(&self, which: &str, until: Option<(i64, bool)>) -> Result<()> {
+        let db = self.db();
+        match until {
+            Some((until, told)) => {
+                db.execute("INSERT OR REPLACE INTO paid_usage (which, until, told) VALUES (?1, ?2, ?3)", params![which, until, told])?
+            }
+            None => db.execute("DELETE FROM paid_usage WHERE which = ?1", [which])?,
+        };
+        Ok(())
     }
 
     pub fn add_image(&self, media: &str, bytes: &[u8]) -> Result<i64> {

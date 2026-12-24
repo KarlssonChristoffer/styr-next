@@ -364,6 +364,8 @@ pub struct Threads {
     pub engine: StdMutex<Value>,
     /// The plan's limits, as Claude Code last told them.
     pub limit: StdMutex<Value>,
+    /// Limits that usage is paid past, whichever thread was told, as in `Store::paid_usage`.
+    paid: StdMutex<HashMap<String, (i64, bool)>>,
 }
 
 fn held<T>(m: &StdMutex<T>) -> StdGuard<'_, T> {
@@ -431,8 +433,10 @@ impl Threads {
             }
             lives.insert(thread.id.clone(), Arc::new(Mutex::new(Live::new(thread))));
         }
+        let paid = StdMutex::new(store.paid_usage()?);
         let hub = Arc::new(Self {
             store,
+            paid,
             lives: StdMutex::new(lives),
             closing: AtomicBool::new(false),
             unreadable,

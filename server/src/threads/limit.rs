@@ -1,13 +1,17 @@
 //! A thread stopped by the plan's usage limit, and going on with it when the limit opens. Only when the user has asked for it, for that
 //! thread, and never with anything but the plan: Styr changes no account, model or setting, and stops where paid usage would begin.
 //!
-//! What Claude Code tells: https://code.claude.com/docs/en/agent-sdk/typescript (`SDKRateLimitEvent`, `SDKAssistantMessageError`). The
-//! time is only taken from `resetsAt`. The clock time in its error text has no day.
-use super::{Live, Threads, held, saved, sending, set_status};
+//! What Claude Code tells is in `SDKRateLimitEvent` and `SDKAssistantMessageError` at
+//! https://code.claude.com/docs/en/agent-sdk/typescript and `RateLimitInfo` at https://code.claude.com/docs/en/agent-sdk/python.
+//! `isUsingOverage` and `overageInUse` are on no page. They are only in the types of the npm package `@anthropic-ai/claude-agent-sdk`
+//! (`SDKRateLimitInfo`, 0.3.358), without a word on what they mean. The time is only taken from `resetsAt`. The clock time in the error
+//! text has no day.
+use super::{Live, Threads, held, last_question, saved, sending, set_status};
 use crate::model::{Body, Image, Item, State, Thread, now};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +37,10 @@ pub struct Limit {
     pub which: Option<String>,
     /// Going on would use paid extra usage. That is always left to the user.
     pub paid: bool,
+    /// Claude Code has not said whether going on could use paid extra usage.
+    pub unsure: bool,
+    /// The agent's last reply ends with a question. "Continue" could be read as a yes to it, so that is left to the user.
+    pub question: bool,
     /// The user chose that Styr goes on when it opens.
     pub wait: bool,
     /// How many times Styr has gone on by itself and been stopped again.
@@ -42,18 +50,20 @@ pub struct Limit {
     pub held: Vec<String>,
 }
 
-/// What the engine has said about the limit.
+/// What the engine has said about the limits.
 #[derive(Default)]
 pub(super) struct Heard {
-    /// The latest `rate_limit_info`. It is only told when it changes, so it also counts in later turns.
-    info: Value,
-    /// In this turn: it said no, a reply was refused, the turn uses paid usage, and the result with its HTTP status and text.
-    rejected: bool,
+    /// The latest `rate_limit_info` for each limit, by its name. It is only told when it changes, so it also counts in later turns.
+    told: BTreeMap<String, Value>,
+    /// In this turn: the limit that last said no and has not taken it back, whether the last reply was refused, whether the turn uses
+    /// paid usage, and the result with its HTTP status and text.
+    no: Option<String>,
     refused: bool,
     paid: bool,
     result: Option<(Option<u64>, String)>,
-    /// Which time in a row Styr has gone on by itself, while that work runs. Otherwise 0.
+    /// Which time in a row Styr has gone on by itself, while that work runs, and the limit the user said yes for. Otherwise 0.
     round: u32,
+    chosen: Option<String>,
 }
 
 fn is(value: &Value, any: &[&str]) -> bool {
@@ -65,6 +75,10 @@ fn opens(info: &Value, now: i64) -> Option<i64> {
     (at > now as f64 && at <= (now + LONGEST) as f64).then_some(at as i64)
 }
 
+fn which(info: &Value) -> String {
+    info["rateLimitType"].as_str().unwrap_or("").into()
+}
+
 /// Whether going on uses more than the plan, by any of the ways Claude Code has of saying so.
 fn paid(info: &Value) -> bool {
     info["isUsingOverage"] == true
@@ -74,13 +88,43 @@ fn paid(info: &Value) -> bool {
         || info["status"] == "rejected" && is(&info["overageStatus"], &["allowed", "allowed_warning"])
 }
 
+/// Whether Claude Code has said that paid extra usage is not used. Silence is no answer.
+fn free(info: &Value) -> bool {
+    let no = ["isUsingOverage", "overageInUse", "overageEnabled"].iter().any(|field| info[field] == false);
+    !paid(info) && (no || info["overageStatus"] == "rejected")
+}
+
+/// Whether a limit said no and is not known to have opened since.
+fn closed(info: &Value, now: i64) -> bool {
+    info["status"] == "rejected" && info["resetsAt"].as_f64().is_none_or(|at| at * 1000.0 > now as f64)
+}
+
+/// Whether the error text names another limit than this one. Only used to be less sure.
+fn names_another(text: &str, which: &str) -> bool {
+    let text = text.to_lowercase();
+    [("session", "five_hour"), ("weekly", "seven_day"), ("opus", "opus"), ("sonnet", "sonnet")]
+        .iter()
+        .any(|(word, name)| text.contains(word) && !which.contains(name))
+}
+
 impl Heard {
     /// Whether the plan's limit ended the turn. Other errors can have the same HTTP status, as when the service is busy.
-    fn hit(&self) -> bool {
+    fn hit(&self, now: i64) -> bool {
         let Some((code, text)) = &self.result else { return false };
         let refused = self.refused || *code == Some(429);
         let named = ["You've hit your", "You've reached your"].iter().any(|start| text.starts_with(start));
-        code.is_none_or(|code| code == 429) && (self.rejected || refused && (self.info["status"] == "rejected" || named))
+        let shut = self.told.values().any(|info| closed(info, now));
+        code.is_none_or(|code| code == 429) && (self.no.is_some() || refused && (shut || named))
+    }
+
+    /// The limit that ended the turn: the one that said no in it, or else the only one it can be.
+    fn by(&self, now: i64) -> Option<&Value> {
+        if let Some(no) = &self.no {
+            return self.told.get(no);
+        }
+        let text = self.result.as_ref().map_or("", |(_, text)| text);
+        let mut can = self.told.iter().filter(|(which, info)| closed(info, now) && !names_another(text, which));
+        can.next().filter(|_| can.next().is_none()).map(|(_, info)| info)
     }
 }
 
@@ -119,15 +163,24 @@ impl Threads {
         limit.wait = wait;
         if wait {
             ensure!(!limit.paid, "Continuing would use paid extra usage, so Styr leaves that to you.");
+            ensure!(
+                !limit.question && last_question(&live.said).is_none(),
+                "The agent's last reply ends with a question, so Styr leaves the answer to you."
+            );
             ensure!(limit.at.is_some(), "Claude Code did not say when the limit opens, so Styr cannot wait for it.");
             ensure!(limit.at == at, "The time has changed. Check when the limit opens and choose again.");
             ensure!(live.turn.is_none() && !live.thread.archived, "This thread is not waiting for a usage limit now.");
+            let paid = self.paid_after(limit.at.unwrap_or_default().max(now()));
+            ensure!(paid.is_none(), "Claude Code has said that you use paid extra usage, so Styr leaves it to you to continue.");
             limit.rounds = 0;
         }
         live.thread.limit = Some(limit);
         if let Err(e) = self.save_thread(&mut live) {
             live.thread.limit = Some(before);
             return Err(e).context("Styr could not save your choice, so nothing has changed. Try again.");
+        }
+        if wait {
+            live.said.clear(); // Only what is said from here on is new.
         }
         self.changed(&mut live);
         Ok(())
@@ -166,12 +219,15 @@ impl Threads {
         }
         due.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         for (_, id, thread) in due {
-            let mut live = thread.lock().await;
+            let Ok(mut live) = thread.try_lock() else { continue };
             if self.still_open().is_err() {
                 return None;
             }
             // The user may have taken it back, or another look at the clock been faster.
             if live.due(now).is_none() {
+                continue;
+            }
+            if self.leave_to_user(&mut live, now) {
                 continue;
             }
             match self.go_on(&mut live).await {
@@ -180,6 +236,35 @@ impl Threads {
             }
         }
         None
+    }
+
+    /// Whether usage is paid later than this, by what any thread was last told about each limit, and whether the end of it was told.
+    /// Another limit saying that all is well takes nothing back.
+    fn paid_after(&self, time: i64) -> Option<bool> {
+        held(&self.paid).values().filter(|(until, _)| *until > time).map(|(_, told)| *told).min()
+    }
+
+    /// Ends the wait when its time has come but going on is no longer Styr's to do.
+    fn leave_to_user(&self, live: &mut Live, now: i64) -> bool {
+        let paid = self.paid_after(now);
+        let text = match paid {
+            Some(true) => "The usage limit opened, but Claude Code has said that you use paid extra usage until later than this.",
+            Some(false) => "The usage limit opened, but Claude Code has said that you use paid extra usage. It did not say until when.",
+            None if !live.said.trim().is_empty() => "The agent has said something new since you chose to wait.",
+            None => return false,
+        };
+        let Some(before) = live.thread.limit.clone() else { return false };
+        let question = before.question || last_question(&live.said).is_some();
+        live.thread.limit = Some(Limit { wait: false, paid: paid.is_some(), question, ..before.clone() });
+        let unread = std::mem::replace(&mut live.thread.unread, true);
+        if let Err(e) = self.save_thread(live) {
+            (live.thread.limit, live.thread.unread) = (Some(before), unread);
+            saved(Err(e));
+            return true; // Tried again at the next look.
+        }
+        self.add(live, Body::Note { text: format!("{text} Styr no longer waits. Whether to go on is up to you.") });
+        self.changed(live);
+        true
     }
 
     /// The choice is used up in the same save as the messages are written. After that nothing starts it again, so a crash leaves
@@ -217,7 +302,7 @@ impl Threads {
             self.put(live, &item);
         }
         if live.proc.is_some() {
-            live.heard.round = limit.rounds + 1;
+            (live.heard.round, live.heard.chosen) = (limit.rounds + 1, limit.which);
         } else {
             live.thread.unsent = self.store.unsent(&live.thread.id).unwrap_or(live.thread.unsent);
             live.thread.unread = true;
@@ -229,7 +314,7 @@ impl Threads {
     /// The user sends something at once, so there is nothing more to wait for.
     pub(super) fn forget_limit(&self, live: &mut Live) {
         if live.turn.is_none() {
-            live.heard = Heard { info: std::mem::take(&mut live.heard.info), ..Heard::default() };
+            live.heard = Heard { told: std::mem::take(&mut live.heard.told), ..Heard::default() };
         }
         if live.thread.limit.take().is_some_and(|l| l.wait) {
             let text = "You sent a message now, so this thread no longer waits for the usage limit.";
@@ -238,8 +323,21 @@ impl Threads {
     }
 
     pub(super) fn hear_limit(self: &Arc<Self>, live: &mut Live, info: &Value) {
-        live.heard.info = info.clone();
-        live.heard.rejected |= info["status"] == "rejected";
+        let which = which(info);
+        if info["status"] == "rejected" {
+            live.heard.no = Some(which.clone());
+        } else if live.heard.no.as_ref() == Some(&which) {
+            live.heard.no = None;
+        }
+        live.heard.told.insert(which.clone(), info.clone());
+        let until = paid(info).then(|| opens(info, now()).map_or((now() + LONGEST, false), |at| (at, true)));
+        let before = match until {
+            Some(until) => held(&self.paid).insert(which.clone(), until),
+            None => held(&self.paid).remove(&which),
+        };
+        if before != until {
+            saved(self.store.save_paid_usage(&which, until));
+        }
         if live.heard.round == 0 || live.turn.is_none() || live.stopping || !paid(info) {
             return;
         }
@@ -252,7 +350,7 @@ impl Threads {
     }
 
     pub(super) fn hear_refusal(live: &mut Live, message: &Value) {
-        live.heard.refused |= message["error"] == "rate_limit";
+        live.heard.refused = message["error"] == "rate_limit";
     }
 
     pub(super) fn hear_result(live: &mut Live, m: &Value) {
@@ -262,36 +360,62 @@ impl Threads {
     /// At the end of every turn: whether the limit was why, and if Styr is to wait for it once more. Saved with the end of the turn.
     /// True when the turn ended because it used paid usage.
     pub(super) fn limit_at_end(&self, live: &mut Live, result: &str) -> bool {
-        let hit = result == "failed" && live.heard.hit();
-        let next = Heard { info: live.heard.info.clone(), ..Heard::default() };
+        let hit = result == "failed" && live.heard.hit(now());
+        let next = Heard { told: live.heard.told.clone(), ..Heard::default() };
         let heard = std::mem::replace(&mut live.heard, next);
         if live.proc.is_some() && live.first_pending_message().is_some() {
             // Written during the wait and sent with the rest, so still a part of the same round.
-            live.heard.round = heard.round;
+            (live.heard.round, live.heard.chosen) = (heard.round, heard.chosen.clone());
         }
+        let new = !live.said.trim().is_empty();
+        let question = if new { last_question(&live.said).is_some() } else { live.thread.question.is_some() };
+        let news = "The agent has said something new since you chose to wait, so Styr no longer waits. Whether to go on is up to you.";
         if !hit && !heard.paid {
-            // The agent can take a turn of its own while the thread waits. That is not what the user waits for.
-            if live.thread.limit.as_ref().is_some_and(|l| !l.wait) {
-                live.thread.limit = None;
+            // The agent can take a turn of its own while the thread waits. That is not what the user waits for, but "Continue" could be
+            // read as a yes to what it said.
+            match &mut live.thread.limit {
+                Some(limit) if limit.wait && new => (limit.wait, limit.question) = (false, question),
+                Some(limit) if limit.wait => return false,
+                limit => {
+                    *limit = None;
+                    return false;
+                }
             }
+            self.add(live, Body::Note { text: news.into() });
             return false;
         }
         let before = live.thread.limit.take();
         let waited = before.as_ref().map_or(heard.round > 0, |l| l.wait);
+        let chosen = before.as_ref().map_or(heard.chosen.clone(), |l| l.which.clone());
+        let nothing = Value::Null;
+        let by = heard.by(now()).unwrap_or(&nothing);
+        let at = opens(by, now());
+        let known = self.paid_after(at.unwrap_or_default().max(now()));
         let mut limit = Limit {
-            at: opens(&heard.info, now()),
-            which: heard.info["rateLimitType"].as_str().map(String::from),
-            paid: heard.paid || paid(&heard.info),
+            at,
+            which: by["rateLimitType"].as_str().map(String::from),
+            paid: heard.paid || paid(by) || known.is_some(),
+            unsure: !free(by),
+            question: question || !new && before.as_ref().is_some_and(|l| l.question),
             wait: false,
             rounds: heard.round.max(before.as_ref().map_or(0, |l| l.rounds)),
-            held: before.map(|l| l.held).unwrap_or_default(),
+            held: before.as_ref().map(|l| l.held.clone()).unwrap_or_default(),
         };
         let why = if heard.paid {
             None // Told already.
         } else if limit.paid {
             Some("Going on now would use paid extra usage, so Styr no longer waits. Whether to go on is up to you.".to_string())
+        } else if before.is_some() && new {
+            Some(news.into())
+        } else if limit.question {
+            Some(
+                "The usage limit stopped this thread after a question from the agent, so Styr no longer waits. The answer is up to you."
+                    .into(),
+            )
         } else if limit.at.is_none() {
             Some("The usage limit stopped this thread again, and Claude Code did not say when it opens. Styr no longer waits.".into())
+        } else if limit.which != chosen {
+            Some("Another usage limit than the one you chose to wait for stopped this thread, so Styr no longer waits. Choose again if you want it to.".into())
         } else if limit.rounds >= ROUNDS {
             Some(format!("Styr continued this thread {ROUNDS} times and the usage limit stopped it each time. Styr no longer waits."))
         } else {
@@ -527,6 +651,193 @@ mod tests {
         let said = "You've hit your session limit · resets 3:45pm";
         hub.on_line(&mut live, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": said }));
         assert_eq!(live.thread.limit.as_ref().context("limit")?.at, None);
+        Ok(())
+    }
+
+    /// What it says in a turn, as it streams.
+    fn says(hub: &Arc<Threads>, live: &mut Live, text: &str) {
+        for said in [
+            json!({ "type": "content_block_start", "content_block": { "type": "text" } }),
+            json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": text } }),
+            json!({ "type": "content_block_stop" }),
+        ] {
+            hub.on_line(live, &json!({ "type": "stream_event", "event": said }));
+        }
+    }
+
+    fn notes(hub: &Threads, id: &str) -> Result<String> {
+        let all = hub.store.items(id)?.into_iter().filter_map(|i| if let Body::Note { text } = i.body { Some(text) } else { None });
+        Ok(all.collect::<Vec<_>>().join("\n"))
+    }
+
+    /// Only the same limit takes it back, or its own time. What was told is there after a restart.
+    #[tokio::test]
+    async fn paid_usage_counts_until_its_own_limit_says_otherwise() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let hub = Threads::new(Store::open(&home.path().join("styr.db"))?)?;
+        let folder = tempfile::tempdir()?;
+        let cwd = folder.path().to_string_lossy().to_string();
+        hub.trust(&cwd)?;
+        let handle = hub.get(&hub.create(&cwd, None, None, false, "test").await?.id)?;
+        let week = now() / 1000 + 5 * 86_400;
+        let tell = async |info: Value| hub.on_line(&mut *handle.lock().await, &event(&info));
+        tell(json!({ "status": "allowed", "rateLimitType": "seven_day", "overageInUse": true, "resetsAt": week })).await;
+        tell(json!({ "status": "allowed", "rateLimitType": "five_hour", "isUsingOverage": false, "resetsAt": week })).await;
+        assert_eq!(hub.paid_after(now()), Some(true));
+        assert_eq!(hub.paid_after(week * 1000), None);
+        let again = Threads::new(Store::open(&home.path().join("styr.db"))?)?;
+        assert_eq!((again.paid_after(now()), again.paid_after(week * 1000)), (Some(true), None));
+        tell(json!({ "status": "allowed", "rateLimitType": "seven_day", "overageInUse": true })).await;
+        assert_eq!(hub.paid_after(week * 1000), Some(false), "nobody said until when");
+        tell(json!({ "status": "allowed", "rateLimitType": "seven_day", "resetsAt": week })).await;
+        assert_eq!(hub.paid_after(now()), None);
+        assert_eq!(Threads::new(Store::open(&home.path().join("styr.db"))?)?.paid_after(now()), None);
+        Ok(())
+    }
+
+    /// The wait ends in words the user can act on, once, and what was written is still there to send.
+    #[tokio::test]
+    async fn a_wait_that_would_cost_ends_and_says_so() -> Result<()> {
+        for (until, said) in [(Some(5 * 86_400), "until later than this"), (None, "did not say until when")] {
+            let (hub, handle, at, _line) = waiting().await?;
+            let id = handle.lock().await.thread.id.clone();
+            hub.send(&id, &uuid::Uuid::new_v4().to_string(), "and the tests", vec![]).await?;
+            let info = json!({ "status": "allowed", "rateLimitType": "seven_day", "isUsingOverage": true,
+                "resetsAt": until.map(|s| at / 1000 + s) });
+            hub.on_line(&mut *handle.lock().await, &event(&info));
+            for _ in 0..2 {
+                assert_eq!(hub.carry_on(at + HOUR).await, None);
+            }
+            assert_eq!(notes(&hub, &id)?.matches(said).count(), 1);
+            let live = handle.lock().await;
+            let limit = live.thread.limit.clone().context("limit")?;
+            assert!(limit.paid && !limit.wait && live.thread.unread);
+            assert_eq!(live.thread.unsent, 1);
+            drop(live);
+            assert!(hub.wait_for_limit(&id, true, Some(at)).await.is_err());
+        }
+        Ok(())
+    }
+
+    /// The agent asked, went on working and met the limit. Nobody has answered it.
+    #[tokio::test]
+    async fn a_question_before_the_limit_is_left_to_the_user() -> Result<()> {
+        let (hub, handle, id, _line) = working().await?;
+        let at = (now() / 1000 + 60) * 1000;
+        {
+            let mut live = handle.lock().await;
+            says(&hub, &mut live, "Should I delete the old table?");
+            hub.on_line(&mut live, &event(&json!({ "status": "rejected", "resetsAt": at / 1000 })));
+            let refused = json!({ "model": "<synthetic>", "content": [{ "type": "text", "text": "You've hit your session limit" }] });
+            hub.on_line(&mut live, &json!({ "type": "assistant", "error": "rate_limit", "message": refused }));
+            hub.on_line(&mut live, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": "limit" }));
+            assert!(live.thread.limit.as_ref().context("limit")?.question);
+        }
+        assert!(hub.wait_for_limit(&id, true, Some(at)).await.is_err());
+        assert_eq!(hub.carry_on(at + HOUR).await, None);
+        Ok(())
+    }
+
+    /// Anything new, question or not, in a turn of its own, between turns or before the limit stops that too. A new yes covers it.
+    #[tokio::test]
+    async fn anything_new_ends_the_wait_until_the_user_has_seen_it() -> Result<()> {
+        for how in ["turn", "between", "limit"] {
+            let (hub, handle, at, _line) = waiting().await?;
+            let id = handle.lock().await.thread.id.clone();
+            {
+                let mut live = handle.lock().await;
+                if how != "between" {
+                    hub.on_line(&mut live, &json!({ "type": "system", "subtype": "init" }));
+                }
+                says(&hub, &mut live, "The build is broken, tell me what to do.");
+                match how {
+                    "turn" => hub.on_line(&mut live, &json!({ "type": "result", "subtype": "success" })),
+                    "limit" => {
+                        hub.on_line(&mut live, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": "limit" }))
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(hub.carry_on(at + HOUR).await, None, "{how}");
+            assert_eq!(notes(&hub, &id)?.matches("something new").count(), 1, "{how}");
+            hub.wait_for_limit(&id, true, Some(at)).await?;
+            let mut live = handle.lock().await;
+            assert_eq!(live.due(at + HOUR), Some(at), "{how}");
+            assert!(!hub.leave_to_user(&mut live, at + HOUR), "{how}");
+        }
+        Ok(())
+    }
+
+    /// One yes is for one kind of limit, also when the new one stops a turn of the agent's own.
+    #[tokio::test]
+    async fn another_kind_of_limit_needs_a_new_yes() -> Result<()> {
+        for (kind, waits) in [("five_hour", true), ("seven_day", false)] {
+            for own in [true, false] {
+                let (hub, handle, at, _line) = waiting().await?;
+                let mut live = handle.lock().await;
+                if !own {
+                    // As when Styr has gone on.
+                    live.thread.limit = None;
+                    (live.heard.round, live.heard.chosen) = (1, Some("five_hour".into()));
+                }
+                live.turn = Some(now());
+                let next = at / 1000 + 3600;
+                hub.on_line(&mut live, &event(&json!({ "status": "rejected", "rateLimitType": kind, "resetsAt": next })));
+                hub.on_line(&mut live, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": "limit" }));
+                let limit = live.thread.limit.clone().context("limit")?;
+                assert_eq!((limit.wait, limit.at, limit.which.as_deref()), (waits, Some(next * 1000), Some(kind)));
+                assert_eq!(notes(&hub, &live.thread.id)?.contains("Another usage limit"), !waits);
+            }
+        }
+        Ok(())
+    }
+
+    /// Told of two limits, the one that said no in this turn counts. Without that, only one that can be told apart.
+    #[tokio::test]
+    async fn the_limit_that_stopped_the_turn_gives_the_time() -> Result<()> {
+        let soon = now() / 1000 + 60;
+        let week = soon + 5 * 86_400;
+        let no = |kind: &str, at: i64| event(&json!({ "status": "rejected", "rateLimitType": kind, "resetsAt": at }));
+        let warns = event(&json!({ "status": "allowed_warning", "rateLimitType": "seven_day", "resetsAt": week }));
+        for (before, during, said, time) in [
+            (vec![], vec![no("five_hour", soon), warns.clone()], "limit", Some(soon)),
+            (vec![no("five_hour", soon), warns], vec![], "You've hit your session limit", Some(soon)),
+            (vec![no("five_hour", soon)], vec![], "You've hit your weekly limit", None),
+            (vec![no("five_hour", soon), no("seven_day", week)], vec![], "You've hit your limit", None),
+            (vec![no("five_hour", soon), no("seven_day", week)], vec![], "You've hit your weekly limit", Some(week)),
+        ] {
+            let (hub, handle, ..) = working().await?;
+            let mut live = handle.lock().await;
+            for line in &before {
+                hub.on_line(&mut live, line);
+            }
+            hub.on_line(&mut live, &json!({ "type": "result", "subtype": "success" }));
+            live.turn = Some(now());
+            for line in &during {
+                hub.on_line(&mut live, line);
+            }
+            hub.on_line(&mut live, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": said }));
+            assert_eq!(live.thread.limit.as_ref().context("limit")?.at, time.map(|t| t * 1000), "{before:?} {during:?} {said}");
+        }
+        Ok(())
+    }
+
+    /// Stop ends a turn, not the choice: a stopped turn of the agent's own leaves the wait, and one Styr went on with has none left.
+    #[tokio::test]
+    async fn stop_does_not_take_the_choice_back() -> Result<()> {
+        let (hub, handle, at, _line) = waiting().await?;
+        let id = handle.lock().await.thread.id.clone();
+        hub.stop(&id, false, None, None).await?;
+        hub.on_line(&mut *handle.lock().await, &json!({ "type": "system", "subtype": "init" }));
+        hub.stop(&id, false, None, None).await?;
+        let mut live = handle.lock().await;
+        hub.on_line(&mut live, &json!({ "type": "result", "subtype": "error_during_execution", "is_error": true }));
+        assert_eq!(live.due(at + HOUR), Some(at));
+        live.thread.limit = None;
+        (live.turn, live.heard.round, live.stopping) = (Some(now()), 1, true);
+        hub.on_line(&mut live, &event(&json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": at / 1000 })));
+        hub.on_line(&mut live, &json!({ "type": "result", "subtype": "error_during_execution", "is_error": true }));
+        assert_eq!(live.thread.limit, None);
         Ok(())
     }
 }
