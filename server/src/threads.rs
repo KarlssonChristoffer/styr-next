@@ -2818,16 +2818,52 @@ mod tests {
         Ok(())
     }
 
-    /// Every order of eight events under one tool ID that can go wrong at the last: commands that start, their results, replays of
-    /// results and the end of a turn. A row with a known outcome must have the result of its own command.
-    #[tokio::test]
+    /// Eight events under one tool ID. Keep replays even at the last step: a repeated result must never
+    /// give a different command a known outcome.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn no_order_of_results_gives_a_command_the_result_of_another() -> Result<()> {
-        #[derive(Clone, Copy, PartialEq)]
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
         enum Event {
             Start,
             Result(usize),
             End,
         }
+
+        async fn check_orders(group: Vec<(usize, Vec<Event>)>) -> Result<HashSet<String>> {
+            let (hub, handle, _) = with_waiting(std::path::Path::new(":memory:")).await?;
+            let mut live = handle.lock().await;
+            for (case, events) in &group {
+                live.tools.clear();
+                live.results.clear();
+                live.owed = Owed::default();
+                let mut started = 0;
+                for event in events {
+                    match event {
+                        Event::Start => {
+                            let tool = json!({ "type": "tool_use", "id": "shared", "name": "Bash", "input": { "command": format!("{case}-{started}") } });
+                            hub.on_assistant(&mut live, &json!({ "content": [tool] }));
+                            started += 1;
+                        }
+                        Event::Result(n) => {
+                            let said = json!([{ "type": "tool_result", "tool_use_id": "shared", "content": format!("{case}-{n}") }]);
+                            hub.on_results(&mut live, &said);
+                        }
+                        Event::End => hub.end_turn(&mut live, "done", None),
+                    }
+                }
+            }
+            let mut known = HashSet::new();
+            for item in hub.store.items(&live.thread.id)? {
+                let Body::Tool { input, output, status, outcome_unknown, .. } = item.body else { continue };
+                if status == "ok" && !outcome_unknown {
+                    let command = input["command"].as_str().unwrap_or_default().to_string();
+                    assert_eq!(output, command, "a command got the result of another");
+                    known.insert(command);
+                }
+            }
+            Ok(known)
+        }
+
         let mut all = vec![];
         let mut left: Vec<Vec<Event>> = vec![vec![]];
         while let Some(events) = left.pop() {
@@ -2842,46 +2878,32 @@ mod tests {
                     next.push(Event::End);
                 }
                 left.extend(next.into_iter().map(|event| [events.clone(), vec![event]].concat()));
-            } else if matches!(events.split_last(), Some((last @ Event::Result(_), before)) if !before.contains(last)) {
-                // Only a result heard for the first time can give a command an outcome, and it does so at once.
+            } else if matches!(events.last(), Some(Event::Result(_))) {
                 all.push(events);
             }
         }
 
-        let (hub, handle, _) = with_waiting(std::path::Path::new(":memory:")).await?;
-        let mut live = handle.lock().await;
-        for (case, events) in all.iter().enumerate() {
-            live.tools.clear();
-            live.results.clear();
-            live.owed = Owed::default();
-            let mut started = 0;
-            for event in events {
-                match event {
-                    Event::Start => {
-                        let tool = json!({ "type": "tool_use", "id": "shared", "name": "Bash", "input": { "command": format!("{case}-{started}") } });
-                        hub.on_assistant(&mut live, &json!({ "content": [tool] }));
-                        started += 1;
-                    }
-                    Event::Result(n) => {
-                        let said = json!([{ "type": "tool_result", "tool_use_id": "shared", "content": format!("{case}-{n}") }]);
-                        hub.on_results(&mut live, &said);
-                    }
-                    Event::End => hub.end_turn(&mut live, "done", None),
-                }
-            }
-        }
-        let mut known = HashSet::new();
-        for item in hub.store.items(&live.thread.id)? {
-            let Body::Tool { input, output, status, outcome_unknown, .. } = item.body else { continue };
-            if status == "ok" && !outcome_unknown {
-                let command = input["command"].as_str().unwrap_or_default().to_string();
-                assert_eq!(output, command, "a command got the result of another");
-                known.insert(command);
-            }
-        }
+        assert_eq!(all.len(), 6_786);
+        assert_eq!(all.iter().collect::<HashSet<_>>().len(), all.len(), "duplicate event order");
+
         // Commands one after another, each with its own result, are all as usual.
         let plain: Vec<_> = (0..4).flat_map(|n| [Event::Start, Event::Result(n)]).collect();
         let case = all.iter().position(|events| *events == plain).context("the plain case")?;
+
+        // Distribute whole orders, keeping each command and its replays in one in-memory store.
+        let mut groups: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
+        for (index, events) in all.into_iter().enumerate() {
+            let group = index % groups.len();
+            groups[group].push((index, events));
+        }
+        let mut jobs = tokio::task::JoinSet::new();
+        for group in groups {
+            jobs.spawn(check_orders(group));
+        }
+        let mut known = HashSet::new();
+        while let Some(result) = jobs.join_next().await {
+            known.extend(result??);
+        }
         assert!((0..4).all(|n| known.contains(&format!("{case}-{n}"))));
         Ok(())
     }
