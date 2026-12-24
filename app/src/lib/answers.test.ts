@@ -172,16 +172,50 @@ test("a draft changed in another window still stops this one, also beside answer
   expect(b.d.answersTo("a", "r")).toBeDefined();
 });
 
-test("answering the same request in two windows never drops the words of either", async () => {
+test("a choice made before the other window's answer shows is refused, and nothing is lost", async () => {
   const a = await open();
   const b = await open();
+  const seen = b.d.changesTo("a");
   await a.say("one", "words from a");
   // This window still shows the first question.
-  expect(await b.d.keepAnswer("a", { request: "r", given: { one: "Yes" }, own: [] })).toBe(false);
-  expect(await b.say("one", "words from b")).toBe(false);
+  expect(await b.d.keepAnswer("a", { request: "r", given: { one: "Yes" }, own: [] }, seen)).toBe(false);
+  expect(b.d.answersTo("a", "r")!.given).toEqual({ one: "words from a" });
+  await b.d.keep("a", "words from b");
+  expect(await b.d.claimDraft("a", { text: "words from b", images: [] }, () => true, () =>
+    b.d.claimAnswer("a", { request: "r", given: { one: "words from b" }, own: ["one"] }, seen))).toBe(false);
   expect(b.d.drafts.a).toBe("words from b");
   const after = await open();
-  expect(after.d.answersTo("a", "r")!.given).toEqual({ one: "words from a" });
-  await after.d.settleAnswers("a", ask("answered", { one: "Yes" }));
+  await after.d.settleAnswers("a", ask("denied"));
   expect(after.d.drafts.a).toBe("words from a\nwords from b");
+});
+
+test("an option is shared also beside another window's draft, and words taken back go into that draft", async () => {
+  const a = await open();
+  await a.say("one", "my words");
+  const b = await open();
+  await a.d.keep("a", "a draft in the first window");
+  expect(await b.d.keepAnswer("a", { request: "r", given: { one: "my words", two: "Yes" }, own: ["one"] })).toBe(true);
+  expect(b.d.draftChanged("a")).toBe(true);
+  expect(a.d.draftChanged("a")).toBe(false);
+  expect(a.d.answersTo("a", "r")!.given).toEqual({ one: "my words", two: "Yes" });
+  await b.d.returnAnswer("a", "r", "one");
+  const after = await open();
+  expect(after.d.answersTo("a", "r")!.given).toEqual({ two: "Yes" });
+  expect(after.box.text).toBe("my words\na draft in the first window");
+});
+
+test("words that came back leave the box again when the server turns out to have them", async () => {
+  for (const [shown, left] of [["my words", "more"], ["Yes", "my words\nmore"]]) {
+    localStorage.removeItem(key);
+    const { d, box } = await open();
+    await d.keep("a", "my words");
+    await d.claimDraft("a", { text: "my words", images: [] }, () => true, () =>
+      d.claimAnswer("a", { request: "r", given: { one: "my words" }, own: ["one"], sent: "one" }));
+    await d.returnAnswer("a", "r", "one");
+    expect(box.text).toBe("my words");
+    await d.keep("a", "my words\nmore");
+    await d.settleAnswers("a", ask("answered", { one: shown }));
+    expect(d.drafts.a).toBe(left);
+    expect((await open()).box.text).toBe(left);
+  }
 });

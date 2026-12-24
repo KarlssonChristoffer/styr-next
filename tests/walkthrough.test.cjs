@@ -46,6 +46,27 @@ async function asks({ page, box }, text) {
   await page.locator(".ask").waitFor();
   await sleep(500);
 }
+/** Another window on the open thread, with its question. */
+async function second(t) {
+  const page = await t.page.context().newPage();
+  page.setDefaultTimeout(8000);
+  await page.goto(t.url);
+  await page.locator(".ask").waitFor();
+  await sleep(500);
+  return page;
+}
+const boxOf = page => page.locator("main .composer textarea");
+/** Answers the question the window shows, with its first option or in words, and notes it as the latest choice. */
+async function choose(page, chosen, words) {
+  const question = await heading(page);
+  if (words) {
+    await boxOf(page).fill(words);
+    await boxOf(page).press("Enter");
+  } else await page.locator(".ask .options button").first().click();
+  await sleep(500);
+  // Words that are still in the box were not taken as an answer.
+  if (!words || await boxOf(page).inputValue() !== words) chosen[question] = words ?? "Yes";
+}
 const heading = page => page.locator(".ask h2").innerText();
 
 /** The user's words must be in the message box, in the thread or on their way to the agent. */
@@ -206,6 +227,111 @@ const cases = {
     await other.locator("main .composer textarea").fill("hej");
     await other.locator("main .composer textarea").press("Enter");
     await other.locator("main .row.mine", { hasText: "hej" }).waitFor();
+  },
+  "the last choice in several windows is the one that is sent": async t => {
+    await asks(t, "fråga");
+    const other = await second(t), chosen = {};
+    await choose(t.page, chosen, OWN);
+    await choose(other, chosen);
+    await other.reload();
+    await other.locator(".ask").waitFor();
+    await sleep(500);
+    while (t.decisions()[0].status === "open") await choose(other, chosen);
+    assert.deepEqual(t.decisions()[0].answer.answers, chosen);
+  },
+  "an answer in the user's own words on its way in several windows is not shown as unsent": async t => {
+    await asks(t, "fråga");
+    for (let n = 0; n < 2; n++) await choose(t.page, {});
+    let release;
+    const held = new Promise(resolve => (release = resolve));
+    await t.page.route("**/v1/answer", async route => { await held; await route.continue(); });
+    await t.box.fill(OWN);
+    await t.box.press("Enter");
+    await sleep(200);
+    const other = await second(t);
+    const early = await boxOf(other).inputValue();
+    release();
+    await until("the answer is taken", () => t.decisions()[0].status === "answered");
+    await sleep(500);
+    assert.deepEqual([early, await boxOf(other).inputValue(), await t.box.inputValue()], ["", "", ""], "the words are sent");
+    assert.equal(Object.values(t.decisions()[0].answer.answers)[2], OWN);
+  },
+  "an answer in the user's own words comes back in several windows only when it was not taken": async t => {
+    for (const taken of [true, false]) {
+      await asks(t, "fråga " + taken);
+      for (let n = 0; n < 2; n++) await choose(t.page, {});
+      const other = await second(t);
+      // The connection breaks right after the server has the answer, or before.
+      await t.page.route("**/v1/answer", async route => { if (taken) await route.fetch(); await route.abort(); });
+      await t.box.fill(OWN);
+      await t.box.press("Enter");
+      await sleep(1500);
+      const shown = [await t.box.inputValue(), await boxOf(other).inputValue()];
+      assert.equal(shown.filter(text => text.includes(OWN)).length, taken ? 0 : 1, `taken: ${taken}, shown: ${JSON.stringify(shown)}`);
+      await other.close();
+      await t.page.unroute("**/v1/answer");
+      await t.page.reload();
+      await until("the thread is back", () => t.page.locator("main .row.mine").count());
+      await sleep(500);
+      assert.equal(await t.box.inputValue(), taken ? "" : OWN);
+    }
+  },
+  "one of several windows says that its question was answered in another": async t => {
+    await asks(t, "fråga");
+    const other = await second(t);
+    for (let n = 0; n < 3; n++) await choose(t.page, {});
+    await other.getByText("This question was answered in another window.").waitFor();
+    assert.equal(await t.page.getByText("answered in another window").count(), 0);
+  },
+  "random answers in several windows: what is sent is what was chosen last": async t => {
+    for (const [turn, seed] of [5, 6, 7, 8, 9].entries()) {
+      let state = seed * 104729;
+      const random = n => (state = (state * 48271) % 2147483647, Math.floor(state / 2147483647 * n));
+      random(1);
+      await asks(t, "fråga " + seed);
+      const pages = [t.page, await second(t), ...(seed % 2 ? [await second(t)] : [])], chosen = {}, said = [], log = [];
+      const decision = () => t.decisions()[turn];
+      for (let n = 0; decision().status === "open"; n++) {
+        assert.ok(n < 40, "never finished " + log);
+        const at = random(pages.length), page = pages[at], act = random(7);
+        if (act === 6) {
+          // The window is reloaded while its answer is on the way, before or after the server has it.
+          await page.route("**/v1/answer", async route => { if (random(2)) await route.fetch(); });
+          log.push(`${at} Yes to ${await heading(page)} and reloads`);
+          await choose(page, chosen);
+          await page.unroute("**/v1/answer");
+          await page.reload();
+          await until("the thread is back", () => page.locator("main .row.mine").count());
+          await sleep(500);
+          continue;
+        }
+        if (act === 0) {
+          log.push(at + " reloads");
+          await page.reload();
+          await page.locator(".ask").waitFor();
+          await sleep(500);
+          continue;
+        }
+        // Words that are back in the box are answered with, as a user would.
+        const words = await boxOf(page).inputValue() || (act < 3 ? `words ${seed}.${n}` : undefined);
+        if (words && !said.includes(words)) said.push(words);
+        const cut = act === 5;
+        if (cut) await page.route("**/v1/answer", async route => { if (random(2)) await route.fetch(); await route.abort(); });
+        log.push(`${at} ${words ?? "Yes"} to ${await heading(page)}${cut ? ", cut" : ""}`);
+        await choose(page, chosen, words);
+        await sleep(cut ? 600 : 100);
+        if (cut) await page.unroute("**/v1/answer");
+      }
+      const { answers } = decision().answer;
+      assert.deepEqual(answers, chosen, "" + log);
+      await sleep(500);
+      const boxes = await Promise.all(pages.map(page => boxOf(page).inputValue()));
+      for (const words of said.filter(words => Object.values(answers).includes(words)))
+        assert.ok(!boxes.some(text => text.split("\n").includes(words)), `sent, but shown as unsent: ${words}; ${log}`);
+      for (const page of pages.slice(1)) await page.close();
+      await t.box.fill("");
+      await until("the turn ends", () => t.thread().state === "idle");
+    }
   },
   // A permission already ignores a held key.
   "a held Enter answers one question, not those after it": async t => {

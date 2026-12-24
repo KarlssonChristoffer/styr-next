@@ -1,3 +1,4 @@
+import { SvelteMap } from "svelte/reactivity";
 import { expandCopy } from "./pictureCopy";
 import { checkpoint, MissingPicture, openPictures, pack, preparePictures, protect, stagePicture, unpack } from "./pictureStore";
 import type { Picture } from "./styr.svelte";
@@ -7,8 +8,11 @@ type Content = { text: string; images: Picture[] };
 type Withdrawal = Content & { uuid: string };
 /** The last first message that was sent without a confirmation. The digest tells whether a new try is the same request. */
 type Attempt = { uuid: string; digest: string };
-/** Answers to one request that are not confirmed yet. `own` names the questions answered in the user's own words. */
-export type Begun = { request: string; given: Record<string, string>; own: string[] };
+/**
+ * Answers to one request that are not confirmed yet. `own` names the questions answered in the user's own words, `sent` the
+ * one whose answer completed the set, `attempt` that very set, and `back` a question whose words went back to the draft after a failed send.
+ */
+export type Begun = { request: string; given: Record<string, string>; own: string[]; sent?: string; attempt?: string; back?: [question: string, words: string] };
 type Saved = Content & { revision?: string; pending: Withdrawal[]; creating?: Content; attempt?: Attempt; answers?: Begun[] };
 
 export const pictures: Record<string, Picture[]> = Object.create(null);
@@ -25,7 +29,14 @@ const resumed = new Map<string, string>();
 const edited = new Set<string>();
 const stored = new Map<string, { raw: string; revision: string }>();
 const pending = new Map<string, Withdrawal[]>();
-const begun = new Map<string, Begun[]>();
+const begun = new SvelteMap<string, Begun[]>();
+/** The answers in the shared record when this window last read or wrote it. */
+const shared = new Map<string, string>();
+// Drafts another window has changed, where this one still follows the answers. `stored` then says nothing about those.
+const beside = new Set<string>();
+/** Goes up when another window has changed the answers. A choice made before the user could see that does not count. */
+const answersChanged = $state<Record<string, number>>({});
+export const changesTo = (id: string) => answersChanged[id] ?? 0;
 // Words moved from an answer to the draft in this window only. The shared record still has them as an answer.
 const moved = new Set<string>();
 const receivers = new Map<string, (text: string, images: Picture[]) => void>();
@@ -37,7 +48,9 @@ function valid(content: Content) {
 
 function validAnswer(b: Begun) {
   return typeof b?.request === "string" && !!b.given && Object.values(b.given).every(v => typeof v === "string") &&
-    Array.isArray(b.own) && b.own.every(q => typeof b.given[q] === "string");
+    Array.isArray(b.own) && b.own.every(q => typeof b.given[q] === "string") &&
+    (b.attempt === undefined || typeof b.attempt === "string") && (b.sent === undefined || typeof b.given[b.sent] === "string") &&
+    (b.back === undefined || (Array.isArray(b.back) && b.back.length === 2 && b.back.every(v => typeof v === "string")));
 }
 
 function current(id: string): Content {
@@ -325,7 +338,10 @@ export async function openDrafts(token: string) {
       if (id === "new" && typeof data.attempt?.uuid === "string" && typeof data.attempt.digest === "string") attempt = data.attempt;
       update(id, data.creating ? prepend(data.creating, data) : data);
       if (data.pending.length) pending.set(id, data.pending);
-      if (Array.isArray(data.answers) && data.answers.every(validAnswer)) begun.set(id, data.answers);
+      if (Array.isArray(data.answers) && data.answers.every(validAnswer)) {
+        begun.set(id, data.answers);
+        shared.set(id, JSON.stringify(data.answers));
+      }
     } catch (error) {
       if (error instanceof MissingPicture && raw) {
         const data = JSON.parse(raw);
@@ -343,29 +359,37 @@ export function draftChanged(id: string) {
   if (!prefix) return false;
   try {
     const raw = localStorage.getItem(prefix + id);
-    return raw !== (stored.get(id)?.raw ?? null) && !takeAnswers(id, raw);
+    return (raw !== (stored.get(id)?.raw ?? null) || beside.has(id)) && !takeAnswers(id, raw);
   } catch {
     return true;
   }
 }
 
 /**
- * Another window that answers a question changes the record but not the draft. Takes in such a record, so that this window
- * can go on. False when anything else in it is different.
+ * Another window that answers a question changes the record but not the draft. Takes in the answers, so that every window
+ * shows the same ones and can go on. False when anything else in the record is different.
  */
 function takeAnswers(id: string, raw: string | null) {
   const rest = (raw?: string | null) => {
     const { text = "", images = [], pending = [], creating, attempt }: Partial<Saved> = raw ? JSON.parse(raw) : {};
     return JSON.stringify([text, images, pending, creating, attempt]);
   };
-  if (moved.has(id) || rest(raw) !== rest(stored.get(id)?.raw)) return false;
+  if (moved.has(id)) return raw === (stored.get(id)?.raw ?? null);
   const { revision, answers = [] }: Partial<Saved> = raw ? JSON.parse(raw) : {};
   if (!Array.isArray(answers) || !answers.every(validAnswer)) return false;
+  const news = JSON.stringify(answers);
+  if (news !== (shared.get(id) ?? "[]")) {
+    if (answers.length) begun.set(id, answers);
+    else begun.delete(id);
+    shared.set(id, news);
+    answersChanged[id] = changesTo(id) + 1;
+  }
+  beside.add(id);
+  if (rest(raw) !== rest(stored.get(id)?.raw)) return false;
   if (raw === null) stored.delete(id);
   else if (typeof revision === "string") stored.set(id, { raw, revision });
   else return false;
-  if (answers.length) begun.set(id, answers);
-  else begun.delete(id);
+  beside.delete(id);
   return true;
 }
 
@@ -428,6 +452,7 @@ function save(id: string, content: Content, waiting: Withdrawal[], answers = beg
   else pending.delete(id);
   if (answers.length) begun.set(id, answers);
   else begun.delete(id);
+  shared.set(id, JSON.stringify(answers));
   return true;
 }
 
@@ -595,19 +620,14 @@ export async function reconcileWithdrawals(id: string, items: Item[], receipt: (
 }
 
 export const answersTo = (id: string, request: string) => begun.get(id)?.find(b => b.request === request);
-/** The user's own words from another window would be gone if this answer took their place. */
-const dropsWords = (id: string, { request, given }: Begun) => {
-  const before = answersTo(id, request);
-  return !!before?.own.some(q => given[q] !== before.given[q]);
-};
 const otherAnswers = (id: string, request: string) => (begun.get(id) ?? []).filter(b => b.request !== request);
 
 /**
  * Turns the draft into an answer in one storage operation. Only for the dispatch of `claimDraft`, which holds the lock.
- * False leaves the draft and the earlier answers as they were.
+ * False leaves the draft and the earlier answers as they were. `seen` is the `changesTo` the user could see.
  */
-export function claimAnswer(id: string, answer: Begun) {
-  if (dropsWords(id, answer)) return false;
+export function claimAnswer(id: string, answer: Begun, seen = changesTo(id)) {
+  if (seen !== changesTo(id)) return false;
   try {
     return save(id, { text: "", images: [] }, pending.get(id) ?? [], [...otherAnswers(id, answer.request), answer]);
   } catch {
@@ -615,11 +635,40 @@ export function claimAnswer(id: string, answer: Begun) {
   }
 }
 
-/** Keeps a chosen option. This window remembers it even if it cannot be saved, but never in place of another window's words. */
-export function keepAnswer(id: string, answer: Begun) {
-  if (!dropsWords(id, answer)) begun.set(id, [...otherAnswers(id, answer.request), answer]);
-  // The write can first take in what another window has answered.
-  return write(id, waiting => !dropsWords(id, answer) && save(id, current(id), waiting, [...otherAnswers(id, answer.request), answer]));
+/**
+ * Saves answers beside a draft from another window, which this window does not show and must not replace. `words` go first
+ * in that draft. Only under the draft's lock.
+ */
+function saveBeside(id: string, words: string[], answers: Begun[]) {
+  const raw = localStorage.getItem(prefix + id);
+  const record = raw ? JSON.parse(raw) : { text: "", images: [], pending: [] };
+  const text = [...words, record.text].filter(Boolean).join("\n");
+  localStorage.setItem(prefix + id, JSON.stringify({ ...record, text, answers, revision: crypto.randomUUID() }));
+  shared.set(id, JSON.stringify(answers));
+  begun.set(id, answers);
+  return true;
+}
+
+/**
+ * Keeps a chosen option. This window remembers it even if it cannot be saved. False, and nothing is kept, when another
+ * window has changed the answers since `seen`: the user has to see them first.
+ */
+export async function keepAnswer(id: string, answer: Begun, seen = changesTo(id)) {
+  if (seen !== changesTo(id)) return false;
+  begun.set(id, [...otherAnswers(id, answer.request), answer]);
+  if (!prefix) return true;
+  try {
+    await navigator.locks.request(prefix + id, () => {
+      const changed = draftChanged(id);
+      if (seen !== changesTo(id)) return;
+      const answers = [...otherAnswers(id, answer.request), answer];
+      if (!changed) save(id, current(id), pending.get(id) ?? [], answers);
+      else if (!moved.has(id)) saveBeside(id, [], answers);
+    });
+  } catch {
+    // Not saved, but remembered here.
+  }
+  return seen === changesTo(id);
 }
 
 /** Drops answers and gives the user's own words among them back to the draft, in one storage operation. */
@@ -633,23 +682,29 @@ function giveBack(id: string, words: string[], waiting: Withdrawal[], answers: B
   return true;
 }
 
-/** The answer to one question was not taken. Its words are in the message box afterwards. The answers before it stay. */
+/** Takes back the answer to one question, or one that was not taken. Its words are in the message box afterwards. The others stay. */
 export async function returnAnswer(id: string, request: string, question: string) {
   const without = () => {
     const answer = answersTo(id, request);
     // Settled already, when the request closed.
     if (!answer || !Object.hasOwn(answer.given, question)) return;
     const { [question]: words, ...given } = answer.given;
-    const left = { request, given, own: answer.own.filter(q => q !== question) };
+    const own = answer.own.includes(question);
+    const left: Begun = { request, given, own: answer.own.filter(q => q !== question) };
+    // The server can still turn out to have it.
+    if (own && answer.sent === question) left.back = [question, words];
     return {
-      words: answer.own.includes(question) ? [words] : [],
-      answers: [...otherAnswers(id, request), ...(Object.keys(given).length ? [left] : [])],
+      words: own ? [words] : [],
+      answers: [...otherAnswers(id, request), ...(Object.keys(given).length || left.back ? [left] : [])],
     };
   };
   const saved = await write(id, waiting => {
     const next = without();
     return !next || giveBack(id, next.words, waiting, next.answers);
-  });
+  }) || await navigator.locks.request(prefix + id, () => {
+    const next = without();
+    return !next || (draftChanged(id) && !moved.has(id) && saveBeside(id, next.words, next.answers));
+  }).catch(() => false);
   const next = without();
   if (saved || !next) return true;
   // Move them in this window all the same, like any edit that could not be saved. An answer left
@@ -674,7 +729,19 @@ export async function settleAnswers(id: string, items: Item[], whole = false) {
       const answer = answersTo(id, request);
       return answer ? answer.own.filter(q => shown[q] !== answer.given[q]).map(q => answer.given[q]) : [];
     };
-    const saved = await write(id, waiting => !answersTo(id, request) || giveBack(id, lost(), waiting, otherAnswers(id, request)));
+    const saved = await write(id, waiting => {
+      const answer = answersTo(id, request);
+      if (!answer) return true;
+      const words = answer.back && shown[answer.back[0]] === answer.back[1] ? answer.back[1] : undefined;
+      const { text, images } = current(id);
+      if (words !== undefined && (text === words || text.startsWith(words + "\n"))) {
+        // The server had them after all, so they are not unsent.
+        const draft = { text: text.slice(words.length + 1), images };
+        update(id, draft);
+        receivers.get(id)?.(draft.text, draft.images);
+      }
+      return giveBack(id, lost(), waiting, otherAnswers(id, request));
+    });
     if (!saved && lost().length) all = false;
   }
   return all;
