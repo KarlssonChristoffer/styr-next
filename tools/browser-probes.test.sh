@@ -14,20 +14,38 @@ mkdir "$PROBE_HISTORY"
 cd "$fixture/repo"
 git init -q
 mkdir app tests
-echo '{"name":"fixture","version":"1.0.0","scripts":{"build":"node -e 0"}}' > app/package.json
+echo '{"name":"fixture","version":"1.0.0","scripts":{"build":"node build.cjs"}}' > app/package.json
 echo '{"name":"fixture","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"fixture","version":"1.0.0"}}}' > app/package-lock.json
+# Stand in for a browser: a detached child that would outlive its parent, but always expires by itself.
+cat > tests/detach.cjs <<'JS'
+const fs = require("node:fs");
+module.exports = scratch => {
+    const child = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 6000)"],
+        { detached: true, stdio: "ignore" });
+    child.unref();
+    const file = process.env.PROBE_RUNNING;
+    fs.writeFileSync(file + ".new", [scratch, process.ppid, process.pid, child.pid].join("\n") + "\n");
+    fs.renameSync(file + ".new", file);
+};
+JS
+cat > app/build.cjs <<'JS'
+if (process.env.PROBE_CASE === "build") {
+    require("../tests/detach.cjs")(require("node:path").dirname(__dirname));
+    setTimeout(() => {}, 4000);
+}
+JS
 for probe in window read-thread approval-style take-back reply-redraw; do
     cat > "tests/$probe.test.cjs" <<'JS'
 const fs = require("node:fs");
 const probe = require("node:path").basename(__filename, ".test.cjs");
 const scenario = process.env.PROBE_CASE;
 const history = process.env.PROBE_HISTORY + "/" + probe;
-if (scenario === "hang" && probe === "window") {
-    const child = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 6000)"],
-        { detached: true, stdio: "ignore" });
-    fs.writeFileSync(process.env.PROBE_HISTORY + "/pid", String(child.pid));
-    child.unref();
-    setTimeout(() => {}, 4000);
+if (probe === "window" && ["hang", "detached-success", "detached-failure", "oversized"].includes(scenario)) {
+    require("./detach.cjs")(process.cwd());
+    if (scenario === "hang" || scenario === "oversized") setTimeout(() => {}, 4000);
+    if (scenario === "detached-failure") process.exitCode = 23;
+    // More than the verifier accepts from one probe.
+    if (scenario === "oversized") process.stdout.write("x".repeat(2 * 1024 * 1024) + "\n");
 }
 if (scenario === "change-head" && probe === "reply-redraw") {
     require("node:child_process").execFileSync("git", ["-C", process.env.PROBE_FIXTURE, "update-ref", "HEAD", process.env.NEXT]);
@@ -68,6 +86,59 @@ expect_exit() {
     fi
 }
 
+# Every process and the private export recorded by detach.cjs must be gone when the runner returns.
+expect_clean() {
+    local scratch supervisor pids pid
+    if [[ ! -s $PROBE_RUNNING ]]; then
+        echo "$1 never started its detached child" >&2
+        failed=1
+        return
+    fi
+    { read -r scratch; read -r supervisor; mapfile -t pids; } < "$PROBE_RUNNING"
+    for pid in "$supervisor" "${pids[@]}"; do
+        if [[ -e /proc/$pid ]]; then
+            echo "$1 left process $pid running" >&2
+            failed=1
+        fi
+    done
+    if [[ -e $scratch ]]; then
+        echo "$1 left its private export" >&2
+        failed=1
+    fi
+}
+
+# Signal the runner, its supervisor or the whole group (Ctrl-C) while the detached child is running.
+expect_cancel() {
+    local scenario=$1 target=$2 signal=$3 expected=$4 name="$1-$2-$3" rc=0 job pid
+    export PROBE_RUNNING="$fixture/running-$name"
+    # Job control gives the runner its own process group and keeps INT enabled in the background.
+    set -m
+    PROBE_CASE="$scenario" bash "$runner" "$sha" &
+    job=$!
+    set +m
+    for _ in {1..200}; do
+        [[ ! -s $PROBE_RUNNING ]] || break
+        sleep 0.05
+    done
+    if [[ -s $PROBE_RUNNING ]]; then
+        pid=$job
+        if [[ $target == supervisor ]]; then
+            pid=$(sed -n 2p "$PROBE_RUNNING")
+            # Never signal a process that is not this fixture's supervisor.
+            grep -qaF tools/probe-timeout.py "/proc/$pid/cmdline"
+        elif [[ $target == group ]]; then
+            pid=-$job
+        fi
+        kill -s "$signal" -- "$pid"
+    fi
+    wait "$job" || rc=$?
+    echo "$name expected $expected, got $rc"
+    if [[ $rc != "$expected" ]]; then
+        failed=1
+    fi
+    expect_clean "$name"
+}
+
 # An extra directory argument must never select an external build.
 rc=0
 bash "$runner" "$sha" "$fixture" || rc=$?
@@ -81,12 +152,18 @@ expect_exit late "$sha" 19
 expect_exit complete "$sha" 0
 expect_exit replay "$sha" 1
 expect_exit wrong-report "$sha" 1
-PROBE_TIMEOUT_SECONDS=2 expect_exit hang "$sha" 124
-test -s "$PROBE_HISTORY/pid"
-if [[ -e "/proc/$(cat "$PROBE_HISTORY/pid")" ]]; then
-    echo "The detached fixture child survived the timeout" >&2
-    failed=1
-fi
+for case in hang:124 detached-success:0 detached-failure:23 oversized:1; do
+    export PROBE_RUNNING="$fixture/running-${case%:*}"
+    PROBE_TIMEOUT_SECONDS=2 expect_exit "${case%:*}" "$sha" "${case#*:}"
+    expect_clean "${case%:*}"
+done
+expect_cancel hang runner TERM 143
+expect_cancel hang runner INT 130
+expect_cancel hang supervisor TERM 143
+expect_cancel hang supervisor INT 130
+expect_cancel hang group INT 130
+expect_cancel build runner TERM 143
+expect_cancel build runner INT 130
 expect_exit change-head "$sha" 2
 test "$(git rev-parse HEAD)" = "$next"
 git update-ref HEAD "$sha" "$next"
