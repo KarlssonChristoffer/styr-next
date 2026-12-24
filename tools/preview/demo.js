@@ -104,8 +104,28 @@ document.querySelector("#reset").onclick=async ()=>{
  if(changed) history.replaceState(state,"");
  // Register after the window's pagehide checkpoint so even a blocked first write is discarded.
  window.addEventListener("pagehide",()=>{
+  // A native duplicate may still be away with a reference to this pin.
+  // Reset only this tab's recovery, never a sibling's separate pin.
+  const pins=new Set();
+  for(const key of Object.keys(sessionStorage)){
+   if(!key.startsWith(draftPrefix)) continue;
+   try {
+    const pin=JSON.parse(sessionStorage[key])?.picturePin;
+    if(pin) pins.add(draftPrefix+"picture-pin:"+pin);
+   } catch { /* Reset also discards damaged session records. */ }
+  }
   for(const storage of [localStorage,sessionStorage]){
    for(const key of Object.keys(storage)){
+    if(storage===localStorage && key.startsWith(draftPrefix+"picture-pin:")){
+     if(!pins.has(key)) continue;
+     try {
+      const pin=JSON.parse(storage[key]);
+      if(pin.state==="traversed"){
+       storage.setItem(key,JSON.stringify({...pin,state:"parked"}));
+       continue;
+      }
+     } catch { continue; }
+    }
     if(key.startsWith(draftPrefix) || key.startsWith("server-outgoing:"+scope+":")){
      storage.removeItem(key);
     }

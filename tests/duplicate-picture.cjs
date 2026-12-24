@@ -51,7 +51,7 @@ async function counts(page, seed = false) {
     open.onerror = () => reject(open.error);
   }), { scope, seed });
 }
-async function run(order, dir) {
+async function run(order, dir, crowded) {
   const ext = path.join(dir, "worker");
   mkdirSync(ext);
   writeFileSync(path.join(ext, "manifest.json"), JSON.stringify({ manifest_version: 3, name: "Test tab duplication",
@@ -79,12 +79,14 @@ async function run(order, dir) {
     await save(original, "initial");
     await show(writer);
     await save(writer, "shared");
+    if (crowded) await original.evaluate(() => sessionStorage.setItem("other", "x".repeat(3 * 1024 * 1024)));
     await box(original).fill("local");
     await original.locator(".composer input[type=file]").setInputFiles({ name: "test.gif", mimeType: "image/gif", buffer: bytes });
     await original.waitForFunction(() => Object.keys(sessionStorage).some(k => k.endsWith(":copy:chat") && JSON.parse(sessionStorage[k]).images.length));
     await original.reload();
     await verify(original);
     await writer.close();
+    if (crowded) assert.equal((await counts(original)).pins, 1, "Must exercise shared pins at quota");
     if (order === "fresh") {
       for (let i = 0; i < 4; i++) {
         await original.goto(origin + "/away");
@@ -138,6 +140,7 @@ async function run(order, dir) {
     assert(!(await counts(collector)).control, "Cleanup did not run");
     await collector.close();
     await back(last);
+    if (crowded) assert(await last.evaluate(() => sessionStorage.other.length === 3 * 1024 * 1024));
     await dismiss(last);
     await last.reload();
     await box(last).waitFor();
@@ -147,9 +150,10 @@ async function run(order, dir) {
 }
 
 (async () => {
-  for (const order of ["fresh", "clone-only", "original-only", "original-first", "clone-first", "reset"]) {
+  for (const crowded of [false, true]) for (const order of ["fresh", "clone-only", "original-only", "original-first", "clone-first", "reset"]) {
     const dir = mkdtempSync(path.join(require("node:os").tmpdir(), "hub-styr-duplicate-"));
-    try { await run(order, dir); }
+    console.log(crowded ? "crowded" : "normal", order);
+    try { await run(order, dir, crowded); }
     catch (error) {
       console.error(order, error.name, error.stack.split("\n").filter(line => line.includes("duplicate-picture.cjs:")).join("\n"));
       process.exitCode = 1;

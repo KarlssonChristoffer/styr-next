@@ -1,3 +1,4 @@
+import { expandCopy } from "./pictureCopy";
 import { checkpoint, forgetCheckpoint, MissingPicture, openPictures, pack, stagePicture, unpack } from "./pictureStore";
 import type { Picture } from "./styr.svelte";
 import type { Item } from "./types";
@@ -187,7 +188,7 @@ function takeClears() {
   return edits;
 }
 
-function resumeEdits() {
+async function resumeEdits() {
   const edits = takeClears();
   // pagehide is too late to update history. A matching marker without a
   // completed checkpoint means the tab could not save the image edit.
@@ -223,6 +224,7 @@ function resumeEdits() {
         continue;
       }
       if (!Array.isArray(images)) continue;
+      if (copy) await expandCopy(images);
       const base = stored.get(id);
       // An index can only address a picture in the exact revision it came from.
       const stale = !copy && (revision !== (base?.revision ?? null) || draftChanged(id));
@@ -290,7 +292,7 @@ export async function openDrafts(token: string) {
       // A damaged record must not prevent other threads opening or be silently overwritten.
     }
   }
-  resumeEdits();
+  await resumeEdits();
   return scope;
 }
 

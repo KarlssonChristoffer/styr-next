@@ -859,6 +859,9 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
     await box(a).fill("local version");
     const racing = scenario === "pin-race" || scenario === "pin-immediate";
     const big = scenario === "large-copy" || scenario === "away" || scenario === "blocked-pin" || racing;
+    // Exercise the shared reference path even when a single compact
+    // checkpoint would otherwise fit in an empty session.
+    if (big) await a.evaluate(() => sessionStorage.setItem("other-tab-data", "x".repeat(3 * 1024 * 1024)));
     if (scenario === "blocked-pin") {
       await a.evaluate(() => {
         const set = Storage.prototype.setItem;
