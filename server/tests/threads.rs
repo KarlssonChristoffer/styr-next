@@ -526,19 +526,86 @@ async fn sequential_approval_then_denial_with_the_same_engine_id() {
     assert!(said(&styr.done(&t).await).contains("second denied"));
 }
 
-#[tokio::test]
-async fn overlapping_request_ids_leave_no_decision_open() {
+/// Two requests open at once under one ID. Nobody can say which of them an answer is for, so none may be sent and nothing
+/// more may be asked by that agent. A restart keeps the reason, and the next agent can use the ID again.
+async fn overlapping_requests(prompt: &str, attempted: bool) {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
-    let t = styr.begin("overlap requests").await;
-    let items = styr.until(&t, "first", |_, i| !of(i, "ask").is_empty()).await;
-    let first = of(&items, "ask")[0]["request"].clone();
+    let t = styr.begin(prompt).await;
+    let request = open_ask(&styr.until(&t, "first", |_, i| open_ask(i).is_some()).await);
+    let first = if attempted {
+        block_input(&styr, &t, true).await;
+        let first = answering(&styr, &t, &request);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        on_its_way(&styr, &t, &request).await;
+        Some(first)
+    } else {
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        None
+    };
+    std::fs::write(dir.path().join("overlap"), "").unwrap();
+    let items = styr.until(&t, "overlap handled", |t, i| t["state"] == "failed" || of(i, "ask").len() > 1).await;
+    assert_eq!(of(&items, "ask").len(), 1, "the ambiguous ID was offered for another decision");
+    let failed = styr.thread(&t).await;
+    assert_eq!((&failed["state"], &failed["wants"]), (&json!("failed"), &Value::Null));
+    let error = failed["error"].as_str().unwrap();
+    assert!(error.contains("Check what ran before continuing."), "{error}");
+    assert!(!styr.threads.has_engine(&t).await);
+    if let Some(first) = first {
+        assert_eq!(within(10, "the attempted answer is refused", first).await.unwrap().0, 400);
+    }
+    // An agent that was still there would now read whatever was left for it.
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!dir.path().join("answered").exists(), "an answer reached the agent");
+    let refused = async |styr: &Styr| {
+        for path in ["answer", "v1/answer"] {
+            for stale in [request.as_deref().unwrap(), "shared"] {
+                let yes = json!({ "request": stale, "choice": "allow" });
+                assert_eq!(styr.post(&format!("/api/threads/{t}/{path}"), yes).await.0, 400);
+            }
+        }
+    };
+    refused(&styr).await;
+    let kept = ("gone".to_string(), attempted.then(|| "allow".to_string()));
+    let history = serde_json::to_string(&styr.items(&t).await).unwrap();
+    assert!(!history.contains("refused both"), "only what was observed may be claimed");
+    assert_eq!(on_disk(&dir), kept);
+
+    styr.server.abort();
+    styr.threads.shut_down().await;
+    let styr = Styr::start(&dir).await;
+    assert_eq!(on_disk(&dir), kept);
+    let after = styr.thread(&t).await;
+    assert_eq!((&after["state"], &after["error"]), (&json!("failed"), &failed["error"]));
+    refused(&styr).await;
+
+    styr.send(&t, "reuse request").await;
+    for (count, choice) in [(2, "deny"), (3, "allow")] {
+        let items = styr.until(&t, "next decision", |_, i| of(i, "ask").len() == count && open_ask(i).is_some()).await;
+        refused(&styr).await;
+        let answer = json!({ "request": open_ask(&items), "choice": choice });
+        assert_eq!(styr.post(&format!("/api/threads/{t}/v1/answer"), answer).await.0, 200);
+    }
     let items = styr.done(&t).await;
-    assert!(said(&items).contains("second denied"));
-    let reason = "Styr refused both questions because the agent used the same ID for both.";
-    assert!(of(&items, "note").iter().any(|note| note["text"] == reason));
-    assert!(open_ask(&items).is_none());
-    assert_eq!(styr.post(&format!("/api/threads/{t}/answer"), json!({"request":first,"choice":"allow"})).await.0, 400);
+    assert!(said(&items).contains("second allowed"));
+    let asks: Vec<_> = of(&items, "ask").iter().map(|a| a["status"].as_str().unwrap()).collect();
+    assert_eq!(asks, ["gone", "denied", "allowed"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_request_ids_end_the_agent() {
+    overlapping_requests("overlap requests", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hook_callback_with_the_id_of_an_open_question_ends_the_agent() {
+    overlapping_requests("overlap hook", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_request_ids_keep_the_attempted_choice() {
+    overlapping_requests("overlap requests", true).await;
 }
 
 /// Several windows at once: each call is in line for the thread's lock before the next is made, and none is let in until

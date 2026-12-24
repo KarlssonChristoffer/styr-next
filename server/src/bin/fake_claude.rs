@@ -175,17 +175,25 @@ impl Fake {
             }
         }
         self.wait(10)?;
-        if said == "reuse request" || said == "overlap requests" {
-            let first = json!({"command":"echo FIRST"});
-            if said == "overlap requests" {
-                say(
-                    json!({"type":"control_request","request_id":"shared","request":{"subtype":"can_use_tool","tool_name":"Bash","input":first}}),
-                );
-            } else {
-                self.ask_with_id("shared", "Bash", first, json!({}))?;
-            }
+        if said == "reuse request" {
+            self.ask_with_id("shared", "Bash", json!({"command":"echo FIRST"}), json!({}))?;
             let second = self.ask_with_id("shared", "Bash", json!({"command":"echo SECOND"}), json!({}))?;
             return self.text(if second["behavior"] == "allow" { "second allowed" } else { "second denied" });
+        }
+        if said == "overlap requests" || said == "overlap hook" {
+            // Every answer it gets is listed in `answered`. The second request comes when a file named `overlap` does.
+            BUSY.store(true, Ordering::Relaxed);
+            say(
+                json!({"type":"control_request","request_id":"shared","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo FIRST"}}}),
+            );
+            while !std::path::Path::new("overlap").exists() {
+                self.wait(10)?;
+            }
+            let more = if said == "overlap hook" { json!({"subtype":"hook_callback"}) } else { json!({}) };
+            self.ask_with_id("shared", "Bash", json!({"command":"echo SECOND"}), more)?;
+            // One answer cannot say which of the two it was for. The other still waits when the ID is used again.
+            let third = self.ask_with_id("shared", "Bash", json!({"command":"echo THIRD"}), json!({}))?;
+            return self.text(if third["behavior"] == "allow" { "third allowed" } else { "third denied" });
         }
         if has("kvar") {
             // Something left in the background asks, and nobody waits for it before the turn is done.
