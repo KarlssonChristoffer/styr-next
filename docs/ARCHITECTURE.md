@@ -74,7 +74,7 @@ The hook runs the installed `styr.exe --quit` and stops on any answer other than
 
 A person can choose to try again. Silent (`/S`) and passive (`/P`) runs abort without a question. The hook uses `WriteErrorToConsole` and `$PassiveMode` from Tauri's template, so check it when upgrading the Tauri CLI. A renamed macro fails the build. WebView2 may already have been installed when the hook stops. `tests/package.test.mjs` checks the source of the hook, not its behavior on Windows.
 
-Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The ordinary tests use private data folders without listening on ports. After `cargo build -p styrd`, run `cargo test -p styr --bin styr two_real_servers -- --ignored` to replace one real server with another on the same loopback port. CI does not run that test. The same job then runs only the ignored two-process startup test above on loopback. A failure or zero matching tests stops the upload.
+Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The ordinary tests use private data folders without listening on ports. In shell/src/main.rs the simulated servers advance a test clock at each poll and explicitly set a new port timestamp on replacement. A poll limit catches a missing timeout. The real two-server test and the installed command use the system clock. shell/tests/quit.rs checks the real command's exit code and time with a held lock. After `cargo build -p styrd`, run `cargo test -p styr --bin styr two_real_servers -- --ignored` to replace one real server with another on the same loopback port. CI does not run that test. The same job then runs only the ignored two-process startup test above on loopback. A failure or zero matching tests stops the upload.
 
 ## Evidence
 

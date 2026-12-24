@@ -62,7 +62,17 @@ fn quit(dir: &Path) -> Result<(), String> {
 /// The launcher holds startup.lock before the server owns lock. Both must stay free.
 /// A replacement may take over between polls, without an observable unlocked interval.
 fn stop_server(dir: &Path, wait: Duration, ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>) -> Result<(), String> {
-    let began = Instant::now();
+    poll_stop(dir, wait, ask, Instant::now, std::thread::sleep)
+}
+
+fn poll_stop(
+    dir: &Path,
+    wait: Duration,
+    ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>,
+    now: impl Fn() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> Result<(), String> {
+    let began = now();
     let mut free_since = None;
     let mut acknowledged = None;
     let startup = dir.join("startup.lock");
@@ -75,12 +85,13 @@ fn stop_server(dir: &Path, wait: Duration, ask: &dyn Fn(u16, &str, &str, &str) -
             acknowledged = None;
         }
         if !starting && released {
-            if free_since.get_or_insert_with(Instant::now).elapsed() >= QUIT_SETTLE {
+            let since = *free_since.get_or_insert_with(&now);
+            if now().duration_since(since) >= QUIT_SETTLE {
                 return Ok(());
             }
         } else {
             free_since = None;
-            if began.elapsed() >= wait {
+            if now().duration_since(began) >= wait {
                 return Err(format!("The Styr server is still using {}. Try again in a moment.", dir.display()));
             }
             if !starting
@@ -91,7 +102,7 @@ fn stop_server(dir: &Path, wait: Duration, ask: &dyn Fn(u16, &str, &str, &str) -
                 acknowledged = Some(record);
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        sleep(Duration::from_millis(50));
     }
 }
 
@@ -454,11 +465,43 @@ mod quit_tests {
             std::fs::write(self.dir.join("port"), port.to_string()).unwrap();
         }
 
+        // Make a distinct record even on file systems with coarse timestamps.
+        fn rewrite_same_port(&self) {
+            let (port, written) = port_record(&self.dir).unwrap();
+            self.write_port(port);
+            let file = std::fs::File::options().write(true).open(self.dir.join("port")).unwrap();
+            file.set_modified(written.unwrap() + Duration::from_secs(2)).unwrap();
+        }
+
         fn stop(&self, answer: impl Fn(u16, &str) -> Option<&'static str>) -> Result<(), String> {
-            stop_server(&self.dir, Duration::from_millis(800), &|port, _, path, token| {
+            self.stop_with_ticks(answer, |_| {})
+        }
+
+        fn stop_with_ticks(
+            &self,
+            answer: impl Fn(u16, &str) -> Option<&'static str>,
+            mut tick: impl FnMut(Duration),
+        ) -> Result<(), String> {
+            // Only polls advance time. Scheduling and disk latency cannot consume the next server's turn.
+            let began = Instant::now();
+            let clock = std::cell::Cell::new(began);
+            let mut polls = 0;
+            let ask = |port, _: &str, path: &str, token: &str| {
                 self.heard.borrow_mut().push((port, path.into(), token.into()));
                 answer(port, path).map(String::from)
-            })
+            };
+            poll_stop(
+                &self.dir,
+                Duration::from_millis(800),
+                &ask,
+                || clock.get(),
+                |step| {
+                    polls += 1;
+                    assert!(polls <= 40, "stop loop failed to settle or time out");
+                    clock.set(clock.get() + step);
+                    tick(clock.get().duration_since(began));
+                },
+            )
         }
 
         /// Which ports were asked to stop, each time with the key.
@@ -517,9 +560,8 @@ mod quit_tests {
                 server.let_go();
                 if asked.get() == 1 {
                     // Both lock transitions happen between polls. A real server takes longer than this to leave.
-                    std::thread::sleep(Duration::from_millis(50));
                     server.hold();
-                    server.write_port(1);
+                    server.rewrite_same_port();
                 }
                 return Some(DONE);
             }
@@ -540,8 +582,7 @@ mod quit_tests {
             }
             checks.set(checks.get() + 1);
             if checks.get() == 1 {
-                std::thread::sleep(Duration::from_millis(50));
-                server.write_port(1);
+                server.rewrite_same_port();
             }
             Some(STYR)
         });
@@ -556,8 +597,7 @@ mod quit_tests {
         let left = std::cell::Cell::new(false);
         let stopped = server.stop(|_, path| {
             if path == "/api/quit" {
-                std::thread::sleep(Duration::from_millis(50));
-                server.write_port(1);
+                server.rewrite_same_port();
                 left.set(true);
                 return Some(DONE);
             }
@@ -642,29 +682,27 @@ mod quit_tests {
     #[test]
     fn a_new_owner_can_reuse_a_port_after_an_observed_unlock() {
         let server = Server::new("reuse", Some(1));
-        let replacement: RefCell<Option<std::thread::JoinHandle<std::fs::File>>> = RefCell::new(None);
-        let stopped = stop_server(&server.dir, Duration::from_secs(3), &|_, _, path, _| {
-            if path == "/health" {
-                return Some(STYR.into());
-            }
-            if let Some(worker) = replacement.take() {
-                drop(worker.join().unwrap());
-            } else {
-                let startup = try_guard(&server.dir.join("startup.lock")).unwrap().unwrap();
+        let mut startup = None;
+        let stopped = server.stop_with_ticks(
+            |_, path| {
+                if path == "/health" {
+                    return Some(STYR);
+                }
                 server.let_go();
-                let lock = server.dir.join("lock");
-                replacement.replace(Some(std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(300));
-                    let owner = std::fs::File::options().write(true).open(lock).unwrap();
-                    owner.lock().unwrap();
-                    drop(startup);
-                    owner
-                })));
-            }
-            Some(DONE.into())
-        });
+                Some(DONE)
+            },
+            |at| match at.as_millis() {
+                // One poll sees the free lifetime lock while a replacement is starting.
+                50 => startup = Some(try_guard(&server.dir.join("startup.lock")).unwrap().unwrap()),
+                100 => {
+                    server.hold();
+                    drop(startup.take());
+                }
+                _ => {}
+            },
+        );
         assert_eq!(stopped, Ok(()));
-        assert!(replacement.into_inner().is_none());
+        assert_eq!(server.told_to_stop(), [1, 1]);
     }
 
     #[test]
@@ -699,7 +737,10 @@ mod quit_tests {
     #[test]
     fn a_yes_without_letting_go_is_a_failure() {
         let server = Server::new("yes", Some(1));
-        assert!(server.stop(|_, path| Some(if path == "/health" { STYR } else { DONE })).is_err());
+        let mut elapsed = Duration::ZERO;
+        let stopped = server.stop_with_ticks(|_, path| Some(if path == "/health" { STYR } else { DONE }), |at| elapsed = at);
+        assert!(stopped.is_err());
+        assert_eq!(elapsed, Duration::from_millis(800));
         assert_eq!(server.told_to_stop(), [1]);
     }
 
@@ -758,20 +799,19 @@ mod quit_tests {
     fn a_server_that_starts_during_the_wait_is_stopped_too() {
         let server = Server::new("again", None);
         server.let_go();
-        std::thread::scope(|s| {
-            let dir = server.dir.clone();
-            s.spawn(move || {
-                std::thread::sleep(Duration::from_millis(200));
-                let file = std::fs::File::options().write(true).open(dir.join("lock")).unwrap();
-                // As the server does: whoever looks holds it for a blink.
-                while file.try_lock().is_err() {
-                    std::thread::sleep(Duration::from_millis(5));
+        let mut elapsed = Duration::ZERO;
+        let stopped = server.stop_with_ticks(
+            |_, _| None,
+            |at| {
+                elapsed = at;
+                match at.as_millis() {
+                    200 => server.hold(),
+                    600 => server.let_go(),
+                    _ => {}
                 }
-                std::thread::sleep(Duration::from_millis(400));
-            });
-            let began = Instant::now();
-            assert_eq!(server.stop(|_, _| None), Ok(()));
-            assert!(began.elapsed() >= Duration::from_millis(1100), "returned after {:?}", began.elapsed());
-        });
+            },
+        );
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(elapsed, Duration::from_millis(600) + QUIT_SETTLE);
     }
 }
