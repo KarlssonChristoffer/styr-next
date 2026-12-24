@@ -4,9 +4,14 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-pub struct Store(Mutex<Connection>);
+/// The database, and the highest row number given out. A row SQLite refused has one too, so nothing else gets it.
+pub struct Store(Mutex<Connection>, AtomicI64);
+
+/// The highest number SQLite has given a row, also one that is gone.
+const HIGHEST: &str = "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'items'";
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -38,7 +43,8 @@ impl Store {
         if !db.query_row(marker, [], |row| row.get::<_, bool>(0))? {
             db.execute("ALTER TABLE threads ADD COLUMN answer_unconfirmed INTEGER NOT NULL DEFAULT 0", [])?;
         }
-        Ok(Self(Mutex::new(db)))
+        let highest = db.query_row(HIGHEST, [], |row| row.get(0))?;
+        Ok(Self(Mutex::new(db), AtomicI64::new(highest)))
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -116,16 +122,65 @@ impl Store {
 
     /// Adds an item and gives it its number.
     pub fn add_item(&self, thread: &str, item: &mut Item) -> Result<()> {
-        Self::insert_item(&self.db(), thread, item)
+        self.insert_item(&self.db(), thread, item)
     }
 
-    fn insert_item(db: &Connection, thread: &str, item: &mut Item) -> Result<()> {
-        let added = db
-            .prepare_cached("INSERT INTO items (thread, data) VALUES (?1, ?2)")?
-            .execute(params![thread, serde_json::to_string(item)?])?;
+    fn insert_item(&self, db: &Connection, thread: &str, item: &mut Item) -> Result<()> {
+        let sql = "INSERT INTO items (id, thread, data)
+                   VALUES (1 + max(?3, (SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'items')), ?1, ?2)";
+        let known = self.1.load(Ordering::SeqCst);
+        let added = db.prepare_cached(sql)?.execute(params![thread, serde_json::to_string(item)?, known])?;
         anyhow::ensure!(added == 1, "Styr could not save the item.");
         item.id = db.last_insert_rowid();
+        self.1.fetch_max(item.id, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// A number for a row that could not be saved. It is higher than every row before it and never given to another, so the row
+    /// can be saved later in its right place.
+    pub(crate) fn number(&self) -> i64 {
+        let db = self.db();
+        // On a disk that cannot even be read, what this server has given out is enough.
+        self.1.fetch_max(db.query_row(HIGHEST, [], |row| row.get(0)).unwrap_or(0), Ordering::SeqCst);
+        1 + self.1.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Saves a row that already has its number. Doing it again changes nothing, also when SQLite said no but had saved it.
+    pub(crate) fn save_numbered(&self, thread: &str, item: &Item) -> Result<()> {
+        Self::insert_numbered(&self.db(), thread, item)
+    }
+
+    fn insert_numbered(db: &Connection, thread: &str, item: &Item) -> Result<()> {
+        let sql = "INSERT INTO items (id, thread, data) VALUES (?1, ?2, ?3)
+                   ON CONFLICT (id) DO UPDATE SET data = excluded.data WHERE thread = excluded.thread";
+        let changed = db.prepare_cached(sql)?.execute(params![item.id, thread, serde_json::to_string(item)?])?;
+        anyhow::ensure!(changed == 1, "Styr could not save the item.");
+        Ok(())
+    }
+
+    /// Saves the warning about an unread answer and with `last` clears the marker that stands for it, both or neither. Otherwise a
+    /// restart in between would warn again.
+    pub(crate) fn save_warning(&self, thread: &str, item: &Item, last: bool) -> Result<()> {
+        let mut db = self.db();
+        let both = db.transaction()?;
+        if let Err(e) = Self::insert_numbered(&both, thread, item) {
+            // Nothing of it is there. Ended like any single write, so a trigger that counts refusals keeps its count.
+            both.commit().ok();
+            return Err(e);
+        }
+        if last {
+            let clear = "UPDATE threads SET data = json_remove(data, '$.answer_unconfirmed'), answer_unconfirmed = 0 WHERE id = ?1";
+            anyhow::ensure!(both.execute(clear, [thread])? == 1, "Styr could not save the answer warning.");
+        }
+        both.commit()?;
+        Ok(())
+    }
+
+    /// Whether SQLite said no to this row alone, so that another may still be saved. A full or broken disk refuses them all.
+    pub(crate) fn refused_only_this(error: &anyhow::Error) -> bool {
+        use rusqlite::ErrorCode::{ConstraintViolation, TooBig};
+        let code = error.downcast_ref::<rusqlite::Error>().map(rusqlite::Error::sqlite_error_code);
+        code.is_none_or(|code| matches!(code, Some(ConstraintViolation | TooBig)))
     }
 
     pub fn save_item(&self, item: &Item) -> Result<()> {
@@ -178,7 +233,7 @@ impl Store {
         let mut db = self.db();
         let all = db.transaction()?;
         all.prepare_cached("DELETE FROM items WHERE id = ?1")?.execute([item.id])?;
-        Self::insert_item(&all, thread, &mut moved)?;
+        self.insert_item(&all, thread, &mut moved)?;
         all.commit()?;
         Ok(moved)
     }
@@ -219,7 +274,7 @@ impl Store {
             }
             Self::update_item(&tx, &item)?;
         }
-        Self::insert_item(&tx, &thread.id, &mut notice)?;
+        self.insert_item(&tx, &thread.id, &mut notice)?;
         thread.unsent = Self::count_unsent(&tx, &thread.id)?;
         Self::update_thread(&tx, thread)?;
         tx.commit()?;
@@ -293,7 +348,7 @@ impl Store {
     pub fn take_message(&self, thread: &str, item: &mut Item, pictures: &[Image]) -> Result<bool> {
         let mut db = self.db();
         let all = db.transaction()?;
-        let new = Self::insert_message(&all, thread, item, pictures)?;
+        let new = self.insert_message(&all, thread, item, pictures)?;
         if !new {
             let Body::User { uuid, text, .. } = &item.body else { anyhow::bail!("Message not found.") };
             anyhow::ensure!(
@@ -363,7 +418,7 @@ impl Store {
         let uuid = uuid.clone();
         let mut db = self.db();
         let all = db.transaction()?;
-        if !Self::insert_message(&all, &thread.id, item, pictures)? {
+        if !self.insert_message(&all, &thread.id, item, pictures)? {
             let Body::User { text, .. } = &item.body else { anyhow::bail!("Message not found.") };
             return Self::creation_receipt(&all, &uuid, text, pictures);
         }
@@ -373,7 +428,7 @@ impl Store {
         Ok(None)
     }
 
-    fn insert_message(db: &Connection, thread: &str, item: &mut Item, pictures: &[Image]) -> Result<bool> {
+    fn insert_message(&self, db: &Connection, thread: &str, item: &mut Item, pictures: &[Image]) -> Result<bool> {
         let Body::User { uuid, images, .. } = &mut item.body else { return Ok(false) };
         if db.execute("INSERT OR IGNORE INTO sent (uuid, thread) VALUES (?1, ?2)", params![*uuid, thread])? == 0 {
             return Ok(false);
@@ -381,7 +436,7 @@ impl Store {
         for p in pictures {
             images.push(Self::insert_image(db, &p.media, &p.bytes)?);
         }
-        Self::insert_item(db, thread, item)?;
+        self.insert_item(db, thread, item)?;
         Ok(true)
     }
 
@@ -394,7 +449,7 @@ impl Store {
         // Keep every earlier ID one lookup away, even through repeated retries and restarts.
         tx.execute("UPDATE replacements SET latest = ?1 WHERE thread = ?2 AND latest = ?3", params![uuid, thread, previous])?;
         tx.execute("INSERT INTO replacements (uuid, thread, latest) VALUES (?1, ?2, ?3)", params![previous, thread, uuid])?;
-        Self::insert_item(&tx, thread, item)?;
+        self.insert_item(&tx, thread, item)?;
         let removed = tx.execute("DELETE FROM items WHERE thread = ?1 AND id = ?2", params![thread, old])?;
         anyhow::ensure!(removed == 1, "This message is no longer available.");
         let unsent = Self::count_unsent(&tx, thread)?;
@@ -503,10 +558,10 @@ mod tests {
                 // Other threads share the table, their items in between the measured ones.
                 for n in 0..size.max(2_000) {
                     if n < size {
-                        Store::insert_item(&all, "measured", &mut item(n))?;
+                        store.insert_item(&all, "measured", &mut item(n))?;
                     }
                     if n < 2_000 {
-                        Store::insert_item(&all, &format!("other-{}", n % 20), &mut item(n))?;
+                        store.insert_item(&all, &format!("other-{}", n % 20), &mut item(n))?;
                     }
                 }
                 all.commit()?;
