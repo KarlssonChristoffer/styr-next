@@ -286,8 +286,21 @@ async fn a_message_is_sent_also_when_nothing_can_be_remembered() -> Result<()> {
     styr.send(&id, "edit files").await?;
     styr.rest(&id, 2).await?;
     assert_eq!(std::fs::read(place(dir.path(), &id).join("README.md"))?, b"changed by the agent", "it was sent");
+    // Nothing could be written about it either. A message without a point is shown as one that cannot be undone.
+    assert_eq!(styr.undo(&id).await?["points"], json!([]));
+
+    // With the store in place again the next message has a point, and so has a reason when only the snapshot fails.
+    std::fs::remove_file(&store)?;
+    styr.send(&id, "hej").await?;
+    styr.rest(&id, 3).await?;
+    assert!(styr.undo(&id).await?["points"][0]["missing"].is_null());
+    std::fs::remove_dir_all(store.join("objects"))?;
+    std::fs::write(store.join("objects"), "")?;
+    std::fs::write(place(dir.path(), &id).join("new.txt"), "new")?;
+    styr.send(&id, "hej").await?;
+    styr.rest(&id, 4).await?;
     let undo = styr.undo(&id).await?;
-    assert!(undo["points"].as_array().is_some_and(|p| p.last().is_some_and(|p| p["missing"].is_string())), "{undo}");
+    assert!(undo["points"][1]["missing"].as_str().is_some_and(|why| why.contains("could not save the files")), "{undo}");
     styr.quit().await
 }
 
@@ -312,10 +325,19 @@ async fn killed_halfway_nothing_is_lost() -> Result<()> {
         let whole = all_in(&copy)?;
         let point = styr.undo(&id).await?["points"][0].clone();
         let look = styr.look(&id, &point).await?;
+        let store = dir.path().join("project/.git/worktrees").join(styrd::copy::name(&id)).join("styr-undo");
+        let aside = || {
+            std::fs::read_dir(&store)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("old-"))
+                .count()
+        };
+        let earlier = aside();
         let kill = async {
-            let store = dir.path().join("project/.git/worktrees").join(styrd::copy::name(&id)).join("styr-undo");
             // From when the first file is moved, so most rounds end halfway.
-            while !std::fs::read_dir(&store).is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("old-")))) {
+            while aside() == earlier {
                 tokio::time::sleep(Duration::from_micros(200)).await;
             }
             tokio::time::sleep(Duration::from_micros(round * 700)).await;
@@ -335,7 +357,7 @@ async fn killed_halfway_nothing_is_lost() -> Result<()> {
         if !paths(&look).is_empty() {
             styr.back(&id, &before, &look).await?;
         }
-        assert_eq!(all_in(&copy)?, whole, "round {round}");
+        assert!(all_in(&copy)? == whole, "round {round} did not come back byte for byte");
         let look = styr.look(&id, &point).await?;
         styr.back(&id, &point, &look).await?;
         assert_eq!(std::fs::read(copy.join("src/7.txt"))?, b"first 7");

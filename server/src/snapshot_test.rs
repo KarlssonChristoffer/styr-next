@@ -1,0 +1,491 @@
+use super::*;
+
+struct Place {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    copy: Copy,
+}
+
+const THREAD: &str = "0190-thread";
+
+fn git(at: &Path, args: &[&str]) {
+    let mut git = Command::new("git");
+    git.args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "gc.auto=0", "-c", "maintenance.auto=false"]).args(args);
+    let out = git.current_dir(at).output().expect("git");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn put(root: &Path, name: &str, content: impl AsRef<[u8]>) {
+    let path = root.join(name);
+    fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+    fs::write(path, content).expect("a file");
+}
+
+/// A project with one commit and a copy of it for the thread.
+fn place(files: &[(&str, &str)]) -> Place {
+    place_in("project", files)
+}
+
+fn place_in(project: &str, files: &[(&str, &str)]) -> Place {
+    let dir = tempfile::tempdir().expect("a folder");
+    let project = dir.path().join(project);
+    fs::create_dir_all(&project).expect("a folder");
+    git(&project, &["init", "--quiet"]);
+    for (name, content) in files {
+        put(&project, name, content);
+    }
+    git(&project, &["-c", "core.autocrlf=false", "add", "-A", "-f"]);
+    git(&project, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
+    let name = copy::name(THREAD);
+    let root = project.join(".claude").join("worktrees").join(&name);
+    git(&project, &["worktree", "add", "--quiet", "-b", &name, root.to_str().expect("a path")]);
+    let copy = Copy::of(THREAD, &root).expect("the copy");
+    assert!(copy.whole());
+    Place { _dir: dir, root, copy }
+}
+
+impl Place {
+    fn take(&self) -> String {
+        self.copy.commit(self.copy.take(&Point::default()).expect("a snapshot")).expect("a point")
+    }
+
+    fn back(&self, id: &str) -> Result<String> {
+        let look = self.copy.look(id)?;
+        let (before, changes) = self.copy.back(id, &look.seen, 1)?;
+        assert_eq!(changes, look.files.len());
+        self.copy.finish(&before, 1)?;
+        Ok(before)
+    }
+
+    fn changes(&self, id: &str) -> Vec<(&'static str, String)> {
+        self.copy.look(id).expect("a look").files.into_iter().map(|f| (f.what, f.path)).collect()
+    }
+
+    fn all(&self) -> BTreeMap<String, String> {
+        all(&self.root)
+    }
+}
+
+/// Everything in a folder with its content, permissions and links, but not Git's own.
+fn all(root: &Path) -> BTreeMap<String, String> {
+    fn walk(root: &Path, at: &Path, found: &mut BTreeMap<String, String>) {
+        for entry in fs::read_dir(at).expect("a folder") {
+            let path = entry.expect("an entry").path();
+            let name = String::from_utf8_lossy(&bytes(path.strip_prefix(root).expect("inside").into())).replace('\\', "/");
+            let about = fs::symlink_metadata(&path).expect("there");
+            if name == ".git" {
+                continue;
+            }
+            if about.is_symlink() {
+                found.insert(name, format!("link {:?}", fs::read_link(&path).expect("a link")));
+            } else if about.is_dir() {
+                walk(root, &path, found);
+            } else {
+                found.insert(name, format!("{:o} {:?}", mode(&about), fs::read(&path).expect("a file")));
+            }
+        }
+    }
+    let mut found = BTreeMap::new();
+    walk(root, root, &mut found);
+    found
+}
+
+#[test]
+fn every_byte_comes_back_whatever_the_project_asks_git_to_do() {
+    let marker = tempfile::tempdir().expect("a folder");
+    let ran = marker.path().join("ran");
+    let place = place(&[(".gitattributes", "* text=auto eol=crlf\n*.bin filter=evil\n*.id ident\n"), ("a.txt", "one\n"), ("x.bin", "raw")]);
+    let evil = format!("touch '{}'; tr a-z A-Z", ran.display().to_string().replace('\\', "/"));
+    let project = place.root.ancestors().nth(3).expect("the project").to_path_buf();
+    for (name, value) in [
+        ("filter.evil.clean", &evil),
+        ("filter.evil.smudge", &evil),
+        ("filter.evil.required", &"true".into()),
+        ("core.fsmonitor", &evil),
+        ("core.hooksPath", &marker.path().display().to_string()),
+    ] {
+        git(&project, &["config", name, value]);
+    }
+    for hook in ["post-index-change", "reference-transaction", "post-checkout", "fsmonitor-watchman"] {
+        put(marker.path(), hook, format!("#!/bin/sh\ntouch '{}'\n", ran.display().to_string().replace('\\', "/")));
+        set_mode(&marker.path().join(hook), 0o755).expect("a hook");
+    }
+    put(&place.root, "a.txt", "mixed\r\nlines\nand \r alone");
+    put(&place.root, "x.bin", b"\0\x01\xff\r\n");
+    put(&place.root, "y.id", "$Id$ $Id: something $");
+    let first = place.all();
+    let id = place.take();
+    for name in ["a.txt", "x.bin", "y.id"] {
+        put(&place.root, name, "other\n");
+    }
+    let second = place.all();
+    let before = place.back(&id).expect("back");
+    assert_eq!(place.all(), first);
+    place.back(&before).expect("forward");
+    assert_eq!(place.all(), second);
+    assert!(!ran.exists(), "a program from the project ran");
+}
+
+#[test]
+fn ignored_files_are_never_touched_whenever_they_were_ignored() {
+    let place = place(&[(".gitignore", "*.log\nbuild/\n"), ("kept.log", "tracked all the same"), ("a.txt", "a")]);
+    for (name, text) in [("b.log", "ignored"), ("build/deep/out", "ignored"), ("some/only.log", "ignored"), ("mine.txt", "untracked")] {
+        put(&place.root, name, text);
+    }
+    let id = place.take();
+    put(&place.root, "kept.log", "changed");
+    put(&place.root, "b.log", "changed too");
+    put(&place.root, "some/new.txt", "beside an ignored one");
+    // Now other files are ignored than then.
+    put(&place.root, ".gitignore", "mine.txt\n*.new\n");
+    put(&place.root, "mine.txt", "changed while ignored");
+    put(&place.root, "c.new", "new and ignored");
+    let second = place.all();
+    let look = place.copy.look(&id).expect("a look");
+    let kept: Vec<_> = look.kept.iter().map(|k| k.path.as_str()).collect();
+    assert_eq!(kept, ["b.log", "build/deep/out", "some/only.log"], "ignored then, so not known: {look:?}");
+    let want = [("change", ".gitignore"), ("change", "kept.log"), ("change", "mine.txt"), ("remove", "some/new.txt")];
+    assert_eq!(place.changes(&id), want.map(|(a, b)| (a, b.to_string())));
+    let before = place.back(&id).expect("back");
+    let now = place.all();
+    assert!(
+        now["mine.txt"].ends_with(&format!("{:?}", b"untracked")) && now["kept.log"].ends_with(&format!("{:?}", b"tracked all the same"))
+    );
+    for name in ["b.log", "build/deep/out", "some/only.log", "c.new"] {
+        assert_eq!(now[name], second[name], "{name}");
+    }
+    place.back(&before).expect("forward");
+    assert_eq!(place.all(), second);
+}
+
+#[test]
+fn other_git_projects_and_large_files_are_left_and_told() {
+    let place = place(&[("a.txt", "a")]);
+    let inner = place.root.join("inner");
+    fs::create_dir(&inner).expect("a folder");
+    git(&inner, &["init", "--quiet"]);
+    put(&inner, "work.txt", "not saved anywhere");
+    let id = place.take();
+    put(&place.root, "a.txt", "b");
+    put(&inner, "work.txt", "newer");
+    // Takes no room, but counts as large.
+    File::create(place.root.join("huge")).and_then(|f| f.set_len(LARGE + 1)).expect("a large file");
+    let look = place.copy.look(&id).expect("a look");
+    assert_eq!(look.kept.iter().map(|k| k.path.as_str()).collect::<Vec<_>>(), ["huge", "inner"], "{look:?}");
+    place.back(&id).expect("back");
+    assert_eq!(fs::read(inner.join("work.txt")).expect("there"), b"newer");
+    assert_eq!(fs::metadata(place.root.join("huge")).expect("there").len(), LARGE + 1);
+    assert_eq!(fs::read(place.root.join("a.txt")).expect("there"), b"a");
+}
+
+#[test]
+fn what_is_in_the_way_and_not_known_stops_all_of_it() {
+    let place = place(&[(".gitignore", "*.log\n"), ("a.txt", "a"), ("thing", "a file")]);
+    let id = place.take();
+    fs::remove_file(place.root.join("thing")).expect("gone");
+    put(&place.root, "thing/secret.log", "ignored, in a folder where the file was");
+    put(&place.root, "a.txt", "b");
+    let before = place.all();
+    let why = place.copy.look(&id).expect_err("in the way").to_string();
+    assert!(why.contains("thing/secret.log is in the way"), "{why}");
+    assert_eq!(place.all(), before);
+}
+
+#[test]
+fn a_damaged_or_forged_point_changes_nothing() {
+    let place = place(&[("a.txt", "a")]);
+    let id = place.take();
+    let point = place.copy.store.join("points").join(&id);
+    let whole = fs::read(&point).expect("a point");
+    let outside = place._dir.path().join("outside");
+    fs::write(&outside, "safe").expect("a file");
+    put(&place.root, "a.txt", "b");
+    let before = place.all();
+    let line = whole.iter().position(|b| *b == b'\n').expect("a line") + 1;
+    let blob = "a".repeat(40);
+    for bad in ["../../../../outside", "/etc/passwd", "a/../../b", ".git/config", "sub/.GIT/hooks/x", "a//b", ""] {
+        let forged = [&whole[..line], format!("f 420 {blob}\t{bad}\0end\t\0").as_bytes()].concat();
+        fs::write(&point, forged).expect("a point");
+        assert!(place.copy.look(&id).is_err(), "{bad}");
+    }
+    for end in (line..whole.len() - 1).step_by(3) {
+        fs::write(&point, &whole[..end]).expect("a point");
+        assert!(place.copy.look(&id).is_err(), "cut at {end}");
+    }
+    // The list is fine, but the content has gone.
+    fs::write(&point, String::from_utf8(whole).expect("text").replacen("a.txt", "b.txt", 1)).expect("a point");
+    fs::write(&point, [format!("{{\"at\":0,\"back\":false}}\nf 420 {blob}\ta.txt\0end\t\0")].concat()).expect("a point");
+    let look = place.copy.look(&id).expect("a look");
+    let why = place.copy.back(&id, &look.seen, 1).expect_err("no content").to_string();
+    assert!(why.starts_with("Nothing was put back."), "{why}");
+    assert_eq!(place.all(), before);
+    assert_eq!(fs::read(outside).expect("there"), b"safe");
+    assert!(place.copy.points().expect("points").iter().all(|p| !p.back), "and nothing says that it was cut off");
+}
+
+#[test]
+fn only_the_newest_points_are_kept_with_all_they_need() {
+    let place = place(&[("a.txt", "0")]);
+    let mut ids = vec![];
+    for n in 1..=MANY {
+        put(&place.root, "a.txt", format!("version {n}"));
+        ids.push(place.take());
+    }
+    // A snapshot on its way holds the cleaning up, since nothing else knows what it needs.
+    let waiting = place.copy.take(&Point::default()).expect("a snapshot");
+    place.copy.tidy().expect("nothing");
+    assert_eq!(place.copy.points().expect("points").len(), MANY);
+    drop(waiting);
+    place.copy.tidy().expect("tidy");
+    assert_eq!(place.copy.points().expect("points").len(), KEPT);
+    assert!(place.copy.look(&ids[0]).expect_err("gone").to_string().contains("no longer there"));
+    let objects =
+        fs::read_dir(place.copy.store.join("objects")).expect("objects").flatten().flat_map(|d| fs::read_dir(d.path())).flatten().count();
+    assert!(objects <= KEPT + 1, "{objects} objects");
+    for (n, id) in ids.iter().enumerate().skip(MANY - KEPT).filter(|(n, _)| n + 1 < MANY) {
+        place.back(id).expect("back");
+        assert_eq!(fs::read(place.root.join("a.txt")).expect("there"), format!("version {}", n + 1).as_bytes());
+    }
+}
+
+#[test]
+fn another_threads_copy_or_a_folder_that_only_looks_like_one_is_not_ours() {
+    let place = place(&[("a.txt", "a")]);
+    let project = place.root.ancestors().nth(3).expect("the project");
+    assert!(Copy::of("another-1234", &place.root).is_none());
+    assert!(Copy::of(THREAD, project).is_none());
+    fs::remove_file(place.root.join(".git")).expect("gone");
+    assert!(Copy::of(THREAD, &place.root).is_none());
+    git(&place.root, &["init", "--quiet"]);
+    assert!(Copy::of(THREAD, &place.root).is_none(), "a project of its own at the same path");
+}
+
+#[test]
+fn strange_and_long_names() {
+    // The name of the project is part of a list of paths that Git reads.
+    let place = place_in(if cfg!(windows) { "a;b 'c' å" } else { "a:b;\"c\" \\ å" }, &[("a.txt", "a")]);
+    let long = format!("{}/{}/{}.txt", "long".repeat(30), "er".repeat(40), "name".repeat(20));
+    let mut names = vec!["-n", "with space", "åäö", "#x", "!y", "'q'", long.as_str(), "a.txt/../b.txt"];
+    if cfg!(unix) {
+        names.extend(["new\nline", "\"quoted\"", "back\\slash", "end\r", "tab\tin", "*?["]);
+    }
+    for name in &names {
+        let path = name
+            .split('/')
+            .fold(place.copy.root.clone(), |p, part| if part == ".." { p.parent().expect("a folder").into() } else { p.join(part) });
+        fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+        fs::write(path, format!("in {name}")).expect("a file");
+    }
+    #[cfg(unix)]
+    fs::write(place.root.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff\xfe")), "no words").expect("a file");
+    let first = all(&place.copy.root);
+    let id = place.take();
+    for entry in fs::read_dir(&place.copy.root).expect("a folder").flatten().filter(|e| e.file_name() != ".git") {
+        if entry.path().is_dir() { fs::remove_dir_all(entry.path()) } else { fs::remove_file(entry.path()) }.expect("gone");
+    }
+    let before = place.back(&id).expect("back");
+    assert_eq!(all(&place.copy.root), first);
+    place.back(&before).expect("forward");
+    assert!(place.all().is_empty());
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_link_is_put_back_and_never_followed() {
+        let place = place(&[("dir/a.txt", "a"), ("b.txt", "b")]);
+        let outside = place._dir.path().join("outside");
+        put(&outside, "a.txt", "theirs");
+        put(&outside, "c.txt", "theirs");
+        symlink("/nowhere/at/all", place.root.join("broken")).expect("a link");
+        symlink(outside.join("c.txt"), place.root.join("out")).expect("a link");
+        let first = place.all();
+        let id = place.take();
+        // A folder becomes a link out of the copy, a link a file, and a file a link.
+        fs::remove_dir_all(place.root.join("dir")).expect("gone");
+        symlink(&outside, place.root.join("dir")).expect("a link");
+        fs::remove_file(place.root.join("out")).expect("gone");
+        put(&place.root, "out", "a file now");
+        fs::remove_file(place.root.join("b.txt")).expect("gone");
+        symlink(outside.join("c.txt"), place.root.join("b.txt")).expect("a link");
+        let second = place.all();
+        let before = place.back(&id).expect("back");
+        assert_eq!(place.all(), first);
+        place.back(&before).expect("forward");
+        assert_eq!(place.all(), second);
+        assert_eq!(all(&outside).len(), 2);
+        assert!(all(&outside).values().all(|v| v.ends_with(&format!("{:?}", b"theirs"))));
+    }
+
+    #[test]
+    fn another_name_for_a_file_outside_keeps_its_content() {
+        let place = place(&[("a.txt", "a")]);
+        let id = place.take();
+        let outside = place._dir.path().join("outside");
+        fs::write(&outside, "theirs").expect("a file");
+        fs::remove_file(place.root.join("a.txt")).expect("gone");
+        fs::hard_link(&outside, place.root.join("a.txt")).expect("another name");
+        place.back(&id).expect("back");
+        assert_eq!(fs::read(outside).expect("there"), b"theirs");
+        assert_eq!(fs::read(place.root.join("a.txt")).expect("there"), b"a");
+    }
+
+    #[test]
+    fn if_one_file_is_stuck_all_are_moved_back() {
+        let place = place(&[("a.txt", "a"), ("dir/b.txt", "b"), ("z.txt", "z")]);
+        let id = place.take();
+        for name in ["a.txt", "dir/b.txt", "z.txt", "new/c.txt"] {
+            put(&place.root, name, "work");
+        }
+        let before = place.all();
+        set_mode(&place.root.join("dir"), 0o555).expect("a locked folder");
+        // The administrator may move anything, so this proves nothing for one.
+        let locked = fs::write(place.root.join("dir/try"), "").is_err();
+        if locked {
+            let look = place.copy.look(&id).expect("a look");
+            let why = place.copy.back(&id, &look.seen, 1).expect_err("stuck").to_string();
+            assert!(why.starts_with("Nothing was put back.") && why.contains("dir/b.txt"), "{why}");
+            assert_eq!(place.all(), before);
+            assert!(place.copy.points().expect("points").iter().all(|p| !p.back));
+        }
+        set_mode(&place.root.join("dir"), 0o755).expect("unlocked");
+        fs::remove_file(place.root.join("dir/try")).ok();
+        place.back(&id).expect("back");
+        assert_eq!(fs::read(place.root.join("dir/b.txt")).expect("there"), b"b");
+    }
+
+    /// Any edits at all, there and back again. Every file is compared, also the ignored ones that must not change.
+    #[test]
+    fn random_edits_there_and_back() {
+        let seeds = std::env::var("UNDO_SEEDS").ok().and_then(|n| n.parse().ok()).unwrap_or(25u64);
+        let from = std::env::var("UNDO_FROM").ok().and_then(|n| n.parse().ok()).unwrap_or(1u64);
+        for seed in from..from + seeds {
+            random(seed);
+        }
+    }
+
+    struct Dice(u64);
+    impl Dice {
+        fn throw(&mut self, sides: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) % sides
+        }
+    }
+
+    fn name(dice: &mut Dice) -> String {
+        const PARTS: [&str; 9] = ["a", "b", "c", "x.log", "d e", "A", "å", "build", "-f"];
+        (0..=dice.throw(3)).map(|_| PARTS[dice.throw(9) as usize]).collect::<Vec<_>>().join("/")
+    }
+
+    fn edit(root: &Path, outside: &Path, dice: &mut Dice) {
+        let path = root.join(name(dice));
+        // Like a program that works there: whatever is in the way goes.
+        let clear = |path: &Path| {
+            // The outermost first, so nothing is reached through a link.
+            for at in path.ancestors().take_while(|at| *at != root).collect::<Vec<_>>().into_iter().rev() {
+                match fs::symlink_metadata(at) {
+                    Ok(about) if about.is_dir() && at == path => fs::remove_dir_all(at).expect("gone"),
+                    Ok(about) if !about.is_dir() => fs::remove_file(at).expect("gone"),
+                    _ => {}
+                }
+            }
+        };
+        match dice.throw(12) {
+            0..=5 => {
+                clear(&path);
+                fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+                let content: Vec<u8> = (0..dice.throw(300)).map(|_| dice.throw(256) as u8).collect();
+                fs::write(&path, content).expect("a file");
+            }
+            6 | 7 => clear(&path),
+            8 => {
+                clear(&path);
+                fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+                symlink(if dice.throw(2) == 0 { outside } else { Path::new("a") }, &path).expect("a link");
+            }
+            9 if fs::symlink_metadata(&path).is_ok_and(|about| about.is_file()) => {
+                set_mode(&path, [0o644, 0o755, 0o600, 0o444][dice.throw(4) as usize]).expect("permissions");
+            }
+            10 => put(root, ".gitignore", ["*.log\nbuild/\n", "*.log\n", "a/b\n", ""][dice.throw(4) as usize]),
+            11 => {
+                let args: &[&str] =
+                    [&["add", "-A"][..], &["commit", "--quiet", "--allow-empty", "-m", "x"], &["reset", "--quiet"]][dice.throw(3) as usize];
+                git(root, args);
+            }
+            _ => {}
+        }
+    }
+
+    fn random(seed: u64) {
+        let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let place = place(&[(".gitignore", "*.log\nbuild/\n"), ("a/b", "1"), ("b", "2"), ("c/d e/a", "3")]);
+        let outside = place._dir.path().join("outside");
+        put(&outside, "a", "theirs");
+        put(&outside, "b/c", "theirs");
+        let theirs = all(&outside);
+        let ignored = || {
+            let git = |args: &[&str]| {
+                let out = Command::new("git").args(args).current_dir(&place.root).output().expect("git");
+                out.stdout.split(|b| *b == 0).map(|n| String::from_utf8_lossy(n).into_owned()).collect::<HashSet<_>>()
+            };
+            git(&["ls-files", "-z", "-o", "-i", "--exclude-standard"])
+        };
+        let mut points = vec![];
+        for _ in 0..4 {
+            for _ in 0..dice.throw(12) {
+                edit(&place.root, &outside, &mut dice);
+            }
+            points.push((place.take(), place.all(), ignored()));
+        }
+        for _ in 0..dice.throw(12) {
+            edit(&place.root, &outside, &mut dice);
+        }
+        for _ in 0..4 {
+            let (id, then, ignored_then) = &points[dice.throw(4) as usize];
+            let (was, ignored_was) = (place.all(), ignored());
+            let look = match place.copy.look(id) {
+                Ok(look) => look,
+                Err(why) => {
+                    // Only for ignored files in the way, and then nothing has changed.
+                    assert!(why.to_string().contains("in the way"), "seed {seed}: {why:#}");
+                    assert_eq!(place.all(), was);
+                    continue;
+                }
+            };
+            if look.files.is_empty() {
+                continue;
+            }
+            let (before, _) = place.copy.back(id, &look.seen, 1).unwrap_or_else(|why| panic!("seed {seed}: {why:#}"));
+            place.copy.finish(&before, 1).expect("finished");
+            let now = place.all();
+            for (name, what) in then {
+                let want = if ignored_then.contains(name) { was.get(name) } else { Some(what) };
+                // An ignored file whose folder is a file again could not have been left. It was in the way above.
+                assert_eq!(now.get(name), want, "seed {seed}: {name}");
+            }
+            for (name, what) in &now {
+                if !then.contains_key(name) {
+                    let kept = look.kept.iter().any(|k| k.path == *name);
+                    assert!(ignored_was.contains(name) || kept, "seed {seed}: {name} is new and not told about");
+                    assert_eq!(Some(what), was.get(name), "seed {seed}: {name}");
+                }
+            }
+            if dice.throw(2) == 0 {
+                place.back(&before).unwrap_or_else(|why| panic!("seed {seed}: {why:#}"));
+                let again = place.all();
+                let other: Vec<_> = again
+                    .iter()
+                    .filter(|(n, w)| was.get(*n) != Some(w))
+                    .chain(was.iter().filter(|(n, _)| !again.contains_key(*n)))
+                    .collect();
+                assert!(other.is_empty(), "seed {seed}: forward again: {other:?}\n{look:?}");
+            }
+        }
+        assert_eq!(all(&outside), theirs, "seed {seed}: outside the copy");
+    }
+}
