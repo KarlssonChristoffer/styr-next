@@ -714,19 +714,25 @@ async fn overlapping_tools_cannot_confirm_an_approval() {
 /// An agent whose tool results show that it read each answer gets a decision of its own every time it uses the ID again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn true_reuse_works_after_the_users_own_answers() {
-    three_decisions("one id: ask A, read, result A, ask B, read, result B, ask C, read").await;
+    three_decisions("one id: ask A, read, result A, ask B, read, result B, ask C, read", ["A", "B", "C"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn true_reuse_works_with_distinct_tool_rows() {
-    three_decisions("one id: tool A, ask A, read, result A, tool B, ask B, read, result B, tool C, ask C, read").await;
+    three_decisions("one id: tool A, ask A, read, result A, tool B, ask B, read, result B, tool C, ask C, read", ["A", "B", "C"]).await;
 }
 
-async fn three_decisions(steps: &str) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn true_reuse_works_when_both_ids_repeat_after_each_receipt() {
+    let steps = "one id: tool A, ask A, read, result A, tool A, ask A, read, result A, tool A, ask A, read";
+    three_decisions(steps, ["A"; 3]).await;
+}
+
+async fn three_decisions(steps: &str, commands: [&str; 3]) {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
     let t = styr.begin(steps).await;
-    for (command, choice) in [("A", "allow"), ("B", "deny"), ("C", "allow")] {
+    for (command, choice) in commands.into_iter().zip(["allow", "deny", "allow"]) {
         let asked = |_: &Value, i: &[Value]| open_ask(i).is_some() && of(i, "ask").last().unwrap()["input"]["command"] == command;
         let request = open_ask(&styr.until(&t, command, asked).await);
         let answer = json!({ "request": request, "choice": choice });
