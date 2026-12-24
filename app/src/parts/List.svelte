@@ -4,7 +4,8 @@
   import { drafts } from "../lib/drafts.svelte";
   import { styr } from "../lib/styr.svelte";
   import type { Thread } from "../lib/types";
-  import { byNeed, limit, project, shelf, sshFolder, status, when } from "../lib/words";
+  import { warning } from "../lib/limit";
+  import { byNeed, project, shelf, sshFolder, status, when } from "../lib/words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
 
@@ -96,7 +97,7 @@
   // A read receipt can move the selected row to another group. Keep the viewport on the queue.
   const follow = (t: Thread) => t.id === styr.current && !(t.id === styr.held && shelf(t) === "rest");
   const lost = (t: Thread) => styr.outbox[t.id]?.some((o) => o.error);
-  const mark = (t: Thread) => (t.archived ? "done" : t.state === "needs_you" ? "you" : t.state === "failed" ? (t.error ? "failed" : "you") : t.state === "working" ? "working" : t.unsent || t.question ? "you" : t.unread ? "unread" : "rest");
+  const mark = (t: Thread) => (t.archived ? "done" : t.state === "needs_you" ? "you" : t.limit?.wait ? "working" : t.state === "failed" ? (t.error ? "failed" : "you") : t.state === "working" ? "working" : t.unsent || t.question ? "you" : t.unread ? "unread" : "rest");
 </script>
 
 <nav class={{ covered }} aria-label="Threads" style:width={width ? width + "px" : undefined}>
@@ -147,7 +148,7 @@
   {#if styr.toast}
     <div class="toast" role="status"><span>{styr.toast.text}</span>{#if styr.toast.undo}<button onclick={() => (styr.toast?.undo?.(), (styr.toast = null))}>Undo</button>{/if}</div>
   {/if}
-  {#if limit(styr.limit, now)}<p class="limit">{limit(styr.limit, now)}</p>{/if}
+  {#if warning(styr.limit, now)}<p class="limit">{warning(styr.limit, now)}</p>{/if}
 </nav>
 
 <style>

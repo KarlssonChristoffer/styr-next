@@ -22,6 +22,7 @@ This repository contains only the new Styr. The old Hub remains in the public re
 - [ ] Answer questions, approve or deny, and read a plan before it runs.
 - [ ] See all threads by whose turn it is: my turn, working, done.
 - [ ] Continue a thread after Styr or the computer has restarted.
+- [ ] Continue a thread when the usage limit opens, if I ask for it. Never with paid extra usage.
 - [ ] A real task goes from prompt to pull request on Windows.
 - [ ] Threads on another machine over regular SSH. Nothing about a particular machine or network is written into the code.
 - [ ] Dictation.

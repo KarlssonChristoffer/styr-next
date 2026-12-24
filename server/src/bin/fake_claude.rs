@@ -10,6 +10,9 @@
 //! "open" or "errors" says more than Styr can take in.
 //! "write file " and a name writes that file in its folder with the Write tool, and names it in the reply.
 //! "edit files" changes, adds and deletes files in its folder as the first thing it does, before a word. "commit files" also commits.
+//! "gräns" ends the turn on the plan's limit, which opens again in two minutes. While a file named `limit` is in its folder, every turn
+//! ends that way. The file has the `rate_limit_info` to tell, or `null` to tell nothing. With `isUsingOverage` in it the turn goes on until
+//! it is stopped, and with any status but "rejected" the turn goes on as usual.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -19,6 +22,8 @@ use std::time::Duration;
 
 /// What it answers when a person looks on.
 const SAMPLE: &str = "Knappen i kassan heter nu **Betala** i stället för *Fortsätt*. Den låg på två ställen:\n\n- `src/kassa/Knapp.svelte`, som syns på webben\n- `src/kassa/kvitto.ts`, där texten återanvänds i mejlet\n\nTesterna går igenom. Jag ändrade inte engelskan, eftersom den redan säger *Pay*.\n\n```ts\nexport const etikett = (språk: string) => (språk === \"sv\" ? \"Betala\" : \"Pay\");\n```\n\nVill du att jag byter i orderhistoriken också?";
+
+const LIMIT: &str = "You've hit your session limit · resets 3:45pm";
 
 /// Only local_retry sets this folder. Count a queued message separately from a completed turn.
 fn retry_note(file: &str, message: &Value) {
@@ -48,6 +53,8 @@ struct Fake {
     pace: u64,
     /// Queues messages but hears neither an interrupt nor a cancel, so only a kill ends it.
     deaf: bool,
+    /// This turn ends on the plan's limit.
+    limited: bool,
     #[cfg(windows)]
     slow_exit: bool,
 }
@@ -356,8 +363,36 @@ impl Fake {
         self.text("steps done")
     }
 
+    /// Ends the turn on the plan's limit, as Claude Code does: what it knows about the limit, then an error in place of a reply.
+    fn limit(&mut self, said: &str) -> Step {
+        let info = if said.to_lowercase().contains("gräns") {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            json!({"status":"rejected","rateLimitType":"five_hour","resetsAt":now + 120})
+        } else {
+            let Ok(file) = std::fs::read_to_string("limit") else { return Ok(()) };
+            serde_json::from_str(&file).expect("limit info")
+        };
+        if !info.is_null() {
+            say(json!({"type":"rate_limit_event","rate_limit_info":info}));
+        }
+        if info["isUsingOverage"] == true {
+            return self.until_go();
+        }
+        if info.is_null() || info["status"] == "rejected" {
+            self.limited = true;
+            say(
+                json!({"type":"assistant","error":"rate_limit","message":{"model":"<synthetic>","content":[{"type":"text","text":LIMIT}]}}),
+            );
+        }
+        Ok(())
+    }
+
     fn turn(&mut self, m: &Value) -> Step {
         let said = words(m);
+        self.limit(&said)?;
+        if self.limited {
+            return Ok(());
+        }
         let has = |w: &str| said.to_lowercase().contains(w);
         if said == "edit files" || said == "commit files" {
             edit_files(std::path::Path::new(&self.cwd), said == "commit files");
@@ -734,6 +769,7 @@ fn main() {
         n: 0,
         pace,
         deaf: false,
+        limited: false,
         #[cfg(windows)]
         slow_exit: false,
     };
@@ -780,6 +816,9 @@ fn main() {
         }
         let failed = words(&m).to_lowercase().contains("fel");
         match me.turn(&m) {
+            Ok(()) if std::mem::take(&mut me.limited) => {
+                say(json!({"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":LIMIT}))
+            }
             Ok(()) if failed => {
                 say(json!({"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 529 overloaded"}))
             }

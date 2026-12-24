@@ -10,6 +10,7 @@
   import Choices from "./Choices.svelte";
   import Composer from "./Composer.svelte";
   import Icon from "./Icon.svelte";
+  import Limit from "./Limit.svelte";
   import Now from "./Now.svelte";
   import Transcript from "./Transcript.svelte";
   import Undo from "./Undo.svelte";
@@ -26,18 +27,19 @@
   const issue = $derived(styr.historyIssue[thread.id]);
   const ask = $derived(readyToSend ? asks[0] : undefined);
   const needsUpdate = $derived(!!ask && !styr.decisionIds);
+  const waits = $derived(!!thread.limit?.wait);
   /** Asks once before putting away something that is not done. */
   let sure = $state(false);
-  const loose = $derived(ask ? "The question will go unanswered." : thread.unsent ? "Check messages that need review before archiving." : "");
+  const loose = $derived(ask ? "The question will go unanswered." : waits ? "Styr will not continue this thread or send waiting messages." : thread.unsent ? "Check messages that need review before archiving." : "");
   // The yes was about what was open then. Anything else has to be asked about again.
-  const about = $derived(loose && [...asks.map((a) => a.id), thread.unsent ?? 0].join());
+  const about = $derived(loose && [...asks.map((a) => a.id), thread.unsent ?? 0, waits].join());
   $effect.pre(() => {
     void about;
     sure = false;
   });
   const working = $derived(thread.state === "working" || (thread.state === "needs_you" && !ask));
   const placeholder = $derived(
-    ask ? (ask.what === "question" ? "Or write your own answer" : ask.what === "plan" ? "Suggest a change" : "Give other instructions") : working ? "Guide the agent" : "Message the agent",
+    ask ? (ask.what === "question" ? "Or write your own answer" : ask.what === "plan" ? "Suggest a change" : "Give other instructions") : waits ? "Write what to send when the limit opens" : working ? "Guide the agent" : "Message the agent",
   );
 
   $effect(() => composer.focus());
@@ -155,6 +157,7 @@
   {/if}
   {#if thread.state === "working" || (readyToSend && (working || ask))}<Now {thread} />{/if}
   <Changes {thread} />
+  {#if thread.limit && readyToSend && thread.state !== "working" && !thread.archived}<Limit {thread} limit={thread.limit} />{/if}
   <Composer blocked={!readyToSend || needsUpdate} name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
     {#snippet choices()}
       <Choices model={thread.model} mode={thread.mode} modelNow={thread.model_now} modeNow={thread.mode_now} onmodel={(model) => styr.change(thread.id, { model })} onmode={(mode) => styr.change(thread.id, { mode })} />
