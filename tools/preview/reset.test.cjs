@@ -35,6 +35,20 @@ async function probe(page, reset) {
   await page.waitForFunction(async key => (await navigator.locks.query()).pending.some(lock => lock.name === key), key);
   assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
   if (reset) {
+    await page.locator("main .composer input[type=file]").setInputFiles({
+      name: "test.gif", mimeType: "image/gif", buffer: Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64")
+    });
+    await page.waitForFunction(key => Object.hasOwn(history.state?.styrImages ?? {}, key), key);
+    await page.evaluate(key => {
+      const other = { "thread-draft:other:chat": "keep" };
+      history.replaceState({
+        ...history.state, unrelated: "keep",
+        styrImages: { ...history.state.styrImages, ...other },
+        styrCleared: { [key.replace(":chat", ":work")]: "sample", ...other }
+      }, "");
+    }, key);
+    // Inspect before startup consumes the clear marker.
+    await page.addInitScript(() => { window.initialHistory = history.state; });
     await Promise.all([page.waitForEvent("load"), page.locator("#reset").click()]);
   } else {
     await page.reload();
@@ -52,8 +66,14 @@ async function probe(page, reset) {
   const expected = { text: reset ? "" : "pending sample", other: Array(4).fill("keep"), legacy: "keep", unrelated: "keep", saved: !reset, outgoing: !reset, checkpoint: null };
   assert.deepEqual(await read(), expected);
   if (reset) {
+    const warning = page.getByText("Storage was full.", { exact: false });
+    const firstWarning = await warning.isVisible();
+    const initial = await page.evaluate(() => window.initialHistory);
     await page.reload();
     await box.waitFor();
+    assert.deepEqual([firstWarning, await warning.isVisible()], [false, false], "Storage warning after Reset and reload");
+    const other = { "thread-draft:other:chat": "keep" };
+    assert.deepEqual(initial, { unrelated: "keep", styrImages: other, styrCleared: other });
     assert.deepEqual(await read(), expected);
     assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
   }

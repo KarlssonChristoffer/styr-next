@@ -81,11 +81,25 @@ document.querySelector("#reset").onclick=async ()=>{
  // Match the preview's draft and outbox scope without touching other servers or unowned records.
  const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(previewToken));
  const scope=Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,"0")).join("");
+ const draftPrefix="thread-draft:"+scope+":";
+ // Remove recovery markers before navigation snapshots the current history entry.
+ const state={...history.state};
+ let changed=false;
+ for(const field of ["styrImages","styrCleared"]){
+  const marks={...state[field]};
+  const owned=Object.keys(marks).filter(key=>key.startsWith(draftPrefix));
+  if(!owned.length) continue;
+  for(const key of owned) delete marks[key];
+  if(Object.keys(marks).length) state[field]=marks;
+  else delete state[field];
+  changed=true;
+ }
+ if(changed) history.replaceState(state,"");
  // Register after the window's pagehide checkpoint so even a blocked first write is discarded.
  window.addEventListener("pagehide",()=>{
   for(const storage of [localStorage,sessionStorage]){
    for(const key of Object.keys(storage)){
-    if(key.startsWith("thread-draft:"+scope+":") || key.startsWith("server-outgoing:"+scope+":")){
+    if(key.startsWith(draftPrefix) || key.startsWith("server-outgoing:"+scope+":")){
      storage.removeItem(key);
     }
    }
