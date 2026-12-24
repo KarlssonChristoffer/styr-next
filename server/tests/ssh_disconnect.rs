@@ -21,7 +21,7 @@ use tokio::process::{Child, Command};
 
 /// The local `ssh` program. Each connection gets a folder with what Styr wrote (`up`) and what it may read (`down`), and lasts until
 /// there is a file named `cut`, Styr closes its input, the folder goes away or five minutes have passed. With a file named `lingers`
-/// in the lab a closed input does not end it, as when the agent over there does not leave. Git is never there.
+/// in the lab a closed input does not end it while the test lives, as when the agent over there does not leave. Git is never there.
 /// It ends its own process group, so it first checks that it leads one, as every agent Styr starts does.
 const SSH: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
@@ -42,7 +42,7 @@ tail -n +1 -f "$link/down" &
 : >"$link/open"
 i=0
 while [ -d "$link" ] && [ ! -e "$link/cut" ] && [ "$i" -lt 15000 ]; do
-    kill -0 "$up" 2>/dev/null || [ -e "$LAB/lingers" ] || break
+    kill -0 "$up" 2>/dev/null || { [ -e "$LAB/lingers" ] && kill -0 "$TEST_PID" 2>/dev/null; } || break
     sleep 0.02
     i=$((i + 1))
 done
@@ -351,6 +351,7 @@ impl Styr {
             .env("HOME", &home)
             .env("PATH", lab.at("bin"))
             .env("LAB", lab.0.path())
+            .env("TEST_PID", std::process::id().to_string())
             .stdin(Stdio::null())
             .spawn()?;
         let port = until("the server", async || std::fs::read_to_string(home.join("port")).ok()?.parse::<u16>().ok()).await?;
