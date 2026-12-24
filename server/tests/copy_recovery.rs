@@ -412,3 +412,156 @@ async fn a_start_without_a_trace_is_not_made_again() -> Result<()> {
     }
     Ok(())
 }
+
+/// A folder that leads to another one, as a user can make it without being an administrator.
+fn link(at: &Path, to: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at)?;
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(to).output()?;
+        ensure!(made.status.success(), "mklink: {}", String::from_utf8_lossy(&made.stderr));
+    }
+    Ok(())
+}
+
+/// Takes away only the link.
+fn unlink(at: &Path) -> Result<()> {
+    if cfg!(windows) {
+        std::fs::remove_dir(at)?
+    } else {
+        std::fs::remove_file(at)?
+    }
+    Ok(())
+}
+
+/// Everything in a folder, with what the files say.
+fn all_in(folder: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    let mut all = vec![];
+    for entry in std::fs::read_dir(folder)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            all.push((path.clone(), vec![]));
+            all.extend(all_in(&path)?);
+        } else {
+            all.push((path.clone(), std::fs::read(&path)?));
+        }
+    }
+    all.sort();
+    Ok(all)
+}
+
+/// The user trusts everything around the project too, so only the project itself is left to stop a copy.
+async fn trusting_all(dir: &Path, how: &str) -> Result<Styr> {
+    let styr = Styr::start(dir, how).await?;
+    styr.post("/api/trust", json!({ "cwd": dir })).await?;
+    Ok(styr)
+}
+
+#[tokio::test]
+async fn no_copy_is_made_through_a_link_out_of_the_project() -> Result<()> {
+    for what in [".claude", ".claude/worktrees", "nowhere"] {
+        let dir = new_project()?;
+        let dir = dir.path();
+        // Its name begins like the project's.
+        let outside = dir.join("project-other");
+        std::fs::create_dir(&outside)?;
+        std::fs::write(outside.join("mine.txt"), "mine")?;
+        let at = project(dir).join(if what == "nowhere" { ".claude" } else { what });
+        std::fs::create_dir_all(at.parent().context("parent")?)?;
+        link(&at, &outside)?;
+        if what == "nowhere" {
+            std::fs::rename(&outside, dir.join("moved"))?;
+        }
+        let refs = git(&project(dir), &["for-each-ref"])?;
+
+        let styr = trusting_all(dir, "").await?;
+        let id = styr.begin(dir).await?;
+        until("the outcome", async || (styr.message(&id).await.ok()?.1 != "sending").then_some(())).await?;
+        styr.refused(&id, "outside this project").await.context(what)?;
+        assert!(std::fs::symlink_metadata(&at).is_ok_and(|m| !m.is_dir()), "{what}: the link is left");
+        let kept = if what == "nowhere" { dir.join("moved") } else { outside.clone() };
+        assert_eq!(all_in(&kept)?, [(kept.join("mine.txt"), b"mine".to_vec())], "{what}");
+        assert_eq!(outside.exists(), what != "nowhere");
+        assert_eq!((git(&project(dir), &["for-each-ref"])?, copies(dir)?), (refs, vec![]), "{what}");
+
+        // Nothing was started, so the same message goes on once the link is gone.
+        unlink(&at)?;
+        styr.again(&id).await?;
+        styr.done(&id).await?;
+        in_only_copy(&styr, dir).await?;
+        styr.quit().await?;
+    }
+    Ok(())
+}
+
+/// The copy was made inside the project, and what holds it has been moved out since.
+#[tokio::test]
+async fn a_copy_is_not_opened_again_through_a_link_out_of_the_project() -> Result<()> {
+    let holders = [("held", ".claude"), ("held", ".claude/worktrees"), ("", ".claude"), ("", ".claude/worktrees"), ("", "the copy")];
+    for (how, what) in holders {
+        let dir = new_project()?;
+        let dir = dir.path();
+        let styr = trusting_all(dir, how).await?;
+        let id = styr.begin(dir).await?;
+        if how == "held" {
+            stuck(dir).await?
+        } else {
+            styr.done(&id).await?
+        }
+        styr.quit().await?;
+        let at = if what == "the copy" { copies(dir)?.remove(0) } else { project(dir).join(what) };
+        let outside = dir.join("outside");
+        std::fs::rename(&at, &outside)?;
+        link(&at, &outside)?;
+        let before = (all_in(&outside)?, git(&project(dir), &["for-each-ref"])?);
+
+        let styr = Styr::start(dir, "").await?;
+        let cwd = styr.thread().await?["cwd"].clone();
+        if how == "held" {
+            styr.refused(&id, "outside this project").await.context(what)?;
+        } else {
+            let next = json!({ "text": "mer", "uuid": uuid::Uuid::new_v4().to_string() });
+            styr.post(&format!("/api/threads/{id}/send"), next).await?;
+            let thread = styr.thread().await?;
+            assert!(thread["error"].as_str().is_some_and(|e| e.contains("outside this project")), "{what}: {thread}");
+            assert_eq!(thread["unsent"], 1, "{what}: the message is kept");
+            assert!(styr.post(&format!("/api/threads/{id}/warm"), json!({})).await.is_err(), "{what}: nor by typing");
+        }
+        assert_eq!(styr.thread().await?["cwd"], cwd, "{what}");
+        assert_eq!((all_in(&outside)?, git(&project(dir), &["for-each-ref"])?), before, "{what}");
+        styr.quit().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_link_that_stays_in_the_project_still_holds_copies() -> Result<()> {
+    for how in ["held", ""] {
+        let dir = new_project()?;
+        let dir = dir.path();
+        std::fs::create_dir_all(project(dir).join("settings/claude"))?;
+        link(&project(dir).join(".claude"), &project(dir).join("settings/claude"))?;
+        let styr = Styr::start(dir, how).await?;
+        let id = styr.begin(dir).await?;
+        if how == "held" {
+            stuck(dir).await?
+        } else {
+            styr.done(&id).await?
+        }
+        styr.quit().await?;
+
+        let styr = Styr::start(dir, "").await?;
+        if how == "held" {
+            styr.again(&id).await?;
+            styr.done(&id).await?;
+        } else {
+            styr.post(&format!("/api/threads/{id}/send"), json!({ "text": "mer", "uuid": uuid::Uuid::new_v4().to_string() })).await?;
+            until("the next answer", async || (styr.thread().await.ok()?["state"] == "idle").then_some(())).await?;
+            assert_eq!(styr.thread().await?["unsent"], 0);
+        }
+        in_only_copy(&styr, dir).await?;
+        styr.quit().await?;
+    }
+    Ok(())
+}
