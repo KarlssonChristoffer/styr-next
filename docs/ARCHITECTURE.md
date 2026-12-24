@@ -21,7 +21,7 @@ The optional SQLite benchmark uses synthetic data. Run `cargo test --release --l
 ## Reading the window
 <!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/take-back.test.cjs -->
 
-The window and sample preview use English even with a Swedish browser locale. Dates and times use en-GB in the device's time zone. Keep agent output, command descriptions and user messages in their original language. Both Swedish and English server messages identify a pending queue warning or an unexpected Claude Code exit.
+The window and sample preview use English even with a Swedish browser locale. Dates and times use en-GB in the device's time zone. Keep agent output, command descriptions and user messages in their original language. A message matching the retry prompt still shows its text and images. Permission scope describes what choosing “Allow in this thread” would grant before the user decides. Both Swedish and English server messages identify a pending queue warning or an unexpected Claude Code exit.
 
 The header uses the folder picker’s “Separate copy” label for worktrees, whether the folder name is clickable or plain text. Show all and Show less expand and collapse long messages without changing their text.
 

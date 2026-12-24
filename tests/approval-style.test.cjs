@@ -18,7 +18,18 @@ const threads = [
 const items = [
   { id: 1, ts: now, kind: "user", uuid: "request", images: [], status: "read", text: "Check last night’s backup." },
   { id: 2, ts: now, kind: "text", done: true, text: "I’d like to read the last 20 lines of the report." },
-  { id: 3, ts: now, kind: "ask", request: "test", status: "open", what: "permission", tool: "Bash", input: { command }, rules: [] },
+  { id: 3, ts: now, kind: "ask", request: "test", status: "open", what: "permission", tool: "Bash", input: { command },
+    rules: [{ type: "addRules", rules: [{ toolName: "Bash", ruleContent: "tail:*" }] }] },
+];
+
+const retry = "Continue where you left off.";
+const original = "Fortsätt där du var.";
+const history = [
+  { id: 1, ts: now, kind: "user", uuid: "en", images: [7], status: "read", text: retry },
+  { id: 2, ts: now, kind: "user", uuid: "sv", images: [8], status: "read", text: original },
+  { id: 3, ts: now, kind: "tool", name: "Grep", tool_id: "find", status: "ok", images: [],
+    input: { pattern: "test", path: "/tmp/Åland" }, output: "" },
+  { id: 4, ts: now, kind: "turn", result: "failed", error: "fixture", ms: 100 },
 ];
 
 async function probe(page, name) {
@@ -30,7 +41,13 @@ async function probe(page, name) {
   await page.routeWebSocket("**/ws", ws => ws.onMessage(() => ws.send(JSON.stringify({ t: "hello" }))));
   await page.route("**/*", route => {
     const url = new URL(route.request().url());
+    // WebKit also routes the local object URLs used by Picture.
+    if (url.protocol === "blob:" && url.origin === "http://127.0.0.1:1430") return route.continue();
     if (url.pathname === "/api/state") return route.fulfill({ json: { threads, folders: [], claude: true } });
+    if (url.pathname === "/api/threads/draft") return route.fulfill({ json: { rev: 1, items: history } });
+    if (url.pathname.startsWith("/api/images/")) {
+      return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>' });
+    }
     if (url.pathname.startsWith("/api/threads/")) {
       return route.fulfill({ json: { rev: 1, items: url.pathname.endsWith("/review") ? items : [] } });
     }
@@ -42,6 +59,8 @@ async function probe(page, name) {
   const row = id => page.locator("nav .thread").filter({ hasText: threads.find(t => t.id === id).title });
   await row("review").click();
   await page.locator(".ask pre").waitFor();
+  const scope = await page.locator(".ask .covers").innerText();
+  assert.equal(await page.getByRole("button", { name: /Allow in this thread/ }).count(), 1);
   await page.mouse.move(0, 0);
   await page.evaluate(() => document.fonts.ready);
   for (const [width, height] of sizes) {
@@ -106,6 +125,26 @@ async function probe(page, name) {
   await page.keyboard.press("Control+k");
   await page.keyboard.press("Tab");
   assert(await row("review").evaluate(el => el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none"));
+  await row("draft").click();
+  await page.locator(".tool .line").click();
+  const pathText = await page.locator(".tool pre.command").textContent();
+  const messages = page.locator(".row.mine .box");
+  const texts = await messages.locator("p").allTextContents();
+  assert.deepEqual({ scope, pathText, texts }, {
+    scope: "What “Allow in this thread” would permit\nall commands starting with tail",
+    pathText: "Searched for: test\nPath: /tmp/Åland",
+    texts: [retry, original],
+  });
+  for (const message of await messages.all()) {
+    const image = message.locator("button img");
+    await image.waitFor();
+    assert.equal(await image.evaluate(async el => { await el.decode(); return el.naturalWidth; }), 2);
+  }
+  const resend = page.waitForRequest("**/draft/send");
+  await page.getByRole("button", { name: "Try again", exact: true }).click();
+  const payload = (await resend).postDataJSON();
+  assert.equal(payload.text, retry);
+  assert.deepEqual(payload.images, []);
   console.log(name, "neutral selections, approval, focus and status placement passed at all three widths");
 }
 

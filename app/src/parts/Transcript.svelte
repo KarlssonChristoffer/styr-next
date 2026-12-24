@@ -159,8 +159,6 @@
       {#each shown as row, i (row.key)}
         {#if "tools" in row}
           <div class="row tools"><Tools items={row.tools} {leave} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
-        {:else if row.item.kind === "user" && row.item.text === GO_ON}
-          <p class="row note">You tried again</p>
         {:else if row.item.kind === "user"}
           {const m = $derived(row.item)}
           <div class="row mine" data-key={row.key}>

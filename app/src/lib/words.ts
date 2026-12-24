@@ -268,7 +268,7 @@ function cause(raw: string): string {
   return "Stopped by an error";
 }
 
-/** Sent by "Try again". Shown as what the user did, not as words they never wrote. */
+/** Sent by "Try again". Identical text can also be typed by the user. */
 export const GO_ON = "Continue where you left off.";
 
 /** A line about Claude's limits, only when one is close or reached. */

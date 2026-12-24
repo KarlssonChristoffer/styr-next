@@ -22,7 +22,7 @@
   /** What it was asked for, without the names of fields. */
   const asked = $derived.by(() => {
     const i = item.input ?? {};
-    const known = [path(i.file_path ?? i.notebook_path ?? ""), i.pattern && `Searched for: ${i.pattern}`, i.path && `I: ${i.path}`, i.query, i.url, i.prompt, i.skill].filter(Boolean);
+    const known = [path(i.file_path ?? i.notebook_path ?? ""), i.pattern && `Searched for: ${i.pattern}`, i.path && `Path: ${i.path}`, i.query, i.url, i.prompt, i.skill].filter(Boolean);
     return known.length ? known.join("\n") : Object.values(i).map((v) => (typeof v === "string" ? v : JSON.stringify(v))).join("\n");
   });
   // Claude Code writes a line of its own when it is stopped; the row says it already.

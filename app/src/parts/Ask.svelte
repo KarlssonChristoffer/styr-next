@@ -197,7 +197,7 @@
           onfocus={() => (mark = i)} onblur={() => (mark = -1)} onclick={a.run}>{a.name}{#if !typing}<kbd>{i + 1}</kbd>{/if}</button>
       {/each}
       {#if typing}<span class="hint">Press Enter to send your reply instead</span>{:else if mark >= 0}<span class="hint">Enter to select</span>{/if}
-      {#if ask.what === "permission" && covers}<p class="covers">This thread allows: {covers}</p>{/if}
+      {#if ask.what === "permission" && covers}<p class="covers">What “Allow in this thread” would permit<br />{covers}</p>{/if}
     </footer>
   {/if}
 </section>
