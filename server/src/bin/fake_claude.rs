@@ -6,6 +6,7 @@
 //! Only as the whole message: "cancel and hold" asks with the ID "shared", reads nothing after the next message, cancels the question
 //! when there is a file named `cancel` in its folder, and never asks again. "hold half" does the same with a question so long that
 //! only the beginning of a yes gets through. "reuse request" asks twice with that ID.
+//! "edit files" changes, adds and deletes files in its folder as the first thing it does, before a word. "commit files" also commits.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -305,6 +306,9 @@ impl Fake {
     fn turn(&mut self, m: &Value) -> Step {
         let said = words(m);
         let has = |w: &str| said.to_lowercase().contains(w);
+        if said == "edit files" || said == "commit files" {
+            edit_files(std::path::Path::new(&self.cwd), said == "commit files");
+        }
         say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}));
         // Even the first wait handles incoming commands, including an immediate stop.
         #[cfg(windows)]
@@ -477,6 +481,18 @@ impl Fake {
 
 fn words(m: &Value) -> String {
     m["message"]["content"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(" ")
+}
+
+fn edit_files(dir: &std::path::Path, commit: bool) {
+    std::fs::write(dir.join("README.md"), "changed by the agent").expect("a file");
+    std::fs::create_dir_all(dir.join("made")).expect("a folder");
+    std::fs::write(dir.join("made/by agent.txt"), "new").expect("a file");
+    std::fs::remove_file(dir.join("old.txt")).ok();
+    for args in [&["add", "-A"][..], &["commit", "--quiet", "-m", "by the agent"]].iter().filter(|_| commit) {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(*args).current_dir(dir);
+        assert!(git.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).status().expect("git").success());
+    }
 }
 
 /// With `FAKE_RECEIPTS`, every start, decision and message is listed in that file as it is read, after the process ID.
