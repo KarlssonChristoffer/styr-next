@@ -46,13 +46,15 @@ The workspace uses neutral graphite surfaces, restrained separators and small st
 ## Stopping the server
 <!-- covers: shell/src/main.rs, shell/tests/quit.rs, shell/installer.nsh -->
 
-`styr --quit` exits with 0 only after the lock in its data folder has been free for half a second. A server on its way up holds the lock before it writes its port, so a missing or old port never means that it has stopped. The command keeps looking for the port, asks the server once and gives up with exit code 1 when the lock is still held after 15 seconds. It also fails when it cannot check the lock. Closing the window first can take up to 5 more seconds.
+`styr --quit` returns 0 after observing both `startup.lock` and the server's `lock` free for half a second. The launcher can hold the first before the server owns the second. Defer stop requests during launch. A missing port never proves shutdown. An unreadable lock or a lock still held after 15 seconds means failure. Closing the window first can take up to 5 more seconds.
 
-Nobody gets the key without first answering `/health` as Styr. The port and lock are then checked again. The health question carries no key, but can reach an unrelated program on an old port. A program that imitates Styr there could get the key. A Styr server with another data folder rejects it and keeps running. Only the lock counts as proof of a stop.
+Remember the port that acknowledged a stop. A changed port can indicate a replacement even if polling missed the lock handover. An observed release of the server lock also permits a fresh request on the same port, including during another launch. Without either signal, do not repeat an acknowledged request. Fail if the lock stays held.
+
+Each request requires a fresh unauthenticated `/health` response with HTTP 200 and a nonempty `styr` version string in JSON. Recheck both locks and the port before sending the key. These checks do not authenticate the process. A program imitating Styr on an old port could receive the key. A Styr server with another data folder rejects it and keeps running.
 
 `--quit` cannot see a server that has not taken the lock within that half second, or version 0.2.0, which has no lock. `installer.nsh` runs the installed program, so an upgrade uses the previous version's `--quit`. It ignores the exit code and continues after a failure.
 
-`cargo test --locked -p styr` checks this without ports or a server. It needs Tauri's build libraries, `app/dist` and the `shell/bin/styrd-<target>` file that `build.sh` makes. CI builds the shell but does not run these tests.
+Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The ordinary tests use private data folders without listening on ports. The two-process startup test above is opt-in.
 
 ## Evidence
 

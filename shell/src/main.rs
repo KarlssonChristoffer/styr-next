@@ -69,12 +69,15 @@ fn stop_server(dir: &Path, wait: Duration, ask: &dyn Fn(u16, &str, &str, &str) -
     let lifetime = dir.join("lock");
     loop {
         let starting = !unheld(&startup)?;
-        if !starting && unheld(&lifetime)? {
+        let released = unheld(&lifetime)?;
+        // A new launcher may already hold startup.lock while the previous server releases its port.
+        if released {
+            acknowledged = None;
+        }
+        if !starting && released {
             if free_since.get_or_insert_with(Instant::now).elapsed() >= QUIT_SETTLE {
                 return Ok(());
             }
-            // Whoever takes it next is another server, and has not been asked.
-            acknowledged = None;
         } else {
             free_since = None;
             if began.elapsed() >= wait {
