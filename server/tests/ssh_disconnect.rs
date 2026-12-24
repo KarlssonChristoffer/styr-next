@@ -689,18 +689,25 @@ async fn restart_while_waiting(killed: bool) -> Result<()> {
     styr.waits_for_the_user(&lab).await?;
     let back = styr.view().await?;
     assert_eq!((&back.thread["state"], &back.thread["unsent"], &back.thread["wants"]), (&json!("failed"), &json!(1), &Value::Null));
-    assert_eq!(back.messages(), [("lov", "read"), ("nästa", "failed")]);
+    assert_eq!(back.messages(), [("lov", "read"), ("nästa", "uncertain")]);
     assert_eq!(back.asks(), [(request.clone(), "gone")]);
     assert_eq!((back.of("note").len(), back.of("tool")[0]["status"].as_str()), (1, Some("stopped")));
     styr.stale(&request).await?;
 
     let styr = styr.restart(&lab, killed).await?;
-    styr.rests().await?;
+    styr.waits_for_the_user(&lab).await?;
     let twice = styr.view().await?;
     assert_eq!((twice.told(), &twice.items), (back.told(), &back.items), "a second restart changed something");
     styr.stale(&request).await?;
 
-    styr.tell("again", json!({ "uuid": back.uuid("nästa")? })).await?;
+    // The local queue cannot prove whether the remote agent already read the follow-up.
+    let uuid = back.uuid("nästa")?;
+    let retry = styr.tell("again", json!({ "uuid": uuid })).await;
+    let why = retry.expect_err("ordinary retry must be refused").to_string();
+    ensure!(why.contains("400") && why.contains("Delivery uncertain"), "{why}");
+    assert_eq!(styr.view().await?.items, back.items);
+    assert_eq!(lab.links(), 1);
+    styr.tell("again", json!({ "uuid": uuid, "confirm_uncertain": true })).await?;
     // Neither restart nor any late answer connected, so this is the second connection.
     let second = lab.accept(2, usize::MAX).await?;
     goes_on_in(&second, &before.thread["session"])?;
