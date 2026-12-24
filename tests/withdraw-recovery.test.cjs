@@ -694,8 +694,92 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
     assert.equal(posts, 0);
     if (scenario === "quota") await fillSession(a);
     await box(a).fill("local version");
-    await a.locator("main .composer input[type=file]").setInputFiles({ name: "local.gif", mimeType: "image/gif", buffer: Buffer.from(c, "base64") });
+    const big = scenario === "large-copy";
+    const bytes = big ? Buffer.concat([Buffer.from(c, "base64"), Buffer.alloc(5 * 1024 * 1024 - 64, 42)]) : Buffer.from(c, "base64");
+    await a.locator("main .composer input[type=file]").setInputFiles({ name: "local.gif", mimeType: "image/gif", buffer: bytes });
     await a.locator("main .composer img").waitFor();
+    if (big) {
+      const key = await a.evaluate(id => Object.keys(sessionStorage).find(k => k.endsWith(":copy:" + id)), id);
+      await a.waitForFunction(k => JSON.parse(sessionStorage[k]).images.length === 1, key);
+      const verify = async () => {
+        await a.locator("main .row.mine").first().waitFor();
+        assert.equal(await box(a).inputValue(), "other version");
+        const copy = a.locator(".composer .recovery").filter({ hasText: "local version" });
+        assert.equal(await copy.count(), 1, "Local text must survive the other tab's startup");
+        assert(await copy.locator("img").evaluate((img, expected) => img.src.endsWith(expected), bytes.toString("base64")));
+        assert(await a.locator("main button.send").isDisabled());
+        assert.equal(posts, 0);
+      };
+      // Force the other document to complete its cleanup before this one opens IndexedDB.
+      let resume;
+      const wait = new Promise(resolve => resume = resolve);
+      await a.route("**/*.js", async route => { await wait; await route.fallback(); });
+      const requested = a.waitForEvent("request", r => r.url().endsWith(".js"));
+      const reload = a.reload();
+      try {
+        await requested;
+        await other.reload();
+        await box(other).waitFor();
+      } finally { resume(); }
+      await reload;
+      await verify();
+      await Promise.all([a.reload(), other.reload()]);
+      await verify();
+      console.log("5 MiB conflict survived ordered and simultaneous reloads");
+      // Disabling IndexedDB must leave the session copy recoverable.
+      await a.addInitScript(() => {
+        if (sessionStorage.offline) Object.defineProperty(window, "indexedDB", { value: undefined });
+      });
+      const missing = async () => {
+        await a.reload();
+        await box(a).waitFor();
+        const warning = a.locator(".composer .recovery").filter({ hasText: "local version" });
+        assert.match(await warning.innerText(), /image.*unavailable/i);
+        assert.equal(await box(a).inputValue(), "other version");
+        assert(await a.locator("main button.send").isDisabled());
+        assert.equal(posts, 0);
+      };
+      await a.evaluate(() => sessionStorage.offline = "1");
+      await missing();
+      await a.evaluate(() => sessionStorage.removeItem("offline"));
+      await a.reload();
+      await verify();
+      // This fixture owns an empty browser context and a single picture.
+      const scope = require("node:crypto").createHash("sha256").update(token).digest("hex");
+      await a.evaluate(scope => new Promise((resolve, reject) => {
+        const open = indexedDB.open("styr-pictures:" + scope);
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const tx = open.result.transaction("pictures", "readwrite");
+          tx.objectStore("pictures").clear();
+          tx.oncomplete = () => { open.result.close(); resolve(true); };
+          tx.onabort = () => reject(tx.error);
+        };
+      }), scope);
+      await missing();
+      console.log("Kept text when storage was unavailable or image was missing");
+      await a.getByRole("button", { name: "Dismiss local copy" }).click();
+      await a.reload();
+      await box(a).waitFor();
+      assert.equal(await box(a).inputValue(), "other version");
+      assert.equal(await a.locator(".composer .recovery").count(), 0);
+      assert.equal(await a.evaluate(() => Object.keys(localStorage).some(k => k.includes(":picture-pin:"))), false);
+      // The shared draft itself can also contain a reference that no longer resolves.
+      await a.evaluate(id => {
+        const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
+        const draft = JSON.parse(localStorage[key]);
+        draft.images = [{ media: "image/gif", data: { picture: crypto.randomUUID() } }];
+        localStorage.setItem(key, JSON.stringify(draft));
+      }, id);
+      await a.reload();
+      await box(a).waitFor();
+      const alert = a.locator(".composer .recovery");
+      assert.match(await alert.innerText(), /image.*unavailable/i);
+      assert.match(await alert.innerText(), /other version/);
+      assert(await a.locator("main button.send").isDisabled());
+      assert.equal(posts, 0);
+      return;
+    }
     if (scenario === "quota") {
       await a.locator(".composer .recovery").filter({ hasText: "could not save" }).waitFor();
       assert.equal(await box(a).inputValue(), "local version");
@@ -1338,6 +1422,11 @@ async function runEngine(name, engine) {
       if (process.argv.includes("--outbox")) return compareServers(home, server, cwd);
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
+        if (process.argv.includes("--tab-pictures")) {
+          await competingDrafts(browser, server, cwd, "large-copy");
+          console.log(name, "tab picture recovery passed");
+          return;
+        }
         if (process.argv.includes("--large")) return await largeFollowups(browser, server, cwd);
         if (process.argv.includes("--revision")) {
           console.log("Loopback ports", new URL(origin).port, new URL(windowOrigin).port);

@@ -2,7 +2,7 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from "svelte";
   import { innerHeight, innerWidth } from "svelte/reactivity/window";
-  import { claimDraft, dismissCopy, dismissIncomplete, draftChanged, drafts, incomplete, keep, localCopies,
+  import { claimDraft, dismissCopy, dismissIncomplete, draftChanged, drafts, incomplete, keep, localCopies, unavailable,
     pictures, preserveConflict, receiveDraft, returnDraft } from "../lib/drafts.svelte";
   import { styr, type Picture } from "../lib/styr.svelte";
   import { stagePicture } from "../lib/pictureStore";
@@ -28,6 +28,7 @@
   let conflict = $state(untrack(() => draftChanged(name)));
   let copyFailed = $state(untrack(() => conflict && !preserveConflict(name)));
   const local = $derived(localCopies[name]);
+  const missing = $derived(unavailable[name]);
   const recovery = $derived(incomplete[name]);
   let box: HTMLTextAreaElement;
   let picker: HTMLInputElement;
@@ -70,7 +71,7 @@
     void styr.files(cwd, q).then((f) => old || ((files = f), (at = 0)));
     return () => (old = true);
   });
-  const cannotSend = $derived((!text.trim() && !images.length) || blocked || busy || reading > 0 || conflict || !!local || recovery !== undefined);
+  const cannotSend = $derived((!text.trim() && !images.length) || blocked || busy || reading > 0 || missing !== undefined || conflict || !!local || recovery !== undefined);
 
   $effect(() => {
     void text;
@@ -249,7 +250,13 @@
       <p>Keep this window open. Copy your text and images before reloading or switching threads.</p>
     </div>
   {/if}
-  {#if conflict}
+  {#if missing !== undefined}
+    <div class="recovery" role="alert">
+      <strong>A saved image is unavailable.</strong>
+      <p>Sending is paused. Copy your text before reloading to try again. The saved draft is unchanged.</p>
+      {#if missing}<pre>{missing}</pre>{/if}
+    </div>
+  {:else if conflict}
     <div class="recovery" role="alert">
       <strong>This draft changed in another window.</strong>
       {#if copyFailed}
@@ -262,7 +269,11 @@
   {#if local}
     <div class="recovery" role="alert">
       <strong>Local edits from this tab</strong>
-      <p>Sending is paused. Copy any text or save images you want to keep. Dismiss this copy to use the draft in the message box.</p>
+      {#if local.missing}
+        <p>An image is unavailable. Sending is paused. Copy your text and reload to try again before dismissing this copy.</p>
+      {:else}
+        <p>Sending is paused. Copy any text or save images you want to keep. Dismiss this copy to use the draft in the message box.</p>
+      {/if}
       {#if local.text}<pre>{local.text}</pre>{/if}
       {#each local.images as p, i (i)}
         {#if /^image\/(png|jpeg|gif|webp)$/.test(p.media)}

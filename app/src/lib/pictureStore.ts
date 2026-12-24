@@ -11,18 +11,56 @@ export function pack(value: unknown) {
   });
 }
 
-// Small tab-only backups remain self-contained even if another window opens
-// first. A large image can exceed the entire session quota by itself.
-export function checkpoint(value: unknown) {
-  const raw = JSON.stringify(value);
-  return raw.length >= 5 * 1024 * 1024 ? pack(value) : raw;
+// A tab cannot see another tab's sessionStorage. Publish only picture IDs
+// before saving references there, so startup collection can respect both.
+let pinPrefix = "";
+
+function pinOf(raw: string | null) {
+  if (!raw) return;
+  try {
+    const pin = JSON.parse(raw)?.picturePin;
+    if (typeof pin === "string" && /^[0-9a-f-]{36}$/.test(pin)) return pinPrefix + pin;
+  } catch {
+    // Older or damaged checkpoints have no usable pin.
+  }
 }
+
+export function forgetCheckpoint(key: string) {
+  const pin = pinOf(sessionStorage.getItem(key));
+  sessionStorage.removeItem(key);
+  if (pin) localStorage.removeItem(pin);
+}
+
+export function checkpoint(key: string, value: object) {
+  const old = pinOf(sessionStorage.getItem(key));
+  const raw = JSON.stringify(value);
+  let saved = raw;
+  let pin;
+  if (raw.length >= 5 * 1024 * 1024) {
+    const picturePin = crypto.randomUUID();
+    saved = pack({ ...value, picturePin });
+    const ids = [...saved.matchAll(/"picture":"([0-9a-f-]+)"/g)].map(m => m[1]);
+    if (ids.length) {
+      pin = pinPrefix + picturePin;
+      localStorage.setItem(pin, JSON.stringify(ids));
+    }
+  }
+  try {
+    sessionStorage.setItem(key, saved);
+  } catch (error) {
+    if (pin) localStorage.removeItem(pin);
+    throw error;
+  }
+  if (old) localStorage.removeItem(old);
+}
+
+export class MissingPicture extends Error {}
 
 export function unpack(raw: string) {
   return JSON.parse(raw, (key, v) => {
     if (key !== "data" || typeof v?.picture !== "string") return v;
     const data = byId.get(v.picture);
-    if (!data) throw new Error("Missing saved picture");
+    if (!data) throw new MissingPicture("Missing saved picture");
     return data;
   });
 }
@@ -54,6 +92,7 @@ export async function stagePicture(data: string) {
 }
 
 export async function openPictures(scope: string) {
+  pinPrefix = "thread-draft:" + scope + ":picture-pin:";
   if (typeof indexedDB === "undefined" || !navigator.locks) return;
   const name = "styr-pictures:" + scope;
   try {
@@ -67,7 +106,12 @@ export async function openPictures(scope: string) {
     // collect orphans on an uncontended start, before accepting new files.
     await navigator.locks.request(name, { ifAvailable: true }, async lock => {
       const used = new Set<string>();
+      const pinned = new Set<string>();
       for (const storage of [localStorage, sessionStorage]) for (const key of Object.keys(storage)) {
+        if (key.startsWith(pinPrefix)) {
+          for (const id of JSON.parse(storage.getItem(key) ?? "[]")) pinned.add(id);
+          continue;
+        }
         if (!key.startsWith("thread-draft:" + scope + ":") && !key.startsWith("server-outgoing:" + scope + ":")) continue;
         for (const match of (storage.getItem(key) ?? "").matchAll(/"picture":"([0-9a-f-]+)"/g)) used.add(match[1]);
       }
@@ -78,7 +122,7 @@ export async function openPictures(scope: string) {
           if (!row) return;
           const id = String(row.key);
           if (used.has(id)) cache(id, row.value);
-          else if (lock) row.delete();
+          else if (lock && !pinned.has(id)) row.delete();
           row.continue();
         };
       });
