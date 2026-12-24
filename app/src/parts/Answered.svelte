@@ -13,7 +13,7 @@
 
 {#if ask.what === "question"}
   <div class="card">
-    {#each questions as q (q.question)}
+    {#each questions as q, i (i)}
       <p>{q.question}</p>
       {#if ask.answer?.answers?.[q.question]}
         <p class="said"><span>{ask.status === "gone" ? "Your answer" : "You replied"}</span> {ask.answer.answers[q.question]}</p>

@@ -1,0 +1,33 @@
+import { expect, test } from "vitest";
+import { address, destination } from "./links";
+
+const beside = (text: string, href: string) => destination(text, address(href));
+
+test("a link that shows the address it opens needs nothing beside it", () => {
+  for (const [text, href] of [
+    ["https://known.example/sign-in", "https://known.example/sign-in"], ["known.example", "https://known.example"],
+    ["www.known.example/a", "http://www.known.example/a"], ["HTTPS://Known.Example/", "https://known.example/"], ["a@known.example", "mailto:a@known.example"],
+  ]) expect(beside(text, href)).toBeNull();
+});
+
+test("words that are no address stay calm", () => {
+  for (const text of ["the docs", "Läs mer", "PR #12", "well-known", "don't", "and/or", "التوثيق", ""]) expect(beside(text, "https://outside.example/page")).toBeNull();
+});
+
+test("a text that reads as another address tells where it leads", () => {
+  for (const text of [
+    "https://known.example/sign-in", "known.example", "Sign in at known.example now", "known\u200b.\u200bexample", "known。example", "known․example",
+    "outside.example.known.example", "https://known.example@outside.example/page", "outside.example/other", "http://outside.example/page",
+  ]) expect(beside(text, "https://outside.example/page"), text).toBe("outside.example/page");
+});
+
+test("the right address is told again when it can be misread", () => {
+  expect(beside("https://known.example@outside.example/", "https://known.example@outside.example/")).toBe("outside.example");
+  expect(beside("https://knоwn.example/", "https://knоwn.example/")).toMatch(/^xn--/);
+});
+
+test("a long address keeps its host", () => {
+  const told = beside("known.example", "https://outside.example/" + "a".repeat(200))!;
+  expect(told).toMatch(/^outside\.example\/a+…$/);
+  expect(told.length).toBe(81);
+});

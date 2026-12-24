@@ -7,8 +7,9 @@
 
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { changes } from "../lib/diff";
   import { answersTo, claimAnswer, drafts, keepAnswer, returnAnswer } from "../lib/drafts.svelte";
+  import { parts, questions as readQuestions } from "../lib/request";
+  import { pieces } from "../lib/shown";
   import { styr } from "../lib/styr.svelte";
   import type { AskItem } from "../lib/types";
   import { base, project, rule } from "../lib/words";
@@ -25,23 +26,20 @@
     focusComposer: () => void;
   } = $props();
 
-  interface Question {
-    question: string;
-    header?: string;
-    multiSelect?: boolean;
-    options: { label: string; description?: string }[];
-  }
-  const questions = $derived<Question[]>(ask.what === "question" ? (ask.input.questions ?? []) : []);
+  const questions = $derived(ask.what === "question" ? readQuestions(ask.input) : []);
   let given = $state<Record<string, string>>(untrack(resume));
   /** A click meant for the card before this one must not answer it. */
   let born = performance.now();
-  let picked = $state<string[]>([]);
+  /** Options by their place, since two can have the same words. */
+  let picked = $state<number[]>([]);
   const sending = $derived(!!flying[ask.request]);
   /** The option a digit or an arrow points at. Enter takes it. */
   let mark = $state(-1);
   let panel: HTMLElement;
   let visibleHeight = $state(0);
   let contentHeight = $state(0);
+  let scrolled = $state(0);
+  const long = $derived(contentHeight > visibleHeight);
   let typed = "";
   // A choice begun before the list covered the card is not one Enter may take afterwards.
   $effect(() => {
@@ -63,7 +61,9 @@
   });
   const at = $derived(questions.findIndex((q) => !(q.question in given)));
   const q = $derived(questions[Math.max(0, at)]);
-  const command = $derived(/^(Bash|PowerShell)$/.test(ask.tool) ? String(ask.input.command ?? "") : "");
+  const shown = $derived(ask.what === "question" ? [] : parts(ask));
+  const command = $derived(shown.some((p) => p.kind === "command"));
+  const file = $derived(shown.find((p) => p.kind === "file")?.text);
   /** The buttons under a permission or a plan, in the order their digits have. */
   const acts = $derived(
     ask.what === "question"
@@ -76,15 +76,10 @@
   );
 
   const covers = $derived(rule(ask.rules));
-  const written = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
-  /** Whatever else a command was asked to run with. Never left out: it can be the part that matters. */
-  const extra = $derived(command ? Object.entries(ask.input).filter(([k]) => !/^(command|description|timeout)$/.test(k)) : []);
   /** The user is answering in their own words, so no button is the obvious one. */
   const typing = $derived(!!drafts[thread]?.trim());
-  const file = $derived((ask.input.file_path ?? ask.input.notebook_path) as string | undefined);
-  const lines = $derived(changes(ask.tool, ask.input));
   const title = $derived(
-    ask.what === "plan" ? "Proposed plan" : command ? "Allow this command?" : lines ? `Allow edits to ${base(file ?? "")}?` : ask.tool === "WebFetch" ? "Allow the agent to read this page?" : `Allow the agent to use ${ask.tool}?`,
+    ask.what === "plan" ? "Proposed plan" : command ? "Allow this command?" : file !== undefined ? `Allow edits to ${base(file)}?` : ask.tool === "WebFetch" ? "Allow the agent to read this page?" : `Allow the agent to use ${ask.tool}?`,
   );
 
   /** The answers from before the user left the thread or the window was reloaded. */
@@ -229,8 +224,8 @@
       typed = "";
     } else if (e.key === "Enter" && !onButton) {
       if (mark >= 0 && !q) acts[mark].run();
-      else if (mark >= 0) choose(q.options[mark].label);
-      else if (picked.length) reply(picked.join(", "));
+      else if (mark >= 0) choose(mark);
+      else if (picked.length) replyPicked();
       else return;
       typed = "";
       if (q?.multiSelect) mark = -1;
@@ -255,59 +250,62 @@
     e.preventDefault();
     e.stopPropagation();
   }
-  function choose(label: string) {
-    if (!q.multiSelect) return reply(label);
-    picked = picked.includes(label) ? picked.filter((p) => p !== label) : [...picked, label];
+  function choose(i: number) {
+    if (!q.multiSelect) return reply(q.options[i].answer);
+    picked = picked.includes(i) ? picked.filter((p) => p !== i) : [...picked, i];
   }
+  const replyPicked = () => reply(picked.map((i) => q.options[i].answer).join(", "));
 </script>
 
 <!-- Before the message box gets the key: Enter there would mean send. -->
 <svelte:window onkeydowncapture={key} />
 
+{#snippet exact(text: string, line = false)}{#each pieces(text, line) as p, i (i)}{#if p.code}<mark>{p.code}</mark>{:else}{p.text}{/if}{/each}{/snippet}
+
 <section bind:this={panel} class="ask" aria-label="Waiting for you">
   {#if ask.what === "question" && q}
     <header>
-      <h2>{q.question}</h2>
+      <h2>{@render exact(q.question)}</h2>
       {#if questions.length > 1}<span>{Math.max(0, at) + 1} of {questions.length}</span>{/if}
     </header>
     <div class="options">
-      {#each q.options as o, i (o.label)}
-        <button onclick={() => choose(o.label)} disabled={sending}
-          onfocus={(e) => e.currentTarget.matches(":focus-visible") && (mark = i)} onblur={() => (mark = -1)} class={{ marked: mark === i }} aria-pressed={q.multiSelect ? picked.includes(o.label) : undefined}>
-          <kbd>{#if picked.includes(o.label)}<Icon name="check" size={12} />{:else}{i + 1}{/if}</kbd>
-          <span><b>{o.label}</b>{#if o.description}<small>{o.description}</small>{/if}</span>
+      {#each q.options as o, i (i)}
+        <button onclick={() => choose(i)} disabled={sending}
+          onfocus={(e) => e.currentTarget.matches(":focus-visible") && (mark = i)} onblur={() => (mark = -1)} class={{ marked: mark === i }} aria-pressed={q.multiSelect ? picked.includes(i) : undefined}>
+          <kbd>{#if picked.includes(i)}<Icon name="check" size={12} />{:else}{i + 1}{/if}</kbd>
+          <span><b>{@render exact(o.label)}</b>{#if o.description}<small>{@render exact(o.description)}</small>{/if}</span>
           {#if mark === i}<em>Enter to select</em>{/if}
         </button>
       {/each}
     </div>
-    {#if q.multiSelect}<footer><button class="btn main" disabled={!picked.length || sending} onclick={() => reply(picked.join(", "))}>Reply</button></footer>{/if}
+    {#if q.multiSelect}<footer><button class="btn main" disabled={!picked.length || sending} onclick={replyPicked}>Reply</button></footer>{/if}
   {:else}
     <header>
-      <h2>{title}</h2>
+      <h2>{@render exact(title, true)}</h2>
       <span class="place" title={cwd}>{project(cwd)}</span>
       {#if more}<span>{more} more waiting</span>{/if}
     </header>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex (Only overflowing details need a tab stop for keyboard scrolling.) -->
     <div class="what" role="region" aria-label="Request details" bind:clientHeight={visibleHeight}
-      tabindex={contentHeight > visibleHeight ? 0 : undefined}>
+      onscroll={(e) => (scrolled = e.currentTarget.scrollTop)} tabindex={long ? 0 : undefined}>
       <div class="details" bind:clientHeight={contentHeight}>
-        {#if ask.what === "plan"}
-          <Reply text={ask.input.plan ?? ""} />
-        {:else if command}
-          {#if ask.input.description}<p class="why">{ask.input.description}</p>{/if}
-          <pre>{command}</pre>
-          {#if extra.length}<pre class="extra">{extra.map(([k, v]) => `${k}: ${written(v)}`).join("\n")}</pre>{/if}
-        {:else if lines}
-          <p>{file}</p>
-          <pre class="diff">{#each lines as l, i (i)}<span class={l.sign === "+" ? "plus" : l.sign === "-" ? "minus" : ""}>{l.sign} {l.text}{"\n"}</span>{/each}</pre>
-        {:else}
-          <pre>{Object.entries(ask.input).map(([k, v]) => `${k}: ${written(v)}`).join("\n")}</pre>
-        {/if}
-        {#if ask.reason && !/requires approval/i.test(ask.reason)}<p>{ask.reason}</p>{/if}
-        {#if ask.what === "permission" && covers}<p class="covers">What “Allow in this thread” would permit<br />{covers}</p>{/if}
+        {#each shown as p, i (i)}
+          {#if p.kind === "plan"}<Reply text={p.text} exact />
+          {:else if p.kind === "why"}<p class="why">{@render exact(p.text)}</p>
+          {:else if p.kind === "command"}<pre>{@render exact(p.text)}</pre>
+          {:else if p.kind === "file"}<p>{@render exact(p.text, true)}</p>
+          {:else if p.kind === "change"}
+            {#if p.everywhere}<p class="all">Replaces every match in the file</p>{/if}
+            <pre class="diff">{#each p.lines as l, i (i)}<span class={l.sign === "+" ? "plus" : l.sign === "-" ? "minus" : ""}>{l.sign} {@render exact(l.text)}{"\n"}</span>{/each}</pre>
+          {:else}<div class="field"><b>{@render exact(p.name, true)}</b><pre>{@render exact(p.text)}</pre></div>{/if}
+        {/each}
+        {#if ask.reason && !/requires approval/i.test(ask.reason)}<p>{@render exact(ask.reason)}</p>{/if}
+        {#if ask.what === "permission" && covers}<p class="covers">What “Allow in this thread” would permit<br />{@render exact(covers)}</p>{/if}
       </div>
     </div>
     <footer>
+      <!-- There whenever the request is longer than its place, so the buttons never move while it is read. -->
+      {#if long}<p class="more">{contentHeight - visibleHeight - scrolled > 4 ? "There is more below. Scroll to read all of it." : "No more below."}</p>{/if}
       {#each acts as a, i (a.name)}
         <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1 && (typing || mark !== i), deny: i === acts.length - 1, marked: mark === i }]} disabled={sending}
           onfocus={() => (mark = i)} onblur={() => (mark = -1)} onclick={a.run}>{a.name}{#if !typing}<kbd>{i + 1}</kbd>{/if}</button>
@@ -340,8 +338,9 @@
   .what { min-height: 48px; max-height: 480px; overflow-y: auto; margin: 0 16px; }
   .details { display: flow-root; }
   .what .why { overflow-wrap: anywhere; margin: 0 0 8px; font-size: 14px; color: var(--text-2); }
+  .what p { white-space: pre-wrap; }
   .what p:not(.why) { margin: 8px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-  pre { margin: 0; padding: 10px 12px; border-radius: var(--r-s); background: var(--bg); font-size: 14px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; }
+  pre { margin: 0; padding: 10px 12px; border-radius: var(--r-s); background: var(--bg); font-size: 14px; line-height: 20px; white-space: break-spaces; overflow-wrap: anywhere; overflow-x: hidden; }
   .plus, .minus { display: block; margin: 0 -12px; padding: 0 12px; }
   .plus { background: var(--green-bg); color: var(--green); }
   .minus { background: var(--red-bg); color: var(--red); }
@@ -349,7 +348,14 @@
   footer .btn { font-size: 14px; }
   footer kbd { width: 18px; height: 18px; background: color-mix(in srgb, currentColor 10%, transparent); color: inherit; font-size: 12px; }
   .btn.marked { box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--accent); }
-  .extra { margin-top: 4px; color: var(--text-2); }
+  .field { margin-top: 8px; }
+  .field:first-child { margin-top: 0; }
+  .field b { margin: 0 0 4px; font-size: 13px; line-height: 18px; color: var(--text-2); overflow-wrap: anywhere; }
+  .diff + .diff { margin-top: 4px; }
+  .what .all { color: var(--amber); }
+  /* The name of a character that would not show. Kept apart from the order of the text around it. */
+  mark, .what :global(mark) { unicode-bidi: isolate; padding: 0 3px; border-radius: 3px; background: var(--amber); color: var(--bg); font: 600 11px/16px var(--mono); }
+  .more { width: 100%; font-size: 12px; line-height: 16px; color: var(--amber); }
   .hint { margin-left: auto; font-size: 12px; color: var(--muted); }
   /* If the focus hint would wrap, pressing a button can move it before release. */
   @container (max-width: 620px) {
