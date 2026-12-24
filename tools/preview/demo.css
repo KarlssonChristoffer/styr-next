@@ -1,0 +1,11 @@
+body #app{height:calc(100% - 44px)}
+#demo{height:44px;background:#1a222b;border-bottom:1px solid #354354;color:#c5d5e5;display:flex;align-items:center;gap:12px;padding:0 14px;font:13px system-ui}
+#demo button{color:#e2ecff;padding:6px;border-radius:6px;background:#293645}
+#demo #reset{margin-left:auto}
+#switch{display:none}
+@media(max-width:760px){
+ #switch{display:block}
+ #demo{padding:0 6px;gap:6px;font-size:12px}
+ body:not(.show-list) .app>nav,.show-list .app>main{display:none}
+ .show-list .app>nav{width:100%!important}
+}
