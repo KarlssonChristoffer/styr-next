@@ -720,9 +720,111 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
   } finally { await context.close(); }
 }
 
+// The same saved revision can be visible in two processes even after a Web Lock handoff.
+async function raceRevision(browser, server, cwd, delayed, runs) {
+  const { origin, token, api } = server;
+  const context = await browser.newContext();
+  try {
+    await serve(context, [origin]);
+    const pages = [await context.newPage(), await context.newPage()];
+    const both = fn => Promise.all(pages.map(fn));
+    const box = p => p.locator("main .composer textarea");
+    const posted = new Map();
+    context.on("request", r => {
+      if (r.method() !== "POST" || !r.url().endsWith("/send")) return;
+      const id = r.url().split("/").at(-2);
+      posted.get(id)?.push(r.postDataJSON().uuid);
+    });
+    const data = [];
+    const value = "same intentional message";
+    for (let i = 0; i < runs; i++) {
+      const text = (delayed ? "Delayed " : "Race ") + String(i).padStart(3, "0");
+      const { id } = await api("threads", { cwd, text, images: [], uuid: crypto.randomUUID() });
+      const gif = Buffer.concat([Buffer.from(i % 2 ? c : b, "base64"), Buffer.alloc(200000)]).toString("base64");
+      posted.set(id, []);
+      data.push({ id, text, gif });
+    }
+    const open = async page => {
+      page.setDefaultTimeout(30000);
+      await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+      await page.locator("nav button.thread").first().waitFor();
+    };
+    const select = async (p, text) => {
+      await p.locator("nav button.thread").filter({ hasText: text }).click();
+      await p.locator(".view .mine .box p").filter({ hasText: text }).waitFor();
+    };
+    const [a, other] = pages;
+    await open(a);
+    for (const { id, text, gif } of data) {
+      await select(a, text);
+      await box(a).fill(value);
+      await a.locator("main .composer input[type=file]").setInputFiles({ name: "test.gif", mimeType: "image/gif", buffer: Buffer.from(gif, "base64") });
+      await a.waitForFunction(({ id, gif }) => Object.keys(localStorage).some(k =>
+        k.endsWith(":" + id) && JSON.parse(localStorage[k]).images[0]?.data === gif), { id, gif });
+    }
+    await open(other);
+    let multiple = 0;
+    for (const [i, { id, text, gif }] of data.entries()) {
+      const revisions = await both(async p => {
+        await select(p, text);
+        await p.locator("main button.send:enabled").waitFor();
+        assert.equal(await box(p).inputValue(), value);
+        return p.evaluate(({ id, delayed }) => {
+          const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
+          const snapshot = localStorage.getItem(key);
+          if (delayed) {
+            // Hold only this read stale until the current window performs its own clear.
+            const get = Storage.prototype.getItem, remove = Storage.prototype.removeItem;
+            let cleared = false;
+            Storage.prototype.getItem = function(k) {
+              return !cleared && this === localStorage && k === key ? snapshot : get.call(this, k);
+            };
+            Storage.prototype.removeItem = function(k) {
+              if (this === localStorage && k === key) cleared = true;
+              return remove.call(this, k);
+            };
+          }
+          return JSON.parse(snapshot).revision;
+        }, { id, delayed });
+      });
+      assert(revisions[0] && revisions[0] === revisions[1]);
+      // Alternate normal concurrent Enter with both requests already queued on a real Web Lock.
+      if (i % 2) await a.evaluate(id => new Promise(resolve => {
+        const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
+        navigator.locks.request(key, () => new Promise(done => { window.release = done; resolve(true); }));
+      }), id);
+      await both(p => box(p).press("Enter"));
+      if (i % 2) await a.evaluate(() => window.release());
+      await both(p => p.locator("main .row.mine[data-key]").nth(1).waitFor());
+      await sleep(120);
+      const rows = async () => (await api("threads/" + id)).items.filter(i => i.kind === "user");
+      const history = await rows(), batch = posted.get(id);
+      if (batch.length > 1) multiple++;
+      if (history.length !== 2) console.log({ delayed, i, posts: batch.length, ids: new Set(batch).size, copies: history.length - 1 });
+      assert.equal(history.length, 2);
+      assert(batch.length > 0 && batch.every(uuid => uuid === history[1].uuid));
+      assert.equal(history[1].text, value);
+      await checkPicture(server, history[1], gif);
+      if (i === 0) {
+        const winner = (await box(a).inputValue()) === "" ? a : other;
+        await box(winner).fill(value);
+        await winner.locator("main .composer input[type=file]").setInputFiles({ name: "again.gif", mimeType: "image/gif", buffer: Buffer.from(gif, "base64") });
+        await winner.locator("main .composer img").waitFor();
+        await box(winner).press("Enter");
+        await winner.locator("main .row.mine[data-key]").nth(2).waitFor();
+        const again = await rows();
+        assert.equal(again.length, 3);
+        assert.notEqual(again[2].uuid, history[1].uuid);
+        await checkPicture(server, again[2], gif);
+      }
+    }
+    console.log(delayed ? "Delayed snapshot" : "Simultaneous Enter", runs, "rounds,", multiple, "with multiple requests");
+  } finally { await context.close(); }
+}
+
 async function withServer(home, use) {
   const child = spawn(exe("styrd"), [], { stdio: "ignore", windowsHide: true,
-    env: { ...process.env, STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: "25" } });
+    env: { ...process.env, STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: process.argv.includes("--revision") ? "1" : "25" } });
   const exited = new Promise(resolve => child.once("exit", resolve));
   let api;
   try {
@@ -760,6 +862,12 @@ async function runEngine(name, engine) {
       if (process.argv.includes("--outbox")) return compareServers(home, server, cwd);
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
+        if (process.argv.includes("--revision")) {
+          console.log("Loopback ports", new URL(origin).port, new URL(windowOrigin).port);
+          await raceRevision(browser, server, cwd, false, Number(process.env.ROUNDS ?? 10));
+          await raceRevision(browser, server, cwd, true, 2);
+          return;
+        }
         if (process.argv.includes("--drafts")) {
           for (const scenario of ["race", "conflict", "quota", "first", "receipt"]) {
             try {

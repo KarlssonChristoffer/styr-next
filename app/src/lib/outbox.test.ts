@@ -114,6 +114,22 @@ test("scoped records without a timestamp precede newer ones", () => {
   expect(restore(scope).t.map(o => o.uuid)).toEqual(["z", "a"]);
 });
 
+test.each(["text", "picture", "other thread"])("a successful POST does not confirm a different %s", async mismatch => {
+  const { styr } = await reload();
+  const images = [{ media: "image/png", data: "QQ==" }];
+  vi.spyOn(styr, "pictureData").mockResolvedValue(mismatch === "picture" ? { media: "image/png", data: "Qg==" } : images[0]);
+  const out = { ...said("same", "local"), images };
+  remember("a", out);
+  styr.outbox.a = [out];
+  styr.talks.a = { rev: 0, items: [] };
+  const row = { kind: "user", uuid: out.uuid, id: 1, status: "read", text: mismatch === "text" ? "other" : "local", images: [1] };
+  vi.stubGlobal("fetch", vi.fn(async (_url, init) => Response.json(init.method === "POST" ? {} :
+    { rev: 1, items: mismatch === "other thread" ? [] : [row] })));
+  await styr.deliver("a", out.uuid);
+  expect(styr.outbox.a[0].error).toBeTruthy();
+  expect((await reload()).styr.outbox.a[0]).toMatchObject({ uuid: out.uuid, text: out.text, images });
+});
+
 test("a lost confirmation, a reload and a retry give one message with the same id", async () => {
   const { items, posts } = server(1);
   const before = (await reload()).styr;

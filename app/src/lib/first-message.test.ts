@@ -66,6 +66,30 @@ async function boot() {
 const record = () => Object.entries(localStorage).find(([key]) => key.startsWith("thread-draft:") && key.endsWith(":new"))?.[1] as string | undefined;
 const ids = () => posts.map((p) => p.uuid);
 
+test("two windows reading the same saved creation use one ID even if the clear is late", async () => {
+  const a = await boot();
+  await a.keep("new", request.text, request.images);
+  const original = record()!;
+  const key = Object.keys(localStorage).find(k => k.endsWith(":new"))!;
+  const other = await boot();
+  expect(await a.submit()).toBe(true);
+  localStorage.setItem(key, original);
+  expect(await other.submit()).toBe(true);
+  expect(ids()[0]).toBe(ids()[1]);
+  expect(threads.size).toBe(1);
+});
+
+test("a reused ID with different text cannot confirm the first message", async () => {
+  const w = await boot();
+  answer = "lost";
+  await w.submit();
+  threads.get(posts[0].uuid)!.text = "another message";
+  answer = "ok";
+  expect(await w.submit()).toBe(false);
+  expect(w.drafts.new).toBe(request.text);
+  expect(w.pictures.new).toEqual(request.images);
+});
+
 test("sending the same first message again after a lost answer opens the thread it made", async () => {
   const w = await boot();
   answer = "lost";
