@@ -339,3 +339,48 @@ async fn a_pull_request_belongs_to_the_project() -> Result<()> {
     assert!(!listed.contains("outside.example"), "an address from a command's output became the thread's pull request");
     Ok(())
 }
+
+/// A start that is expected to fail, and what it said.
+async fn refused(home: &Path, port: u16) -> Result<String> {
+    let started = tokio::process::Command::new(env!("CARGO_BIN_EXE_styrd"))
+        .envs([("STYR_HOME", home.as_os_str()), ("STYR_PORT", port.to_string().as_ref())])
+        .env("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude"))
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    assert!(!tokio::time::timeout(Duration::from_secs(20), started).await??.success());
+    Ok(std::fs::read_to_string(home.join("error.txt"))?)
+}
+
+/// The port of an earlier server can belong to any program now, and a window would send it the key.
+#[tokio::test]
+async fn the_port_of_an_earlier_server_is_gone_before_a_new_one_opens() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("port"), "1")?;
+    // Stopped at its own port, so what is gone went before that.
+    let taken = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let said = refused(dir.path(), taken.local_addr()?.port()).await?;
+    assert!(said.contains("already in use"), "{said}");
+    assert!(!dir.path().join("port").exists(), "a window can still be sent to the earlier port");
+    Ok(())
+}
+
+/// Only the server that holds the folder may say where it is.
+#[tokio::test]
+async fn a_refused_start_leaves_the_port_of_the_running_server() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let port = dir.path().join("port");
+    std::fs::write(&port, "1")?;
+    let written = std::fs::metadata(&port)?.modified()?;
+    let held = std::fs::File::create(dir.path().join("lock"))?;
+    held.try_lock()?;
+    // Also when the port is taken, as it is by the running server itself.
+    let taken = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    for wanted in [0, taken.local_addr()?.port()] {
+        let said = refused(dir.path(), wanted).await?;
+        assert!(said.contains("Another Styr server"), "{said}");
+        assert_eq!(std::fs::read_to_string(&port)?, "1");
+        assert_eq!(std::fs::metadata(&port)?.modified()?, written);
+    }
+    Ok(())
+}
