@@ -35,8 +35,8 @@ export function changes(name: string, input: any): Line[] | null {
 
 /** Shows letters that are invisible or turn the text around, since they can make it look like something else. */
 export const visible = (text: string) =>
-  // Tabs are common, and what joins an emoji is harmless.
-  text.replace(/[\x00-\x08\x0a-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff]/g, (c) => `⟨U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}⟩`);
+  // Tabs are common, and what joins or colours an emoji is harmless.
+  text.replace(/[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028-\u202e]|(?![\u200c\u200d\ufe0e\ufe0f])\p{Default_Ignorable_Code_Point}/gu, (c) => `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟩`);
 
 /** The lines of one file as Git compared them, from its first `@@`. */
 export function patch(text: string): Line[] {
