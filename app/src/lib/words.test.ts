@@ -191,6 +191,7 @@ test("a decision that could be about several uses is told by itself", () => {
   expect(told(step(0, "failed"), no, step(200, "failed"))).toEqual({ rows: ["", ""], alone });
   expect(told(step(0, "ok"), step(200, "ok"), asked(900, "allowed", allow))).toEqual({ rows: ["", ""], alone: ["You allowed ls"] });
   expect(told(step(0, "ok"), yes)).toEqual({ rows: [""], alone: ["You allowed ls"] });
+  expect(told(step(0, "failed"), { ...no, ts: 100 }, step(100, "failed"))).toEqual({ rows: ["", ""], alone });
   // Nothing says when the first ended.
   expect(told(step(0, "failed", { ended: null }), no, step(200, "failed"))).toEqual({ rows: ["", ""], alone });
   // What was denied did not succeed, and a question about another tool is not about this one.

@@ -160,11 +160,11 @@ export function outcome(tools: ToolItem[]): string {
   return last ? result(last) : "";
 }
 
-/** How the steps in a group stand, beside the sentence about those that finished. Only `allowed` overlaps the others. */
-export function tally(tools: ToolItem[], leave: Map<string, string>) {
+/** How the steps in a group stand, `leave` by item number, beside the sentence about those that finished. Only `allowed` overlaps the others. */
+export function tally(tools: ToolItem[], leave: Map<number, string>) {
   const n = { allowed: 0, denied: 0, waiting: 0, failed: 0, stopped: 0, running: 0 };
   for (const t of tools) {
-    const said = leave.get(t.tool_id) ?? "";
+    const said = leave.get(t.id) ?? "";
     if (said.startsWith("you allowed")) n.allowed++;
     if (said === "you denied") n.denied++;
     else if (t.status === "running" && said === "waiting for you") n.waiting++;
@@ -210,6 +210,38 @@ export function leave(ask: AskItem) {
   if (ask.status === "gone") return "";
   if (ask.status === "allowed") return ask.answer?.choice === "allow_thread" ? "you allowed in this thread" : "you allowed";
   return ask.status === "denied" && ask.answer ? "you denied" : "";
+}
+
+/**
+ * What the user said about each tool, by item number, and the questions those rows tell in full. The agent can use a tool ID
+ * again, so the ID alone does not say which use was asked about. When nothing else does, the rows say nothing.
+ */
+export function decisions(items: Item[]): { beside: Map<number, string>; told: Set<number> } {
+  const uses = new Map<string, number>();
+  for (const i of items) if (i.kind === "tool") uses.set(i.tool_id, (uses.get(i.tool_id) ?? 0) + 1);
+  const only = new Map(items.flatMap((i) => (i.kind === "tool" && uses.get(i.tool_id) === 1 ? [[i.tool_id, i] as const] : [])));
+  const latest = new Map<string, ToolItem>();
+  const about = new Map<ToolItem, AskItem[]>();
+  for (const i of items) {
+    if (i.kind === "tool") latest.set(i.tool_id, i);
+    if (i.kind !== "ask" || i.what !== "permission" || !i.tool_id) continue;
+    const t = only.get(i.tool_id) ?? latest.get(i.tool_id);
+    if (!t || t.name !== i.tool) continue;
+    // A tool is asked about before it ends, and one that was denied cannot succeed.
+    if (t.ended ? i.ts >= t.ended : t.status !== "running" && !only.has(i.tool_id)) continue;
+    if (t.status === "ok" && leave(i) === "you denied") continue;
+    about.set(t, [...(about.get(t) ?? []), i]);
+  }
+  const beside = new Map<number, string>();
+  const told = new Set<number>();
+  for (const [t, asks] of about) {
+    const open = asks.some((a) => a.status === "open");
+    const clash = !open && new Set(asks.map(leave).filter(Boolean)).size > 1;
+    const said = open ? "waiting for you" : clash ? "" : leave(asks.at(-1)!);
+    beside.set(t.id, said);
+    if (!clash) for (const a of asks) if (leave(a) === said) told.add(a.id);
+  }
+  return { beside, told };
 }
 
 function attempted(a: AskItem): string {

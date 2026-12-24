@@ -6,7 +6,7 @@
   import Picture from "./Picture.svelte";
   import ToolLine from "./ToolLine.svelte";
 
-  let { items, live, leave, waited }: { items: ToolItem[]; live: boolean; leave: Map<string, string>; waited: [number, number][] } = $props();
+  let { items, live, leave, waited }: { items: ToolItem[]; live: boolean; leave: Map<number, string>; waited: [number, number][] } = $props();
   let open = $state(false);
   const n = $derived(tally(items, leave));
   // While it works the last few steps show; the rest are a click away.
@@ -35,7 +35,7 @@
     </button>
   {/if}
   <div class={{ inset: open && !single }}>
-    {#each single ? items : items.slice(hidden) as item (item.id)}<ToolLine {item} leave={leave.get(item.tool_id)} {waited} />{/each}
+    {#each single ? items : items.slice(hidden) as item (item.id)}<ToolLine {item} leave={leave.get(item.id)} {waited} />{/each}
   </div>
   {#if pictures.length}<div class="pictures">{#each pictures as id (id)}<Picture {id} />{/each}</div>{/if}
 </div>
