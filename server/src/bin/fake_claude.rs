@@ -1,5 +1,5 @@
 //! Pretends to be Claude Code, for tests and for trying the window without spending anything. It answers to words in the
-//! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar". Everything else is echoed.
+//! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar", "döv". Everything else is echoed.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -23,6 +23,8 @@ struct Fake {
     n: u32,
     /// Slows everything down to a human pace, for looking at the window.
     pace: u64,
+    /// Queues messages but hears neither an interrupt nor a cancel, so only a kill ends it.
+    deaf: bool,
 }
 
 struct Interrupted;
@@ -42,6 +44,9 @@ impl Fake {
     }
 
     fn take(&mut self, v: Value) -> Step {
+        if self.deaf && v["type"] == "control_request" {
+            return Ok(());
+        }
         match (v["type"].as_str(), v["request"]["subtype"].as_str()) {
             (Some("user"), _) => {
                 say(json!({"type":"command_lifecycle","command_uuid":v["uuid"],"state":"queued"}));
@@ -146,6 +151,12 @@ impl Fake {
         if has("krasch") {
             eprintln!("fake crash");
             std::process::exit(3);
+        }
+        if has("döv") {
+            self.deaf = true;
+            loop {
+                self.wait(1000)?;
+            }
         }
         if has("fel") {
             return Ok(());
@@ -268,6 +279,7 @@ fn main() {
         cwd: cwd(),
         n: 0,
         pace,
+        deaf: false,
     };
     loop {
         let Some(m) = me.waiting.pop_front() else {
