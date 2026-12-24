@@ -99,8 +99,8 @@ If the agent asks to run a command, the **Deny** button reads **Deny command**.
 | Step | Do this | Passes when |
 |---|---|---|
 | A1 | Choose a test folder you have not yet approved in **New thread**. | You can send only after selecting **Yes, trust this folder** for the correct folder. |
-| A2 | Ask for only the file `nej.txt` and select **Deny**. | The thread shows the denial and File Explorer shows that the file does not exist. |
-| A3 | Ask for `ja1.txt`, select **Allow once**, then ask for `ja2.txt` in the same way. | The first file is created and the second needs a new decision. |
+| A2 | Ask for only the file `no.txt` and select **Deny**. | The thread shows the denial and File Explorer shows that the file does not exist. |
+| A3 | Ask for `yes1.txt`, select **Allow once**, then ask for `yes2.txt` in the same way. | The first file is created and the second needs a new decision. |
 | A4 | If a suggested rule covers only the test files, select **Allow in this thread**. Try one more matching file, then a new thread. | The rule applies only in the first thread. The new thread asks again. Deny it there. |
 | A5 | Select **Plan first** in a new thread. Ask for a test file, object to its name in the message box and approve only the changed plan. | Nothing is created before you select **Run plan**, and only the new name is used. |
 
@@ -111,14 +111,14 @@ If the agent asks to run a command, the **Deny** button reads **Deny command**.
 Ask the agent to run a single foreground command that writes one timestamp per second to a new test file for at most 90 seconds.
 Check the path and time limit before allowing it once. Use different file names and let each run finish before the next.
 
-1. Send *Svara också med päron* (“Also reply with päron”) while the file grows. Check that the message is queued, work continues and the reply contains the word *päron*.
+1. Send *Also reply with the word pear* while the file grows. Check that the message is queued, work continues and the reply contains the word *pear*.
 2. During the next run, select **Stop agent** after ten seconds. Check both that **You stopped the agent** appears and that the file stops growing
    before the time limit. Ask in the same thread what the agent did.
 3. Ask the agent to remember *fikonbro*. Start a new run, close only the test window and reopen it after ten seconds.
    The file must have grown while the window was closed. The thread must appear once.
 4. When the run has finished, restart only the virtual test machine. Open Styr with the same test data and ask for the word.
    Check that the agent replies *fikonbro* and that the history is still there.
-5. Ask for a new file, `sen.txt`. Leave the question unanswered and restart only the test machine again.
+5. Ask for a new file, `later.txt`. Leave the question unanswered and restart only the test machine again.
    The old decision must be closed, the file must not exist and the thread must show that work was interrupted.
    This tests a restart with an open question. Test restoring from a backup separately on copied test data.
 

@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import type { AskItem, Item, Thread, ToolItem } from "./types";
 import * as words from "./words";
-import { inCopy, outcome, project, answered, byNeed, inside, leave, limit, plain, rule, status, shelf, sum, took, tool, when } from "./words";
+import { inCopy, outcome, project, answered, byNeed, inside, leave, limit, plain, rule, status, shelf, sum, took, tool, unmarked, when } from "./words";
 
 const ran = (name: string, input: object) => ({ kind: "tool", name, input, status: "ok" }) as unknown as ToolItem;
 
@@ -383,6 +383,27 @@ test("the list says what is wanted, most urgent first", () => {
   expect(shelf(t({ question: "Vill du byta?" }))).toBe("you");
   const all = [t({ unread: true, updated: 9 }), t({ state: "failed" }), t({ state: "needs_you" })].sort(byNeed);
   expect(all.map((x) => x.state)).toEqual(["needs_you", "failed", "idle"]);
+});
+
+// The same pairs are in server/src/model.rs.
+test("marks for bold and code are not shown", () => {
+  for (const [raw, shown] of [
+    ["says **Pay** in `cart.ts` now", "says Pay in cart.ts now"],
+    ["*Pay*, **P**ay and ***Pay***", "Pay, Pay and Pay"],
+    ["* 2 * 3, 2 ** 3 and a*b", "* 2 * 3, 2 ** 3 and a*b"],
+    ["```ts\nå\n```", "ts\nå\n"],
+    ["**å**", "å"],
+    ["", ""],
+  ]) expect(unmarked(raw)).toBe(shown);
+});
+
+// A thread whose work a restart cut off is saved as failed without an error. Nothing went wrong in it.
+test("the list does not call a restart an error", () => {
+  const cut = { state: "failed", error: null, unread: true, archived: false, updated: 1 } as Thread;
+  expect(shelf(cut)).toBe("you");
+  expect(status(cut)).not.toBe("Stopped by an error");
+  expect(status(cut)).toBe("Interrupted by a restart");
+  expect(status({ ...cut, error: "Something else" })).toBe("Stopped by an error");
 });
 
 test("paths are told from the thread's folder", () => {

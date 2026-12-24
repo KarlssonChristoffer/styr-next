@@ -52,7 +52,7 @@ This repository contains only the new Styr. The old Hub remains in the public re
 3. Time ten identical prompts from a cold start and ten in an open thread on the same computer, model and folder. Separate the time to visible confirmation from the time to the agent's first text. Note the median and the slowest attempt. Compare with the same task directly in Claude Code. The older figures above come from different prompts.
 4. Prioritize lost work, incorrect permissions, hangs and recurring friction. Follow up after a week on how often you had to leave Styr and why. Let other ideas wait.
 
-## Tested in private version 0.3.0
+## Tested in version 0.3.0
 
 - [x] A real Claude agent created its own working copy in an empty Git project on Windows. After the engine was restarted and the database reopened, it continued in the same directory and remembered the test word.
 - [x] SSH folder approval and text recovery were tested in Firefox, Chrome and WebKit with simulated server responses.

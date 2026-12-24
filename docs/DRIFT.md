@@ -10,11 +10,11 @@
 | Location | How to use it |
 |---|---|
 | PC | Run local Windows tasks here. Choose a folder with the right agent rules. Styr uses your local Claude Code sign-in. |
-| workshop | For workspace projects, enter a path such as `ssh://workshop/home/dev/projects/projekt`. Confirm that the folder exists and [check how Styr finds Claude Code](STYR-SSH.md#kontrollera-startvägen-i-workshop). |
+| workshop | For workspace projects, enter a path such as `ssh://workshop/home/dev/projects/project`. Confirm that the folder exists and [check how Styr finds Claude Code](STYR-SSH.md#kontrollera-startvägen-i-workshop). |
 | tincan | Use workshop for Styr tasks. The host itself requires a special startup script. Styr runs `claude` directly on the remote machine, so do not select tincan as the target. |
 | Countersign | The agent submits an admin task and an explanation through handover. Review it in review with a separate admin account. Approval in Styr applies only to the agent’s question. |
 
-Styr looks for `claude` in `~/.local/bin` first, then in the existing `PATH`. In workshop, `claude --version` worked with Styr’s search path even though a plain SSH session could not find the command. Never point Styr at a versioned file in the app cache. Use the [remote test](STYR-SSH.md#prova) to check that the agent can work and resume after a restart.
+Over SSH, Styr looks for `claude` in `~/.local/bin` first, then in the existing `PATH`. On this PC it looks on `PATH` first, then in `~/.local/bin`. In workshop, `claude --version` worked with Styr’s search path even though a plain SSH session could not find the command. Never point Styr at a versioned file in the app cache. Use the [remote test](STYR-SSH.md#prova) to check that the agent can work and resume after a restart.
 
 <a name="vad-som-kan-läsas"></a>
 
@@ -43,7 +43,7 @@ If the connection drops during your first message, Styr restores the message. Se
 
 GitHub Actions tests the window and server, audits npm packages including build tools and builds the Windows installer. It uploads the installer only if the Windows shell’s Rust tests also pass. A separate job tests the server on macOS. Check every job for the exact commit, even if the installer is available. Nothing is published automatically. See the [review of delivery, error messages and recovery](security-review.md).
 
-Devkit’s `check` runs separately. Shared checks still need Rust support in the test environment, a trial run following fixer’s procedure, approved changes to pipeline and fixer, and limited GitHub permissions from you. See the [setup guide](https://github.com/KarlssonChristoffer/devkit/tree/main/templates/checks). Keep keys out of Styr. The current GitHub plan does not support branch protection for this private repository. The person handling the change must verify your approval.
+Devkit’s `check` runs separately. Shared checks still need Rust support in the test environment, a trial run following fixer’s procedure, approved changes to pipeline and fixer, and limited GitHub permissions from you. See the [setup guide](https://github.com/KarlssonChristoffer/devkit/tree/main/templates/checks). Keep keys out of Styr. `main` has no branch protection. The person handling the change must verify your approval.
 
 <a name="030-på-windows"></a>
 

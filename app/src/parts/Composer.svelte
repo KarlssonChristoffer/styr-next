@@ -185,7 +185,8 @@
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      void send();
+      // A held key began somewhere else, such as on an answer above.
+      if (!e.repeat) void send();
     }
   }
   const into = (el: HTMLElement) => el.scrollIntoView({ block: "nearest" });

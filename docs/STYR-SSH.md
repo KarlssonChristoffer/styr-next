@@ -3,7 +3,7 @@
 <!-- covers: server/src/ssh.rs, server/src/claude.rs, server/src/threads.rs, server/src/api.rs, server/tests/ssh.rs, server/tests/ssh_disconnect.rs, server/tests/ssh_live.rs -->
 <a name="en-tråd-på-en-annan-dator"></a>
 
-When you start a thread, enter a folder such as `ssh://bygg/home/dev/projekt`. Use a host name your usual SSH client knows, such as `bygg`. Set the user name, port and key in your SSH configuration. Enter the full path, including any spaces. You can pick the folder again from the recent list.
+When you start a thread, open the folder menu, select **SSH folder** and enter a folder such as `ssh://build/home/dev/project`. Use a host name your usual SSH client knows, such as `build`. Set the user name, port and key in your SSH configuration. Enter the full path, including any spaces. You can pick the folder again from the recent list.
 
 - Choose a machine you trust. It receives everything you send in the chat, including images.
 - SSH must already recognize the host key and sign in without prompting. Verify the host key separately the first time. Styr disables SSH agent and port forwarding.
@@ -43,7 +43,7 @@ ssh -T -S none -oBatchMode=yes -oStrictHostKeyChecking=yes -oClearAllForwardings
 
 If devkit passes but the shell cannot find `claude`, check that the SSH user has a working Claude Code installation. The Claude app can replace its private files during updates. Never link to those files. Updating homelab on the host does not automatically update workshop.
 
-**Review before installing.** If you need to install Claude Code, use the [standard Linux installer](https://code.claude.com/docs/en/setup) as a regular user in workshop. The following commands download the installer to a temporary file and open it for review. The prompt asks in Swedish whether to install Claude Code for this user. Type `ja` only if you approve the change to your account.
+**Review before installing.** If you need to install Claude Code, use the [standard Linux installer](https://code.claude.com/docs/en/setup) as a regular user in workshop. The following commands download the installer to a temporary file and open it for review. The prompt asks whether to install Claude Code for this user. Type `yes` only if you approve the change to your account.
 
 ```bash
 (
@@ -52,8 +52,8 @@ If devkit passes but the shell cannot find `claude`, check that the SSH user has
   trap 'rm -f -- "$installer"' EXIT
   curl -fsSL https://claude.ai/install.sh -o "$installer"
   less "$installer"
-  read -r -p 'Installera Claude Code för denna användare? Skriv ja: ' answer
-  [ "$answer" = ja ] && bash "$installer"
+  read -r -p 'Install Claude Code for this user? Type yes: ' answer
+  [ "$answer" = yes ] && bash "$installer"
 )
 ```
 

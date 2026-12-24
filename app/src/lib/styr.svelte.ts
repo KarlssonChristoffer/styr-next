@@ -2,7 +2,7 @@ import { forgetSaved, isSaved, remember, restart, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
-import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft } from "./drafts.svelte";
+import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft, settleAnswers } from "./drafts.svelte";
 import { byNeed, shelf, TESTS, wants } from "./words";
 
 export interface Picture {
@@ -73,6 +73,8 @@ class Styr {
 
   #server = { port: 0, token: "" };
   #creating = false;
+  /** The user was just told that the first message may be in its old thread. The next send is a new message. */
+  #warned = false;
   #withdrawing = new Set<string>();
   #ready = false;
   /** Goes up when the line breaks and at each hello. An answer asked for under an older number is not taken in. */
@@ -269,6 +271,7 @@ class Styr {
     if (!talk) return;
     if (take(talk, news) === "gap") void this.#read(news.thread);
     if (news.t === "item" && news.item.kind === "user") void this.#arrived(news.thread, [news.item]);
+    if (news.t === "item" && news.item.kind === "ask") void this.#settle(news.thread, [news.item]);
   }
 
   #changed(t: Thread) {
@@ -319,6 +322,7 @@ class Styr {
       delete this.historyIssue[id];
       // Image checks can take a network round trip. Let new socket events apply meanwhile.
       if (snapshot) void this.#recover(id, snapshot);
+      void this.#settle(id, talk.items, true);
       // Return the promise so finally releases the history buffer before image IO finishes.
       return this.#arrived(id, talk.items, true);
     } catch (e) {
@@ -361,6 +365,10 @@ class Styr {
     if (receipt?.withdrawn === false && typeof receipt.replacement === "string" && receipt.replacement.trim()) {
       return find(receipt.replacement);
     }
+  }
+
+  async #settle(id: string, items: Item[], whole = false) {
+    if (!await settleAnswers(id, items, whole)) this.say("Check other windows and available space, then reopen Styr to restore your answer.");
   }
 
   async #recover(id: string, items: Item[]) {
@@ -454,6 +462,8 @@ class Styr {
       return false;
     }
     this.#creating = true;
+    if (this.#warned) endCreation(true);
+    this.#warned = false;
     try {
       const first = await beginCreation(text, images, [cwd, model, mode, copy]);
       if (!first) {
@@ -466,6 +476,15 @@ class Styr {
       if (typeof id !== "string" || !id.trim()) throw new Error(uncertain);
       // The thread can be there without the message, when the user has taken it back in the meantime.
       if (first.known && await this.#withdrawn(id, first.uuid)) {
+        // Whoever took it back can have sent it again under another ID, also with other words. Nothing links the two.
+        const left = withdrawalSnapshot(await this.call("GET", `/api/threads/${id}`));
+        if (left.some(item => item.kind === "user")) {
+          // The ID stays in the draft record, so the warning comes back after a reload.
+          this.#warned = true;
+          const title = this.threads[id]?.title;
+          this.say(`This message was taken back, but ${title ? `"${title}"` : "its thread"} has messages and may include it. Nothing was sent now. Check that thread first. Sending again starts a new thread.`);
+          return false;
+        }
         endCreation(true);
         this.say("You already took this message back. Send it again to start a new thread.");
         return false;

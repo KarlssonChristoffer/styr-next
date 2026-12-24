@@ -56,4 +56,4 @@ The Windows installer is in `target/release/bundle/nsis/` by default. If you set
 
 ## Project history
 
-This private repository began with a plan. The initial code came from `ny-styr` at `57b54c8` in `KarlssonChristoffer/styr`, with SSH server support from `b83224c`, the SSH interface from `0cd3c19` and follow-up changes through `ee88979`. The original Hub remains in the old repository. Later changes there do not carry over automatically.
+This repository began with a plan. The initial code came from `ny-styr` at `57b54c8` in `KarlssonChristoffer/styr`, with SSH server support from `b83224c`, the SSH interface from `0cd3c19` and follow-up changes through `ee88979`. The original Hub remains in the old repository. Later changes there do not carry over automatically.

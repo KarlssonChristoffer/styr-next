@@ -89,7 +89,12 @@ async function start(browser, server, home, { first = "långsamt", alpha = "Alph
   await page.addInitScript(id => { localStorage.open = id; }, id);
   await page.goto(`${windowOrigin}/#port=${new URL(origin).port}&token=${token}`);
   t.box = page.locator("main .composer textarea");
-  t.write = async text => { await t.box.fill(text); await t.box.press("Enter"); };
+  t.write = async text => {
+    await t.box.fill(text);
+    // Enter sends nothing before the thread's history has loaded.
+    await until("the message can be sent", () => page.locator("main .composer .send").isEnabled(), Boolean);
+    await t.box.press("Enter");
+  };
   if (fromClient) await t.queue(alpha);
   else await t.write(alpha);
   await t.shows(alpha);

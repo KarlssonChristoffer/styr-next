@@ -1,8 +1,9 @@
 # Så samordnar vi Styr
 <!-- för: Christoffer -->
 
-Du kan följa arbetet från mobilen i en enda Codex-chatt. Skriv vad du vill ändra eller svara på en öppen fråga.
+Du kan följa arbetet från mobilen i en enda Claude Code-chatt. Skriv vad du vill ändra eller svara på en öppen fråga.
 Samordnaren väljer nästa uppgift, följer upp den och samlar resultaten här i chatten. Det här beskriver hur vi utvecklar Styr.
+Samordningen flyttade dit från Codex den 24 december 2026. Tills vidare görs allt arbete med Claude.
 
 ## När jag tittar in
 
@@ -14,7 +15,7 @@ beslutet öppet. Under tiden går andra, oberoende uppgifter vidare.
 
 1. Läs senaste beskedet från dig, [projektmålen](PROJECT.md) och de öppna ändringsförslagen. Håll isär gamla Styr och styr-next.
    Homelab och devkit anger hur vi arbetar. De ingår inte i kön med produktändringar.
-2. Jämför pågående Codex-trådar, Claude Code lokalt och i molnet, workshop och GitHub. Anteckna uppgift, ansvarig,
+2. Jämför pågående Claude Code-sessioner lokalt och i molnet, workshop och GitHub. Anteckna uppgift, ansvarig,
    länk, startversion, gren, berörda filer och nästa kontroll i chatten. Skriv okänd när en session inte går att nå.
 3. Prioritera förlorat arbete, felaktiga godkännanden, hängningar och hinder för en fungerande Windows-prototyp. Följ sedan
    projektmålen i ordning. Kontrollera att en äldre rapport fortfarande gäller i den senaste samlade versionen.
@@ -31,7 +32,7 @@ beslutet öppet. Under tiden går andra, oberoende uppgifter vidare.
   Prova först att Claude verkligen startar över vanlig SSH i rätt projekt enligt [startkontrollen](STYR-SSH.md). Använd aldrig en administratörsprofil.
 - Claude Code i molnet passar för isolerade uppgifter i styr-next. Spara länken vid start. Läs slutrapporten
   i Claude-appen och jämför med GitHub. En skapad session bevisar bara att uppdraget tagits emot.
-- Den återkommande kontrollen körs i Codex på datorn. När datorn eller Codex är avstängd kan uppföljningen dröja.
+- En schemalagd kontroll hör till samordnarens chatt. Utan den kan uppföljningen dröja.
 
 ## När något är klart
 
@@ -47,7 +48,7 @@ Håll antalet beroenden så lågt som möjligt. Fråga innan ett nytt paket läg
 ## Vem fattar beslut när du är borta?
 
 Den som startar en session ansvarar för leveransen, inklusive granskning, rättningar, tester och kontroll av byggpaketet
-på rätt version. Samordnaren följer upp både Codex och Claude Code. När en agent blir klar eller behöver hjälp ska den
+på rätt version. Samordnaren följer upp alla startade Claude Code-sessioner. När en agent blir klar eller behöver hjälp ska den
 meddela samordnaren direkt om verktyget tillåter det. Samordnaren kontrollerar även avslutade och blockerade uppdrag.
 En schemalagd kontroll är reservvägen om en signal saknas. Starta nästa relevanta jobb när det föregående är bedömt.
 
@@ -62,7 +63,7 @@ inloggning, utökad åtkomst eller ingrepp på värddatorn. Beskriv vad det gäl
 Administratörsjobb går via Countersign och review med separat administratörskonto enligt driftreglerna.
 Skriv aldrig ut nycklar eller hela agentloggar.
 
-Skriv **pausa** i Koordinator för att stoppa nya uppdrag och schemat. Pågående jobb lämnas i fred.
+Skriv **pausa** i samordnarens chatt för att stoppa nya uppdrag och schemat. Pågående jobb lämnas i fred.
 Använd befintlig kvot. Starta inte betald extraanvändning. Vid kvotstopp väntar vi på återställning.
 Godkänn aldrig automatiskt. Alla jobb inklusive macOS, oberoende granskning och ditt ja ska gälla samma
 commit innan den går till main. Om den ändras behövs en ny kontroll och ett nytt ja.
@@ -70,7 +71,7 @@ commit innan den går till main. Om den ändras behövs en ny kontroll och ett n
 ## Om en ny chatt tar över
 
 Bekräfta först att den förra samordnaren och dess schema har stannat. Läs bara tills det är säkert.
-Börja med den senaste rapporten i Koordinator och öppna beslut. Om chatten saknas, utgå från projektets
+Börja med den senaste rapporten i samordnarens chatt och öppna beslut. Om chatten saknas, utgå från projektets
 öppna ändringsförslag på GitHub och jämför med agenternas pågående jobb. Varje överlämning ska ange
 ansvarig tråd, länk, gren, exakt version, provresultat och nästa steg. Läs om aktuella grenar och sessioner före nästa uppdrag.
 En gammal rapport är en ledtråd. Bekräfta dagens läge innan du markerar något klart eller startar om arbete.
