@@ -124,7 +124,7 @@ async fn closing_while_a_thread_is_made_keeps_its_first_message() -> Result<()> 
     let mut line = styr.create_unheard(&new).await?;
     tokio::time::timeout(Duration::from_secs(3), async {
         // The list waits for the locked thread. Until then it answers at once.
-        while tokio::time::timeout(Duration::from_millis(150), styr.threads()).await.is_ok() {
+        while tokio::time::timeout(Duration::from_secs(1), styr.threads()).await.is_ok() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })

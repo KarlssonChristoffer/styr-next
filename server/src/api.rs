@@ -216,10 +216,10 @@ struct New {
 }
 
 async fn create(State(app): State<App>, Json(new): Json<New>) -> Answer {
-    let pictures = images(new.first.images)?;
-    let thread = app.threads.create(&new.cwd, new.model, new.mode, new.copy, &new.first.text).await?;
-    app.threads.send(&thread.id, &new.first.uuid, &new.first.text, pictures).await?;
-    Ok(Json(json!({ "id": thread.id })))
+    let first = new.first;
+    let pictures = images(first.images)?;
+    let id = app.threads.begin(&new.cwd, new.model, new.mode, new.copy, &first.uuid, &first.text, pictures).await?;
+    Ok(Json(json!({ "id": id })))
 }
 
 #[derive(Deserialize)]

@@ -449,7 +449,7 @@ impl Threads {
         Ok(())
     }
 
-    /// A new thread. With `copy` it gets a working copy of the folder, so it never meets another agent's changes.
+    /// A new thread without a message.
     pub async fn create(
         self: &Arc<Self>,
         cwd: &str,
@@ -458,6 +458,54 @@ impl Threads {
         copy: bool,
         title: &str,
     ) -> Result<Thread> {
+        let mut live = self.new_thread(cwd, model, mode, copy, title).await?;
+        self.changed(&mut live);
+        Ok(live.thread.clone())
+    }
+
+    /// A new thread and its first message, saved together before anyone sees them. Gives the thread's id. The same message
+    /// once more gives the thread it already went to, and starts nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin(
+        self: &Arc<Self>,
+        cwd: &str,
+        model: Option<String>,
+        mode: Option<String>,
+        copy: bool,
+        uuid: &str,
+        text: &str,
+        images: Vec<Image>,
+    ) -> Result<String> {
+        check_message(uuid, text, &images)?;
+        let mut live = self.new_thread(cwd, model, mode, copy, text).await?;
+        // Locked from here on, so shutdown either comes before all of it or finds the message saved.
+        let mut item = sending(uuid, text);
+        match self.store.take_first_message(&live.thread, &mut item, &images) {
+            Ok(None) => {}
+            other => {
+                // Nobody has seen this one.
+                live.spare = true;
+                self.drop_engine(&mut live);
+                held(&self.lives).remove(&live.thread.id);
+                return other?.context("Thread not found.");
+            }
+        }
+        let thread = json!(live.thread);
+        self.say_in(&mut live, json!({ "t": "thread", "data": thread }));
+        self.deliver(&mut live, uuid, text, &images, item)?;
+        Ok(live.thread.id.clone())
+    }
+
+    /// Lists a new thread and keeps it locked. It is not saved or shown yet. With `copy` it gets a working copy of the
+    /// folder, so it never meets another agent's changes.
+    async fn new_thread(
+        self: &Arc<Self>,
+        cwd: &str,
+        model: Option<String>,
+        mode: Option<String>,
+        copy: bool,
+        title: &str,
+    ) -> Result<OwnedMutexGuard<Live>> {
         if copy && !can_copy(cwd) {
             bail!("Styr cannot make a separate copy of this folder. Choose the root folder of a Git project with at least one commit.");
         }
@@ -467,15 +515,14 @@ impl Threads {
             Some(ready) => ready,
             None => Arc::new(Mutex::new(self.new_live(cwd, model, mode)?)),
         };
-        let mut l = live.lock().await;
+        let mut l = live.clone().lock_owned().await;
         self.list_live(&l.thread.id, &live)?;
         l.spare = false;
         l.thread.copy = copy;
         l.thread.title = title_of(title);
         l.thread.created = now();
         l.thread.updated = now();
-        self.changed(&mut l);
-        Ok(l.thread.clone())
+        Ok(l)
     }
 
     /// Starts the engine when it is not running, so it is ready when the message comes.
@@ -524,15 +571,11 @@ impl Threads {
     }
 
     pub async fn send(self: &Arc<Self>, id: &str, uuid: &str, text: &str, images: Vec<Image>) -> Result<()> {
-        uuid::Uuid::parse_str(uuid).context("The message needs a valid ID.")?;
-        if text.trim().is_empty() && images.is_empty() {
-            bail!("The message is empty.");
-        }
+        check_message(uuid, text, &images)?;
         let live = self.get(id)?;
         let mut live = live.lock().await;
         self.still_open()?;
-        let body = Body::User { uuid: uuid.into(), text: text.into(), images: vec![], status: "sending".into() };
-        let mut item = Item { id: 0, ts: now(), body };
+        let mut item = sending(uuid, text);
         if !self.store.take_message(&live.thread.id, &mut item, &images)? {
             return Ok(());
         }
@@ -1564,6 +1607,20 @@ pub fn can_copy(folder: &str) -> bool {
     let git = std::path::Path::new(folder).join(".git");
     let any = |d: &str| std::fs::read_dir(git.join(d)).is_ok_and(|mut d| d.next().is_some());
     git.is_dir() && (any("refs/heads") || git.join("packed-refs").is_file())
+}
+
+fn check_message(uuid: &str, text: &str, images: &[Image]) -> Result<()> {
+    uuid::Uuid::parse_str(uuid).context("The message needs a valid ID.")?;
+    if text.trim().is_empty() && images.is_empty() {
+        bail!("The message is empty.");
+    }
+    Ok(())
+}
+
+/// A message on its way to the agent. Its pictures get their numbers when it is saved.
+fn sending(uuid: &str, text: &str) -> Item {
+    let body = Body::User { uuid: uuid.into(), text: text.into(), images: vec![], status: "sending".into() };
+    Item { id: 0, ts: now(), body }
 }
 
 fn check_choice(model: Option<&str>, mode: Option<&str>) -> Result<()> {
