@@ -110,7 +110,7 @@ pub async fn left(project: &str, name: &str, copying: Option<Copying>, identity:
 }
 
 /// Another project at the same path says nothing about what was started, not even when it is a copy with everything in it.
-fn is_own(project: &str, name: &str, identity: &str) -> Result<()> {
+pub(crate) fn is_own(project: &str, name: &str, identity: &str) -> Result<()> {
     ensure!(
         crate::identity::of(project).as_deref() == Some(identity),
         "Nothing was started or removed. This is not the project this thread was started in: {project}. That one was moved or \

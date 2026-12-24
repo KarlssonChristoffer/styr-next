@@ -84,6 +84,20 @@ impl Styr {
         .await
     }
 
+    async fn wrong_project(&self, id: &str) -> Result<()> {
+        let path = format!("/api/threads/{id}");
+        let before = self.get(&path).await?["items"].clone();
+        let uuid = self.message(id).await?.0;
+        let receipt = format!("{path}/withdraw?uuid={uuid}");
+        let original = self.get(&receipt).await?;
+        let why = self.again(id).await.expect_err("wrong project must reject Send now").to_string();
+        assert!(why.contains("400") && why.contains("not the project this thread was started in"), "{why}");
+        assert_eq!(self.get(&path).await?["items"], before);
+        assert_eq!(self.get(&receipt).await?, original);
+        assert_eq!(self.thread().await?["unsent"], 1);
+        Ok(())
+    }
+
     /// Sending again starts nothing, says why and keeps the message.
     async fn refused(&self, id: &str, why: &str) -> Result<()> {
         self.again(id).await?;
@@ -728,7 +742,7 @@ async fn a_project_that_took_the_place_of_the_threads_own_gets_no_agent() -> Res
             let before = (all_in(&moved)?, all_in(&project(dir))?);
 
             let styr = Styr::start(dir, "").await?;
-            styr.refused(&id, "not the project this thread was started in").await.context(what.clone())?;
+            styr.wrong_project(&id).await.context(what.clone())?;
             assert!((all_in(&moved)?, all_in(&project(dir))?) == before, "{what}: nothing is touched in either");
             styr.quit().await?;
 
@@ -795,7 +809,7 @@ async fn a_failed_spawn_can_be_retried_with_the_original_project_back() -> Resul
     let id = failed_spawn(dir).await?;
     let moved = replace(dir, "another project")?;
     let styr = Styr::start(dir, "").await?;
-    styr.refused(&id, "not the project").await?;
+    styr.wrong_project(&id).await?;
     styr.quit().await?;
     std::fs::rename(project(dir), dir.join("other"))?;
     std::fs::rename(moved, project(dir))?;

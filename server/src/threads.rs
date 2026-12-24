@@ -773,7 +773,7 @@ impl Threads {
         let (item, body) = self.unread(id, uuid)?;
         if live.thread.copy {
             // Reject before replacing the original message and its receipt.
-            live.copy_project()?;
+            copy::is_own(&live.thread.cwd, &copy::name(id), live.copy_project()?)?;
         }
         let Body::User { text, images, .. } = body else { bail!("Message not found.") };
         let mut pictures = vec![];
