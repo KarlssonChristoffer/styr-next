@@ -2,7 +2,7 @@ import { forgetSaved, remember, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
-import { drafts, pictures, keep, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals } from "./drafts.svelte";
+import { drafts, pictures, keep, beginCreation, endCreation, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals } from "./drafts.svelte";
 import { byNeed, shelf, TESTS, wants } from "./words";
 
 export interface Picture {
@@ -262,7 +262,7 @@ class Styr {
   async #recover(id: string, items: Item[]) {
     try {
       const ok = await reconcileWithdrawals(id, items, uuid => this.#withdrawn(id, uuid), this.#withdrawing);
-      if (!ok) this.say("Could not restore a saved message. Free some space and reopen Styr.");
+      if (!ok) this.say("Check other windows and available space, then reopen Styr to restore the saved message.");
     } catch {
       this.say("Could not verify the withdrawal. The saved copy will be checked on reconnect.");
     }
@@ -311,12 +311,16 @@ class Styr {
 
   async create(cwd: string, text: string, images: Picture[], model: string | null, mode: string | null, copy = false): Promise<boolean> {
     try {
-      localStorage.setItem("creating", text);
+      if (!await beginCreation(text, images)) {
+        this.say("Could not save your message. Check other windows and available space.");
+        return false;
+      }
       const { id } = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, copy, uuid: crypto.randomUUID() });
       await this.#read(id);
       this.held = id;
       // What was written while the thread was being made belongs in it.
-      if (keep(id, drafts.new ?? "", pictures.new)) keep("new", "");
+      endCreation();
+      if (await keep(id, drafts.new ?? "", pictures.new)) await keep("new", "");
       else this.say("Could not save your draft. Keep this window open.");
       this.fresh = null;
       this.current = id;
@@ -327,7 +331,7 @@ class Styr {
       this.say((e as Error).message);
       return false;
     } finally {
-      localStorage.removeItem("creating");
+      endCreation();
     }
   }
 
@@ -377,12 +381,12 @@ class Styr {
         return;
       }
       if (withdrawn) {
-        if (!settleWithdrawal(id, uuid, true)) this.say("Free some space and reopen Styr to restore the saved message.");
+        if (!await settleWithdrawal(id, uuid, true)) this.say("Check other windows and available space, then reopen Styr to restore the saved message.");
         await this.#read(id);
         return;
       }
       const images = await Promise.all(message.images.map(i => this.pictureData(i))).catch(() => null);
-      if (!images || !prepareWithdrawal(id, { uuid, text, images })) {
+      if (!images || !await prepareWithdrawal(id, { uuid, text, images })) {
         this.say("Could not save a copy. The message is still in the thread.");
         return;
       }
@@ -392,14 +396,14 @@ class Styr {
         this.say((e as Error).message);
         if (e instanceof Rejected) {
           const removed = await this.#withdrawn(id, uuid).catch(() => null);
-          if (removed !== null) settleWithdrawal(id, uuid, removed);
+          if (removed !== null && !await settleWithdrawal(id, uuid, removed)) this.say("Check your saved draft after reopening Styr.");
         }
         this.#withdrawing.delete(uuid);
         if (this.#loading.has(id)) this.#refresh.add(id);
         else void this.#read(id);
         return;
       }
-      if (!settleWithdrawal(id, uuid, true)) this.say("Free some space and reopen Styr to restore the saved message.");
+      if (!await settleWithdrawal(id, uuid, true)) this.say("Check other windows and available space, then reopen Styr to restore the saved message.");
     } finally {
       this.#withdrawing.delete(uuid);
     }

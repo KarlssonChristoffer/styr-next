@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { styr } from "./styr.svelte";
+import { openDrafts } from "./drafts.svelte";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -75,13 +76,17 @@ test("the first text remains recoverable until thread creation is confirmed", as
     removeItem(key: string) { values.delete(key); },
     getItem(key: string) { return values.get(key) ?? null; },
   });
+  vi.stubGlobal("navigator", { locks: { request: (_: string, commit: () => boolean) => commit() } });
+  await openDrafts("fixture");
   let resolve!: (response: Response) => void;
   const reply = new Promise<Response>((done) => { resolve = done; });
   vi.stubGlobal("fetch", () => reply);
   const started = styr.create("/tmp/example", "första", [], null, null);
-  const pending = values.get("creating");
+  const record = () => [...values.entries()].find(([key]) => key.endsWith(":new"))?.[1];
+  await vi.waitFor(() => expect(record()).toBeDefined());
+  const pending = JSON.parse(record()!).creating.text;
   resolve(new Response(JSON.stringify({ id: "created", items: [] })));
   await started;
   expect(pending).toBe("första");
-  expect(values.has("creating")).toBe(false);
+  expect(record()).toBeUndefined();
 });

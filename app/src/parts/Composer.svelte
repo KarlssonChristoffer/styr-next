@@ -70,7 +70,9 @@
     box.style.height = `${Math.min(box.scrollHeight, Math.floor((innerHeight * 0.4) / 24) * 24)}px`;
   });
   $effect(() => {
-    if (!keep(name, text, $state.snapshot(images))) styr.say("Draft storage is full. Keep this window open.");
+    void keep(name, text, $state.snapshot(images)).then(saved => {
+      if (!saved) styr.say("Draft not saved. Check other windows and available space. Keep this window open.");
+    });
   });
 
   export function focus() {
@@ -109,7 +111,7 @@
     const ok = await onsend(t, i);
     busy = false;
     // Not taken: the words come back instead of being lost.
-    if (ok === false) returnDraft(name, t, i);
+    if (ok === false) await returnDraft(name, t, i);
   }
 
   function key(e: KeyboardEvent) {

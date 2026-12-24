@@ -13,7 +13,8 @@ const b = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
 const c = "R0lGODlhAQABAIAAAAD/AP///ywAAAAAAQABAAACAUwAOw==";
 
 async function probe(browser, scenario, origin, token, api, cwd) {
-  const page = await browser.newPage();
+  const context = await browser.newContext();
+  const page = await context.newPage();
   page.setDefaultTimeout(9000);
   const errors = [];
   page.on("pageerror", e => errors.push(e.name));
@@ -21,7 +22,7 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   const { id } = await post("threads", "långsamt " + scenario);
   const thread = "threads/" + id;
   await post(thread + "/send", "B", [{ media: "image/gif", data: b }]);
-  await page.route("**/*", route => {
+  await context.route("**/*", route => {
     const url = new URL(route.request().url());
     if (url.protocol === "blob:") return route.continue();
     if (url.origin === origin && url.pathname.startsWith("/api/")) return route.continue();
@@ -42,7 +43,7 @@ async function probe(browser, scenario, origin, token, api, cwd) {
       const response = await fetch(...args);
       window.committed = response.ok;
       if (scenario === "lost") throw Error("lost receipt");
-      if (scenario === "reload" || scenario === "switch") await new Promise(resolve => window.release = resolve);
+      if (["reload", "switch", "stale"].includes(scenario)) await new Promise(resolve => window.release = resolve);
       return response;
     };
   }, { id, scenario });
@@ -57,6 +58,13 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   if (scenario === "quota") await page.evaluate(() => {
     Storage.prototype.setItem = () => { throw new DOMException("full", "QuotaExceededError"); };
   });
+  let stale;
+  if (scenario === "stale") {
+    await page.waitForFunction(() => Object.keys(localStorage).some(k => k.startsWith("thread-draft:") && JSON.parse(localStorage[k]).images.length));
+    stale = await context.newPage();
+    await stale.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+    await stale.waitForFunction(() => document.querySelector("main .composer textarea")?.value === "C");
+  }
   await take.click();
   const rejected = ["refused", "quota", "older"].includes(scenario);
   if (rejected) {
@@ -64,6 +72,11 @@ async function probe(browser, scenario, origin, token, api, cwd) {
     assert.equal(await page.evaluate(() => window.attempts || 0), scenario === "refused" ? 1 : 0);
   } else {
     await page.waitForFunction(() => window.committed);
+    if (stale) {
+      await stale.locator("main .composer textarea").fill("stale edit");
+      await stale.locator("nav .toast").filter({ hasText: "Draft not saved" }).waitFor({ timeout: 5000 });
+      await stale.close();
+    }
     if (scenario === "switch") {
       await page.locator("button.new").click();
       await page.locator("div.new").waitFor();
@@ -74,7 +87,7 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   }
   const expected = rejected ? "C" : "B\nC";
   for (let i = 0; i < 3; i++) {
-    if (i || scenario === "reload") await page.reload();
+    if (i || stale || scenario === "reload") await page.reload();
     await page.waitForFunction(text => document.querySelector("main .composer textarea")?.value === text, expected);
     assert.deepEqual(await pictures.evaluateAll(all => all.map(img => img.src.split(",")[1])), rejected ? [c] : [b, c]);
     const users = (await api(thread)).items.filter(i => i.kind === "user");
@@ -82,7 +95,7 @@ async function probe(browser, scenario, origin, token, api, cwd) {
     assert.equal(users.filter(i => i.text === "B").length, Number(rejected));
   }
   assert.deepEqual(errors, []);
-  await page.close();
+  await context.close();
 }
 
 async function run() {
@@ -113,7 +126,7 @@ async function run() {
     for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) {
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
-        for (const scenario of ["reload", "lost", "success", "switch", "older", "refused", "quota"]) {
+        for (const scenario of ["stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
           console.log(name, scenario);
           await probe(browser, scenario, origin, token, api, cwd);
         }

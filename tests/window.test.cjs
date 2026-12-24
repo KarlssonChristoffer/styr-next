@@ -84,12 +84,13 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  if(url.origin!=="http://127.0.0.1:1430")return route.abort();
  return route.fulfill({path:path.join("app/dist",url.pathname==="/"?"index.html":url.pathname)});
  });
- await page.addInitScript(() => {
+ const scope = require("node:crypto").createHash("sha256").update("fixture").digest("hex");
+ await page.addInitScript(scope => {
    if (!sessionStorage.probed) {
-     localStorage.setItem("creating", "Avbrutet");
+     localStorage.setItem("thread-draft:"+scope+":new", JSON.stringify({text:"",images:[],pending:[],creating:{text:"Avbrutet",images:[]}}));
      sessionStorage.probed = "yes";
    }
- });
+ },scope);
  await page.goto("http://127.0.0.1:1430/#port=1430&token=fixture");
  await page.getByText("välj mapp",{exact:true}).first().click();
  await page.getByText("Mapp via SSH",{exact:true}).first().click();

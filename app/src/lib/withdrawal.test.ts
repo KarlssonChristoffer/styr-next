@@ -5,6 +5,7 @@ const c = [{ media: "image/gif", data: "Yw==" }];
 const yes = async () => true;
 
 beforeEach(() => {
+  vi.stubGlobal("navigator", { locks: { request: (_: string, commit: () => boolean) => commit() } });
   const values: Record<string, string> = {};
   vi.stubGlobal("localStorage", Object.assign(values, {
     setItem(key: string, value: string) { values[key] = value; },
@@ -23,8 +24,8 @@ async function boot(token = "test-server") {
 
 test("a failed row while cancellation is underway is not a final withdrawal result", async () => {
   const d = await boot();
-  d.keep("a", "C", c);
-  expect(d.prepareWithdrawal("a", b)).toBe(true);
+  await d.keep("a", "C", c);
+  expect(await d.prepareWithdrawal("a", b)).toBe(true);
   await d.reconcileWithdrawals("a", [{ ...b, id: 1, ts: 1, images: [2], kind: "user", status: "failed" }], async () => {
     throw new Error("still in history");
   });
@@ -38,8 +39,8 @@ test("a failed row while cancellation is underway is not a final withdrawal resu
 
 test("recovery requires the same server and thread, keeps later edits, and clears after discard", async () => {
   const d = await boot();
-  d.prepareWithdrawal("a", b);
-  d.keep("a", "C", c);
+  await d.prepareWithdrawal("a", b);
+  await d.keep("a", "C", c);
   expect(Object.keys(localStorage).some(k => k.includes("test-server"))).toBe(false);
   const other = await boot("another-server");
   expect(other.hasWithdrawals("a")).toBe(false);
@@ -52,14 +53,14 @@ test("recovery requires the same server and thread, keeps later edits, and clear
   expect(final.drafts.a).toBe("B\nC");
   expect(final.pictures.a).toEqual([...b.images, ...c]);
   expect(final.hasWithdrawals("a")).toBe(false);
-  final.keep("a", "");
+  await final.keep("a", "");
   expect(Object.keys(localStorage).some(k => k.startsWith("thread-draft:"))).toBe(false);
 });
 
 test("no receipt means no copy in the composer after a retry replaced the UUID", async () => {
   const d = await boot();
-  d.keep("a", "C", c);
-  d.prepareWithdrawal("a", b);
+  await d.keep("a", "C", c);
+  await d.prepareWithdrawal("a", b);
   await expect(d.reconcileWithdrawals("a", [], async () => { throw Error("offline"); })).rejects.toThrow("offline");
   expect(d.hasWithdrawals("a")).toBe(true);
   await d.reconcileWithdrawals("a", [], async () => false);
@@ -69,15 +70,22 @@ test("no receipt means no copy in the composer after a retry replaced the UUID",
 });
 
 test("a full store keeps an interrupted first message until the draft can be saved", async () => {
-  localStorage.setItem("creating", "B");
-  localStorage.setItem("draft:new", "C");
+  const first = await boot();
+  await first.beginCreation("B", b.images);
+  await first.keep("new", "C", c);
+  const original = Object.keys(localStorage).find(k => k.endsWith(":new"))!;
+  const before = localStorage.getItem(original);
   const save = localStorage.setItem;
   localStorage.setItem = () => { throw Error("full"); };
+  expect((await boot("other")).drafts.new).toBeUndefined();
   const d = await boot();
-  expect(localStorage.getItem("creating")).toBe("B");
+  expect(d.drafts.new).toBe("B\nC");
+  expect(await d.keep("new", "changed")).toBe(false);
+  expect(localStorage.getItem(original)).toBe(before);
   localStorage.setItem = save;
-  d.keep("new", d.drafts.new);
-  expect(localStorage.getItem("creating")).toBeNull();
+  const again = await boot();
+  await again.keep("new", again.drafts.new, again.pictures.new);
+  expect(JSON.parse(localStorage.getItem(original)!).creating).toBeUndefined();
   expect((await boot()).drafts.new).toBe("B\nC");
 });
 test("a second click after losing both receipt and history cannot discard the pending copy", async () => {
@@ -105,9 +113,41 @@ test("an older server without receipts cannot receive a destructive request", as
   vi.stubGlobal("window", { setTimeout: () => 0 });
   const fetch = vi.fn(async (_url: string, _init: RequestInit) => Response.json({}, { status: 405 }));
   vi.stubGlobal("fetch", fetch);
-  d.keep("a", "C", c);
+  await d.keep("a", "C", c);
   await styr.withdraw("a", { ...b, id: 1, ts: 1, images: [], kind: "user", status: "queued" });
   expect(fetch.mock.calls.map(([, options]) => options.method)).toEqual(["GET"]);
   expect(d.drafts.a).toBe("C");
   expect(d.pictures.a).toEqual(c);
+});
+test("a stale second window cannot replace a pending withdrawal or the restored draft", async () => {
+  const first = await boot();
+  await first.keep("a", "C", c);
+  const stale = await boot();
+  await first.prepareWithdrawal("a", b);
+  expect(await stale.keep("a", "foreign", [])).toBe(false);
+  const resumed = await boot();
+  expect(resumed.hasWithdrawals("a")).toBe(true);
+  await resumed.reconcileWithdrawals("a", [], yes);
+  expect(await stale.keep("a", "")).toBe(false);
+  const after = await boot();
+  expect(after.drafts.a).toBe("B\nC");
+  expect(after.pictures.a).toEqual([...b.images, ...c]);
+});
+
+test("unknown legacy ownership is never guessed, migrated or cleared", async () => {
+  localStorage.setItem("creating", "unknown first");
+  localStorage.setItem("draft:new", "unknown new");
+  localStorage.setItem("draft:a", "unknown thread");
+  const d = await boot();
+  expect(d.drafts.new).toBeUndefined();
+  expect(d.drafts.a).toBeUndefined();
+  await d.keep("a", "owned");
+  await d.keep("new", "owned new", c);
+  const other = await boot("another-server");
+  expect(other.drafts.new).toBeUndefined();
+  expect(other.drafts.a).toBeUndefined();
+  expect(other.pictures.new).toBeUndefined();
+  expect(localStorage.getItem("creating")).toBe("unknown first");
+  expect(localStorage.getItem("draft:new")).toBe("unknown new");
+  expect(localStorage.getItem("draft:a")).toBe("unknown thread");
 });
