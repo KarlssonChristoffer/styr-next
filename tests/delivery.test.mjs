@@ -7,3 +7,18 @@ test("the window job includes build dependencies in npm audit", () => {
   const job = workflow.match(/^  window:\s*\n[\s\S]*?(?=^  \w)/m)?.[0];
   assert.ok(job && /^ +- run: npm audit --prefix app --include=dev --audit-level=high$/m.test(job));
 });
+
+test("the installer job tests the Windows shell between the build and the upload", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/styr.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  const job = workflow.match(/^  installer:\n[\s\S]*?(?=^  \w|(?![\s\S]))/m)?.[0];
+  assert.ok(job, "Missing installer job");
+  const [settings, ...steps] = job.split(/^      - /m);
+  const at = step => steps.findIndex(s => s.trimEnd() === step);
+  const build = at("run: bash build.sh");
+  const shellTest = at("run: cargo test --release --locked -p styr");
+  const upload = steps.findIndex(s => s.startsWith("uses: actions/upload-artifact@"));
+  assert.ok(build >= 0 && shellTest === build + 1, "Test the shell right after the build");
+  assert.ok(upload === shellTest + 1, "Upload only after the shell test");
+  // A failed step stops the job only while nothing tells it to carry on.
+  assert.doesNotMatch(settings + steps.slice(build).join(""), /^\s*(if|continue-on-error):/m);
+});

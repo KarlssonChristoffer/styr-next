@@ -39,7 +39,7 @@ The workspace uses neutral graphite surfaces, restrained separators and small st
 - server/tests/threads.rs uses real HTTP and WebSocket on ephemeral loopback with a fake engine. Ask before opening local ports. Never attach a test to an installed Styr. server/tests/ssh.rs checks persisted remote paths. Unit tests in threads.rs force a SQLite rollback, both when a message arrives and when it moves, and check that typing never launches SSH.
 - app/src/lib tests cover state, messages, markdown and remote paths. tests/package.test.mjs checks workspace paths and version agreement.
 - Before a desktop release use the signed-in engine in a private scratch project. Check actual consent, denied actions, close/reopen, stop, crash and restart. Collect no raw prompts, credentials or profile files. Test upgrade and restore separately. Record the exact commit and outcomes in the PR.
-- CI uses read-only checkout, pinned actions and locked dependencies. Packaging needs the window and both Linux and Windows server tests. macOS remains a separate required review result. Review CI edits and dependency changes manually. Never install a package from an unreviewed branch on a live machine.
+- CI uses read-only checkout, pinned actions and locked dependencies. Packaging needs the window and both Linux and Windows server tests. After the installer is built, the Windows job runs the shell's Rust tests (`cargo test --release --locked -p styr`) with the same server binary and window files; a failure stops the upload. macOS remains a separate required review result. Review CI edits and dependency changes manually. Never install a package from an unreviewed branch on a live machine.
 
 ### Four browser probes without a listener
 

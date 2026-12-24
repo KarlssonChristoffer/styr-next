@@ -39,7 +39,7 @@ If the connection drops during your first message, Styr restores the text. Check
 
 ## How changes are checked
 
-GitHub Actions tests the window and server, audits npm packages including build tools and builds the Windows installer. A separate job tests the server on macOS. Check every job for the exact commit, even if the installer is available. Nothing is published automatically. See the [review of delivery, error messages and recovery](security-review.md).
+GitHub Actions tests the window and server, audits npm packages including build tools and builds the Windows installer. It uploads the installer only if the Windows shell’s Rust tests also pass. A separate job tests the server on macOS. Check every job for the exact commit, even if the installer is available. Nothing is published automatically. See the [review of delivery, error messages and recovery](security-review.md).
 
 Devkit’s `check` runs separately. Shared checks still need Rust support in the test environment, a trial run following fixer’s procedure, approved changes to pipeline and fixer, and limited GitHub permissions from you. See the [setup guide](https://github.com/KarlssonChristoffer/devkit/tree/main/templates/checks). Keep keys out of Styr. The current GitHub plan does not support branch protection for this private repository. The person handling the change must verify your approval.
 
