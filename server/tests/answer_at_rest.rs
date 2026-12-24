@@ -263,6 +263,55 @@ async fn forced_stop_warns_only_about_an_unconfirmed_answer() -> Result<()> {
     Ok(())
 }
 
+/// No turn runs. With `first`, that answer is whole in the agent's input but unread. The agent reads no more, so a second yes gets
+/// only halfway, and Stop ends the agent at once. The first still reads as given, so the user must be told. The second never was.
+async fn stopped_between_turns(first: Option<&str>) -> Result<()> {
+    const STUCK: &str = "kvar large request busy";
+    let mut styr = Styr::begin(if first.is_some() { "kvar" } else { STUCK }).await?;
+    if first.is_some() {
+        styr.until("the first question", |v| v.state == "needs_you" && v.of("turn").len() == 1).await?;
+        styr.send(STUCK).await?;
+    }
+    let asks = 1 + usize::from(first.is_some());
+    let ready = styr.until("the questions", |v| v.state == "needs_you" && v.of("turn").len() == asks).await?;
+    assert_eq!(ready.asks(), vec![("open", "-"); asks]);
+    styr.mode("plan").await?;
+    if let Some(choice) = first {
+        styr.answer(&ready, choice).await?;
+    }
+    let before = styr.view().await?;
+    let request = &before.of("ask")[asks - 1]["request"];
+    let stop = async {
+        let since = Instant::now();
+        // No answer at all, so it can never come first and be taken.
+        while !styr
+            .tell("v1/answer", json!({ "request": request, "choice": "none" }))
+            .await
+            .is_err_and(|e| e.to_string().contains("on its way"))
+        {
+            ensure!(since.elapsed() < Duration::from_secs(20), "the second answer was never on its way");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        styr.tell("stop", json!({})).await
+    };
+    let (second, stop) = tokio::join!(styr.answer(&before, "allow"), stop);
+    stop?;
+    assert!(second.is_err(), "half an answer was told as given");
+    let stopped = styr.until("the stop", |v| v.state == "idle" && v.of("turn").len() == asks + 1).await?;
+    let mut kept: Vec<_> = first.map(|c| (name(c), c)).into_iter().collect();
+    kept.push(("denied", "-"));
+    assert_eq!((stopped.asks(), &stopped.error), (kept, &Value::Null));
+    assert_eq!((styr.read("allow")?, styr.read("deny")?), (0, 0));
+    assert_eq!(stopped.doubts(), usize::from(first.is_some()), "decision: {first:?}");
+    styr.goes_on(false, 1).await
+}
+
+#[tokio::test]
+async fn a_stop_between_turns_warns_about_an_answer_the_agent_never_read() -> Result<()> {
+    tokio::try_join!(stopped_between_turns(None), stopped_between_turns(Some("allow")), stopped_between_turns(Some("deny")))?;
+    Ok(())
+}
+
 fn name(choice: &str) -> &str {
     if choice == "allow" { "allowed" } else { "denied" }
 }
