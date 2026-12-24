@@ -54,6 +54,9 @@ pub struct Thread {
     /// The question the last answer ended with. Gone when the user writes.
     #[serde(default)]
     pub question: Option<String>,
+    /// compat-until: 2027-01-23. Older windows only know the flag.
+    #[serde(default)]
+    pub asked: bool,
     /// Messages the agent never read, which the user has not sent again or taken back.
     #[serde(default)]
     pub unsent: usize,

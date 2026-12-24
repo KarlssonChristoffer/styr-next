@@ -264,11 +264,24 @@ async fn send(State(app): State<App>, Path(id): Path<String>, Json(m): Json<Sent
 struct Stop {
     /// Go on at once with the messages that wait, instead of giving them back.
     #[serde(default)]
-    read: bool,
+    read: Option<ReadNow>,
+}
+
+// compat-until: 2027-01-23. Earlier windows chose one UUID, newer ones choose all or none.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReadNow {
+    All(bool),
+    One(String),
 }
 
 async fn stop(State(app): State<App>, Path(id): Path<String>, Json(s): Json<Stop>) -> Answer {
-    app.threads.stop(&id, s.read).await?;
+    let (all, one) = match s.read {
+        Some(ReadNow::All(all)) => (all, None),
+        Some(ReadNow::One(ref uuid)) => (false, Some(uuid.as_str())),
+        None => (false, None),
+    };
+    app.threads.stop(&id, all, one).await?;
     Ok(Json(json!({})))
 }
 
@@ -371,5 +384,12 @@ async fn follow(app: App, mut ws: WebSocket) {
             },
             _ = beat.tick() => if ws.send(Message::Text(r#"{"t":"beat"}"#.into())).await.is_err() { return },
         }
+    }
+}
+
+#[test]
+fn previous_windows_can_still_select_one_waiting_message() {
+    for body in [json!({}), json!({"read":null}), json!({"read":"a-message-id"}), json!({"read":true}), json!({"read":false})] {
+        assert!(serde_json::from_value::<Stop>(body.clone()).is_ok(), "{body}");
     }
 }

@@ -290,6 +290,7 @@ impl Threads {
             unread: false,
             wants: None,
             question: None,
+            asked: false,
             unsent: 0,
             branch: None,
             pr: None,
@@ -408,6 +409,7 @@ impl Threads {
         live.open.insert(item_id, item);
         live.thread.updated = now();
         live.thread.question = None;
+        live.thread.asked = false;
         live.thread.archived = false;
         let cold = live.proc.is_none();
         if let Err(e) = self.ensure(&mut live) {
@@ -476,7 +478,7 @@ impl Threads {
     }
 
     /// Stops the turn. Messages it has not read are given back, or with `read` it goes on with them at once.
-    pub async fn stop(self: &Arc<Self>, id: &str, read: bool) -> Result<()> {
+    pub async fn stop(self: &Arc<Self>, id: &str, read: bool, one: Option<&str>) -> Result<()> {
         let live = self.get(id)?;
         let mut live = live.lock().await;
         if live.turn.is_none() || live.stopping {
@@ -488,7 +490,7 @@ impl Threads {
         let run = live.run;
         for (uuid, item) in &live.sent {
             let waits = !matches!(live.open.get(item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
-            if waits && !read {
+            if waits && !read && Some(uuid.as_str()) != one {
                 cancel(&live, uuid);
             }
         }
@@ -1004,6 +1006,7 @@ impl Threads {
         }
         live.thread.wants = None;
         live.thread.question = last_question(&std::mem::take(&mut live.said)).filter(|_| result == "done");
+        live.thread.asked = live.thread.question.is_some();
         live.thread.state = if result == "failed" { State::Failed } else { State::Idle };
         live.thread.activity = None;
         // Whoever stopped it knows already.
