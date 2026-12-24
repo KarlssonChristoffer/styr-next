@@ -827,6 +827,98 @@ async function raceRevision(browser, server, cwd, delayed, runs) {
   } finally { await context.close(); }
 }
 
+// Closing right after Enter can keep the outbox record while the removal of its draft is lost.
+async function closedAfterEnter(browser, { origin, token, api }, cwd, scenario) {
+  const context = await browser.newContext();
+  const errors = [], rounds = scenario === "real" ? Number(process.env.ROUNDS ?? 24) : 1;
+  let collisions = 0;
+  try {
+    await serve(context, [origin]);
+    const gif = { name: "c.gif", mimeType: "image/gif", buffer: Buffer.from(c, "base64") };
+    for (let round = 0; round < rounds; round++) {
+      const { id } = await api("threads", { cwd, text: "initial", images: [], uuid: crypto.randomUUID() });
+      const open = async setup => {
+        const page = await context.newPage();
+        page.setDefaultTimeout(9000);
+        page.on("pageerror", e => errors.push(e.message.split("\n")[0]));
+        await page.addInitScript(id => {
+          localStorage.open = id;
+          const keys = Object.keys(localStorage);
+          window.collided = keys.some(k => k.startsWith("thread-draft:") && k.endsWith(":" + id)) &&
+            keys.some(k => k.startsWith("server-outgoing:") && JSON.parse(localStorage[k]).thread === id);
+        }, id);
+        if (setup) await page.addInitScript(setup, id);
+        await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+        await page.locator("main .row.mine").first().waitFor();
+        return page;
+      };
+      const box = page => page.locator("main .composer textarea");
+      const mine = (page, text) => page.locator("main .row.mine").filter({ hasText: text });
+      const sent = async () => (await api("threads/" + id)).items.filter(i => i.kind === "user").slice(1);
+      const first = await open(scenario === "real" ? undefined : id => {
+        const remove = Storage.prototype.removeItem;
+        Storage.prototype.removeItem = function(k) { if (!k.endsWith(":" + id)) remove.call(this, k); };
+        const fetch = window.fetch.bind(window);
+        window.fetch = (...args) => String(args[0]).endsWith("/send") ? new Promise(() => {}) : fetch(...args);
+      });
+      await box(first).fill("shared");
+      await first.locator("main .composer input[type=file]").setInputFiles(gif);
+      await first.waitForFunction(id => Object.keys(localStorage).some(k => k.endsWith(":" + id) &&
+        JSON.parse(localStorage[k]).text === "shared" && JSON.parse(localStorage[k]).images.length), id);
+      await box(first).press("Enter");
+      if (scenario === "real") await sleep(round % 2);
+      else await first.waitForFunction(() => Object.keys(localStorage).some(k => k.startsWith("server-outgoing:")));
+      await first.close();
+
+      // "refused" and "edited" keep the leftover draft on the screen, as when its cleanup cannot be saved.
+      const page = await open(scenario === "real" || scenario === "closed" ? undefined : id => {
+        const request = LockManager.prototype.request;
+        let refused = false;
+        LockManager.prototype.request = function(name, ...rest) {
+          if (refused || !name.endsWith(":" + id)) return request.call(this, name, ...rest);
+          refused = true;
+          return Promise.reject(new Error("refused"));
+        };
+      });
+      const collided = await page.evaluate(() => window.collided);
+      if (collided) collisions++;
+      if (scenario !== "real") assert(collided, "Both records must survive the close");
+      if (scenario === "refused" || scenario === "edited") assert.equal(await box(page).inputValue(), "shared");
+      await sleep(50);
+      if (scenario === "edited") await box(page).fill("newer edit");
+      // What the user would do: the draft is back, so send it.
+      const offered = await box(page).inputValue();
+      if (offered) await box(page).press("Enter");
+      if (scenario === "closed") assert.equal(offered, "", "The outbox already has this message");
+      const retry = page.getByRole("button", { name: "Try again", exact: true });
+      if (scenario === "closed" || scenario === "edited") await retry.click();
+      else if (scenario === "real" && !offered && await retry.count()) await retry.click({ timeout: 1000 }).catch(() => {});
+      const expected = scenario === "edited" ? ["newer edit", "shared"] : ["shared"];
+      for (let i = 0; i < 80 && (await sent()).length < expected.length; i++) await sleep(25);
+      await page.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("server-outgoing:")));
+      const rows = await sent();
+      assert.deepEqual(rows.map(i => i.text).sort(), expected);
+      for (const row of rows) await checkPicture({ origin, token }, row, c);
+      assert.equal(await mine(page, "shared").count(), 1);
+      assert.equal(await box(page).inputValue(), "");
+      if (scenario !== "real") {
+        await box(page).fill("Send still works");
+        await page.locator("main button.send:enabled").click();
+        await mine(page, "Send still works").waitFor();
+        for (let i = 0; i < 80 && (await sent()).length <= expected.length; i++) await sleep(25);
+        assert.equal((await sent()).length, expected.length + 1);
+      }
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
+    console.log("closed after Enter:", scenario, rounds, "rounds,", collisions, "with both records");
+  } catch (error) {
+    // Only Svelte's own code, never page content.
+    console.error("closed after Enter:", scenario, "page errors", errors.map(e => /[a-z]+(_[a-z]+)+/.exec(e)?.[0] ?? "other"));
+    throw error;
+  } finally { await context.close(); }
+}
+
 // Both tabs load a large first draft before either can start a thread or edit it.
 async function competingFirst(browser, server, cwd, edit) {
   const { origin, token, api } = server;
@@ -1254,6 +1346,18 @@ async function runEngine(name, engine) {
           await competingFirst(browser, server, cwd, true);
           await raceRevision(browser, server, cwd, false, Number(process.env.ROUNDS ?? 10));
           await raceRevision(browser, server, cwd, true, 2);
+          return;
+        }
+        if (process.argv.includes("--close")) {
+          for (const scenario of ["closed", "refused", "edited", "real"]) {
+            try {
+              await closedAfterEnter(browser, server, cwd, scenario);
+              console.log(name, scenario, "passed");
+            } catch (error) {
+              console.error(name, scenario, error.name, error.stack.split("\n").filter(s => s.includes("withdraw-recovery.test.cjs:")).join("\n"));
+              process.exitCode = 1;
+            }
+          }
           return;
         }
         if (process.argv.includes("--drafts")) {
