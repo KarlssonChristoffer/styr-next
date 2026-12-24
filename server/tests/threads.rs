@@ -714,12 +714,12 @@ async fn overlapping_tools_cannot_confirm_an_approval() {
 /// An agent whose tool results show that it read each answer gets a decision of its own every time it uses the ID again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn true_reuse_works_after_the_users_own_answers() {
-    three_decisions("one id: ask A, read, result A, ask B, read, result B, ask C, read", ["A", "B", "C"]).await;
+    three_decisions("one id: ask A, read, result A, ask B, read, result B, ask C, read").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn true_reuse_works_with_distinct_tool_rows() {
-    three_decisions("one id: tool A, ask A, read, result A, tool B, ask B, read, result B, tool C, ask C, read", ["A", "B", "C"]).await;
+    three_decisions("one id: tool A, ask A, read, result A, tool B, ask B, read, result B, tool C, ask C, read").await;
 }
 
 /// Two identical tool results do not prove that the agent read two answers. A later message does.
@@ -801,11 +801,11 @@ async fn late_result_after_overlapping_turn() {
     late_result("tool A, tool A, done, tool A, ", 0, false, "allow").await;
 }
 
-async fn three_decisions(steps: &str, commands: [&str; 3]) {
+async fn three_decisions(steps: &str) {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
     let t = styr.begin(steps).await;
-    for (command, choice) in commands.into_iter().zip(["allow", "deny", "allow"]) {
+    for (command, choice) in [("A", "allow"), ("B", "deny"), ("C", "allow")] {
         let asked = |_: &Value, i: &[Value]| open_ask(i).is_some() && of(i, "ask").last().unwrap()["input"]["command"] == command;
         let request = open_ask(&styr.until(&t, command, asked).await);
         let answer = json!({ "request": request, "choice": choice });
