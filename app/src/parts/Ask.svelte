@@ -195,7 +195,7 @@
 </section>
 
 <style>
-  .ask { background: rgb(243 188 112 / 5%);  }
+  .ask { background: rgb(243 188 112 / 5%); }
   header { display: flex; align-items: flex-start; gap: 12px; padding: 16px 16px 12px; }
   h2 { flex: 1; color: var(--amber); font-size: 16px; line-height: 20px; font-weight: 500; }
   header span { color: var(--muted); font-size: 12px; }
@@ -212,7 +212,7 @@
   .what { max-height: min(44vh, 480px); overflow-y: auto; margin: 0 16px; }
   .what .why { overflow-wrap: anywhere; margin: 0 0 8px; font-size: 15px; color: var(--text); }
   .what p:not(.why) { margin: 8px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-  pre { margin: 0; padding: 12px; border-radius: var(--r-m); background: var(--side); font-size: 13px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; }
+  pre { margin: 0; padding: 12px; border-radius: var(--r-m); background: var(--bg); font-size: 14px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; }
   .plus, .minus { display: block; margin: 0 -12px; padding: 0 12px; }
   .plus { background: var(--green-bg); color: var(--green); }
   .minus { background: var(--red-bg); color: var(--red); }

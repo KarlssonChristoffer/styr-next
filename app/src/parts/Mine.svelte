@@ -24,8 +24,8 @@
 
 <style>
   .mine { display: flex; flex-direction: column; align-items: flex-end; }
-  .box { max-width: 88%; padding: 10px 16px; border-radius: var(--r-l) var(--r-l) 4px var(--r-l); background: var(--raised); padding-block: 14px; }
-  p { font-size: 15px; line-height: 24px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .box { max-width: 88%; padding: 10px 16px; border-radius: 18px; background: var(--raised); padding-block: 14px; }
+  p { font-size: clamp(15px, 1.05vw, 18px); line-height: 24px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .cut { max-height: 288px; overflow: hidden; mask-image: linear-gradient(#000 75%, transparent); }
   .box > button { margin-top: 8px; color: var(--muted); font-size: 13px; }
   .box > button:hover { color: var(--text); }

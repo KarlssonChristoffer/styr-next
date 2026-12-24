@@ -196,15 +196,16 @@
 </div>
 
 <style>
-  .composer { position: relative; border-radius: var(--r-l); background: var(--surface); border: 1px solid var(--line-strong); transition: border-color 120ms; }
-  .composer:focus-within { border-color: rgb(117 221 207 / 55%); }
+  .composer { position: relative; border-radius: 20px; background: var(--surface); border: 1px solid var(--line-strong); transition: border-color 120ms; }
+  .composer:focus-within { border-color: rgb(255 255 255 / 28%); }
   .composer.over { border-color: var(--accent); background: var(--accent-bg); }
-  textarea { display: block; width: calc(100% - 32px); min-height: 24px; margin: 16px; padding: 0; background: none; border: 0; resize: none; font-size: 15px; line-height: 24px; }
+  textarea { display: block; width: calc(100% - 32px); min-height: 24px; margin: 16px; padding: 0; background: none; border: 0; resize: none; font-size: clamp(16px, 1.1vw, 19px); line-height: 24px; }
   textarea::placeholder { color: var(--muted); }
-  .row { display: flex; align-items: center; gap: 4px; border-top: 1px solid var(--line); padding: 8px; font-size: 13px; }
+  .row { display: flex; align-items: center; gap: 4px; padding: 4px 12px 10px; font-size: 14px; }
   .gap { flex: 1; }
-  .send { display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r-m); background: var(--accent); color: var(--side); transition: background 120ms; }
+  .send { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--text); color: var(--side); transition: background 120ms; }
   .send:disabled { background: var(--raised); color: var(--muted); opacity: 1; }
+  .row .icon-btn { order: -1; color: var(--text-2); }
   .row :global(.pick) { min-width: 0; }
   .row :global(.trigger span) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .images { display: flex; gap: 8px; padding: 12px 16px 0; flex-wrap: wrap; }
@@ -218,6 +219,6 @@
   .commands span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @media (max-height: 640px) {
     textarea { margin: 8px 12px; width: calc(100% - 24px); }
-    .row { padding: 4px; }
+    .row { padding: 4px 8px; font-size: 13px; }
   }
 </style>

@@ -20,7 +20,7 @@
   });
   const a = $derived(thread.activity);
   const asks = $derived(thread.state === "needs_you");
-  const said = $derived(asks ? { text: "Svara med egna ord eller välj ovan", what: "", code: false } : a ? doing(a) : { text: "Arbetar", what: "", code: false });
+  const said = $derived(asks ? { text: "Väntar på ditt svar", what: "", code: false } : a ? doing(a) : { text: "Arbetar", what: "", code: false });
   const since = $derived(a ? now - a.since : 0);
 </script>
 
@@ -59,5 +59,6 @@
   @media (max-height: 640px) {
     .now { height: 32px; padding: 0; gap: 8px; }
     button { padding: 0 4px; }
+    .stop { margin-right: -4px; }
   }
 </style>

@@ -35,7 +35,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await page.route("**/*",async route=>{
  const url=new URL(route.request().url());
  if (url.pathname==="/api/threads/rules") return route.fulfill({json:{rev:1,items:[
-   messages[0],{...messages[1],text:"Ett längre svar.\n\n".repeat(80)+"Sista raden"}
+   messages[0],{...messages[1],text:"Ett längre svar.\n\n".repeat(80)+ "## Verifierat\n\n| Kontroll | Resultat |\n| --- | --- |\n| \u0060npm test\u0060 | Godkänt |\n\nSista raden"}
  ]}});
  if (url.pathname==="/api/threads/chat") return route.fulfill({json:{rev:1,items:messages}});
  if (url.pathname==="/api/threads/review") return route.fulfill({json:{rev:1,items:[
@@ -133,6 +133,10 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
    const rect = await page.locator(selector).boundingBox();
    assert(rect.y >= 0 && rect.y + rect.height <= 480 && rect.x + rect.width <= 760,selector);
  }
+ await box.fill("Skriv ett annat förslag.\n".repeat(12));
+ const bottom = await page.locator("button.send").boundingBox();
+ assert(bottom.y + bottom.height <= 480,"Long instructions keep send on screen");
+ await box.fill("");
  await page.keyboard.press("Control+k");
  await page.keyboard.type("drift");
  assert.equal(await page.locator("nav .thread").count(),1);
@@ -152,6 +156,9 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  const view = page.locator("main .view");
  await page.getByText("Sista raden",{exact:true}).waitFor();
  await page.waitForFunction(()=>document.querySelector("main .view").scrollTop > 0);
+ const table = await view.locator("table").boundingBox();
+ const cell = await view.locator("th").last().boundingBox();
+ assert(Math.abs(table.x + table.width - cell.x - cell.width) < 2,"Table rows span the reading column");
  assert(await view.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight < 2));
  await page.keyboard.press("Control+Home");
  assert.equal(await view.evaluate(el=>el.scrollTop),0);

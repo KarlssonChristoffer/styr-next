@@ -227,10 +227,10 @@
   .tools { margin-top: 8px; }
   .tools + .row { margin-top: 20px; }
   .answer:has(+ .tools) { color: var(--text-2); }
-  .answer:has(.result) :global(.block:first-child > p:first-child) { font-size: 17px; line-height: 28px; }
   .result { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; color: var(--text-2); font-size: 14px; font-weight: 550; }
   .result :global(svg) { color: var(--green); }
-  .result::after { content: ""; flex: 1; height: 1px; background: var(--line-strong); }
+  .result:first-child { font-size: 1.05em; }
+  .mine + .answer .result { display: none; }
   .mine { margin-top: 32px; }
   .mine button { color: var(--text-2); font-weight: 500; background: var(--surface); padding: 4px 8px; border-radius: var(--r-s); }
   .mine button:hover { color: var(--text); }
