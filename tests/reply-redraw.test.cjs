@@ -107,6 +107,31 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  assert.equal(await page.evaluate(()=>getSelection().toString()), selection);
  assert(Math.abs(await position()-reading)<2, "changes below the reader leave the text in place");
  assert.equal(await page.evaluate(()=>window.historyChecks), 0, "a turn must not recheck unchanged replies");
+ // Fill the expanded window exactly (120 + 200), then cross its old limit.
+ const append = async (from,to) => {
+   for (let id=from; id<=to; id++) socket.send(JSON.stringify({thread:"long",rev:++rev,t:"item",item:text(id,"Update "+id)}));
+   await row(to).waitFor();
+   await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+ };
+ await append(last+3,320);
+ assert.equal(await view.locator(".row").count(),320);
+ const atLimit = await position();
+ await append(321,323);
+ const drift = await position()-atLimit;
+ console.log(name, "reader drift in pixels", drift);
+ assert(Math.abs(drift)<2, "new replies must not push older text off the page");
+ assert.equal(await view.locator(".row").count(),323);
+ await page.keyboard.press("PageDown");
+ const moved = await position();
+ assert(moved<atLimit-100, "the reader can still scroll");
+ await append(324,324);
+ assert(Math.abs(await position()-moved)<2, "keep the new reading position");
+ await page.keyboard.press("Control+End");
+ const atEnd = () => view.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight<2);
+ assert(await atEnd());
+ await append(325,327);
+ assert(await atEnd(), "jumping to the end resumes following replies");
+ assert.equal(await view.locator(".row").count(),324, "following the end resumes the sliding window");
  const search = page.getByLabel("Search threads");
  await search.fill("Corrected");
  await page.locator("nav button.thread").filter({hasText:"Corrected reply"}).waitFor();

@@ -81,6 +81,16 @@
   let view: HTMLDivElement;
   let inner = $state<HTMLDivElement>();
   let end = $state(true);
+  // Once the reader scrolls up, appending rows must not evict rows above them.
+  // Keep the same number hidden, using any room left from Show earlier first.
+  let previousCount = 0;
+  $effect.pre(() => {
+    const count = rows.length;
+    if (previousCount && !end && count > previousCount && count > most) {
+      most = count - Math.max(0, previousCount - most);
+    }
+    previousCount = count;
+  });
   let top = 0;
   function scrolled() {
     if (!view) return;
