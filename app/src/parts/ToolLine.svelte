@@ -3,7 +3,7 @@
   import { changes } from "../lib/diff";
   import type { ToolItem } from "../lib/types";
   import { styr } from "../lib/styr.svelte";
-  import { inside, lasted, result, silent, tool, verb } from "../lib/words";
+  import { inside, lasted, result, silent, tool, UNCLEAR, verb } from "../lib/words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
 
@@ -15,6 +15,8 @@
   const running = $derived(item.status === "running");
   const no = $derived(leave === "you denied");
   const asks = $derived(leave === "waiting for you" && running);
+  /** A question may hold it up, so nothing here says that it runs. */
+  const unclear = $derived(leave === UNCLEAR && running);
   const lines = $derived(changes(item.name, item.input));
   const plus = $derived(lines?.filter((l) => l.sign === "+").length ?? 0);
   const minus = $derived(lines?.filter((l) => l.sign === "-").length ?? 0);
@@ -33,7 +35,7 @@
 <div class="tool">
   <button class="line" onclick={() => (open = !open)} aria-expanded={open}>
     <span class={["sign", !no && item.status]}>
-      {#if asks}<Mark state="you" />{:else if running && !no}<Mark state="working" />{:else if item.status === "failed" && !no}<Icon name="x" size={14} />{:else}<span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>{/if}
+      {#if asks}<Mark state="you" />{:else if running && !no && !unclear}<Mark state="working" />{:else if item.status === "failed" && !no}<Icon name="x" size={14} />{:else}<span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>{/if}
     </span>
     <span class="said">{verb(item, leave)} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
     {#if lines}<span class="count"><b>+{plus}</b> <s>−{minus}</s></span>{/if}

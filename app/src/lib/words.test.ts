@@ -31,7 +31,7 @@ test("a group counts each unfinished step once", () => {
   const all = [use("a", "ok"), use("b", "failed"), use("c", "failed"), use("d", "stopped"), use("e", "running"), use("f", "running"), use("g", "running")];
   all.forEach((t, i) => (t.id = i));
   const leave = new Map([[0, "you allowed"], [2, "you denied"], [5, "waiting for you"], [6, "you denied"]]);
-  expect(words.tally(all, leave)).toEqual({ allowed: 1, denied: 2, waiting: 1, failed: 1, stopped: 1, running: 1 });
+  expect(words.tally(all, leave)).toEqual({ allowed: 1, denied: 2, waiting: 1, failed: 1, stopped: 1, running: 1, unfinished: 0 });
 });
 
 test("a tool line says it happened only when it did", () => {
@@ -225,6 +225,78 @@ test("overlapping identical uses leave a shared decision separate", () => {
     .toEqual({ rows: ["", ""], alone: ["You denied ls"] });
 });
 
+/** Clips a tool row's text as `clip_str` in `server/src/model.rs` does. The question keeps all of it. */
+function clipped(text: string, max = 20_000) {
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length <= max) return text;
+  let end = max;
+  while ((bytes[end] & 0xc0) === 0x80) end--;
+  const kept = new TextDecoder().decode(bytes.slice(0, end));
+  return `${kept}\n… (${[...text.slice(kept.length)].length} more characters)`;
+}
+const write = (content: string) => ({ file_path: "/a/big.txt", content });
+/** A tool and a question with the same ID, each with its own whole input, and what the row then says. */
+function pending(name: string, whole: object, about: object, status: AskItem["status"] = "open", answer: AskItem["answer"] = null) {
+  const input = Object.fromEntries(Object.entries(whole).map(([k, v]) => [k, clipped(v)]));
+  const row = { ...step(0, "running", { name, input }), id: 1 } as ToolItem;
+  const ask = { ...asked(50, status, answer, { tool: name, input: about }), id: 2 };
+  const { beside, told } = words.decisions([row, ask]);
+  const said = beside.get(1) ?? "";
+  return { row: `${words.verb(row, said)} · ${said}`, told: told.has(2), counts: words.tally([row], beside) };
+}
+const none = { allowed: 0, denied: 0, waiting: 0, failed: 0, stopped: 0, running: 0, unfinished: 0 };
+
+test.each([
+  ["ASCII", "a".repeat(20_000), "a".repeat(20_001)],
+  ["two-byte letters", "å".repeat(10_000), "å".repeat(10_000) + "a"],
+  ["a letter across the limit", "a".repeat(19_998) + "å", "a".repeat(19_999) + "å"],
+  ["an emoji across the limit", "a".repeat(19_996) + "😀", "a".repeat(19_997) + "😀"],
+])("a pending tool is not told as running when its input was clipped: %s", (_, fits, over) => {
+  expect([fits, over].map((t) => new TextEncoder().encode(t).length)).toEqual([20_000, 20_001]);
+  for (const [name, verb, input] of [["Write", "Write", write], ["Bash", "Run", (command: string) => ({ command })]] as const) {
+    expect(pending(name, input(fits), input(fits))).toEqual({ row: `${verb} · waiting for you`, told: true, counts: { ...none, waiting: 1 } });
+    // Nothing proves what the question is about, so the row does not say that it waits for the user either.
+    expect(pending(name, input(over), input(over))).toEqual({ row: `${verb} · not finished`, told: false, counts: { ...none, unfinished: 1 } });
+  }
+});
+
+test("a shared beginning does not make a question about this tool", () => {
+  const start = "a".repeat(20_000);
+  for (const [name, verb, input] of [["Write", "Write", write], ["Bash", "Run", (command: string) => ({ command })]] as const) {
+    // The first two look the same once clipped. The last was never clipped at all.
+    for (const [whole, about] of [["x", "y"], ["x", "yy"], ["", "y"]]) {
+      expect(pending(name, input(start + whole), input(start + about))).toMatchObject({ row: `${verb} · not finished`, told: false });
+      expect(pending(name, input(start + whole), input(start + about), "denied", deny)).toMatchObject({ row: `${verb} · not finished`, told: false, counts: { denied: 0 } });
+    }
+  }
+});
+
+test("a long input stays separate from its decision, and runs once allowed", () => {
+  const long = write("a".repeat(20_001));
+  expect(pending("Write", long, long, "allowed", allow)).toEqual({ row: "Writing · ", told: false, counts: { ...none, running: 1 } });
+  const row = step(0, "ok", { name: "Write", input: write(clipped(long.content)) });
+  const about = { tool: "Write", input: long };
+  expect(told(row, asked(50, "allowed", allow, about))).toEqual({ rows: [""], alone: ["You allowed big.txt"] });
+  expect(told({ ...row, status: "failed" }, asked(50, "denied", reply, about))).toEqual({ rows: [""], alone: ["You denied big.txt and replied: Nej, behåll ÅÄÖ!"] });
+});
+
+test("an unclear question changes only the tools it could be about", () => {
+  const beta = { input: { command: "beta" } };
+  const running = step(0, "running");
+  expect(told(running, asked(50, "open", null, { ...beta, tool_id: "other" })).rows).toEqual([""]);
+  expect(told(running, asked(50, "open", null, { ...beta, tool_id: null })).rows).toEqual([""]);
+  expect(told(running, asked(50, "open", null, { tool: "Edit", input: { file_path: "/a/x.ts" } })).rows).toEqual([""]);
+  // Already allowed, so the open question is about another use.
+  expect(told(running, asked(20, "allowed", allow), asked(50, "open", null, beta)).rows).toEqual(["you allowed"]);
+  // A finished use is told as it ended, and a question denied before this use began was not about it.
+  expect(told(step(0, "ok"), asked(50, "open", null, beta)).rows).toEqual([""]);
+  expect(told(step(0, "failed"), asked(50, "denied", deny, beta), step(200, "running")).rows).toEqual(["", ""]);
+  // Two alike are running and either can be the one asked about.
+  expect(told(running, step(10, "running"), asked(50, "open")).rows).toEqual(["not finished", "not finished"]);
+  // Closed without an answer: nothing is waited for any more.
+  expect(told(running, asked(50, "gone", null, beta)).rows).toEqual([""]);
+});
+
 test("two different decisions about one row are both told, and neither is picked", () => {
   const no = asked(20, "denied", deny), yes = asked(50, "allowed", allow);
   expect(told(step(0, "failed"), no, yes)).toEqual({ rows: [""], alone: ["You denied ls", "You allowed ls"] });
@@ -240,7 +312,7 @@ test("two different decisions about one row are both told, and neither is picked
 test("a group counts a decision once when its tool ID is reused", () => {
   const all = [step(0, "failed"), asked(50, "denied", deny), step(200, "ok")].map((i, id) => ({ ...i, id })) as Item[];
   const tools = all.filter((i): i is ToolItem => i.kind === "tool");
-  expect(words.tally(tools, words.decisions(all).beside)).toEqual({ allowed: 0, denied: 1, waiting: 0, failed: 0, stopped: 0, running: 0 });
+  expect(words.tally(tools, words.decisions(all).beside)).toEqual({ allowed: 0, denied: 1, waiting: 0, failed: 0, stopped: 0, running: 0, unfinished: 0 });
 });
 
 test("a reused tool ID never shows a time that can include waiting", () => {

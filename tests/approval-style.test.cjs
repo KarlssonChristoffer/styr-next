@@ -78,6 +78,12 @@ const labels = (() => {
   say("Denied, then not asked group"); again(no, () => {});
   say("Denied, then allowed group"); again(no, yes);
   say("Decision between uses"); again(id => { ts += 8500; no(id); }, () => {});
+  // The server clips a long input in the tool row at 20,000 bytes, but keeps the question's whole.
+  const long = "a".repeat(20001), cut = long.slice(1) + "\n… (1 more characters)";
+  const content = { file_path: "/tmp/styr-next/big.txt", content: long };
+  say("Pending long file group"); tool("t14", "ok", "Read", { file_path: "/tmp/styr-next/kept.ts" });
+  tool("t15", "running", "Write", { ...content, content: cut }); ask("t15", "open", null, "", { tool: "Write", input: content });
+  say("Pending long command"); tool("t16", "running", "Bash", { command: "cat <<EOF\n" + cut.slice(10) }); ask("t16", "open", null, "cat <<EOF\n" + long.slice(10));
   say("Pending command"); tool("t13", "running", "Bash", run); ask("t13", "open", null);
   return all;
 })();
@@ -133,8 +139,14 @@ async function toolLabels(page) {
     "Denied, then allowed group": "Ran a command · you allowed 1 · you denied 1",
     "Denied, then allowed group, opened": "Run npm test · you denied Ran npm test · you allowed",
     "Decision between uses": "Run npm test · failed · 8 s", "Decision between uses, opened": "npm test Failed. No output.",
+    "Pending long file group": "Read kept.ts · 1 not finished",
+    "Pending long file group, opened": "Read kept.ts Write big.txt +2 −0 · not finished",
+    "Pending long command": "Run cat <<EOF · not finished",
+    "Pending long command, opened": "cat <<EOF " + "a".repeat(19990) + " … (1 more characters)",
     "Pending command": "Run npm test · waiting for you", "Pending command, opened": "npm test",
   });
+  // Only the last one is known to wait for the user, and none of them shows the ring for work.
+  assert.equal(await page.locator(".tool .mark.working").count(), 0);
   if (process.env.SHOTS) await page.screenshot({ path: process.env.SHOTS + "-labels.png" });
 }
 

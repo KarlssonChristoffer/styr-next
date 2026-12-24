@@ -123,10 +123,13 @@ export function doing(a: Activity): { text: string; what: string; code?: boolean
   }
 }
 
-/** The word before what a tool worked with. `leave` is what the user said about it. */
+/** Said beside a tool when a question may be about it, but nothing proves that it is. */
+export const UNCLEAR = "not finished";
+
+/** The word before what a tool worked with. `leave` is what `decisions` put beside it. */
 export function verb(t: ToolItem, leave = ""): string {
   const said = tool(t.name, t.input);
-  const held = leave === "you denied" || leave === "waiting for you";
+  const held = leave === "you denied" || leave === "waiting for you" || leave === UNCLEAR;
   if (t.status === "ok") return said.done;
   return t.status === "running" && !held ? said.now : said.ask;
 }
@@ -162,12 +165,13 @@ export function outcome(tools: ToolItem[]): string {
 
 /** How the steps in a group stand, `leave` by item number, beside the sentence about those that finished. Only `allowed` overlaps the others. */
 export function tally(tools: ToolItem[], leave: Map<number, string>) {
-  const n = { allowed: 0, denied: 0, waiting: 0, failed: 0, stopped: 0, running: 0 };
+  const n = { allowed: 0, denied: 0, waiting: 0, failed: 0, stopped: 0, running: 0, unfinished: 0 };
   for (const t of tools) {
     const said = leave.get(t.id) ?? "";
     if (said.startsWith("you allowed")) n.allowed++;
     if (said === "you denied") n.denied++;
     else if (t.status === "running" && said === "waiting for you") n.waiting++;
+    else if (t.status === "running" && said === UNCLEAR) n.unfinished++;
     else if (t.status !== "ok") n[t.status]++;
   }
   return n;
@@ -214,7 +218,8 @@ export function leave(ask: AskItem) {
 
 /**
  * What the user said about each tool, by item number, and the questions those rows tell in full. The agent can use a tool ID
- * again, so the ID alone does not say which use was asked about. When nothing else does, the rows say nothing.
+ * again, so the ID alone does not say which use was asked about. When nothing else does, the rows tell no decision, and one
+ * that has not ended is `UNCLEAR`: it may be held up by the question, so it is not told as running either.
  */
 export function decisions(items: Item[]): { beside: Map<number, string>; told: Set<number> } {
   const uses = new Map<string, number>();
@@ -248,6 +253,18 @@ export function decisions(items: Item[]): { beside: Map<number, string>; told: S
     const said = open ? "waiting for you" : clash ? "" : leave(asks.at(-1)!);
     beside.set(t.id, said);
     if (!clash) for (const a of asks) if (leave(a) === said) told.add(a.id);
+  }
+  const begun = new Map<string, ToolItem[]>();
+  for (const i of items) if (i.kind === "tool" && i.status === "running") begun.set(i.tool_id, [...(begun.get(i.tool_id) ?? []), i]);
+  for (const a of items) {
+    if (a.kind !== "ask" || a.what !== "permission" || !a.tool_id || told.has(a.id)) continue;
+    const said = leave(a);
+    if (said !== "waiting for you" && said !== "you denied") continue;
+    for (const t of begun.get(a.tool_id) ?? []) {
+      // What was denied before a later use began was not about that use. An open question can still be.
+      const before = said === "waiting for you" || only.has(t.tool_id) || t.id < a.id;
+      if (t.name === a.tool && before && !beside.get(t.id)) beside.set(t.id, UNCLEAR);
+    }
   }
   return { beside, told };
 }
