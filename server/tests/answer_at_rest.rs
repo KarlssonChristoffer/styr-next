@@ -248,7 +248,9 @@ async fn forced_stop(choice: Option<&str>) -> Result<()> {
     assert_eq!(stopped.error, Value::Null);
     assert_eq!(stopped.asks(), before.asks());
     assert_eq!((styr.read("allow")?, styr.read("deny")?, styr.read("follow up")?), (0, 0, 0));
-    assert_eq!(styr.thread().await?["unsent"], 1);
+    let thread = styr.thread().await?;
+    assert_eq!(thread["unsent"], 1);
+    assert_ne!(thread["answer_unconfirmed"], true, "Stop already reported this answer");
     assert_eq!(stopped.doubts(), usize::from(choice.is_some()), "decision: {choice:?}");
     styr.goes_on(false, 1).await?;
     assert_eq!(styr.read("follow up")?, 0);
@@ -294,6 +296,8 @@ async fn server_ends_before_the_answer_is_read(choice: &str, killed: bool) -> Re
     styr.stays(&back).await?;
     assert_eq!((styr.read("start")?, styr.read(choice)?), (1, 0));
     assert_eq!(back.asks(), answered.asks());
+    assert!(back.items.starts_with(&answered.items));
+    assert!(!back.of("note").iter().any(|n| n["text"].as_str().is_some_and(|t| t.contains("SSH"))));
     styr.goes_on(false, 1).await?;
     ensure!(
         back.state == "failed" && back.doubts() == 1,
@@ -306,12 +310,14 @@ async fn server_ends_before_the_answer_is_read(choice: &str, killed: bool) -> Re
 
 #[tokio::test]
 async fn an_unread_answer_survives_server_quit_as_unconfirmed() -> Result<()> {
-    server_ends_before_the_answer_is_read("allow", false).await
+    tokio::try_join!(server_ends_before_the_answer_is_read("allow", false), server_ends_before_the_answer_is_read("deny", false),)?;
+    Ok(())
 }
 
 #[tokio::test]
 async fn an_unread_answer_survives_server_loss_as_unconfirmed() -> Result<()> {
-    server_ends_before_the_answer_is_read("deny", true).await
+    tokio::try_join!(server_ends_before_the_answer_is_read("allow", true), server_ends_before_the_answer_is_read("deny", true),)?;
+    Ok(())
 }
 
 async fn answered_then_ended(choice: &str, read: bool, end: End) -> Result<(Styr, View)> {
@@ -390,6 +396,7 @@ async fn crash_after_a_later_message(text: &str, choice: &str, again: bool, kill
     let (state, turns) = (if again { "needs_you" } else { "idle" }, if background { 2 } else { 1 });
     styr.until("the last turn", |v| v.state == state && v.of("turn").len() == turns).await?;
     assert_eq!(styr.read(choice)?, 1);
+    assert_ne!(styr.thread().await?["answer_unconfirmed"], true, "the later message proves delivery");
     std::fs::remove_file(styr.at("go"))?;
     styr.mode("plan").await?;
     if again {
