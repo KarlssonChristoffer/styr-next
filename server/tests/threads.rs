@@ -199,6 +199,25 @@ async fn withdrawn_uuid_of_a_first_message_recovers_only_the_thread() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_and_missing_messages_cannot_be_retried_or_taken_back() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("hello").await;
+    let before = styr.done(&t).await;
+    let read = of(&before, "user")[0];
+    assert_eq!(read["status"], "read");
+    for (uuid, reason) in [(read["uuid"].clone(), "The agent has already read this message."), (json!(id()), "Message not found.")] {
+        for action in ["again", "withdraw"] {
+            let (code, body) = styr.post(&format!("/api/threads/{t}/{action}"), json!({"uuid":uuid})).await;
+            assert_eq!(code, 400);
+            assert_eq!(body["error"], reason);
+            assert_eq!(styr.items(&t).await, before);
+        }
+    }
+    styr.threads.shut_down().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_now_receipt_follows_a_first_message_through_two_restarts() {
     let dir = TempDir::new().unwrap();
     let mut styr = Styr::start(&dir).await;
@@ -210,11 +229,24 @@ async fn send_now_receipt_follows_a_first_message_through_two_restarts() {
     let mut current = original.clone();
     for _ in 0..2 {
         styr.until(t, "queued", |_, i| i.iter().any(|m| m["uuid"] == current && m["status"] == "queued")).await;
+        let (code, body) = styr.post(&format!("{path}/again"), json!({"uuid": current, "confirm_uncertain": true})).await;
+        assert_eq!(code, 400);
+        assert_eq!(body["error"], "This message is still being sent.");
         styr.server.abort();
         styr.threads.shut_down().await;
         styr = Styr::start(&dir).await;
         let before = styr.items(t).await;
         assert_eq!(of(&before, "user")[0]["status"], "uncertain");
+        if current != original {
+            // Another window still has the confirmation for the previous attempt.
+            let stale = json!({"uuid": original, "confirm_uncertain": true});
+            for (action, request) in [("again", stale), ("withdraw", json!({"uuid": original}))] {
+                let (code, body) = styr.post(&format!("{path}/{action}"), request).await;
+                assert_eq!(code, 400);
+                assert_eq!(body["error"], "This message was retried. Check its current status in the thread.");
+                assert_eq!(styr.items(t).await, before);
+            }
+        }
         let receipt = format!("{path}/withdraw?uuid={current}");
         let saved = styr.get(&receipt).await;
         assert_eq!(styr.post(&format!("{path}/again"), json!({"uuid": current})).await.0, 400);

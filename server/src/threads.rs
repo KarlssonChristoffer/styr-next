@@ -963,10 +963,20 @@ impl Threads {
     }
 
     fn recoverable(&self, thread: &str, uuid: &str) -> Result<(i64, Body)> {
-        let mine =
-            |b: &Body| matches!(b, Body::User { uuid: u, status, .. } if u == uuid && matches!(status.as_str(), "failed" | "uncertain"));
-        let found = self.store.items(thread)?.into_iter().find(|i| mine(&i.body));
-        found.map(|i| (i.id, i.body)).context("The agent has already read this message.")
+        for item in self.store.items(thread)? {
+            let Body::User { uuid: u, status, .. } = &item.body else { continue };
+            if u == uuid {
+                match status.as_str() {
+                    "failed" | "uncertain" => return Ok((item.id, item.body)),
+                    "read" => bail!("The agent has already read this message."),
+                    _ => bail!("This message is still being sent."),
+                }
+            }
+        }
+        if self.store.resolution(thread, uuid)?.1.is_some() {
+            bail!("This message was retried. Check its current status in the thread.");
+        }
+        bail!("Message not found.")
     }
 
     /// Stops the turn. Messages it has not read are given back, or with `read` it goes on with them at once.
