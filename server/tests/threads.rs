@@ -628,6 +628,17 @@ async fn a_no_from_stop_is_remembered_when_the_agent_cancels_and_reuses_the_id()
     unread_reply_then_reuse("ask FIRST, done, until go, cancel, ask SECOND, read", true, &["denied"]).await;
 }
 
+/// Without a cancellation too: the old no would settle SECOND, and the yes meant for SECOND would run THIRD.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_from_stop_is_remembered_when_the_agent_reuses_the_id_without_cancelling() {
+    unread_reply_then_reuse("ask FIRST, done, until go, ask SECOND, read, until yes, ask THIRD, read", true, &["denied"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_hook_is_remembered_when_the_agent_reuses_the_id_without_cancelling() {
+    unread_reply_then_reuse("hook, ask SECOND, read", false, &[]).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_no_after_a_failed_turn_is_remembered_when_the_agent_cancels_and_reuses_the_id() {
     let dir = TempDir::new().unwrap();
