@@ -499,6 +499,45 @@ async fn an_unread_answer_survives_server_loss_as_unconfirmed() -> Result<()> {
     Ok(())
 }
 
+/// The server ends with the answer unread and something newer still waiting: a follow-up, or with `asks` a second question. That the
+/// thread was busy with the newer one must not hide the warning about the answer.
+async fn server_ends_with_more_waiting(choice: &str, asks: bool, killed: bool) -> Result<()> {
+    let mut styr = Styr::begin(if asks { "kvar" } else { "kvar busy" }).await?;
+    let mut asked = styr.until("the question", |v| v.state == "needs_you" && v.of("turn").len() == 1).await?;
+    if asks {
+        styr.send("kvar busy").await?;
+        asked = styr.until("the second question", |v| v.state == "needs_you" && v.of("turn").len() == 2).await?;
+    }
+    // It takes this and then nothing more.
+    styr.mode("plan").await?;
+    styr.answer(&asked, choice).await?;
+    if !asks {
+        styr.send("follow up").await?;
+    }
+    let before = styr.thread().await?;
+    assert_eq!((&before["answer_unconfirmed"], &before["state"]), (&json!(true), &json!(if asks { "needs_you" } else { "working" })));
+    styr.restart(killed).await?;
+    styr.end_agent(End::Code(3))?;
+    let back = styr.view().await?;
+    assert_eq!((back.asks()[0], &back.state), ((name(choice), choice), &json!("failed")));
+    assert_eq!((styr.read("start")?, styr.read(choice)?, styr.read("follow up")?), (1, 0, 0));
+    styr.goes_on(!killed, 1).await?;
+    ensure!(back.doubts() == 1, "{choice}, second question: {asks}, killed: {killed}: {} warnings about the answer", back.doubts());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_follow_up_does_not_hide_an_unread_answer_when_the_server_ends() -> Result<()> {
+    tokio::try_join!(server_ends_with_more_waiting("allow", false, false), server_ends_with_more_waiting("deny", false, true))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_question_does_not_hide_an_unread_answer_when_the_server_ends() -> Result<()> {
+    tokio::try_join!(server_ends_with_more_waiting("allow", true, true), server_ends_with_more_waiting("deny", true, false))?;
+    Ok(())
+}
+
 async fn answered_then_ended(choice: &str, read: bool, end: End) -> Result<(Styr, View)> {
     let (styr, answered) = answered_at_rest(choice, read).await?;
     styr.end_agent(end)?;
