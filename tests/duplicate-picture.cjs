@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const origin = "http://127.0.0.1:1430";
 const root = path.resolve("app/dist");
 const scope = require("node:crypto").createHash("sha256").update("demo").digest("hex");
-const bytes = Buffer.concat([Buffer.from("R0lGODlhAQABAIAAAAD/AP///ywAAAAAAQABAAACAUwAOw==", "base64"),
+const attachment = () => Buffer.concat([Buffer.from("R0lGODlhAQABAIAAAAD/AP///ywAAAAAAQABAAACAUwAOw==", "base64"),
   require("node:crypto").randomBytes(5 * 1024 * 1024 - 64)]);
 const box = p => p.locator("main .composer textarea");
 const picture = p => p.locator(".recovery img");
@@ -21,7 +21,7 @@ async function save(page, text) {
   await box(page).fill(text);
   await page.waitForFunction(t => Object.keys(localStorage).some(k => k.endsWith(":chat") && JSON.parse(localStorage[k]).text === t), text);
 }
-async function verify(page) {
+async function verify(page, bytes) {
   await box(page).waitFor();
   assert.equal(await page.locator(".recovery pre").innerText(), "local");
   assert.equal(await picture(page).count(), 1, "Missing picture");
@@ -52,6 +52,7 @@ async function counts(page, seed = false) {
   }), { scope, seed });
 }
 async function run(order, dir, crowded) {
+  let bytes = attachment();
   const ext = path.join(dir, "worker");
   mkdirSync(ext);
   writeFileSync(path.join(ext, "manifest.json"), JSON.stringify({ manifest_version: 3, name: "Test tab duplication",
@@ -84,14 +85,96 @@ async function run(order, dir, crowded) {
     await original.locator(".composer input[type=file]").setInputFiles({ name: "test.gif", mimeType: "image/gif", buffer: bytes });
     await original.waitForFunction(() => Object.keys(sessionStorage).some(k => k.endsWith(":copy:chat") && JSON.parse(sessionStorage[k]).images.length));
     await original.reload();
-    await verify(original);
+    await verify(original, bytes);
     await writer.close();
     if (crowded) assert.equal((await counts(original)).pins, 1, "Must exercise shared pins at quota");
+    // Reclaim everything a sole fresh tab considers unused.
+    async function collect() {
+      const page = await ctx.newPage();
+      await show(page);
+      const left = await counts(page);
+      await page.close();
+      return left;
+    }
+    async function duplicate(source) {
+      const opened = ctx.waitForEvent("page");
+      await source.bringToFront();
+      assert(await worker.evaluate(async () => {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        return (await chrome.tabs.duplicate(tab.id)).id !== tab.id;
+      }));
+      const copy = await opened;
+      await copy.waitForURL(source.url());
+      assert.equal(await copy.evaluate(() => history.length), await source.evaluate(() => history.length));
+      return copy;
+    }
+    // Return, compare, dismiss and close. Then let another tab clean up.
+    async function finish(page, how = "back") {
+      if (how === "back") await page.goBack();
+      else await show(page);
+      await verify(page, bytes);
+      await dismiss(page);
+      await page.close();
+      return collect();
+    }
+    if (order === "cycles") {
+      // One tab, never duplicated. Each round leaves with a new picture.
+      for (let round = 1; round <= 3; round++) {
+        if (round > 1) {
+          const other = await ctx.newPage();
+          await show(other);
+          await save(other, "shared " + round);
+          await other.close();
+          bytes = attachment();
+          await box(original).fill("local");
+          await original.locator(".composer input[type=file]").setInputFiles({ name: "test.gif", mimeType: "image/gif", buffer: bytes });
+          await original.waitForFunction(() => Object.keys(sessionStorage).some(k => k.endsWith(":copy:chat") && JSON.parse(sessionStorage[k]).images.length));
+        }
+        await original.goto(origin + "/away");
+        await original.goBack();
+        await verify(original, bytes);
+        await dismiss(original);
+        await original.goto(origin + "/away");
+        const left = await collect();
+        console.log("round", round, left.count, "pictures", left.pins, "pins");
+        // Without private room, an unseen duplicate may need each picture.
+        if (!crowded) assert.deepEqual(left, { count: 0, control: false, pins: 0 }, "Solo navigation must not retain pictures");
+        await show(original);
+      }
+      return;
+    }
+    if (["address", "address-clone", "later", "live", "three"].includes(order)) {
+      let last = original;
+      if (order === "live") {
+        last = await duplicate(original);
+        await verify(last, bytes);
+        await dismiss(original);
+        await original.close();
+      }
+      await last.goto(origin + "/away");
+      let next = await duplicate(last);
+      if (order === "address-clone") [last, next] = [next, last];
+      const third = order === "three" && await duplicate(last);
+      await finish(last, order.startsWith("address") ? "address" : "back");
+      if (order === "later") {
+        await next.goBack();
+        await verify(next, bytes);
+        await next.goto(origin + "/away");
+        const again = await duplicate(next);
+        await finish(next);
+        next = again;
+      }
+      let left = await finish(next);
+      if (third) left = await finish(third);
+      console.log(order, "exact bytes,", left.count, "pictures", left.pins, "pins remain");
+      if (!crowded) assert.deepEqual(left, { count: 0, control: false, pins: 0 });
+      return;
+    }
     if (order === "fresh") {
       for (let i = 0; i < 4; i++) {
         await original.goto(origin + "/away");
         await show(original);
-        await verify(original);
+        await verify(original, bytes);
       }
       await dismiss(original);
       await original.reload();
@@ -115,9 +198,9 @@ async function run(order, dir, crowded) {
     const [first, last] = order === "original-only" ? [original, clone] : [clone, original];
     async function back(page) {
       await page.goBack();
-      await verify(page);
+      await verify(page, bytes);
       await page.reload();
-      await verify(page);
+      await verify(page, bytes);
     }
     const both = order === "original-first" || order === "clone-first";
     if (order === "original-first") await back(last);
@@ -149,13 +232,27 @@ async function run(order, dir, crowded) {
   } finally { await ctx.close(); }
 }
 
+const orders = ["fresh", "clone-only", "original-only", "original-first", "clone-first", "reset",
+  "address", "address-clone", "later", "live", "three", "cycles"];
+// Optional filters let independent cases run in separate processes.
+const [wanted, room] = process.argv.slice(2);
+if ((wanted && !orders.includes(wanted)) || (room && !["normal", "crowded"].includes(room))) {
+  console.error("Usage: node tests/duplicate-picture.cjs [" + orders.join("|") + "] [normal|crowded]");
+  process.exit(2);
+}
 (async () => {
-  for (const crowded of [false, true]) for (const order of ["fresh", "clone-only", "original-only", "original-first", "clone-first", "reset"]) {
+  for (const crowded of [false, true]) for (const order of orders) {
+    if ((wanted && order !== wanted) || (room && crowded !== (room === "crowded"))) continue;
+    // Three dormant tabs without private room are a documented limit.
+    if (crowded && order === "three") {
+      console.log("crowded three skipped: documented limit");
+      continue;
+    }
     const dir = mkdtempSync(path.join(require("node:os").tmpdir(), "hub-styr-duplicate-"));
     console.log(crowded ? "crowded" : "normal", order);
     try { await run(order, dir, crowded); }
     catch (error) {
-      console.error(order, error.name, error.stack.split("\n").filter(line => line.includes("duplicate-picture.cjs:")).join("\n"));
+      console.error(order, error.name, error.message.split("\n")[0], error.stack.split("\n").filter(line => line.includes("duplicate-picture.cjs:")).join("\n"));
       process.exitCode = 1;
     } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
   }
