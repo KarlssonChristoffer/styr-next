@@ -18,12 +18,13 @@ impl Styr {
         let home = dir.join("home");
         // The one before this may have been killed and left its port behind.
         std::fs::remove_file(home.join("port")).ok();
+        let agent = if how == "missing" { dir.join("missing-agent") } else { PathBuf::from(env!("CARGO_BIN_EXE_fake_claude")) };
         let process = tokio::process::Command::new(env!("CARGO_BIN_EXE_styrd"))
             .env("STYR_HOME", &home)
             .env("HOME", dir)
             .env("USERPROFILE", dir)
             .env("STYR_PORT", "0")
-            .env("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude"))
+            .env("STYR_CLAUDE", agent)
             .env("FAKE_COPY", how)
             .env_remove("STYR_DEV_ORIGIN")
             .kill_on_drop(true)
@@ -666,4 +667,197 @@ async fn a_link_that_stays_in_the_project_still_holds_copies() -> Result<()> {
         styr.quit().await?;
     }
     Ok(())
+}
+
+/// Puts another project where the thread's own was. Gives where that one is now.
+fn replace(dir: &Path, with: &str) -> Result<PathBuf> {
+    let (at, moved) = (project(dir), dir.join("moved"));
+    std::fs::rename(&at, &moved)?;
+    match with {
+        "another project" => {
+            std::fs::create_dir(&at)?;
+            git(&at, &["init", "--quiet"])?;
+            std::fs::write(at.join("other.txt"), "other")?;
+            git(&at, &["add", "other.txt"])?;
+            git(&at, &["commit", "--quiet", "-m", "other"])?;
+        }
+        // The same commits, so nothing Git tells sets it apart.
+        "a fresh clone" => drop(git(dir, &["clone", "--quiet", "moved", "project"])?),
+        // Only the folder is the same one.
+        "a new .git" => {
+            std::fs::rename(&moved, &at)?;
+            std::fs::create_dir(&moved)?;
+            for part in [".git", ".claude"].iter().filter(|part| at.join(part).exists()) {
+                std::fs::rename(at.join(part), moved.join(part))?;
+            }
+            git(&at, &["init", "--quiet"])?;
+            git(&at, &["add", "a.txt"])?;
+            git(&at, &["commit", "--quiet", "-m", "one"])?;
+        }
+        // It has everything, also what says that the copy is the thread's own.
+        _ => {
+            std::fs::create_dir(&at)?;
+            for (from, _) in all_in(&moved)? {
+                let to = at.join(from.strip_prefix(&moved)?);
+                if from.is_dir() {
+                    std::fs::create_dir(&to)?;
+                } else {
+                    std::fs::copy(&from, &to)?;
+                }
+            }
+        }
+    }
+    Ok(moved)
+}
+
+/// The project was moved after the interruption and another one took its path. Nothing may start there, and the message must
+/// not go out a second time.
+#[tokio::test]
+async fn a_project_that_took_the_place_of_the_threads_own_gets_no_agent() -> Result<()> {
+    for with in ["another project", "a fresh clone", "a new .git", "everything copied"] {
+        for how in ["held", "none"] {
+            let what = format!("{with}, {how}");
+            let dir = new_project()?;
+            let dir = dir.path();
+            let id = interrupted(dir, how).await?;
+            let made = copies(dir)?;
+            if how == "held" {
+                std::fs::write(made[0].join("b.txt"), "work")?;
+            }
+            let moved = replace(dir, with).context(what.clone())?;
+            let before = (all_in(&moved)?, all_in(&project(dir))?);
+
+            let styr = Styr::start(dir, "").await?;
+            styr.refused(&id, "not the project this thread was started in").await.context(what.clone())?;
+            assert!((all_in(&moved)?, all_in(&project(dir))?) == before, "{what}: nothing is touched in either");
+            styr.quit().await?;
+
+            // With its own project back, the thread goes on where it was.
+            if with == "a new .git" {
+                std::fs::rename(project(dir).join(".git"), dir.join("replaced"))?;
+                for part in std::fs::read_dir(&moved)? {
+                    let part = part?;
+                    std::fs::rename(part.path(), project(dir).join(part.file_name()))?;
+                }
+            } else {
+                std::fs::rename(project(dir), dir.join("replaced"))?;
+                std::fs::rename(&moved, project(dir))?;
+            }
+            let styr = Styr::start(dir, "").await?;
+            styr.again(&id).await?;
+            styr.done(&id).await.context(what.clone())?;
+            let copy = in_only_copy(&styr, dir).await.context(what.clone())?;
+            if how == "held" {
+                assert_eq!(copy, made[0], "{what}");
+                assert_eq!(std::fs::read_to_string(copy.join("b.txt"))?, "work", "{what}");
+            }
+            styr.quit().await?;
+        }
+    }
+    Ok(())
+}
+
+/// The path is another way to the same project, so it is no reason to refuse.
+#[tokio::test]
+async fn a_moved_project_that_its_old_path_still_leads_to_goes_on() -> Result<()> {
+    for how in ["held", "none"] {
+        let dir = new_project()?;
+        let dir = dir.path();
+        let id = interrupted(dir, how).await?;
+        std::fs::rename(project(dir), dir.join("moved"))?;
+        link(&project(dir), &dir.join("moved"))?;
+        let styr = Styr::start(dir, "").await?;
+        styr.again(&id).await?;
+        styr.done(&id).await.context(how)?;
+        in_only_copy(&styr, dir).await.context(how)?;
+        styr.quit().await?;
+    }
+    Ok(())
+}
+
+/// A failed spawn leaves a planned copy, even though a message already belongs to that project.
+async fn failed_spawn(dir: &Path) -> Result<String> {
+    let styr = Styr::start(dir, "missing").await?;
+    let first = json!({
+        "cwd": project(dir), "copy": true, "uuid": uuid::Uuid::new_v4().to_string(), "text": "keep this",
+        "images": [{"media": "image/png", "data": "iVBORw0KGgo="}]
+    });
+    let id = styr.post("/api/threads", first).await?["id"].as_str().context("id")?.to_owned();
+    assert_eq!(styr.message(&id).await?.1, "failed");
+    styr.quit().await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn a_failed_spawn_can_be_retried_with_the_original_project_back() -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let id = failed_spawn(dir).await?;
+    let moved = replace(dir, "another project")?;
+    let styr = Styr::start(dir, "").await?;
+    styr.refused(&id, "not the project").await?;
+    styr.quit().await?;
+    std::fs::rename(project(dir), dir.join("other"))?;
+    std::fs::rename(moved, project(dir))?;
+    let styr = Styr::start(dir, "").await?;
+    styr.again(&id).await?;
+    styr.done(&id).await?;
+    in_only_copy(&styr, dir).await?;
+    styr.quit().await
+}
+
+/// An older database names the path but not the project. Even the whole Git worktree can have been copied.
+async fn unknown_project(how: &str, replacement: Option<&str>) -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let id = if how == "planned" { failed_spawn(dir).await? } else { interrupted(dir, how).await? };
+    let db = rusqlite::Connection::open(dir.join("home/styr.db"))?;
+    assert_eq!(db.execute("UPDATE threads SET data = json_remove(data, '$.project') WHERE id = ?1", [&id])?, 1);
+    drop(db);
+    if let Some(with) = replacement {
+        replace(dir, with)?;
+    }
+    let before = all_in(&project(dir))?;
+    let styr = Styr::start(dir, "").await?;
+    let history = format!("/api/threads/{id}");
+    let original = styr.get(&history).await?["items"].clone();
+    let why = styr.again(&id).await.expect_err("retry must not replace the message").to_string();
+    assert!(why.contains("400") && why.contains("cannot be sure"), "{why}");
+    styr.quit().await?;
+    let styr = Styr::start(dir, "").await?;
+    assert_eq!(styr.get(&history).await?["items"], original);
+    assert_eq!(styr.message(&id).await?.1, "failed");
+    assert_eq!(styr.thread().await?["unsent"], 1);
+    if how == "planned" {
+        let user = original.as_array().context("items")?.iter().find(|i| i["kind"] == "user").context("user")?;
+        let image = user["images"][0].as_i64().context("image")?;
+        let url = format!("http://127.0.0.1:{}/api/images/{image}", styr.port);
+        let response = styr.http.get(url).bearer_auth(&styr.token).send().await?.error_for_status()?;
+        assert_eq!(&response.bytes().await?[..], b"\x89PNG\r\n\x1a\n");
+    }
+    // A different message on the same thread cannot adopt today's project either.
+    let next = json!({"uuid": uuid::Uuid::new_v4().to_string(), "text": "next"});
+    styr.post(&format!("{history}/send"), next).await?;
+    let thread = styr.thread().await?;
+    assert_eq!(thread["unsent"], 2);
+    assert!(thread["error"].as_str().is_some_and(|s| s.contains("cannot be sure")));
+    assert!(all_in(&project(dir))? == before);
+    styr.quit().await
+}
+
+#[tokio::test]
+async fn unknown_project_after_failed_spawn() -> Result<()> {
+    unknown_project("planned", Some("another project")).await
+}
+
+#[tokio::test]
+async fn unknown_project_with_a_complete_duplicate() -> Result<()> {
+    unknown_project("held", Some("everything copied")).await
+}
+
+#[tokio::test]
+async fn unknown_project_is_not_inferred_from_what_remains() -> Result<()> {
+    unknown_project("held", None).await?;
+    unknown_project("none", None).await?;
+    unknown_project("held", Some("a fresh clone")).await
 }
