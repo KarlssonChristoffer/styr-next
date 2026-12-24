@@ -3,6 +3,7 @@
 // Run every engine, or name one: node tests/reading-jump.test.cjs chrome
 // Thread switch regression only: node tests/reading-jump.test.cjs firefox --switch
 // Returning to a thread with pictures at or below the reading row, or while it loads: add --return instead.
+// Leaving a thread before the browser reports the scroll away from its end: add --leave instead.
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const zlib = require("node:zlib");
@@ -43,7 +44,7 @@ async function check(browser, size, way, kind) {
     if (kind !== "late") for (const key of keys) release[key]();
     const thread = { id: "long", title: "Long thread", cwd: "/tmp/project", state: "idle", created: 1, updated: 1 };
     const threads = [thread];
-    if (way === "switch" || way === "return") threads.push({ ...thread, id: "other", title: "Other thread" });
+    if (["switch", "return", "leave"].includes(way)) threads.push({ ...thread, id: "other", title: "Other thread" });
     const items = Array.from({ length: ROWS }, (_, i) => {
       const id = i + 1;
       if (keys.includes(id)) return { id, ts: 1, kind: "user", uuid: "sent-" + id, text: "Picture " + id, images: [id], status: "read" };
@@ -183,6 +184,35 @@ async function check(browser, size, way, kind) {
       assert.deepEqual(errors, []);
       return [];
     }
+    if (way === "leave") {
+      const bottom = () => view.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
+      assert(await bottom() < 2, "the thread opens at its end");
+      // Page Up moves the view at once, but its scroll event waits for the next frame. Switching in
+      // the same key press always comes first, like a click that beats that frame.
+      await page.evaluate(() => {
+        const view = document.querySelector("main .view");
+        const other = [...document.querySelectorAll("nav button.thread")].find(el => el.textContent.includes("Other thread"));
+        let events = 0;
+        view.addEventListener("scroll", () => events++);
+        window.addEventListener("keydown", () => {
+          window.left = { bottom: view.scrollHeight - view.scrollTop - view.clientHeight, events };
+          other.click();
+        }, { once: true });
+      });
+      await page.keyboard.press("PageUp");
+      await row(1000 + ROWS).waitFor();
+      const left = await page.evaluate(() => window.left);
+      assert(left.bottom > 48, "the reader has left the end");
+      assert.equal(left.events, 0, "the thread changes before the scroll event");
+      await settled();
+      await listed.click();
+      await row(ROWS).waitFor();
+      await settled();
+      const back = await bottom();
+      assert(Math.abs(back - left.bottom) <= LIMIT, `left ${left.bottom} px above the end, returned ${back} px above it`);
+      assert.deepEqual(errors, []);
+      return [];
+    }
     if (way !== "search") {
       const button = view.getByRole("button", { name: "Show earlier messages" });
       await button.focus();
@@ -295,9 +325,9 @@ async function check(browser, size, way, kind) {
 
 (async () => {
   const args = process.argv.slice(2);
-  const switching = args.at(-1) === "--switch", returning = args.at(-1) === "--return";
-  if (switching || returning) args.pop();
-  assert(args.length <= 1, "expected [engine] [--switch | --return]");
+  const switching = args.at(-1) === "--switch", returning = args.at(-1) === "--return", leaving = args.at(-1) === "--leave";
+  if (switching || returning || leaving) args.pop();
+  assert(args.length <= 1, "expected [engine] [--switch | --return | --leave]");
   const only = args[0];
   const engines = Object.entries({ firefox, chrome: chromium, webkit }).filter(([name]) => !only || name === only);
   assert(engines.length, "unknown engine");
@@ -316,6 +346,11 @@ async function check(browser, size, way, kind) {
         }
         assert.deepEqual(failed, [], `${name}: returning to a thread lost the reader's place`);
         require("./probe-result.cjs")("reading-jump-return", name);
+        continue;
+      }
+      if (leaving) {
+        for (const size of Object.keys(SIZES)) await check(browser, size, "leave", "loading");
+        require("./probe-result.cjs")("reading-jump-leave", name);
         continue;
       }
       if (switching) {
