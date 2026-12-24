@@ -1968,7 +1968,14 @@ impl Threads {
             } else {
                 said.trim().into()
             };
-            let error = (!stopped).then(|| format!("Claude Code exited unexpectedly: {}", clip_str(&why, 800)));
+            let error = (!stopped).then(|| {
+                let prefix = if live.certain && live.thread.cwd.starts_with("ssh://") {
+                    "Claude Code did not start"
+                } else {
+                    "Claude Code exited unexpectedly"
+                };
+                format!("{prefix}: {}", clip_str(&why, 800))
+            });
             self.end_turn(live, if stopped { "stopped" } else { "failed" }, error);
         } else {
             self.forget_asks(live);
@@ -2276,6 +2283,28 @@ mod tests {
             threads.add(&mut live, Body::Note { text: "later".into() });
         }
         Ok((threads, live, uuid))
+    }
+
+    #[tokio::test]
+    async fn only_a_proven_ssh_start_failure_says_the_agent_did_not_start() -> Result<()> {
+        for (remote, certain, prefix) in [
+            (true, true, "Claude Code did not start"),
+            (true, false, "Claude Code exited unexpectedly"),
+            (false, true, "Claude Code exited unexpectedly"),
+        ] {
+            let (threads, live, _) = with_waiting(std::path::Path::new(":memory:")).await?;
+            let mut live = live.lock().await;
+            if remote {
+                live.thread.cwd = "ssh://example.invalid/tmp".into();
+            }
+            live.certain = certain;
+            threads.on_gone(&mut live, Some(125), "test reason");
+            let expected = format!("{prefix}: test reason");
+            assert_eq!(live.thread.error.as_deref(), Some(expected.as_str()));
+            let items = threads.store.items(&live.thread.id)?;
+            assert!(items.iter().any(|i| matches!(&i.body, Body::Turn { error: Some(e), .. } if e == &expected)));
+        }
+        Ok(())
     }
 
     /// Every message from the user with its place, text, status and picture, as a server that starts now would find them.
