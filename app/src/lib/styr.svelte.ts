@@ -43,6 +43,7 @@ class Styr {
   engine = $state<Engine | null>(JSON.parse(localStorage.getItem("engine") ?? "null"));
   limit = $state<Json>(null);
   hasClaude = $state(true);
+  decisionIds = $state(false);
   link = $state<"connecting" | "on" | "lost">("connecting");
   problem = $state<string | null>(null);
   /** The open thread. Null is the page for a new one. */
@@ -128,6 +129,7 @@ class Styr {
     if (s.engine) this.engine = s.engine;
     this.limit = s.limit;
     this.hasClaude = s.claude;
+    this.decisionIds = s.decision_ids === 1;
     this.talks = this.current && this.talks[this.current] ? { [this.current]: this.talks[this.current] } : {};
     this.#ready = true;
     this.link = "on";
@@ -453,7 +455,9 @@ class Styr {
   }
   again = (id: string, uuid: string) => this.#ask("POST", `/api/threads/${id}/again`, { uuid });
   answer(id: string, body: { request: string; choice: string; message?: string; answers?: Record<string, string> }) {
-    return this.#ask("POST", `/api/threads/${id}/answer`, body);
+    if (!this.decisionIds) return Promise.resolve(false);
+    // A server downgraded after the last state read must not accept an unbound decision.
+    return this.#ask("POST", `/api/threads/${id}/v1/answer`, body);
   }
   change = (id: string, patch: Json) => this.#ask("PATCH", `/api/threads/${id}`, patch, patch.archived === true ? id : undefined);
 

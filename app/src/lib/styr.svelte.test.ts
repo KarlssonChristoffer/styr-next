@@ -102,6 +102,7 @@ test("a window never sends decisions to a server without decision IDs", async ()
   const fetch = answer(true, state);
   vi.stubGlobal("fetch", fetch);
   await styr.load();
+  fetch.mockClear();
   expect(await styr.answer("a", { request: "old", choice: "allow" })).toBe(false);
-  expect(fetch).toHaveBeenCalledOnce();
+  expect(fetch).not.toHaveBeenCalled();
 });

@@ -43,7 +43,7 @@ async function probe(page, name) {
     const url = new URL(route.request().url());
     // WebKit also routes the local object URLs used by Picture.
     if (url.protocol === "blob:" && url.origin === "http://127.0.0.1:1430") return route.continue();
-    if (url.pathname === "/api/state") return route.fulfill({ json: { threads, folders: [], claude: true } });
+    if (url.pathname === "/api/state") return route.fulfill({ json: { threads, folders: [], decision_ids: 1, claude: true } });
     if (url.pathname === "/api/threads/draft") return route.fulfill({ json: { rev: 1, items: history } });
     if (url.pathname.startsWith("/api/images/")) {
       return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>' });

@@ -20,6 +20,7 @@
   const folderLabel = $derived(project(thread.cwd) + (inCopy(thread.cwd) ? `, ${SEPARATE_COPY}` : ""));
   const asks = $derived((styr.talks[thread.id]?.items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.status === "open"));
   const ask = $derived(asks[0]);
+  const needsUpdate = $derived(!!ask && !styr.decisionIds);
   /** Asks once before putting away something that is not done. */
   let sure = $state(false);
   const loose = $derived(ask ? "The question will go unanswered." : thread.unsent ? "One message is unsent." : "");
@@ -93,7 +94,9 @@
 </header>
 
 <div class="talk"><Transcript {thread} ontakeback={takeBack} bind:this={transcript} /></div>
-{#if ask}
+{#if needsUpdate}
+  <p class="decision update" role="status">Update the Styr server and reopen this window to answer safely.</p>
+{:else if ask}
   <div class="decision">
     {#key ask.id}
       <Ask {ask} thread={thread.id} cwd={thread.cwd} more={asks.length - 1}
@@ -104,7 +107,7 @@
 
 <div class="foot">
   {#if working || ask}<Now {thread} />{/if}
-  <Composer name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
+  <Composer blocked={needsUpdate} name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
     {#snippet choices()}
       <Choices model={thread.model} mode={thread.mode} modelNow={thread.model_now} modeNow={thread.mode_now} onmodel={(model) => styr.change(thread.id, { model })} onmode={(mode) => styr.change(thread.id, { mode })} />
     {/snippet}
@@ -131,6 +134,7 @@
   .talk { position: relative; display: flex; flex-direction: column; min-height: 0; }
   .decision { flex: none; width: min(var(--column), 100% - 48px); margin: 0 auto; max-height: 44vh; overflow-y: auto; border-radius: var(--r-l); border: 1px solid var(--line); }
   @media (max-height: 640px) { .decision { width: min(var(--column), 100% - 32px); } }
+  .update { padding: 12px 16px; color: var(--text-2); }
   .decision + .foot :global(textarea) { max-height: 16vh; }
   .foot { flex: none; width: 100%; max-width: calc(var(--column) + 48px); margin: auto auto 0; padding: 0 24px 20px; }
   @media (max-height: 640px) {

@@ -36,7 +36,7 @@ pub struct Live {
     writing: Option<(i64, i64)>,
     /// Items by the engine's tool id.
     tools: HashMap<String, i64>,
-    /// Items by permission request.
+    /// Open item IDs by engine request ID. Only Styr decision IDs go to windows.
     asks: HashMap<String, i64>,
     /// Messages the engine has not finished with, by uuid.
     sent: HashMap<String, i64>,
@@ -70,6 +70,14 @@ pub struct Live {
 }
 
 impl Live {
+    /// Resolve a window decision only among this thread's open requests, under the thread lock.
+    fn decision(&self, decision: &str) -> Option<(String, i64)> {
+        self.asks.iter().find_map(|(engine_id, &id)| {
+            let Body::Ask { request, status, .. } = &self.open.get(&id)?.body else { return None };
+            (request == decision && status == "open").then(|| (engine_id.clone(), id))
+        })
+    }
+
     // A read message may still await its completion event when the turn ends.
     fn first_pending_message(&self) -> Option<i64> {
         self.sent.values().copied().filter(|id| {
@@ -664,7 +672,7 @@ impl Threads {
     pub async fn answer(&self, id: &str, request: &str, choice: &str, message: Option<String>, answers: Option<Value>) -> Result<()> {
         let live = self.get(id)?;
         let mut live = live.lock().await;
-        let Some(&item_id) = live.asks.get(request) else { bail!("This question is closed.") };
+        let Some((engine_id, item_id)) = live.decision(request) else { bail!("This question is closed.") };
         if live.stopping {
             // The stop went out first, so a yes would be kept for something that never ran. The end of the stop closes it.
             bail!("The agent is stopping. It no longer takes an answer.");
@@ -690,8 +698,8 @@ impl Threads {
             }
             _ => bail!("Unknown answer."),
         };
-        proc.send(claude::answer(request, response));
-        live.asks.remove(request);
+        proc.send(claude::answer(&engine_id, response));
+        live.asks.remove(&engine_id);
         let given = json!({ "choice": choice, "message": message, "answers": answers });
         self.edit(&mut live, item_id, false, |b| {
             if let Body::Ask { status: s, answer, .. } = b {
@@ -1146,6 +1154,21 @@ impl Threads {
 
     fn on_ask(&self, live: &mut Live, m: &Value) {
         let Some(request) = m["request_id"].as_str() else { return };
+        // An answer to this engine ID could now apply to either command. Retire the first
+        // decision and refuse the ambiguous request without offering a second approval.
+        if let Some(item) = live.asks.remove(request) {
+            if let Some(proc) = &live.proc {
+                proc.send(claude::answer(
+                    request,
+                    json!({"behavior":"deny","message":"Styr refused overlapping requests with the same ID."}),
+                ));
+            }
+            self.edit(live, item, false, |body| {
+                close(body, "gone");
+            });
+            self.after_ask(live);
+            return;
+        }
         let q = &m["request"];
         if q["subtype"] != "can_use_tool" {
             if let Some(proc) = &live.proc {
@@ -1160,7 +1183,7 @@ impl Threads {
             _ => "permission",
         };
         let body = Body::Ask {
-            request: request.into(),
+            request: uuid::Uuid::new_v4().to_string(),
             tool_id: q["tool_use_id"].as_str().map(String::from),
             what: what.into(),
             tool,
