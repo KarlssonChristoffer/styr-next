@@ -765,6 +765,91 @@ async fn stop_ends_an_answer_whose_window_went_away() {
     stopped_with_an_answer_on_its_way(true).await;
 }
 
+/// The agent reads again after the stop has been answered, long before it would be replaced. The yes was still in line behind
+/// a message, so the agent never gets it, but the stop and the messages do get through.
+async fn read_again_after_a_stop(read: bool) {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let (t, request) = asked_by_a_busy_agent(&styr).await;
+    let session = styr.thread(&t).await["session"].clone();
+    let first = answering(&styr, &t, &request);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    on_its_way(&styr, &t, &request).await;
+    let since = std::time::Instant::now();
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": read })).await.0, 200);
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    let turns = if read { 3 } else { 1 };
+    let items = styr.until(&t, "stopped", |t, i| t["state"] == "idle" && of(i, "turn").len() == turns).await;
+    assert!(since.elapsed() < Duration::from_secs(8), "the agent stopped by itself");
+    assert_eq!(std::fs::read_to_string(dir.path().join("answered")).ok(), None, "the agent got an answer after the stop");
+    let (status, body) = within(10, "the answer is refused", first).await.unwrap();
+    assert_eq!((status, &body["error"]), (400, &json!("The agent was stopped before it got your answer.")));
+    assert_eq!(on_disk(&dir), ("denied".into(), None));
+    assert_eq!(of(&items, "tool")[0]["status"], "stopped");
+    assert_eq!(of(&items, "turn")[0]["result"], if read { "interrupted" } else { "stopped" });
+    assert!(!said(&items).contains("Svar:"), "{}", said(&items));
+    assert_eq!(said(&items).contains("Du skrev: last one read"), read);
+    assert_eq!(styr.thread(&t).await["unsent"], if read { 0 } else { 2 });
+
+    // It is still the same agent, and its next question is answered as usual.
+    styr.send(&t, "lov").await;
+    let request = open_ask(&styr.until(&t, "asks again", |_, i| open_ask(i).is_some()).await);
+    assert_eq!(styr.post(&format!("/api/threads/{t}/answer"), json!({ "request": request, "choice": "allow" })).await.0, 200);
+    assert!(said(&styr.done(&t).await).contains("Svar: allow -"));
+    assert_eq!(styr.thread(&t).await["session"], session);
+    assert_eq!(std::fs::read_to_string(dir.path().join("answered")).unwrap(), "\"allow\"\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_yes_in_line_when_the_turn_is_stopped_never_reaches_the_agent() {
+    read_again_after_a_stop(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_yes_in_line_is_dropped_when_the_agent_is_stopped_to_read_on() {
+    read_again_after_a_stop(true).await;
+}
+
+/// The answer itself is too long for the pipe, so the agent has the beginning of it when the turn is stopped. Nothing can be
+/// said after half a line, so the agent is ended at once and the next one gets the messages, if they were to be read.
+async fn stopped_with_half_an_answer_written(read: bool) {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("fråga busy").await;
+    let request = open_ask(&styr.until(&t, "asks", |_, i| open_ask(i).is_some()).await);
+    styr.send(&t, "last one read").await;
+    styr.until(&t, "read by the agent", |_, i| i.iter().any(|u| u["text"] == "last one read" && u["status"] == "queued")).await;
+    let long = json!({ "request": request, "choice": "allow", "answers": { "Vilken färg ska knappen ha?": "x".repeat(2_000_000) } });
+    let call = styr.http.post(format!("{}/api/threads/{t}/answer", styr.base)).bearer_auth(TOKEN).json(&long);
+    let first = tokio::spawn(async move { call.send().await.unwrap().status().as_u16() });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    on_its_way(&styr, &t, &request).await;
+    let since = std::time::Instant::now();
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": read })).await.0, 200);
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    let turns = if read { 2 } else { 1 };
+    let items = styr.until(&t, "stopped", |t, i| t["state"] == "idle" && of(i, "turn").len() == turns).await;
+    assert!(since.elapsed() < Duration::from_secs(8), "nobody waits for an agent that cannot be told to stop");
+    assert_eq!(within(10, "the answer is refused", first).await.unwrap(), 400);
+    assert_eq!(std::fs::read_to_string(dir.path().join("answered")).ok(), None, "the agent got an answer after the stop");
+    assert_eq!(on_disk(&dir), ("denied".into(), None));
+    assert_eq!(of(&items, "turn")[0]["result"], if read { "interrupted" } else { "stopped" });
+    assert_eq!(said(&items), if read { "Du skrev: last one read" } else { "" });
+    assert_eq!(styr.thread(&t).await["unsent"], i32::from(!read));
+    styr.send(&t, "hej").await;
+    styr.until(&t, "works again", |t, i| t["state"] == "idle" && said(i).ends_with("Du skrev: hej")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_an_answer_is_never_finished_after_a_stop() {
+    stopped_with_half_an_answer_written(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_go_to_the_next_agent_when_half_an_answer_was_written() {
+    stopped_with_half_an_answer_written(true).await;
+}
+
 /// Something in the background asked, no turn is running, and the answer itself is too long to get through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_between_turns_ends_an_answer_that_never_got_through() {
