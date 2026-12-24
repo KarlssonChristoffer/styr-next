@@ -10,7 +10,8 @@ use styrd::model::{Body, Item, State, Thread};
 use styrd::{store::Store, threads::Threads};
 
 /// The fake agent, except in a folder with a file named `leaves`. Then it says 400 lines at once, leaves a program behind that is in
-/// the file, with the agent's own output, and exits with an error.
+/// the file, with the agent's own output, and exits with an error. With a file named `closes`, it closes its input without having read
+/// anything as soon as there is one named `now`. With `reads-and-closes` it reads one message, closes its input and only then replies.
 #[cfg(unix)]
 static AGENT: LazyLock<PathBuf> = LazyLock::new(|| {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("waiting-rows-agent");
@@ -27,6 +28,19 @@ if [ -f leaves ]; then
     done
     cat say
     exit 3
+elif [ -f closes ]; then
+    while [ ! -f now ]; do sleep 0.02; done
+    exec 0<&-
+    exec sleep 60
+elif [ -f reads-and-closes ]; then
+    read -r init
+    read -r message
+    uuid=${{message#*uuid\":\"}}
+    printf '{{"type":"command_lifecycle","command_uuid":"%s","state":"started"}}\n' "${{uuid%%\"*}}"
+    exec 0<&-
+    sleep 2.5
+    printf '%s\n' '{{"type":"result","subtype":"success"}}'
+    exec sleep 60
 fi
 exec '{}' "$@"
 "#,
@@ -459,5 +473,37 @@ async fn a_stop_right_after_interrupt_and_send_is_never_overtaken() -> Result<()
         assert!(expected.contains(&&turns(&items)[..]), "round {round}: {:?}", story(&items));
         assert_eq!(status(&items, &message) == Some("read"), turns(&items).len() == 2, "round {round}: {:?}", story(&items));
     }
+    Ok(())
+}
+
+/// The message is in the agent's input when the agent closes it unread, so no write fails and nothing else ever tells.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_message_lost_in_a_closed_input_is_given_back() -> Result<()> {
+    let styr = Styr::start().await?;
+    std::fs::write(styr.at("closes"), "")?;
+    let message = styr.send("keep me").await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(status(&styr.items().await?, &message), Some("sending"));
+    std::fs::write(styr.at("now"), "")?;
+    styr.until("the message is given back", 5, |t, i| t.state == State::Failed && status(i, &message) == Some("failed")).await?;
+    assert!(styr.thread().await?.error.is_some_and(|e| e.contains("closed its input")));
+    std::fs::remove_file(styr.at("closes"))?;
+    styr.threads.again(&styr.id, &message).await?;
+    styr.until("the reply", 10, |t, _| t.state == State::Idle).await?;
+    Ok(())
+}
+
+/// An agent that has read everything may close its input and finish. The next message cannot reach it and comes back.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_that_closes_its_input_may_finish() -> Result<()> {
+    let styr = Styr::start().await?;
+    std::fs::write(styr.at("reads-and-closes"), "")?;
+    styr.send("go").await?;
+    let items = styr.until("the end of the turn", 10, |t, _| matches!(t.state, State::Idle | State::Failed)).await?;
+    assert_eq!(turns(&items), ["done"], "it was ended in the middle of its work: {:?}", styr.thread().await?.error);
+    let message = styr.send("keep me").await?;
+    styr.until("the message is given back", 5, |t, i| t.state == State::Failed && status(i, &message) == Some("failed")).await?;
     Ok(())
 }

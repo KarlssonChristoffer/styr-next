@@ -229,6 +229,15 @@ impl Live {
         self.waiting.values().filter(review).count()
     }
 
+    /// The engine closed its input. It may finish what it is doing, unless a message was still on its way to it: that one would
+    /// wait forever, so then the engine is ended, and `on_gone` gives the message back.
+    fn end_if_unheard(&self) {
+        let sending = |id| matches!(self.open.get(id).map(|item| &item.body), Some(Body::User { status, .. }) if status == "sending");
+        if let Some(proc) = self.proc.as_ref().filter(|_| self.sent.values().any(sending)) {
+            proc.kill();
+        }
+    }
+
     // A read message may still await its completion event when the turn ends.
     fn first_pending_message(&self) -> Option<i64> {
         self.sent.values().copied().filter(|id| {
@@ -998,6 +1007,7 @@ impl Threads {
                 }
                 match out {
                     Out::Line(line) => hub.on_line(&mut live, &line),
+                    Out::Deaf => live.end_if_unheard(),
                     Out::Gone(code, said, certain) => {
                         live.certain = certain;
                         hub.on_gone(&mut live, code, &said);

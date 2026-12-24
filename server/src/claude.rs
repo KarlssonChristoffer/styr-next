@@ -38,6 +38,8 @@ pub struct Start<'a> {
 
 pub enum Out {
     Line(Value),
+    /// It has closed its input and goes on. What it had not read by then is lost, and it hears nothing more.
+    Deaf,
     /// It ended, with its exit code, the last it wrote about errors, and whether that proves which messages it read.
     Gone(Option<i32>, String, bool),
 }
@@ -251,19 +253,29 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
     });
     let (input, queue) = mpsc::unbounded_channel();
     let deaf = Arc::new(AtomicBool::new(false));
-    let (mut exited, made_deaf) = (ended.clone(), deaf.clone());
+    let (mut exited, is_deaf) = (ended.clone(), deaf.clone());
+    let (tell_deaf, mut heard_deaf) = oneshot::channel();
+    let closed = closed(&stdin);
     #[cfg(windows)]
     let job = copy_job.clone();
     tokio::spawn(async move {
+        // What is already in the pipe is lost without any write that fails.
+        let watch = async {
+            closed.await;
+            tokio::time::sleep(CLOSED_INPUT).await;
+            tell_deaf.send(()).ok();
+            std::future::pending::<()>().await;
+        };
         let broke = tokio::select! {
             biased;
             _ = ended.wait_for(|ended| *ended) => false,
             broke = write_all(stdin, queue) => broke,
+            () = watch => false,
         };
         // It hears nothing more, not even a stop, so what waits for it would wait forever. One that is on its way out may go
         // by itself, since ending it also ends what it started.
         if broke && tokio::time::timeout(CLOSED_INPUT, ended.wait_for(|ended| *ended)).await.is_err() {
-            made_deaf.store(true, Ordering::SeqCst);
+            is_deaf.store(true, Ordering::SeqCst);
             #[cfg(windows)]
             if let Some(job) = job {
                 return job.stop();
@@ -286,7 +298,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         let mut stdout = BufReader::new(stdout);
         let mut line = vec![];
         let mut heard = false;
-        let mut gone = false;
+        let (mut gone, mut told_deaf) = (false, false);
         let (mut left, mut room) = (LEFT_OPEN, LEFT_IN_PIPE);
         loop {
             gone |= *exited.borrow();
@@ -300,13 +312,23 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
                 room = room.saturating_sub(line.len());
                 more && room > 0
             } else {
-                tokio::select! {
-                    read = read => read.is_ok_and(|n| n > 0),
+                // What it has said comes first.
+                let read = tokio::select! {
+                    biased;
+                    read = read => Some(read.is_ok_and(|n| n > 0)),
                     _ = exited.wait_for(|exited| *exited) => {
                         gone = true;
                         continue;
                     }
-                }
+                    Ok(()) = &mut heard_deaf, if !told_deaf => None,
+                };
+                let Some(more) = read else {
+                    told_deaf = true;
+                    deaf.store(true, Ordering::SeqCst);
+                    out(Out::Deaf).await;
+                    continue;
+                };
+                more
             };
             if !line.is_empty() {
                 heard = true;
@@ -326,7 +348,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         let said = tokio::time::timeout(left.min(Duration::from_secs(1)), errors).await;
         let mut said = said.ok().and_then(Result::ok).unwrap_or_default();
         if deaf.load(Ordering::SeqCst) && said.trim().is_empty() {
-            said = "It closed its input and could not get your messages, so Styr ended it.".into();
+            said = "it closed its input, so your messages could not reach it.".into();
         }
         let certain = launch.as_ref().is_none_or(|launch| launch.never_started(code, &said, heard));
         let reason = match launch {
@@ -345,6 +367,33 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
     };
     proc.send(control("init", json!({ "subtype": "initialize" })));
     Ok(proc)
+}
+
+/// Done when nobody can read the engine's input any more. Windows only tells when something is written to it.
+#[cfg(unix)]
+fn closed(stdin: &tokio::process::ChildStdin) -> impl Future<Output = ()> + Send + use<> {
+    use std::os::fd::AsFd;
+    // A handle of its own, which goes away with the writer, so letting go of the engine still closes its input.
+    let input = stdin.as_fd().try_clone_to_owned();
+    async move {
+        use tokio::io::{Interest, unix::AsyncFd};
+        // SAFETY: the handle is owned, so it is open and stays the same one for as long as the `AsyncFd` has it.
+        let input = input.ok().and_then(|fd| unsafe { AsyncFd::register_with_interest(fd, Interest::WRITABLE) }.ok());
+        if let Some(input) = input {
+            while let Ok(mut ready) = input.writable().await {
+                if ready.ready().is_write_closed() {
+                    return;
+                }
+                // There is room to write, which says nothing. The next news may be that it closed.
+                ready.clear_ready();
+            }
+        }
+        std::future::pending().await
+    }
+}
+#[cfg(not(unix))]
+fn closed(_: &tokio::process::ChildStdin) -> impl Future<Output = ()> + Send + use<> {
+    std::future::pending()
 }
 
 /// Writes what is sent to the engine until its input breaks. Letting go of the queue then tells everyone who waits for a
