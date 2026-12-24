@@ -9,6 +9,8 @@ export interface Status {
   size?: number;
   from?: string[];
   got?: number;
+  /** Something from an earlier download is on the disk. */
+  left?: boolean;
   error?: string;
 }
 

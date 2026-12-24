@@ -16,7 +16,7 @@ and to the microphone. It is not a yes to any other program, to a cost, or to in
    Nothing is downloaded before you press it, and you can cancel.
 2. When it is done, a microphone button shows in every message box. Press Ctrl+D, or hold it, and speak. Your words come phrase by
    phrase, a few seconds after each pause. Change them as you like. Nothing is sent before you press Enter yourself.
-3. "Remove dictation" on the same page takes all of it away again.
+3. "Remove dictation" on the same page takes all of it away again. After a download that failed it is called "Remove what is left of it".
 
 The files are in the folder `dictation` in Styr's data folder. The installer is not bigger than before.
 
@@ -161,9 +161,11 @@ Once the files are there the message box has a microphone button, and Ctrl+D (or
   the conversation, they wait, and the message cannot be sent before they are in.
 - If you switch threads, the microphone closes and the last words go to the thread you said them in. That thread's message is held
   back until they have come, also if you leave and come back.
+- If you speak while your first message is still opening its thread, the words follow the text you had begun into that thread.
 - If you close the window, the microphone closes and the words you could read are saved in their drafts. What you had said but could not
   read yet is lost.
 - Only one Styr window listens at a time, and the next one waits until the first has closed its microphone. Minimizing the window or covering the chat with the list also turns it off.
+- If the window itself freezes for about a second while you speak, what you said then is lost without a word about it. Shorter stops lose next to nothing.
 - If the microphone is missing or refused, or if dictation fails, Styr says so. The words in the box stay.
 
 ## Win+H and the message box
@@ -200,6 +202,8 @@ The Windows code compiles and its files and sums were checked, but none of it ha
 - Pulling out the microphone while speaking, and that its symbol in the taskbar goes away at once on every way of stopping.
 - **How long a phrase takes while agents work.** Let one compile something and dictate. If the words take much longer than on an idle
   computer, the setting that makes waiting threads sleep does not work there.
+- That it works when your user name has letters such as å, ä or ö. whisper.cpp for Windows cannot open such a path, so Styr gives it
+  the files by a short path from its own folder.
 - That no black window blinks for each phrase, that the program ends when the window closes and when Styr stops, and that nothing else slows down.
 - How your microphone and room suit the way pauses are found. If words are missing or sentences are cut, that is the first thing to look at.
 - The time from the end of a phrase to its words, and which model is best.

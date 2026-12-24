@@ -1,6 +1,6 @@
 import { flushSync, onMount, untrack } from "svelte";
 import { Dictation, GRACE, type Turn } from "./dictation.svelte";
-import { checkpointDrafts } from "./drafts.svelte";
+import { checkpointDrafts, drafts, whenNewDraftMoves } from "./drafts.svelte";
 import { deliver, insert } from "./spoken";
 import { source } from "./speechSource";
 import { styr } from "./styr.svelte";
@@ -127,6 +127,21 @@ if (windows) {
   document.addEventListener("visibilitychange", () => document.hidden && stopAll());
 }
 
+// A thread that has just been made takes over what the user was writing, and so also the words still on their way.
+whenNewDraftMoves((id) => {
+  const it = all.get("new");
+  if (!it?.busy || all.get(id)?.busy) return;
+  all.delete("new");
+  all.set(id, it);
+  const text = drafts[id] ?? "";
+  const box = shown?.dictation === it ? shown.box() : undefined;
+  const left = { text, at: box?.value === text ? box.selectionEnd : text.length };
+  places.set(it, left);
+  it.place = (words) => deliver(id, words, left);
+  it.stop();
+  it.flush();
+});
+
 /** The dictation of the draft `name`, for the message box that shows it. Called while that box is set up. */
 export function dictate(name: string, box: () => HTMLTextAreaElement) {
   let dictation = all.get(name);
@@ -150,6 +165,8 @@ export function dictate(name: string, box: () => HTMLTextAreaElement) {
     it.place = (words) => free(element) && (insert(element, words), true);
     return () => {
       if (shown === here) shown = undefined;
+      // It went along to a new thread.
+      if (all.get(name) !== it) return;
       left = { text: element.value, at: element.selectionEnd };
       places.set(it, left);
       it.place = (words) => deliver(name, words, left);

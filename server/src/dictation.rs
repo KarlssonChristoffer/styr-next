@@ -202,6 +202,7 @@ impl Dictation {
         let ready = self.ready(&mut *self.files.lock().await).await;
         let error = self.now().error.clone();
         said["state"] = json!(if matches!(ready, Ok(true)) { "ready" } else { "absent" });
+        said["left"] = json!(std::fs::read_dir(&self.dir).is_ok_and(|mut files| files.next().is_some()));
         if let Some(e) = ready.err().map(|e| e.to_string()).or(error) {
             said["error"] = json!(e);
         }
@@ -299,7 +300,14 @@ impl Dictation {
                     "The dictation program cannot start on this computer."
                 });
             }
-            std::fs::rename(&inside, &home)?;
+            // Windows holds on to a program's files for a moment after it has ended.
+            for _ in 0..10 {
+                if std::fs::rename(&inside, &home).is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            ensure!(home.exists(), "Styr could not put the dictation program in its place. Try again.");
         }
         for (model, what) in self.models() {
             let file = model.clone();
@@ -346,6 +354,8 @@ impl Dictation {
         ensure!(!sound.is_empty() && sound.len().is_multiple_of(2) && sound.len() <= MOST, "Styr cannot read this sound.");
         ensure!(!self.fetching(), "Dictation is not ready.");
         let mut seen = self.files.lock().await;
+        // From the program's folder: whisper.cpp for Windows cannot open a path with other letters than ASCII, such as a user's name.
+        let beside = |file: PathBuf| Path::new("..").join(file.file_name().unwrap_or_default());
         let (program, dir) = match &self.own {
             Some(own) => (own.clone(), self.dir.parent().unwrap_or(&self.dir).to_path_buf()),
             None => {
@@ -359,9 +369,9 @@ impl Dictation {
         // The detector takes four threads whatever `-t` says, and threads that wait by spinning make a phrase take minutes when
         // the agents keep the processor busy.
         cmd.env("OMP_WAIT_POLICY", "passive").env("OMP_THREAD_LIMIT", threads.to_string());
-        cmd.arg("-m").arg(self.model_file());
+        cmd.arg("-m").arg(beside(self.model_file()));
         // Short words count as speech too, and keep a little on each side.
-        cmd.arg("--vad").arg("-vm").arg(self.detector_file()).args(["-vspd", "100", "-vp", "100"]);
+        cmd.arg("--vad").arg("-vm").arg(beside(self.detector_file())).args(["-vspd", "100", "-vp", "100"]);
         cmd.args(["-l", LANGUAGE, "-nt", "-np", "-sns", "-bs", "5", "-t", &threads.to_string(), "-ac", &window(sound.len()).to_string()]);
         // With a name of its own the words come through the pipe. Without one the program takes "-" for a file name.
         cmd.args(["-of", "words", "-f", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped());

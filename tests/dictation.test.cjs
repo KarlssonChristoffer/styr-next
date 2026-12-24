@@ -497,6 +497,67 @@ const cases = {
     await b.shows("Microphone on");
     assert.deepEqual(await b.log(), ["start"]);
   },
+  async "words said right after starting a thread follow the text the user wrote then"(t) {
+    await t.page.keyboard.press("Control+n");
+    await t.page.getByText("New thread in").waitFor();
+    // Making a separate copy, or a busy computer.
+    await t.page.route("**/api/threads", async r => { if (r.request().method() === "POST") await sleep(1500); await r.continue(); });
+    await t.box.fill("Första uppgiften " + crypto.randomUUID());
+    await t.page.locator(".composer .send:enabled").waitFor();
+    await t.page.keyboard.press("Enter");
+    await until("sent", async () => (await t.text()) === "");
+    await t.box.focus();
+    await t.page.keyboard.type("Skrivet");
+    await t.listen();
+    await t.say("words", "sagt");
+    await t.page.locator("header h1", { hasText: "Första uppgiften" }).waitFor();
+    assert.deepEqual(await t.log(), ["start", "stop"]);
+    await t.say("words", "sist");
+    await t.say("done");
+    await sleep(300);
+    const inThread = await t.text();
+    await t.page.keyboard.press("Control+n");
+    await t.page.getByText("New thread in").waitFor();
+    const inNew = await t.text();
+    assert.deepEqual({ inThread, inNew }, { inThread: "Skrivet sagt sist", inNew: "" });
+  },
+  async "a message is held back after the first one opened its thread while words were coming"(t) {
+    await t.page.keyboard.press("Control+n");
+    await t.page.getByText("New thread in").waitFor();
+    await t.page.route("**/api/threads", async r => { if (r.request().method() === "POST") await sleep(1500); await r.continue(); });
+    await t.box.fill("Första uppgiften " + crypto.randomUUID());
+    await t.page.locator(".composer .send:enabled").waitFor();
+    await t.page.keyboard.press("Enter");
+    await until("sent", async () => (await t.text()) === "");
+    await t.box.focus();
+    await t.listen();
+    await t.say("words", "Ta bort mappen");
+    await t.page.locator("header h1", { hasText: "Första uppgiften" }).waitFor();
+    await until("draft moved", async () => (await t.text()) === "Ta bort mappen");
+    t.acts.length = 0;
+    await sleep(500);
+    await t.box.focus();
+    await t.page.keyboard.press("Enter");
+    await sleep(400);
+    await t.say("words", "men inte bilderna");
+    assert.deepEqual(t.acts.map(([w, b]) => [w, b.text]), [], "half a message was sent");
+  },
+  async "last words go to the new thread also when nothing was written before it opened"(t) {
+    await t.page.keyboard.press("Control+n");
+    await t.page.getByText("New thread in").waitFor();
+    await t.page.route("**/api/threads", async r => { if (r.request().method() === "POST") await sleep(1500); await r.continue(); });
+    await t.box.fill("Första uppgiften " + crypto.randomUUID());
+    await t.page.locator(".composer .send:enabled").waitFor();
+    await t.page.keyboard.press("Enter");
+    await until("sent", async () => (await t.text()) === "");
+    await t.box.focus();
+    await t.listen();
+    await t.page.locator("header h1", { hasText: "Första uppgiften" }).waitFor();
+    assert.deepEqual(await t.log(), ["start", "stop"]);
+    await t.say("words", "allt");
+    await t.say("done");
+    assert.equal(await t.text(), "allt");
+  },
 };
 
 // Win+H writes through the system's text input, so the page sees text and compositions but no key presses.

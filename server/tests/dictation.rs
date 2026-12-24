@@ -214,7 +214,8 @@ async fn real_download_and_speech() {
         assert!(r["words"].as_str().is_some_and(|w| !w.is_empty()));
     }
     // Without the detector the model writes "Tack." for each of these.
-    let sounds: [(&str, fn(usize) -> f32); 3] = [
+    type Sound = fn(usize) -> f32;
+    let sounds: [(&str, Sound); 3] = [
         ("silence", |_| 0.0),
         ("hum", |i| 900.0 * (i as f32 * 0.04).sin()),
         ("clicks", |i| 9000.0 * (-((i % 4800) as f32) / 120.0).exp() * (i as f32 * 1.7).sin()),

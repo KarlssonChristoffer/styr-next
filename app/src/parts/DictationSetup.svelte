@@ -12,6 +12,7 @@
       {#if status.error}<span class="bad" role="alert">{status.error}</span>{/if}
       <span>Speak in the message box, in Swedish. Your voice stays on this computer.</span>
       <button class="btn quiet" onclick={local.install}>Download dictation, {size} from {status.from?.join(" and ")}</button>
+      {#if status.left}<button class="btn quiet" onclick={local.remove}>Remove what is left of it</button>{/if}
     {:else if status.state === "fetching"}
       <span role="status">Downloading dictation, {Math.floor(((status.got ?? 0) / status.size!) * 100)}% of {size}</span>
       <button class="btn quiet" onclick={local.remove}>Cancel download</button>

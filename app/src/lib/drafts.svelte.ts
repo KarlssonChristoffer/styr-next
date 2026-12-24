@@ -533,15 +533,24 @@ export function endCreation(settled = false) {
 
 // Read the latest text and pictures inside the destination lock. A keystroke can arrive
 // between the server's acknowledgement and this lock being granted.
+let follow = (_id: string) => {};
+/** `run` is called at the moment the draft under New thread becomes the draft of a thread, for words still on their way to it. */
+export function whenNewDraftMoves(run: (id: string) => void) {
+  follow = run;
+}
+
 export async function transferNewDraft(id: string) {
   const moved = await write(id, waiting => {
     const draft = current("new");
-    if (!draft.text && !draft.images.length) return true;
+    const empty = !draft.text && !draft.images.length;
     // A retry can reopen an existing thread. Never combine unrelated unsent messages.
     const destination = current(id);
-    if (destination.text || destination.images.length || incomplete[id] !== undefined) return false;
-    save(id, draft, waiting);
-    update(id, draft);
+    if (destination.text || destination.images.length || incomplete[id] !== undefined) return empty;
+    if (!empty) {
+      save(id, draft, waiting);
+      update(id, draft);
+    }
+    follow(id);
     return true;
   });
   // Even when the destination is full or changed, retire the confirmed first message.

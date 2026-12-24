@@ -232,6 +232,30 @@ exit 0"#,
         assert_eq!(std::fs::read_to_string(w.dir.path().join("asked")).unwrap().lines().count(), 1);
     }
 
+    /// whisper.cpp for Windows cannot open a path with letters outside ASCII, as a user's folder can have.
+    #[tokio::test]
+    async fn the_program_never_sees_the_users_folder() {
+        let w = world(
+            r#"case "$*" in *--version*) exit 0;; esac
+cat > /dev/null; cat ../small.bin ../detector.bin > /dev/null && echo "$*""#,
+        );
+        w.fetched().await;
+        let args = w.it.hear(sound()).await.unwrap();
+        assert!(!args.contains(w.dir.path().to_str().unwrap()), "{args}");
+        assert!(args.contains("-m ../small.bin") && args.contains("-vm ../detector.bin"), "{args}");
+    }
+
+    #[tokio::test]
+    async fn what_a_broken_download_left_can_be_removed() {
+        let w = world(HEARS);
+        assert_eq!(w.it.state().await["left"], false);
+        std::fs::write(w.site("model"), "A model").unwrap();
+        let state = w.fetched().await;
+        assert_eq!((&state["state"], &state["left"]), (&json!("absent"), &json!(true)));
+        w.it.remove().await.unwrap();
+        assert_eq!(w.it.state().await["left"], false);
+    }
+
     /// What the model writes for a sound without speech is often only dots.
     #[tokio::test]
     async fn signs_without_a_word_are_not_words() {
