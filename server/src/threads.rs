@@ -40,6 +40,8 @@ pub struct Live {
     asks: HashMap<String, i64>,
     /// Messages the engine has not finished with, by uuid.
     sent: HashMap<String, i64>,
+    /// Do not forward these to a replacement engine. Only withdraw can delete them.
+    withdrawn: HashSet<String>,
     background: HashSet<String>,
     turn: Option<i64>,
     /// The message that started the turn, and the newest item.
@@ -77,6 +79,7 @@ impl Live {
             tools: HashMap::new(),
             asks: HashMap::new(),
             sent: HashMap::new(),
+            withdrawn: HashSet::new(),
             background: HashSet::new(),
             turn: None,
             first: 0,
@@ -524,6 +527,7 @@ impl Threads {
         if live.sent.contains_key(uuid) {
             // The engine reports cancellation first. Only the waiting request may delete
             // the failed message, so a failed DELETE can be returned to the caller.
+            live.withdrawn.insert(uuid.into());
             cancel(&live, uuid);
             for _ in 0..60 {
                 drop(live);
@@ -611,7 +615,9 @@ impl Threads {
             }
             // It did not stop by itself. What the user wanted read goes to the next engine instead.
             let read = live.read_now;
-            let mut waiting: Vec<_> = live.sent.iter().map(|(uuid, item)| (*item, uuid.clone())).collect();
+            // Except what is being taken back. Chosen before the turn ends, which forgets that and lets `withdraw` finish.
+            let kept = live.sent.iter().filter(|(uuid, _)| !live.withdrawn.contains(*uuid));
+            let mut waiting: Vec<_> = kept.map(|(uuid, item)| (*item, uuid.clone())).collect();
             waiting.sort_unstable();
             hub.drop_engine(&mut live);
             hub.end_turn(&mut live, "stopped", None);
@@ -900,6 +906,7 @@ impl Threads {
             }
             Some("completed" | "cancelled") => {
                 live.sent.remove(uuid);
+                live.withdrawn.remove(uuid);
                 if read {
                     live.open.remove(&item);
                 } else if let Some(mut unread) = live.open.remove(&item) {
@@ -1189,6 +1196,7 @@ impl Threads {
         }
         if !engine {
             live.sent.clear();
+            live.withdrawn.clear();
         }
         live.thread.error = error.as_deref().map(|e| clip_str(e, 300));
         self.add(live, Body::Turn { ms, result: result.into(), error });
