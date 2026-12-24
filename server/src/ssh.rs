@@ -54,7 +54,12 @@ impl Remote<'_> {
             "--",
             self.host,
         ]);
-        let mut script = format!("cd {} || exit 125; export PATH=\"$HOME/.local/bin:$PATH\"; exec {}", quote(self.path), quote(program));
+        let mut script = format!("cd {} || exit 125; export PATH=\"$HOME/.local/bin:$PATH\"; ", quote(self.path));
+        if program == "claude" {
+            script.push_str("command -v claude >/dev/null || exit 124; ");
+        }
+        script.push_str("exec ");
+        script.push_str(&quote(program));
         for arg in args {
             script.push(' ');
             script.push_str(&quote(arg));
@@ -66,17 +71,21 @@ impl Remote<'_> {
 
 pub(crate) fn reason(code: Option<i32>, stderr: String) -> String {
     match code {
-        Some(125) => "Mappen på fjärrdatorn saknas eller kan inte öppnas. Kontrollera sökvägen.".into(),
-        Some(126 | 127) => {
-            "Claude Code gick inte att starta på fjärrdatorn. Kontrollera att claude finns i PATH eller ~/.local/bin.".into()
+        Some(124) => {
+            "Fjärrdatorn hittar inte claude. Kontrollera att Claude Code är installerat för SSH-användaren i ~/.local/bin eller PATH."
+                .into()
         }
+        Some(125) => "Mappen på fjärrdatorn saknas eller kan inte öppnas. Kontrollera sökvägen.".into(),
+        Some(126 | 127) => "Fjärrdatorn kunde inte köra Claude Code. Kontrollera installationen och körbehörigheten.".into(),
         Some(255) if stderr.contains("Host key verification failed") => {
             "SSH kunde inte verifiera datorns identitet. Kontrollera värdnyckeln i terminalen.".into()
         }
         Some(255) if stderr.contains("Permission denied") => {
             "SSH nekade inloggningen. Kontrollera användare och nyckel i SSH-inställningarna.".into()
         }
-        Some(255) => "SSH-anslutningen misslyckades eller bröts. Kontrollera nätverket och att SSH fungerar utan lösenordsfråga.".into(),
+        Some(255) => {
+            "SSH-anslutningen misslyckades eller bröts. Kontrollera om jobbet redan körs på fjärrdatorn innan du försöker igen.".into()
+        }
         _ => stderr,
     }
 }
@@ -120,12 +129,17 @@ mod tests {
         assert_eq!(&args[args.len() - 3..args.len() - 1], ["--", "dev-box"]);
         let script = args.last().expect("shell command");
         assert!(script.starts_with(r"cd '/tmp/Åsa'\''s folder' || exit 125;"));
+        assert!(script.contains("command -v claude >/dev/null || exit 124;"));
+        let git = target.command("git", &["status"])?;
+        assert!(!git.get_args().next_back().expect("script").to_string_lossy().contains("claude"));
         assert!(script.ends_with(r"exec 'claude' '--model' 'a'\''b' '--resume' '$HOME; echo x'"));
         Ok(())
     }
 
     #[test]
     fn failures_explain_what_to_check() {
+        assert!(reason(Some(124), String::new()).contains("hittar inte claude"));
+        assert!(reason(Some(255), String::new()).contains("redan körs"));
         assert!(reason(Some(125), String::new()).contains("Mappen"));
         assert!(reason(Some(127), String::new()).contains("Claude Code"));
         assert!(reason(Some(255), "Permission denied".into()).contains("nyckel"));
