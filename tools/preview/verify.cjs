@@ -1,5 +1,7 @@
 const {firefox,chromium,webkit}=require("playwright-core");
 const assert=require("node:assert/strict");
+const version=process.argv[2];
+assert.match(version,/^[a-f0-9]{8}$/);
 const origin="http://127.0.0.1:18741";
 (async()=>{
  for(const [name,engine] of Object.entries({chrome:chromium,firefox,webkit})){
@@ -10,8 +12,12 @@ const origin="http://127.0.0.1:18741";
    const failures=[];
    page.on("pageerror",e=>failures.push(e.name));
    page.on("request",r=>{if(!r.url().startsWith(origin+"/")||r.method()!=="GET"||r.url().includes("/api/")) failures.push("request")});
+   page.on("response",r=>{if(!r.ok()) failures.push("HTTP "+r.status())});
+   page.on("requestfailed",()=>failures.push("asset failed"));
    page.on("websocket",()=>failures.push("socket"));
-   await page.goto(origin);
+   const response=await page.goto(origin);
+   assert(response.headers()["content-security-policy"].includes("connect-src 'none'"));
+   assert.equal(await page.locator("#demo span").textContent(),"Exempeldata · "+version);
    await page.getByText("Exempeldata",{exact:false}).first().waitFor();
    await page.locator("main .answer").first().waitFor();
    await page.evaluate(()=>document.fonts.ready);
@@ -29,7 +35,7 @@ const origin="http://127.0.0.1:18741";
    await page.reload();
    await page.locator("main .answer").first().waitFor();
    assert.deepEqual(failures,[]);
-   console.log(name,"OK");
+   console.log(name,version,"OK");
   } finally {await browser.close()}
  }
 })().catch(e=>{console.error(e.message.slice(0,240));process.exitCode=1});
