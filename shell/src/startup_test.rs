@@ -1,7 +1,7 @@
 //! Run the real server command from a private copy of this test executable next to styrd.exe.
 use super::{home, quit, running, server};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,11 +38,17 @@ fn simultaneous_starts() {
     assert!(result.expect("run startup probe with the packaged server"));
 }
 
-fn run_probe(dir: &Path, exe: &Path) -> std::io::Result<bool> {
+pub(super) fn copy_server(dir: &Path) -> std::io::Result<PathBuf> {
     // Tauri packages the target-specific sidecar. Use that file even if Cargo's profile directory also contains styrd.exe.
     let server = Path::new(env!("CARGO_MANIFEST_DIR")).join(concat!("bin/styrd-", env!("TAURI_ENV_TARGET_TRIPLE"), ".exe"));
+    let private = dir.join("styrd.exe");
+    std::fs::copy(server, &private)?;
+    Ok(private)
+}
+
+fn run_probe(dir: &Path, exe: &Path) -> std::io::Result<bool> {
+    copy_server(dir)?;
     let probe = dir.join("startup-probe.exe");
-    std::fs::copy(server, dir.join("styrd.exe"))?;
     std::fs::copy(exe, &probe)?;
     let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
     let result = Command::new(probe)

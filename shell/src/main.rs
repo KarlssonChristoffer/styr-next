@@ -673,7 +673,7 @@ mod quit_tests {
     }
 
     /// Two real servers after each other on one loopback port. The second is up before the first request returns, so no
-    /// poll can see the lock free. Needs `cargo build -p styrd` first.
+    /// poll can see the lock free. Windows uses the packaged sidecar. Elsewhere build styrd first.
     #[test]
     #[ignore = "starts private servers on loopback"]
     fn two_real_servers_in_a_row_on_one_port_are_both_stopped() {
@@ -702,8 +702,13 @@ mod quit_tests {
         let home = Server::new("real", None);
         home.let_go();
         let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
-        let exe = std::env::current_exe().unwrap();
-        let styrd = exe.parent().unwrap().parent().unwrap().join(if cfg!(windows) { "styrd.exe" } else { "styrd" });
+        #[cfg(windows)]
+        let styrd = startup_test::copy_server(&home.dir).expect("copy the packaged server");
+        #[cfg(not(windows))]
+        let styrd = {
+            let exe = std::env::current_exe().unwrap();
+            exe.parent().unwrap().parent().unwrap().join("styrd")
+        };
         let start = || {
             let mut child = Running(
                 std::process::Command::new(&styrd)

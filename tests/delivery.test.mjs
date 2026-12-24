@@ -27,7 +27,7 @@ test("the installer requires shell, startup and shutdown tests before upload", (
   const build = steps.indexOf("run: bash build.sh");
   const shellTest = steps.indexOf("run: cargo test --release --locked -p styr --features tauri/custom-protocol");
   const lifecycle = steps.indexOf(`run: |
-          set -o pipefail
+          set -euo pipefail
           for probe in startup_test::simultaneous_starts quit_tests::two_real_servers_in_a_row_on_one_port_are_both_stopped; do
             cargo test --release --locked -p styr --features tauri/custom-protocol --bin styr "$probe" -- --ignored --exact --format pretty | tee target/probe.log
             grep -F 'test result: ok. 1 passed;' target/probe.log
@@ -40,11 +40,17 @@ test("the installer requires shell, startup and shutdown tests before upload", (
   assert.doesNotMatch(uploads[0], /^\s*(?:if|continue-on-error)\s*:/m, "Do not upload after a failure");
 });
 
-test("the startup probe copies the target-specific server used by the installer", () => {
+test("both Windows lifecycle probes copy the target-specific server used by the installer", () => {
   const { bundle } = JSON.parse(readFileSync("shell/tauri.conf.json", "utf8"));
   assert.ok(bundle.externalBin.includes("bin/styrd"));
   const probe = readFileSync("shell/src/startup_test.rs", "utf8");
   assert.ok(probe.includes('concat!("bin/styrd-", env!("TAURI_ENV_TARGET_TRIPLE"), ".exe")'), "Use the packaged sidecar");
+  assert.match(probe, /fn run_probe\([\s\S]*?copy_server\(dir\)\?/);
+  const main = readFileSync("shell/src/main.rs", "utf8");
+  const quit = main.split("fn two_real_servers_in_a_row_on_one_port_are_both_stopped()")[1]?.split("\n    }")[0];
+  assert.ok(quit, "Missing same-port shutdown probe");
+  assert.match(quit, /#\[cfg\(windows\)\]\s*let styrd = startup_test::copy_server\(&home\.dir\)/);
+  assert.doesNotMatch(quit, /"styrd\.exe"/, "Do not infer the Windows server location from the test executable");
   assert.doesNotMatch(probe, /bin\.join\("styrd\.exe"\)/);
 });
 

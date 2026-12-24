@@ -58,7 +58,7 @@ jobs:
       - run: bash build.sh
       - run: cargo test --release --locked -p styr --features tauri/custom-protocol
       - run: |
-          set -o pipefail
+          set -euo pipefail
           for probe in startup_test::simultaneous_starts quit_tests::two_real_servers_in_a_row_on_one_port_are_both_stopped; do
             cargo test --release --locked -p styr --features tauri/custom-protocol --bin styr "$probe" -- --ignored --exact --format pretty | tee target/probe.log
             grep -F 'test result: ok. 1 passed;' target/probe.log
