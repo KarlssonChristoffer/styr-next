@@ -1,5 +1,5 @@
 //! Threads and what was said in them, in one SQLite file.
-use crate::model::{Item, Thread};
+use crate::model::{Body, Item, Thread, now};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -57,7 +57,10 @@ impl Store {
 
     /// Adds an item and gives it its number.
     pub fn add_item(&self, thread: &str, item: &mut Item) -> Result<()> {
-        let db = self.db();
+        Self::insert_item(&self.db(), thread, item)
+    }
+
+    fn insert_item(db: &Connection, thread: &str, item: &mut Item) -> Result<()> {
         db.prepare_cached("INSERT INTO items (thread, data) VALUES (?1, ?2)")?.execute(params![thread, serde_json::to_string(item)?])?;
         item.id = db.last_insert_rowid();
         Ok(())
@@ -85,13 +88,29 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Notes that a message was taken. False when it already was: the window sent it twice.
-    pub fn first_time(&self, uuid: &str, thread: &str) -> Result<bool> {
-        Ok(self.db().execute("INSERT OR IGNORE INTO sent (uuid, thread) VALUES (?1, ?2)", [uuid, thread])? == 1)
+    /// A retry only counts as a duplicate once the whole message is on disk.
+    pub fn accept(&self, thread: &str, uuid: &str, text: &str, pictures: &[crate::model::Image]) -> Result<Option<Item>> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        if tx.execute("INSERT INTO sent (uuid, thread) VALUES (?1, ?2) ON CONFLICT(uuid) DO NOTHING", [uuid, thread])? == 0 {
+            return Ok(None);
+        }
+        let mut images = Vec::with_capacity(pictures.len());
+        for picture in pictures {
+            images.push(Self::insert_image(&tx, &picture.media, &picture.bytes)?);
+        }
+        let body = Body::User { uuid: uuid.into(), text: text.into(), images, status: "sending".into() };
+        let mut item = Item { id: 0, ts: now(), body };
+        Self::insert_item(&tx, thread, &mut item)?;
+        tx.commit()?;
+        Ok(Some(item))
     }
 
     pub fn add_image(&self, media: &str, bytes: &[u8]) -> Result<i64> {
-        let db = self.db();
+        Self::insert_image(&self.db(), media, bytes)
+    }
+
+    fn insert_image(db: &Connection, media: &str, bytes: &[u8]) -> Result<i64> {
         db.execute("INSERT INTO images (media, bytes) VALUES (?1, ?2)", params![media, bytes])?;
         Ok(db.last_insert_rowid())
     }

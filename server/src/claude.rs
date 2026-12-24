@@ -96,7 +96,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
     }
     let remote = crate::ssh::parse(s.cwd)?;
     let mut cmd = match remote {
-        Some(target) => target.command("claude", &args),
+        Some(target) => target.command("claude", &args)?,
         None => {
             let program = find().context("Claude Code finns inte på datorn. Installera det och logga in, och försök igen.")?;
             let mut local = std::process::Command::new(program);

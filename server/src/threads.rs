@@ -87,10 +87,7 @@ impl Live {
     }
 }
 
-pub struct Image {
-    pub media: String,
-    pub bytes: Vec<u8>,
-}
+pub use crate::model::Image;
 
 pub struct Threads {
     pub store: Store,
@@ -224,9 +221,13 @@ impl Threads {
     fn add(&self, live: &mut Live, body: Body) -> Item {
         let mut item = Item { id: 0, ts: now(), body };
         saved(self.store.add_item(&live.thread.id, &mut item));
+        self.announce(live, &item);
+        item
+    }
+
+    fn announce(&self, live: &mut Live, item: &Item) {
         live.last = item.id;
         self.say_in(live, json!({ "t": "item", "item": item }));
-        item
     }
 
     /// Shows a message where the agent read it, or after the turn that never did, instead of where it was written.
@@ -307,6 +308,9 @@ impl Threads {
 
     /// Starts the engine for a thread that is still being written, so the first answer comes as fast as the next ones.
     pub async fn prepare(self: &Arc<Self>, cwd: &str, model: Option<String>, mode: Option<String>) -> Result<()> {
+        if crate::ssh::parse(cwd)?.is_some() {
+            return Ok(());
+        }
         if let Some(ready) = self.take_spare(cwd, &model, &mode).await {
             let id = ready.lock().await.thread.id.clone();
             *held(&self.spare) = Some(id);
@@ -342,6 +346,9 @@ impl Threads {
     pub async fn warm(self: &Arc<Self>, id: &str) -> Result<()> {
         let live = self.get(id)?;
         let mut live = live.lock().await;
+        if crate::ssh::parse(&live.thread.cwd)?.is_some() {
+            return Ok(());
+        }
         self.ensure(&mut live)
     }
 
@@ -382,21 +389,17 @@ impl Threads {
         }
         let live = self.get(id)?;
         let mut live = live.lock().await;
-        if !self.store.first_time(uuid, id)? {
-            return Ok(());
-        }
+        let Some(item) = self.store.accept(id, uuid, text, &images)? else { return Ok(()) };
+        self.announce(&mut live, &item);
         let mut content = vec![];
-        let mut kept = vec![];
         for image in &images {
             use base64::Engine;
             let data = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
             content.push(json!({ "type": "image", "source": { "type": "base64", "media_type": image.media, "data": data } }));
-            kept.push(self.store.add_image(&image.media, &image.bytes)?);
         }
         if !text.trim().is_empty() {
             content.push(json!({ "type": "text", "text": text }));
         }
-        let item = self.add(&mut live, Body::User { uuid: uuid.into(), text: text.into(), images: kept, status: "sending".into() });
         let item_id = item.id;
         live.open.insert(item_id, item);
         live.thread.updated = now();
@@ -1064,7 +1067,7 @@ fn opened_pull_request(tool: Option<&Body>, said: &str) -> Option<String> {
 /// What a program answers, or nothing when it fails, is missing or takes too long.
 pub async fn run(cwd: &str, program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = match crate::ssh::parse(cwd).ok()? {
-        Some(remote) => remote.command(program, args),
+        Some(remote) => remote.command(program, args).ok()?,
         None => {
             let mut local = std::process::Command::new(program);
             local.args(args).current_dir(cwd);
@@ -1155,5 +1158,42 @@ mod tests {
         assert_eq!(opened_pull_request(Some(&made), &format!("Creating\n{url}\n")).as_deref(), Some(url));
         assert_eq!(opened_pull_request(Some(&made), "https://github.com/a/b/pull/new/gren"), None);
         assert_eq!(opened_pull_request(Some(&tool("cat log")), url), None);
+    }
+
+    #[tokio::test]
+    async fn failed_insert_can_retry_with_the_same_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let threads = Threads::new(Store::open(&path)?)?;
+        let folder = tempfile::tempdir()?;
+        let thread = threads.create(&folder.path().to_string_lossy(), None, None, "test").await?;
+        folder.close()?; // No agent may start, even if a broken implementation gets past the write.
+        let db = rusqlite::Connection::open(path)?;
+        db.execute_batch("CREATE TRIGGER reject_item BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT, 'full'); END;")?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let image = || vec![Image { media: "image/png".into(), bytes: vec![1] }];
+        assert!(threads.send(&thread.id, &id, "hello", image()).await.is_err());
+        assert!(threads.store.items(&thread.id)?.is_empty());
+        assert!(threads.store.image(1)?.is_none());
+        db.execute_batch("DROP TRIGGER reject_item")?;
+        threads.send(&thread.id, &id, "hello", image()).await?;
+        threads.send(&thread.id, &id, "hello", image()).await?;
+        let items = threads.store.items(&thread.id)?;
+        assert_eq!(items.iter().filter(|i| matches!(i.body, Body::User { .. })).count(), 1);
+        assert!(threads.store.image(1)?.is_some());
+        assert!(threads.store.image(2)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn typing_never_starts_ssh() -> Result<()> {
+        let threads = Threads::new(Store::open(std::path::Path::new(":memory:"))?)?;
+        let cwd = "ssh://example.invalid/tmp";
+        let before = threads.runs.load(Ordering::Relaxed);
+        threads.prepare(cwd, None, None).await?;
+        let thread = threads.create(cwd, None, None, "test").await?;
+        threads.warm(&thread.id).await?;
+        assert_eq!(threads.runs.load(Ordering::Relaxed), before);
+        Ok(())
     }
 }

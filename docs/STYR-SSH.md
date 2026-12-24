@@ -22,3 +22,12 @@ Skriv hela sökvägen, även om den innehåller mellanslag. Du kan välja mappen
 Välj en tom testmapp på fjärrdatorn. Be agenten visa arbetsmappen och komma ihåg ett ord.
 Starta om Styr, öppna tråden och fråga efter ordet. Prova sedan en ny tråd med en mapp som saknas.
 Du ska se ett fel om fjärrmappen och inget arbete ska starta lokalt.
+
+## Fjärrkörning i den här miljön
+
+När STYR_CLAUDE är satt är all SSH-körning i Styr spärrad. Det håller provagenten lokal även vid filförslag.
+Att skriva i rutan startar ingen fjärragent. Filförslag med @ kan däremot läsa filnamn via SSH i vanlig drift.
+
+Använd en arbetsmiljö med ett fungerande startkommando. På själva tincan krävs ett separat startskript.
+Välj därför inte värden tincan direkt i Styr. Använd aldrig administratörskontot. Administratörsjobb
+lämnas till Countersign och du granskar dem separat i review.

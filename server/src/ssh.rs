@@ -36,7 +36,8 @@ fn quote(word: &str) -> String {
 }
 
 impl Remote<'_> {
-    pub(crate) fn command(self, program: &str, args: &[&str]) -> Command {
+    pub(crate) fn command(self, program: &str, args: &[&str]) -> Result<Command> {
+        anyhow::ensure!(std::env::var_os("STYR_CLAUDE").is_none(), "SSH är avstängt när STYR_CLAUDE är satt för lokal körning.");
         let mut ssh = Command::new("ssh");
         ssh.args([
             "-T",
@@ -59,7 +60,7 @@ impl Remote<'_> {
             script.push_str(&quote(arg));
         }
         ssh.arg(script);
-        ssh
+        Ok(ssh)
     }
 }
 
@@ -108,7 +109,7 @@ mod tests {
     #[test]
     fn ssh_keeps_arguments_literal_and_uses_its_own_connection() -> Result<()> {
         let target = parse("ssh://dev-box/tmp/Åsa's folder")?.expect("remote");
-        let ssh = target.command("claude", &["--model", "a'b", "--resume", "$HOME; echo x"]);
+        let ssh = target.command("claude", &["--model", "a'b", "--resume", "$HOME; echo x"])?;
         assert_eq!(ssh.get_program(), "ssh");
         assert!(ssh.get_current_dir().is_none());
         let args: Vec<_> = ssh.get_args().map(|a| a.to_string_lossy()).collect();

@@ -153,6 +153,11 @@ pub fn title_of(text: &str) -> String {
     format!("{whole_words}…")
 }
 
+pub struct Image {
+    pub media: String,
+    pub bytes: Vec<u8>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
