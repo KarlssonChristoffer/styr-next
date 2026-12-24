@@ -145,6 +145,29 @@ pub enum Body {
     },
 }
 
+impl Body {
+    /// About how much memory what the agent said here takes.
+    pub fn size(&self) -> usize {
+        match self {
+            Body::Text { text, .. } => text.len(),
+            Body::Tool { name, input, output, .. } => name.len() + size(input) + output.len(),
+            Body::Ask { tool, input, rules, .. } => tool.len() + size(input) + rules.iter().map(size).sum::<usize>(),
+            Body::User { .. } | Body::Note { .. } | Body::Turn { .. } => 0,
+        }
+    }
+}
+
+/// Small values take far more room in memory than as text.
+fn size(value: &Value) -> usize {
+    const ONE: usize = 100;
+    ONE + match value {
+        Value::String(s) => s.len(),
+        Value::Array(a) => a.iter().map(size).sum(),
+        Value::Object(o) => o.iter().map(|(k, v)| ONE + k.len() + size(v)).sum(),
+        _ => 0,
+    }
+}
+
 /// A picture on its way to the agent.
 pub struct Image {
     pub media: String,

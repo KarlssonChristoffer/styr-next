@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use styrd::{api, store::Store, threads::Threads};
+use styrd::{api, private, store::Store, threads::Threads};
 
 /// `STYR_HOME`, else `.styr` in the user's folder.
 fn home() -> Result<PathBuf> {
@@ -61,8 +61,9 @@ async fn hold(dir: &Path) -> Result<std::fs::File> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let dir = home()?;
-    std::fs::create_dir_all(&dir)?;
+    private::folder(&dir, std::env::var_os("STYR_HOME").is_some())?;
     if let Err(e) = serve(&dir).await {
+        private::file(&dir.join("error.txt")).ok();
         std::fs::write(dir.join("error.txt"), format!("{e:#}")).ok();
         return Err(e);
     }
@@ -71,26 +72,43 @@ async fn main() -> Result<()> {
 
 async fn serve(dir: &Path) -> Result<()> {
     let port: u16 = std::env::var("STYR_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7979);
-    // First of all: a second server stops here, before it touches the threads of the first.
+    // First of all: a second server stops here, before it touches the port file and the threads of the first.
+    let _held = hold(dir).await?;
+    // The port of an earlier server can belong to any program now. No window may be sent there while this one starts.
+    if let Err(e) = std::fs::remove_file(dir.join("port"))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e).context("Styr could not remove the port of the previous server.");
+    }
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("Port {port} is already in use."))?;
     let port = listener.local_addr()?.port();
-    let _held = hold(dir).await?;
     #[cfg(windows)]
     if let Err(e) = tie_children() {
         eprintln!("styrd: {e:#}");
     }
     let token = token(dir)?;
-    let threads = Threads::new(Store::open(&dir.join("styr.db"))?)?;
+    let history = dir.join("styr.db");
+    private::file(&history)?;
+    let threads = Threads::new(Store::open(&history)?)?;
     let quit = Arc::new(tokio::sync::Notify::new());
     let dev = std::env::var("STYR_DEV_ORIGIN").ok().map(Arc::from);
     let app = api::App { threads: threads.clone(), token: token.into(), port, dev, quit: quit.clone() };
     std::fs::write(dir.join("port"), port.to_string())?;
     std::fs::remove_file(dir.join("error.txt")).ok();
     let server = axum::serve(listener, api::router(app));
+    let stop = async {
+        tokio::select! {
+            _ = quit.notified() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        // While the server still has its port: the lock is held for a while yet, and vouches for the port written here.
+        if let Err(e) = std::fs::remove_file(dir.join("port")) {
+            eprintln!("styrd: could not remove the port file: {e}");
+        }
+    };
     tokio::select! {
         r = server => r?,
-        _ = quit.notified() => {}
-        _ = tokio::signal::ctrl_c() => {}
+        _ = stop => {}
     }
     threads.shut_down().await;
     // Lets the answer to "quit" out, and the engines go.

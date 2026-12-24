@@ -457,6 +457,7 @@ async fn follow(app: App, mut ws: WebSocket) {
         return;
     }
     let mut news = app.threads.listen();
+    let mut behind = app.threads.behind.subscribe();
     if ws.send(Message::Text(r#"{"t":"hello"}"#.into())).await.is_err() {
         return;
     }
@@ -464,7 +465,11 @@ async fn follow(app: App, mut ws: WebSocket) {
     loop {
         tokio::select! {
             said = news.recv() => match said {
-                Ok(text) => if ws.send(Message::Text(text.into())).await.is_err() { return },
+                // Also while it waits for a window that has stopped reading.
+                Ok(text) => tokio::select! {
+                    sent = ws.send(Message::Text(text.into())) => if sent.is_err() { return },
+                    _ = behind.changed() => return,
+                },
                 // It fell too far behind. Closing makes the window connect again and read everything afresh.
                 Err(_) => return,
             },
