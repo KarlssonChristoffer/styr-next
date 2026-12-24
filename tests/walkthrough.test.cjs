@@ -46,9 +46,10 @@ async function asks({ page, box }, text) {
   await page.locator(".ask").waitFor();
   await sleep(500);
 }
-/** Another window on the open thread, with its question. */
-async function second(t) {
+/** Another window on the open thread, with its question. `first` runs in it before Styr does. */
+async function second(t, first) {
   const page = await t.page.context().newPage();
+  if (first) await page.addInitScript(first);
   page.setDefaultTimeout(8000);
   await page.goto(t.url);
   await page.locator(".ask").waitFor();
@@ -292,6 +293,25 @@ const cases = {
     assert.equal(chosen[asked], "Yes");
     await sleep(300);
     assert.equal(await t.box.inputValue(), "");
+  },
+  "Change in one of several windows leaves a set that another has sent alone": async t => {
+    await asks(t, "fråga");
+    const chosen = {}, asked = await heading(t.page);
+    await choose(t.page, chosen, OWN);
+    await choose(t.page, chosen);
+    // The other window has not yet heard that the last answer is given and all of them are on their way.
+    const other = await second(t, () => addEventListener("storage", e => e.stopImmediatePropagation(), true));
+    let release;
+    const held = new Promise(resolve => (release = resolve));
+    await t.page.route("**/v1/answer", async route => { await held; await route.continue(); });
+    await choose(t.page, chosen);
+    await other.getByRole("button", { name: "Change the answer to: " + asked }).click();
+    await sleep(300);
+    release();
+    await until("the answers are sent", () => t.decisions()[0].status === "answered");
+    await sleep(500);
+    assert.deepEqual(t.decisions()[0].answer.answers, chosen);
+    assert.deepEqual([await t.box.inputValue(), await boxOf(other).inputValue()], ["", ""], "the words are sent");
   },
   "one of several windows says that its question was answered in another": async t => {
     await asks(t, "fråga");
