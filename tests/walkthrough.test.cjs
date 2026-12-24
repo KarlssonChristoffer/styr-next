@@ -1,4 +1,4 @@
-// Faults found by using Styr as its user does. Each case fails until its fault is gone. Name one to run only that.
+// Faults found by using Styr as its user does. Each case also covers its fix. Name one to run only that.
 // Runs the built window in Chrome against a private loopback styrd and fake_claude for each case, with scratch data only.
 // What happened is read from the database. Needs `cargo build -p styrd`, the built app and playwright-core on NODE_PATH.
 const { chromium } = require("playwright-core");
