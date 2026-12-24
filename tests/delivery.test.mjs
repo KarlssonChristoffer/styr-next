@@ -26,6 +26,7 @@ const elsewhere = {
   "tests/scroll-frames.test.cjs": "opt-in: controls for scroll-performance, needs a browser",
   "tests/scroll-performance.test.cjs": "opt-in: measurement with a browser and a private server",
   "tests/sqlite-upgrade.test.sh": "opt-in: builds older versions from the full history",
+  "tests/terminal.test.cjs": "opt-in: a browser, a built window and a private server",
   "tests/walkthrough.test.cjs": "opt-in: a browser, a built window and a private server",
   "tests/withdraw-recovery.test.cjs": "opt-in: browsers and a private server",
   "tools/preview/decisions.test.cjs": "opt-in: browsers and a prepared preview",
