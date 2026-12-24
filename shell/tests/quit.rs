@@ -2,8 +2,11 @@
 //! folder of its own, so no server, port or installed Styr is involved.
 use std::fs::File;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+
+/// Twice as long as `--quit` waits for a server. A command that takes longer is killed, so it cannot hang or outlive the test.
+const LIMIT: Duration = Duration::from_secs(30);
 
 /// A data folder that goes away with the test.
 struct Home(PathBuf);
@@ -24,8 +27,28 @@ impl Home {
     /// Always with STYR_HOME: without it this would stop the Styr that is installed.
     fn quit(&self) -> (Output, Duration) {
         let began = Instant::now();
-        let said = Command::new(env!("CARGO_BIN_EXE_styr")).arg("--quit").env("STYR_HOME", &self.0).output().unwrap();
-        (said, began.elapsed())
+        let mut child = Command::new(env!("CARGO_BIN_EXE_styr"))
+            .arg("--quit")
+            .env("STYR_HOME", &self.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ended = loop {
+            match child.try_wait() {
+                Ok(None) if began.elapsed() < LIMIT => std::thread::sleep(Duration::from_millis(20)),
+                ended => break ended,
+            }
+        };
+        let took = began.elapsed();
+        if !matches!(ended, Ok(Some(_))) {
+            child.kill().ok();
+        }
+        // Reaps the command in both cases.
+        let said = child.wait_with_output().unwrap();
+        assert!(matches!(ended, Ok(Some(_))), "styr --quit was killed after {took:?}: {ended:?}");
+        (said, took)
     }
 }
 
@@ -41,7 +64,6 @@ fn a_server_that_never_lets_go_is_a_failure_within_bounds() {
     let _held = home.hold();
     let (said, took) = home.quit();
     assert!(!said.status.success(), "reported success after {took:?} while the data folder was still locked");
-    assert!(took < Duration::from_secs(30), "took {took:?}");
     assert!(String::from_utf8_lossy(&said.stderr).contains("still using"));
 }
 

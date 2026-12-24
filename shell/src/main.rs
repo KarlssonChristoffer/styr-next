@@ -530,6 +530,71 @@ mod quit_tests {
     }
 
     #[test]
+    fn a_port_file_is_not_acted_on_while_a_launcher_holds_startup() {
+        for (name, serving) in [("launch-serving", true), ("launch-stale", false)] {
+            let server = Server::new(name, Some(1));
+            if !serving {
+                server.let_go();
+            }
+            let _startup = try_guard(&server.dir.join("startup.lock")).unwrap().unwrap();
+            assert!(server.stop(|_, _| Some(STYR)).is_err(), "{name}: reported success during startup");
+            assert!(server.heard.borrow().is_empty(), "{name}: contacted the port during startup");
+        }
+    }
+
+    #[test]
+    fn a_replacement_launched_during_the_health_check_is_not_sent_a_stop() {
+        let server = Server::new("launch-in-check", Some(1));
+        let startup = RefCell::new(None);
+        let stopped = server.stop(|_, path| {
+            if path == "/health" && startup.borrow().is_none() {
+                // The replacement holds both locks but has not written its port. Only startup.lock gives it away.
+                server.let_go();
+                *startup.borrow_mut() = Some(try_guard(&server.dir.join("startup.lock")).unwrap().unwrap());
+                server.hold();
+            }
+            Some(if path == "/health" { STYR } else { DONE })
+        });
+        assert!(stopped.is_err());
+        assert!(server.told_to_stop().is_empty(), "the replacement was told to stop during its launch");
+        assert_eq!(server.heard.borrow().len(), 1, "the port was contacted again during the launch");
+    }
+
+    #[test]
+    fn a_replacement_is_checked_afresh_once_its_launch_is_over() {
+        let server = Server::new("launch-over", Some(1));
+        let startup = RefCell::new(None);
+        let checks = std::cell::Cell::new(0);
+        let stopped = server.stop_with_ticks(
+            |_, path| {
+                if path == "/api/quit" {
+                    server.let_go();
+                    return Some(DONE);
+                }
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    server.let_go();
+                    *startup.borrow_mut() = Some(try_guard(&server.dir.join("startup.lock")).unwrap().unwrap());
+                    server.hold();
+                }
+                Some(STYR)
+            },
+            |at| match at.as_millis() {
+                200 => server.rewrite_same_port(),
+                400 => {
+                    assert!(server.told_to_stop().is_empty(), "the replacement was told to stop during its launch");
+                    assert_eq!(checks.get(), 1, "the port was contacted again during the launch");
+                    startup.borrow_mut().take();
+                }
+                _ => {}
+            },
+        );
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(checks.get(), 2, "the first answer came from an earlier server");
+        assert_eq!(server.told_to_stop(), [1]);
+    }
+
+    #[test]
     fn a_replacement_on_a_new_port_is_checked_after_a_confirmed_stop() {
         let server = Server::new("handover", Some(1));
         let stopped = server.stop(|port, path| match (port, path) {
@@ -559,7 +624,7 @@ mod quit_tests {
                 asked.set(asked.get() + 1);
                 server.let_go();
                 if asked.get() == 1 {
-                    // Both lock transitions happen between polls. A real server takes longer than this to leave.
+                    // Both lock transitions happen between polls. Only the port file's time tells the servers apart.
                     server.hold();
                     server.rewrite_same_port();
                 }
