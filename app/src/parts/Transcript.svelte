@@ -20,7 +20,21 @@
   let most = $state(120);
   const decided = $derived(decisions(items ?? []));
   const waited = $derived(waits(items ?? []));
-  const rows = $derived.by(() => {
+  // Whole updates replace the item. Keep the same keyed row for every untouched item
+  // so Svelte skips its contents. Streaming text mutates in place and stays reactive.
+  type Single = Exclude<Item, ToolItem>;
+  const singles = new WeakMap<Single, { key: number; item: Single; checked?: string; blank?: boolean }>();
+  function single(item: Single) {
+    let row = singles.get(item);
+    const checked = item.kind === "text" && item.done ? item.text : undefined;
+    if (!row || row.checked !== checked) {
+      row = { key: item.id, item, checked, blank: checked?.trim() === "" };
+      singles.set(item, row);
+    }
+    return row;
+  }
+
+  const history = $derived.by(() => {
     const all: Row[] = [];
     // Messages the agent has not read yet stay last, whatever it does meanwhile.
     const waiting: Row[] = [];
@@ -31,14 +45,17 @@
         if (last && "tools" in last) last.tools.push(item);
         else all.push({ key: item.id, tools: [item] });
       } else if (item.kind === "ask" && (item.status === "open" || (item.what === "permission" && !item.answer?.message && item.status !== "gone" && decided.told.has(item.id)))) continue;
-      else if (item.kind === "user" && item.status === "queued") waiting.push({ key: item.id, item });
-      else if (item.kind === "text" && item.done && !item.text.trim()) continue;
-      else all.push({ key: item.id, item });
+      else {
+        const row = single(item);
+        if (row.blank) continue;
+        if (item.kind === "user" && item.status === "queued") waiting.push(row);
+        else all.push(row);
+      }
     }
-    return [...all, ...waiting];
+    return { rows: all.concat(waiting), waiting: waiting.length };
   });
+  const { rows, waiting } = $derived(history);
   const shown = $derived(rows.slice(-most));
-  const waiting = $derived((items ?? []).filter((i) => i.kind === "user" && i.status === "queued").length);
 
   let view: HTMLDivElement;
   let inner = $state<HTMLDivElement>();

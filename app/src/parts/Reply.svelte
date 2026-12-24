@@ -4,7 +4,7 @@
   import { openUrl } from "../lib/native";
 
   let { text, done = true }: { text: string; done?: boolean } = $props();
-  // Props read through the thread's rows, which are new after every update. These stop an unchanged reply from being drawn again.
+  // A replacement item can carry the same text and state. These stop an unchanged reply from being drawn again.
   const said = $derived(text);
   const ended = $derived(done);
   const parts = $derived(blocks(said));

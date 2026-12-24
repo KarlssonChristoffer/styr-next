@@ -399,6 +399,39 @@ async function decisions(browser, { origin, token, api }, cwd, failures = false)
   }
 }
 
+// Two commands with one engine tool ID but distinct questions. The first success arrives twice.
+async function replayedResult(browser, server, cwd) {
+  const { origin, token, api } = server;
+  const text = "shared tool: +echo FIRST;?echo FIRST;-passed;+echo SECOND;?echo SECOND;-passed;!failed";
+  const { id } = await api("threads", { cwd, text, images: [], uuid: crypto.randomUUID() });
+  const context = await browser.newContext();
+  try {
+    await serve(context, [origin]);
+    const page = await context.newPage();
+    await page.addInitScript(id => localStorage.open = id, id);
+    await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+    for (const [command, name] of [["echo FIRST", /^Allow once/], ["echo SECOND", /^Deny command/]]) {
+      await page.locator("main .ask").filter({ hasText: command }).waitFor();
+      await sleep(500);
+      await page.getByRole("button", { name }).click();
+    }
+    await page.getByText("steps done", { exact: true }).waitFor();
+    const items = (await api("threads/" + id)).items;
+    assert.deepEqual(items.filter(i => i.kind === "ask").map(q => q.status), ["allowed", "denied"]);
+    const summary = page.locator("main .row.tools .sum");
+    await summary.waitFor();
+    const words = await summary.innerText();
+    assert.match(words, /you allowed 1[\s\S]*you denied 1[\s\S]*1 outcome unknown/);
+    assert.doesNotMatch(words, /passed|Ran 2 commands/);
+    await summary.click();
+    const rows = await page.locator("main .row.tools .line").allInnerTexts();
+    assert.equal(rows.length, 2);
+    assert.match(rows[0], /FIRST[\s\S]*you allowed[\s\S]*passed/);
+    assert.match(rows[1], /SECOND[\s\S]*outcome unknown[\s\S]*you denied/);
+    assert.doesNotMatch(rows[1], /passed|Ran/);
+  } finally { await context.close(); }
+}
+
 async function compareServers(home, a, cwd) {
   const { DatabaseSync, backup } = require("node:sqlite");
   const { id } = await a.api("threads", { cwd, text: "shared thread", images: [], uuid: crypto.randomUUID() });
@@ -1588,6 +1621,8 @@ async function runEngine(name, engine) {
           console.log(name, "two decisions with one agent request ID");
           await decisions(browser, server, cwd, true);
           console.log(name, "reconnect and 503 before and after decision delivery");
+          await replayedResult(browser, server, cwd);
+          console.log(name, "replayed success leaves the second outcome unknown and both choices visible");
           return;
         }
         assert.equal(mode, "", "Missing probe implementation");

@@ -28,6 +28,13 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  });
  await page.addInitScript(()=>{
    window.parses = 0;
+   // Count the transcript's blank-text checks on completed replies from the original history.
+   window.historyChecks = 0;
+   const trim = String.prototype.trim;
+   String.prototype.trim = function() {
+     if (this.startsWith("Reply **")) window.historyChecks++;
+     return trim.call(this);
+   };
    const parse = DOMParser.prototype.parseFromString;
    DOMParser.prototype.parseFromString = function(...a) { window.parses++; return parse.apply(this,a); };
  });
@@ -36,6 +43,8 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  const row = id => page.locator(`main .view [data-key="${id}"] .reply`);
  await row(REPLIES).waitFor();
  assert(await page.evaluate(()=>window.parses)>=REPLIES, "the counter sees replies being drawn");
+ assert(await page.evaluate(()=>window.historyChecks)>=REPLIES, "the counter sees the original history");
+ await page.evaluate(()=>{ window.historyChecks = 0; });
  let rev = 0;
  /** Sends one message and says how much HTML was parsed until the page showed it. */
  const parsed = async (news, shown) => {
@@ -50,6 +59,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
    added: await parsed({t:"item",item:text(last,"Run\n\n```ts\nconst a = 1;\n```",false)}, ()=>row(last).locator("pre").waitFor()),
    // The same words, now finished: only then is the code coloured.
    finished: await parsed({t:"item",item:text(last,"Run\n\n```ts\nconst a = 1;\n```")}, ()=>row(last).locator(".hljs-keyword").waitFor()),
+   turn: await parsed({t:"item",item:{id:last+2,ts:now,kind:"turn",result:"done",ms:500}}, ()=>page.locator(".turn").waitFor()),
    changed: await parsed({t:"item",item:text(3,"Corrected **reply**")}, ()=>row(3).filter({hasText:"Corrected reply"}).waitFor()),
    note: await parsed({t:"item",item:{id:last+1,ts:now,kind:"note",text:"A note"}}, ()=>page.locator(".note").waitFor()),
  };
@@ -58,6 +68,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  assert.equal(await row(5).locator("strong").innerText(), "5");
  for (const [what, n] of Object.entries(count)) assert(n < 10, `${what}: ${n} parses, so unchanged replies were drawn again`);
  assert.equal(count.note, 0);
+ assert.equal(await page.evaluate(()=>window.historyChecks), 0, "a turn must not recheck unchanged replies");
  assert.deepEqual(errors, []);
  } finally { await browser.close(); }
  require("./probe-result.cjs")("reply-redraw", name);
