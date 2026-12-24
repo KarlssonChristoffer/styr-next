@@ -252,6 +252,21 @@ Separate copies must stay inside their project. Before it asks for a copy, goes 
 
 The opt-in test with a real agent is separate from CI. Run only on a signed-in development machine with permission to use the account. Run `cargo test --locked -p styrd --test live -- --ignored --nocapture`. It creates an empty Git project, asks Claude for a working copy, stops the engine, opens the same SQLite file again, and checks remembered context and the exact working directory. No listener or installed instance is needed. It does not exercise Tauri, the installer or GitHub authentication.
 
+## Going on when the usage limit opens
+<!-- covers: server/src/threads/limit.rs, server/tests/limit.rs, app/src/lib/limit.ts, app/src/lib/limit.test.ts, app/src/parts/Limit.svelte, tests/limit.test.cjs -->
+
+When the plan's usage limit stops a turn, the thread carries `limit`: when it opens, Claude Code's name for it, whether going on would use paid extra usage, the user's choice and the messages written meanwhile. The window shows local time, and the day when it is not today. Waiting is offered only for a known time ahead. Otherwise there is only a button to try again, which sends the same words as Styr would. Styr changes no account, model or setting.
+
+**What Claude Code tells.** The [Agent SDK reference](https://code.claude.com/docs/en/agent-sdk/typescript) describes `rate_limit_event` with `status`, `resetsAt`, `rateLimitType` and the fields about overage, `error: "rate_limit"` on a refused reply and `api_error_status` on the result. The event comes only when something changes, so the latest one also counts in later turns. That `resetsAt` is in seconds is not stated there. Styr assumes it, and treats a time that is past or more than 32 days ahead as unknown. A 429 alone is not the plan's limit, since a busy service gives it too: the event must say `rejected`, or the error text must begin with one of the two phrases in `hit`. The clock time in that text has no day and is never read. A warning before the limit is shown only for `allowed_warning`.
+
+**Once, or not at all.** The server reads the clock every five seconds instead of sleeping until the time, so a computer that slept, was off or had its clock set goes on when it is back. It waits 30 seconds past the time and starts at most one thread per look. The choice is removed in the same transaction that writes the note, "Continue where you left off." and the waiting messages. A crash after that leaves them for the user to review as any other interrupted send, and nothing starts by itself again. A crash before it leaves the choice. Several messages can be sent into the same turn, in the order they were written.
+
+**What ends the wait.** The user takes it back, sends a waiting message at once, archives the thread, or the limit stops it a fourth time after three continued rounds. So does a new stop without a readable time. A choice names the time the user saw and is refused if that has changed. An open question holds the thread back and is never answered. If Claude Code says that paid usage is or would be used, Styr does not wait. If it says so during a turn that Styr continued, Styr stops the agent, gives back what it had not read and says that some may have been used. Styr cannot prevent the first such request, since it hears of it only then.
+
+**Versions.** Waiting messages are saved as not sent, so older windows show them with Send now. An older server drops `limit` when it saves the thread, so the wait ends and the messages stay. An older window shows a waiting thread as failed.
+
+Run `node tests/limit.test.cjs` with the built app, the debug server and playwright-core on `NODE_PATH`. It uses the keyboard, two windows, narrow windows and a hard kill, with time passing while nothing runs. Give it a folder to get pictures. The tests use `fake_claude`. A real limit has not been tried.
+
 ## Sending the first message again
 <!-- covers: app/src/lib/drafts.svelte.ts, app/src/lib/styr.svelte.ts, app/src/lib/first-message.test.ts, tests/withdraw-recovery.test.cjs -->
 

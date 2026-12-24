@@ -158,7 +158,8 @@ impl Threads {
         let all: Vec<_> = held(&self.lives).values().cloned().collect();
         let mut due = vec![];
         for thread in all {
-            let live = thread.lock().await;
+            // One that is in use is looked at next time. In line for it, the clock would stop for all the others.
+            let Ok(live) = thread.try_lock() else { continue };
             if let Some(at) = live.due(now) {
                 due.push((at, live.thread.id.clone(), thread.clone()));
             }
@@ -396,6 +397,16 @@ mod tests {
             hub.on_line(&mut live, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": "no" }));
             assert_eq!(live.thread.limit.take().and_then(|l| l.at), Some(at * 1000));
         }
+        Ok(())
+    }
+
+    /// A thread that is in use for long, as when its agent is replaced, holds up nothing but itself.
+    #[tokio::test]
+    async fn a_busy_thread_does_not_stop_the_clock_for_others() -> Result<()> {
+        let (hub, handle, ..) = working().await?;
+        let _busy = handle.lock().await;
+        let look = tokio::time::timeout(Duration::from_secs(5), hub.carry_on(now()));
+        assert_eq!(look.await.context("it waited for the thread")?, None);
         Ok(())
     }
 
