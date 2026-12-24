@@ -899,6 +899,21 @@ impl Threads {
                     self.put(live, &unread);
                     if live.turn.is_some() && live.first != item {
                         live.left.push(unread);
+                    } else if live.turn.is_some() && m["state"] == "cancelled" {
+                        // An unread first message can be cancelled without a result. Only the
+                        // provisional turn belongs to it. A queued follow-up must not stop work.
+                        if let Some(&next) = live.sent.values().min() {
+                            live.first = next;
+                        } else {
+                            live.turn = None;
+                            live.left.clear();
+                            live.stopping = false;
+                            live.read_now = false;
+                            live.thread.activity = None;
+                            if live.asks.is_empty() {
+                                live.thread.state = State::Idle;
+                            }
+                        }
                     }
                     live.thread.unsent = self.store.unsent(&live.thread.id).unwrap_or(live.thread.unsent);
                     self.changed(live);
@@ -1683,6 +1698,37 @@ mod tests {
             assert_eq!(hub.read(&broken.id).await?.1.len(), 5);
             assert_eq!(kept(&path, &broken.id)?, ["1 keep me failed [7]"]);
             assert!(!hub.has_engine(&broken.id).await);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancellation_without_result_only_releases_an_unread_first_message() -> Result<()> {
+        for first in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (hub, handle, uuid) = with_waiting(&path).await?;
+            let id = {
+                let mut live = handle.lock().await;
+                if first {
+                    live.first = live.sent[&uuid];
+                }
+                hub.doing(&mut live, "waiting", None);
+                live.thread.id.clone()
+            };
+            let cancelled = async {
+                let mut live = handle.lock().await;
+                hub.on_line(&mut live, &json!({"type":"command_lifecycle", "command_uuid":uuid, "state":"cancelled"}));
+            };
+            tokio::join!(biased; hub.withdraw(&id, &uuid), cancelled).0?;
+            let live = handle.lock().await;
+            let expected = if first { State::Idle } else { State::Working };
+            assert_eq!(live.thread.state, expected);
+            assert_eq!(hub.store.threads()?[0].state, expected);
+            assert_eq!(live.turn.is_none(), first);
+            assert_eq!(live.thread.activity.is_none(), first);
+            assert_eq!(live.thread.unsent, 0);
+            assert!(kept(&path, &id)?.is_empty());
         }
         Ok(())
     }
