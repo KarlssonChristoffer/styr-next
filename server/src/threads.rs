@@ -494,13 +494,13 @@ impl Threads {
         let beginning = match self.beginning.try_lock() {
             Ok(guard) => guard,
             Err(_) => {
-                if let Some(thread) = self.store.thread_of_message(uuid)? {
+                if let Some(thread) = self.store.thread_of_message(uuid, text, &images)? {
                     return Ok(thread);
                 }
                 self.beginning.lock().await
             }
         };
-        if let Some(thread) = self.store.thread_of_message(uuid)? {
+        if let Some(thread) = self.store.thread_of_message(uuid, text, &images)? {
             return Ok(thread);
         }
         let mut live = self.new_thread(cwd, model, mode, copy, text).await?;
@@ -768,7 +768,7 @@ impl Threads {
         let next = uuid::Uuid::new_v4().to_string();
         let body = Body::User { uuid: next.clone(), text: text.clone(), images, status: "sending".into() };
         let mut replacement = Item { id: 0, ts: now(), body };
-        live.thread.unsent = self.store.retry_message(id, item, &mut replacement)?;
+        live.thread.unsent = self.store.retry_message(id, item, uuid, &mut replacement)?;
         live.left.retain(|pending| pending.id != item);
         self.say_in(&mut live, json!({ "t": "drop", "id": item }));
         self.deliver(&mut live, &next, &text, &pictures, replacement).await

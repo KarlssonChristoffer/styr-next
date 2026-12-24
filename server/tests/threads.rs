@@ -134,6 +134,108 @@ async fn the_same_message_twice_is_sent_once() {
     assert_eq!(of(&items, "user").len(), 2);
 }
 
+/// The first POST may have committed even if the window did not hear its answer. Only a
+/// creation receipt can recover that thread. Neither endpoint may reinsert a withdrawn message.
+async fn withdrawn_receipt(first: bool) {
+    let dir = TempDir::new().unwrap();
+    let mut styr = Styr::start(&dir).await;
+    let uuid = id();
+    let message = json!({"cwd": styr.dir, "text": "egen tur", "uuid": uuid, "images": [{"media":"image/gif","data":"AQI="}]});
+    let t = if first {
+        let (status, response) = styr.post("/api/threads", message.clone()).await;
+        assert_eq!(status, 200);
+        response["id"].as_str().unwrap().to_string()
+    } else {
+        let t = styr.begin("start").await;
+        styr.done(&t).await;
+        assert_eq!(styr.post(&format!("/api/threads/{t}/send"), message.clone()).await.0, 200);
+        t
+    };
+    let path = format!("/api/threads/{t}");
+    styr.until(&t, "unread", |_, i| i.iter().any(|m| m["uuid"] == uuid && m["status"] == "queued")).await;
+    assert_eq!(styr.post(&format!("{path}/withdraw"), json!({"uuid": uuid})).await.0, 200);
+    styr.until(&t, "tool after cancellation", |t, _| t["activity"]["tool"]["input"].is_object()).await;
+    assert_eq!(styr.post(&format!("{path}/stop"), json!({})).await.0, 200);
+    styr.until(&t, "idle", |t, _| t["state"] == "idle").await;
+    for restarted in [false, true] {
+        if restarted {
+            styr.server.abort();
+            styr.threads.shut_down().await;
+            styr = Styr::start(&dir).await;
+        }
+        let before = styr.items(&t).await;
+        let receipt = styr.get(&format!("{path}/withdraw?uuid={uuid}")).await;
+        assert_eq!(receipt["withdrawn"], true);
+        let create = styr.post("/api/threads", message.clone()).await;
+        if first {
+            assert_eq!(create, (200, json!({"id": t, "withdrawn": true})));
+        } else {
+            assert_eq!(create.0, 400, "a follow-up never created this thread");
+        }
+        for (field, value) in [("text", json!("egen tur")), ("text", json!("different")), ("images", json!([]))] {
+            let mut retry = message.clone();
+            retry[field] = value;
+            let (status, body) = styr.post(&format!("{path}/send"), retry).await;
+            assert_eq!(status, 400);
+            assert!(body["error"].as_str().unwrap().contains("taken back"));
+        }
+        assert_eq!(styr.items(&t).await, before);
+        assert_eq!(styr.threads.list().await.len(), 1);
+        assert_eq!(styr.thread(&t).await["unsent"], 0);
+        if restarted {
+            assert!(!styr.threads.has_engine(&t).await);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawn_uuid_does_not_confirm_a_follow_up_or_create_a_thread() {
+    withdrawn_receipt(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawn_uuid_of_a_first_message_recovers_only_the_thread() {
+    withdrawn_receipt(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_now_receipt_follows_a_first_message_through_two_restarts() {
+    let dir = TempDir::new().unwrap();
+    let mut styr = Styr::start(&dir).await;
+    let original = id();
+    let first = json!({"cwd": styr.dir, "uuid": original, "text": "egen tur", "images": [{"media":"image/gif","data":"AQI="}]});
+    let (_, made) = styr.post("/api/threads", first.clone()).await;
+    let t = made["id"].as_str().unwrap();
+    let path = format!("/api/threads/{t}");
+    let mut current = original.clone();
+    for _ in 0..2 {
+        styr.until(t, "queued", |_, i| i.iter().any(|m| m["uuid"] == current && m["status"] == "queued")).await;
+        styr.server.abort();
+        styr.threads.shut_down().await;
+        styr = Styr::start(&dir).await;
+        assert_eq!(styr.post(&format!("{path}/again"), json!({"uuid": current})).await.0, 200);
+        let items = styr.items(t).await;
+        let users = of(&items, "user");
+        assert_eq!(users.len(), 1);
+        let next = users[0]["uuid"].as_str().unwrap();
+        assert_ne!(next, current);
+        for old in [&original, &current] {
+            let receipt = styr.get(&format!("{path}/withdraw?uuid={old}")).await;
+            assert_eq!(receipt, json!({"withdrawn": false, "replacement":next}));
+            let other = styr.get(&format!("/api/threads/other/withdraw?uuid={old}")).await;
+            assert_eq!(other, json!({"withdrawn": false}));
+        }
+        let again = styr.post("/api/threads", first.clone()).await;
+        assert_eq!(again, (200, json!({"id":t, "replacement":next})));
+        let mut changed = first.clone();
+        changed["images"][0]["data"] = json!("AwQ=");
+        assert_eq!(styr.post("/api/threads", changed.clone()).await.0, 400);
+        assert_eq!(styr.post(&format!("{path}/send"), changed).await.0, 400);
+        current = next.into();
+    }
+    styr.threads.shut_down().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tools_show_what_they_did() {
     let dir = TempDir::new().unwrap();
@@ -209,6 +311,14 @@ async fn stop_gives_back_what_was_not_read() {
         let id = uuid(text);
         let receipt = styr.get(&format!("/api/threads/{t}/withdraw?uuid={}", id["uuid"].as_str().unwrap())).await;
         assert_eq!(receipt["withdrawn"], withdrawn);
+        if !withdrawn {
+            let latest = message_uuid(&items, text, "read");
+            assert_eq!(receipt["replacement"], latest);
+            let retry = json!({"text": text, "uuid": id["uuid"]});
+            let response = styr.post(&format!("/api/threads/{t}/send"), retry).await;
+            assert_eq!(response, (200, json!({"replacement":latest})));
+            assert_eq!(styr.items(&t).await, items);
+        }
     }
     assert_eq!(styr.thread(&t).await["unsent"], 0);
     assert!(!items.iter().any(|i| i["text"] == "ett"));

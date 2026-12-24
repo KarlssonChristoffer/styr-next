@@ -1,4 +1,11 @@
 // Run against a private loopback styrd and fake_claude. Never use an existing server or project.
+const select = require("./recovery-options.cjs");
+const options = select(process.argv.slice(2), process.env);
+if (!options) {
+  console.error(select.usage);
+  process.exit(2);
+}
+const { mode, engines } = options;
 const { chromium, firefox, webkit } = require("playwright-core");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -6,6 +13,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { setTimeout: sleep } = require("node:timers/promises");
 
+const browsers = { chrome: chromium, webkit, firefox };
 let windowOrigin;
 const bin = path.resolve(process.env.CARGO_TARGET_DIR || "target", "debug");
 const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe" : ""));
@@ -38,7 +46,7 @@ async function reloadWhileSaving(page, scenario, id, read) {
   }), { id, count: Number(scenario === "replace") });
   await page.evaluate(id => new Promise(resolve => {
     const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
-    navigator.locks.request(key, () => new Promise(() => resolve(true)));
+    navigator.locks.request(key, () => new Promise(done => { window.release = done; resolve(true); }));
   }), id);
   if (scenario === "crowded" || scenario === "exhausted") {
     const foreign = "thread-draft:" + "f".repeat(64) + ":" + id;
@@ -82,6 +90,9 @@ async function reloadWhileSaving(page, scenario, id, read) {
     await fillSession(page);
     const sent = page.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
     await box.press("Enter");
+    // The send itself must now wait for the draft lock, even with no checkpoint space.
+    assert.equal(posts, 0);
+    await page.evaluate(() => window.release());
     assert((await sent).ok());
     assert.equal((await read()).items.filter(i => i.text === "previous").length, 1);
   }
@@ -155,7 +166,8 @@ async function probe(browser, scenario, origin, token, api, cwd) {
     await page.waitForFunction(() => window.committed);
     if (stale) {
       await stale.locator("main .composer textarea").fill("stale edit");
-      await stale.locator("nav .toast").filter({ hasText: "Draft not saved" }).waitFor({ timeout: 5000 });
+      await stale.locator(".composer [role=alert]").filter({ hasText: "another window" }).waitFor();
+      await stale.waitForFunction(() => Object.keys(sessionStorage).some(k => k.includes(":copy:") && JSON.parse(sessionStorage[k]).text === "stale edit"));
       await stale.close();
     }
     if (scenario === "switch") {
@@ -266,10 +278,16 @@ async function outbox(browser, a, other, id) {
   const sent = await copies(a);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].text, privateText);
-  const image = await fetch(a.origin + "/api/images/" + sent[0].images[0], { headers: { authorization: "Bearer " + a.token } });
-  assert.equal(image.status, 200);
-  assert.equal(Buffer.from(await image.arrayBuffer()).toString("base64"), b);
+  await checkPicture(a, sent[0], b);
   await context.close();
+}
+
+async function checkPicture(server, message, expected) {
+  assert.equal(message.images.length, 1);
+  const image = await fetch(server.origin + "/api/images/" + message.images[0], { headers: { authorization: "Bearer " + server.token } });
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get("content-type"), "image/gif");
+  assert.equal(Buffer.from(await image.arrayBuffer()).toString("base64"), expected);
 }
 
 // Lose history on reconnect, then fail one answer before delivery and one after acceptance.
@@ -390,7 +408,8 @@ async function compareServers(home, a, cwd) {
   try { await backup(db, path.join(copy, "styr.db")); } finally { db.close(); }
   await withServer(copy, async other => {
     assert.ok(other.token !== a.token);
-    for (const [name, engine] of Object.entries({ firefox, chrome: chromium, webkit })) {
+    for (const name of engines) {
+      const engine = browsers[name];
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try { await outbox(browser, a, other, id); console.log(name, "outbox"); }
       finally { await browser.close(); }
@@ -398,9 +417,1061 @@ async function compareServers(home, a, cwd) {
   });
 }
 
+// The server takes the first message, but its answer never arrives. Then the window is reloaded, or both start again.
+async function firstMessage(browser, home, cwd, { restart = false, change, withdraw = false, concurrent = false }) {
+  // "egen tur" queues the first message until another client takes it back.
+  const text = withdraw ? "egen tur" : "first message";
+  let original, other;
+  const live = concurrent === "live";
+  const context = await browser.newContext();
+  const posts = [];
+  let lose = true;
+  const record = async route => {
+    if (route.request().method() !== "POST") return route.fallback();
+    posts.push(route.request().postDataJSON());
+    if (!lose) return route.continue();
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    original = (await response.json()).id;
+    await route.abort();
+  };
+  const open = async (page, { origin, token }) => {
+    await page.goto("about:blank");
+    await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+    await page.locator("main .composer textarea").waitFor();
+  };
+  const messages = async (server, id) => (await server.api("threads/" + id)).items.filter(i => i.kind === "user");
+  const checkMessage = async (server, id, uuid, expected) => {
+    const sent = await messages(server, id);
+    assert.equal(sent.length, 1);
+    assert.ok(uuid);
+    assert.equal(sent[0].uuid, uuid);
+    assert.equal(sent[0].text, expected);
+    await checkPicture(server, sent[0], b);
+  };
+  const answered = async (api, count) => {
+    for (let i = 0; i < 200; i++) {
+      const { threads } = await api("state");
+      if (threads.length === count && threads.every(t => t.state === "idle")) return;
+      await sleep(50);
+    }
+    assert.fail("The threads never became idle");
+  };
+  const page = await context.newPage();
+  page.setDefaultTimeout(9000);
+  const box = page.locator("main .composer textarea");
+  const picture = page.locator("main .composer img");
+  let extra = 0;
+  page.on("request", r => {
+    if (r.method() === "POST" && /\/(send|again)$/.test(r.url())) extra++;
+  });
+  async function editOther(text, gif) {
+    await other.locator("main .composer textarea").fill(text);
+    if (gif) {
+      if (await other.locator("main .composer img").count()) await other.getByRole("button", { name: "Remove image" }).click();
+      await other.locator("main .composer input[type=file]").setInputFiles({ name: "other.gif", mimeType: "image/gif", buffer: Buffer.from(gif, "base64") });
+    }
+    await other.waitForFunction(({ id, text, gif }) => Object.keys(localStorage).some(key => {
+      if (!key.endsWith(":" + id)) return false;
+      const saved = JSON.parse(localStorage[key]);
+      return saved.text === text && (!gif || saved.images[0]?.data === gif);
+    }), { id: original, text, gif });
+  }
+  const first = async server => {
+    await server.api("trust", { cwd });
+    await serve(context, [server.origin]);
+    await context.route("**/api/threads", record);
+    await page.addInitScript(cwd => { localStorage.folder ??= cwd; }, cwd);
+    await open(page, server);
+    await box.fill(text);
+    await page.locator("main .composer input[type=file]").setInputFiles({ name: "b.gif", mimeType: "image/gif", buffer: Buffer.from(b, "base64") });
+    await picture.waitFor();
+    await page.locator("main button.send:enabled").click();
+    await page.locator("nav .toast").filter({ hasText: "not responding" }).waitFor();
+    await checkMessage(server, original, posts[0].uuid, text);
+    if (withdraw) {
+      const thread = "threads/" + original;
+      const { uuid } = posts[0];
+      await server.api(thread + "/withdraw", { uuid });
+      assert.equal((await messages(server, original)).length, 0);
+    } else await answered(server.api, 1);
+    if (concurrent) {
+      other = await context.newPage();
+      await open(other, server);
+      await other.locator("nav button.thread").first().click();
+      await other.locator("main .row.mine").first().waitFor();
+      await editOther("existing draft", live ? b : null);
+      if (!live) await other.close();
+      await page.locator("nav button.new").click();
+    }
+  };
+  const again = async server => {
+    if (restart) await open(page, server);
+    else await page.reload();
+    await page.waitForFunction(value => document.querySelector("main .composer textarea")?.value === value, text);
+    assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + b);
+    await page.locator("main button.send:enabled").waitFor();
+    await sleep(300);
+    assert.equal(posts.length, 1, "Nothing is sent again by itself");
+    lose = false;
+    if (change) await box.fill(change);
+    if (concurrent) {
+      // Hold the real receipt until a second, independent draft is complete.
+      await page.route("**/api/threads", async route => {
+        if (route.request().method() !== "POST") return route.fallback();
+        posts.push(route.request().postDataJSON());
+        const response = await route.fetch();
+        if (live) await editOther("newer draft", c);
+        await box.fill("next draft");
+        await page.locator("main .composer input[type=file]").setInputFiles({ name: "next.gif", mimeType: "image/gif", buffer: Buffer.from(c, "base64") });
+        await picture.waitFor();
+        await route.fulfill({ response });
+      });
+    }
+    await page.locator("main button.send:enabled").click();
+    if (withdraw) {
+      await page.locator("nav .toast").filter({ hasText: "already took this message back" }).waitFor();
+      await page.locator("main button.send:enabled").waitFor();
+      assert.equal(await box.inputValue(), text);
+      assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + b);
+      assert.equal(posts.length, 2);
+      assert.equal(posts[1].uuid, posts[0].uuid);
+      assert.equal((await messages(server, original)).length, 0);
+      await page.locator("main button.send").click();
+    }
+    await page.locator("main .row.mine").getByText(change ?? text, { exact: true }).waitFor();
+    assert.equal(posts.length, withdraw ? 3 : 2);
+    const fresh = !!change || withdraw;
+    const current = await page.evaluate(() => localStorage.open);
+    assert.equal(posts[0].uuid === posts.at(-1).uuid, !fresh, "Only an unchanged retry keeps its message ID");
+    assert.equal(current === original, !fresh);
+    if (!withdraw) await answered(server.api, change ? 2 : 1);
+    assert.equal((await server.api("state")).threads.length, fresh ? 2 : 1);
+    await checkMessage(server, current, posts.at(-1).uuid, change ?? text);
+    if (change) await checkMessage(server, original, posts[0].uuid, text);
+    if (withdraw) assert.equal((await messages(server, original)).length, 0);
+    if (concurrent) {
+      if (live) {
+        // Both windows are still open. Neither Enter nor the button may submit the older copy.
+        assert.equal(await box.inputValue(), "existing draft");
+        assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + b);
+        assert(await page.locator("main button.send").isDisabled());
+        await page.locator("main .composer [role=alert]").filter({ hasText: "another window" }).waitFor();
+        await box.press("Enter");
+        assert.equal(await box.inputValue(), "existing draft");
+        assert.equal(await other.locator("main .composer textarea").inputValue(), "newer draft");
+        assert(await other.locator("main button.send").isEnabled());
+      }
+      await page.reload();
+      await page.locator("main .row.mine").first().waitFor();
+      assert.equal(await box.inputValue(), live ? "newer draft" : "existing draft");
+      if (live) {
+        assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + c);
+        assert(await page.locator("main button.send").isEnabled());
+      } else assert.equal(await picture.count(), 0);
+      await page.locator("nav button.new").click();
+      await picture.waitFor();
+      assert.equal(await box.inputValue(), "next draft");
+      assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + c);
+      assert.equal(posts.length, 2);
+    } else await page.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("thread-draft:")));
+    assert.equal(extra, 0, "No automatic send or retry");
+  };
+  try {
+    if (restart) {
+      await withServer(home, first);
+      fs.rmSync(path.join(home, "port"), { force: true });
+      await withServer(home, async server => {
+        await serve(context, [server.origin]);
+        await context.route("**/api/threads", record);
+        await again(server);
+      });
+    } else await withServer(home, async server => { await first(server); await again(server); });
+  } finally { await context.close(); }
+}
+
+// Two pages share a real origin, server, draft storage and Web Locks.
+async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
+  const context = await browser.newContext();
+  try {
+    const first = scenario === "first" || scenario === "receipt";
+    const { id } = first ? { id: "new" } : await api("threads", { cwd, text: "initial", images: [], uuid: crypto.randomUUID() });
+    await serve(context, [origin]);
+    let posts = 0;
+    const attempts = new Set();
+    context.on("request", r => {
+      if (r.method() !== "POST" || !r.url().endsWith(first ? "/api/threads" : "/send")) return;
+      posts++;
+      attempts.add(r.postDataJSON().uuid);
+    });
+    async function checkHistory(expected) {
+      for (let i = 0; i < 80; i++) {
+        const rows = (await api("threads/" + id)).items.filter(i => i.kind === "user").map(i => i.text);
+        if (rows.length >= expected.length) return assert.deepEqual(rows, expected);
+        await sleep(25);
+      }
+      assert.fail("Message never reached the server");
+    }
+    const box = page => page.locator("main .composer textarea");
+    const saved = (page, text) => page.waitForFunction(({ id, text }) =>
+      Object.keys(localStorage).some(k => k.endsWith(":" + id) && JSON.parse(localStorage[k]).text === text), { id, text });
+    async function open() {
+      const page = await context.newPage();
+      page.setDefaultTimeout(5000);
+      await page.addInitScript(id => {
+        if (id !== "new") localStorage.open = id;
+        window.addEventListener("storage", e => { if (window.delayNotice) e.stopImmediatePropagation(); }, true);
+      }, id);
+      await page.addInitScript(cwd => localStorage.folder = cwd, cwd);
+      await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+      if (first) {
+        await page.locator("nav button.new").click();
+        await box(page).waitFor();
+      } else await page.locator("main .row.mine").first().waitFor();
+      return page;
+    }
+    const a = await open();
+    await box(a).fill("shared");
+    await saved(a, "shared");
+    if (scenario === "receipt") {
+      // Opening the same pending draft is a read. It must not invalidate the sender's receipt.
+      let release, accepted;
+      const hold = new Promise(resolve => release = resolve);
+      const ready = new Promise(resolve => accepted = resolve);
+      await a.route("**/api/threads", async route => {
+        if (route.request().method() !== "POST") return route.fallback();
+        const response = await route.fetch();
+        accepted();
+        await hold;
+        await route.fulfill({ response });
+      });
+      await a.locator("main button.send:enabled").click();
+      await ready;
+      try {
+        const observer = await open();
+        assert.equal(await box(observer).inputValue(), "shared");
+        await box(a).fill("next after receipt");
+        await saved(a, "next after receipt");
+      } finally { release(); }
+      await a.locator("main .row.mine").first().waitFor();
+      await a.reload();
+      await a.locator("main .row.mine").first().waitFor();
+      assert.equal(await box(a).inputValue(), "next after receipt");
+      await a.locator("nav button.new").click();
+      assert.equal(await box(a).inputValue(), "");
+      assert.equal(posts, 1);
+      return;
+    }
+    const other = await open();
+    assert.equal(await box(other).inputValue(), "shared");
+    if (scenario === "resume") {
+      const key = await a.evaluate(id => Object.keys(localStorage).find(k => k.endsWith(":" + id)), id);
+      await a.evaluate(key => new Promise(ready => {
+        navigator.locks.request(key, () => new Promise(() => ready(true)));
+      }), key);
+      await box(a).fill("waiting in this tab");
+      let resume;
+      const wait = new Promise(resolve => resume = resolve);
+      await a.route("**/*.js", async route => { await wait; await route.fallback(); });
+      const requested = a.waitForEvent("request", r => r.url().endsWith(".js"));
+      const reload = a.reload();
+      try {
+        await requested;
+        await box(other).fill("saved while reloading");
+        await saved(other, "saved while reloading");
+      } finally { resume(); }
+      await reload;
+      await box(a).waitFor();
+      assert.equal(await box(a).inputValue(), "saved while reloading");
+      await a.locator(".recovery pre").filter({ hasText: "waiting in this tab" }).waitFor();
+      assert(await a.locator("main button.send").isDisabled());
+      await a.getByRole("button", { name: "Dismiss local copy" }).click();
+      // Keep the earlier partial recovery on screen while the user types again.
+      await a.evaluate(key => sessionStorage.setItem(key, JSON.stringify({ text: "partial recovery", incomplete: true })), key);
+      await a.reload();
+      await a.getByText("Latest draft not saved").waitFor();
+      await a.evaluate(key => {
+        const set = Storage.prototype.setItem;
+        Storage.prototype.setItem = function(k, v) {
+          if (this === localStorage && k === key) throw new DOMException("full", "QuotaExceededError");
+          set.call(this, k, v);
+        };
+      }, key);
+      await box(a).fill("new words while full");
+      await a.getByText("Draft not saved", { exact: true }).waitFor();
+      for (let i = 0; i < 2; i++) {
+        await a.reload();
+        await box(a).waitFor();
+        assert.equal(await box(a).inputValue(), "saved while reloading");
+        assert.deepEqual((await a.locator(".recovery pre").allTextContents()).sort(), ["new words while full", "partial recovery"]);
+        assert(await a.locator("main button.send").isDisabled());
+      }
+      assert.equal(posts, 0);
+      console.log("Kept edits across another tab's save and a second edit during quota recovery");
+      return;
+    }
+    if (scenario === "race" || first) {
+      await Promise.all([a, other].map(p => p.locator("main button.send:enabled").waitFor()));
+      const before = (await api("state")).threads.length;
+      // Both keys arrive before either page can commit its clear.
+      await a.evaluate(id => new Promise(resolve => {
+        const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
+        navigator.locks.request(key, () => new Promise(done => { window.release = done; resolve(true); }));
+      }), id);
+      await Promise.all([box(a).press("Enter"), box(other).press("Enter")]);
+      await a.evaluate(() => window.release());
+      if (first) {
+        await Promise.any([a, other].map(p => p.locator("main .row.mine").filter({ hasText: "shared" }).first().waitFor()));
+        await sleep(350);
+        assert.equal(attempts.size, 1);
+        assert.equal((await api("state")).threads.length, before + 1);
+        return;
+      }
+      await a.locator("main .row.mine").filter({ hasText: "shared" }).first().waitFor();
+      await sleep(250);
+      assert.equal(attempts.size, 1, "Both pages must use the same ID for the saved revision");
+      await checkHistory(["initial", "shared"]);
+      await a.reload();
+      await a.locator("main .row.mine").first().waitFor();
+      assert.equal(await box(a).inputValue(), "");
+      await box(a).fill("shared");
+      await box(a).press("Enter");
+      await a.locator("main .row.mine").filter({ hasText: "shared" }).nth(1).waitFor();
+      await checkHistory(["initial", "shared", "shared"]);
+      return;
+    }
+    await a.evaluate(() => window.delayNotice = true);
+    await box(other).fill("other version");
+    await saved(a, "other version");
+    assert(await a.locator("main button.send").isEnabled());
+    await box(a).press("Enter");
+    await a.locator("main .composer [role=alert]").filter({ hasText: "another window" }).waitFor();
+    assert.equal(posts, 0);
+    if (scenario === "quota") await fillSession(a);
+    await box(a).fill("local version");
+    const big = scenario === "large-copy";
+    const bytes = big ? Buffer.concat([Buffer.from(c, "base64"), Buffer.alloc(5 * 1024 * 1024 - 64, 42)]) : Buffer.from(c, "base64");
+    await a.locator("main .composer input[type=file]").setInputFiles({ name: "local.gif", mimeType: "image/gif", buffer: bytes });
+    await a.locator("main .composer img").waitFor();
+    if (big) {
+      const key = await a.evaluate(id => Object.keys(sessionStorage).find(k => k.endsWith(":copy:" + id)), id);
+      await a.waitForFunction(k => JSON.parse(sessionStorage[k]).images.length === 1, key);
+      const verify = async () => {
+        await a.locator("main .row.mine").first().waitFor();
+        assert.equal(await box(a).inputValue(), "other version");
+        const copy = a.locator(".composer .recovery").filter({ hasText: "local version" });
+        assert.equal(await copy.count(), 1, "Local text must survive the other tab's startup");
+        assert(await copy.locator("img").evaluate((img, expected) => img.src.endsWith(expected), bytes.toString("base64")));
+        assert(await a.locator("main button.send").isDisabled());
+        assert.equal(posts, 0);
+      };
+      // Force the other document to complete its cleanup before this one opens IndexedDB.
+      let resume;
+      const wait = new Promise(resolve => resume = resolve);
+      await a.route("**/*.js", async route => { await wait; await route.fallback(); });
+      const requested = a.waitForEvent("request", r => r.url().endsWith(".js"));
+      const reload = a.reload();
+      try {
+        await requested;
+        await other.reload();
+        await box(other).waitFor();
+      } finally { resume(); }
+      await reload;
+      await verify();
+      await Promise.all([a.reload(), other.reload()]);
+      await verify();
+      console.log("5 MiB conflict survived ordered and simultaneous reloads");
+      // A duplicate tab inherits a copy of sessionStorage. Dismissing its
+      // inherited copy must not release the original's only reference.
+      const duplicate = await context.newPage();
+      const session = await a.evaluate(key => sessionStorage.getItem(key), key);
+      await duplicate.addInitScript(({ key, session, id }) => {
+        sessionStorage.setItem(key, session);
+        localStorage.open = id;
+      }, { key, session, id });
+      await duplicate.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+      await duplicate.getByRole("button", { name: "Dismiss local copy" }).click();
+      await duplicate.close();
+      assert(await a.evaluate(() => Object.keys(localStorage).some(k => k.includes(":picture-pin:"))), "Duplicate must not unpin the original");
+      const broken = await a.evaluate(() => {
+        const key = Object.keys(localStorage).find(k => k.includes(":picture-pin:")).split(":picture-pin:")[0] + ":picture-pin:" + crypto.randomUUID();
+        localStorage.setItem(key, "{");
+        return key;
+      });
+      await a.reload();
+      await verify();
+      await a.evaluate(key => localStorage.removeItem(key), broken);
+      console.log("Inherited copy and malformed foreign pin passed");
+      // Disabling IndexedDB must leave the session copy recoverable.
+      await a.addInitScript(() => {
+        if (sessionStorage.offline) Object.defineProperty(window, "indexedDB", { value: undefined });
+      });
+      const missing = async () => {
+        await a.reload();
+        await box(a).waitFor();
+        const warning = a.locator(".composer .recovery").filter({ hasText: "local version" });
+        assert.match(await warning.innerText(), /image.*unavailable/i);
+        assert.equal(await box(a).inputValue(), "other version");
+        assert(await a.locator("main button.send").isDisabled());
+        assert.equal(posts, 0);
+      };
+      await a.evaluate(() => sessionStorage.offline = "1");
+      await missing();
+      await a.evaluate(() => sessionStorage.removeItem("offline"));
+      await a.reload();
+      await verify();
+      // This fixture owns an empty browser context and a single picture.
+      const scope = require("node:crypto").createHash("sha256").update(token).digest("hex");
+      await a.evaluate(scope => new Promise((resolve, reject) => {
+        const open = indexedDB.open("styr-pictures:" + scope);
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const tx = open.result.transaction("pictures", "readwrite");
+          tx.objectStore("pictures").clear();
+          tx.oncomplete = () => { open.result.close(); resolve(true); };
+          tx.onabort = () => reject(tx.error);
+        };
+      }), scope);
+      await missing();
+      console.log("Kept text when storage was unavailable or image was missing");
+      await a.getByRole("button", { name: "Dismiss local copy" }).click();
+      await a.reload();
+      await box(a).waitFor();
+      assert.equal(await box(a).inputValue(), "other version");
+      assert.equal(await a.locator(".composer .recovery").count(), 0);
+      assert.equal(await a.evaluate(() => Object.keys(localStorage).some(k => k.includes(":picture-pin:"))), false);
+      // The shared draft itself can also contain a reference that no longer resolves.
+      await a.evaluate(id => {
+        const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
+        const draft = JSON.parse(localStorage[key]);
+        draft.images = [{ media: "image/gif", data: { picture: crypto.randomUUID() } }];
+        localStorage.setItem(key, JSON.stringify(draft));
+      }, id);
+      await a.reload();
+      await box(a).waitFor();
+      const alert = a.locator(".composer .recovery");
+      assert.match(await alert.innerText(), /image.*unavailable/i);
+      assert.match(await alert.innerText(), /other version/);
+      assert(await a.locator("main button.send").isDisabled());
+      assert.equal(posts, 0);
+      return;
+    }
+    if (scenario === "quota") {
+      await a.locator(".composer .recovery").filter({ hasText: "could not save" }).waitFor();
+      assert.equal(await box(a).inputValue(), "local version");
+      assert.equal(await box(other).inputValue(), "other version");
+      assert.equal(posts, 0);
+      return;
+    }
+    for (let n = 0; n < 2; n++) {
+      await a.reload();
+      await a.locator("main .row.mine").first().waitFor();
+      assert.equal(await box(a).inputValue(), "other version");
+      const copy = a.locator(".composer .recovery").filter({ hasText: "local version" });
+      assert.equal(await copy.count(), 1, "Keep unsaved text alongside the saved version");
+      assert.equal(await copy.locator("img").getAttribute("src"), "data:image/gif;base64," + c);
+      await box(a).press("Enter");
+      assert(await a.locator("main button.send").isDisabled());
+      assert.equal(posts, 0);
+    }
+    await a.getByRole("button", { name: "Dismiss local copy" }).click();
+    await a.reload();
+    await a.locator("main .row.mine").first().waitFor();
+    assert.equal(await a.locator(".composer .recovery").count(), 0);
+    assert.equal(posts, 0);
+    await box(a).press("Enter");
+    await a.locator("main .row.mine").filter({ hasText: "other version" }).waitFor();
+    await checkHistory(["initial", "other version"]);
+  } finally { await context.close(); }
+}
+
+// The same saved revision can be visible in two processes even after a Web Lock handoff.
+async function raceRevision(browser, server, cwd, delayed, runs) {
+  const { origin, token, api } = server;
+  const context = await browser.newContext();
+  try {
+    await serve(context, [origin]);
+    const pages = [await context.newPage(), await context.newPage()];
+    const both = fn => Promise.all(pages.map(fn));
+    const box = p => p.locator("main .composer textarea");
+    const posted = new Map();
+    context.on("request", r => {
+      if (r.method() !== "POST" || !r.url().endsWith("/send")) return;
+      const id = r.url().split("/").at(-2);
+      posted.get(id)?.push(r.postDataJSON().uuid);
+    });
+    const data = [];
+    const value = "same intentional message";
+    for (let i = 0; i < runs; i++) {
+      const text = (delayed ? "Delayed " : "Race ") + String(i).padStart(3, "0");
+      const { id } = await api("threads", { cwd, text, images: [], uuid: crypto.randomUUID() });
+      const gif = Buffer.concat([Buffer.from(i % 2 ? c : b, "base64"), Buffer.alloc(200000)]).toString("base64");
+      posted.set(id, []);
+      data.push({ id, text, gif });
+    }
+    const open = async page => {
+      page.setDefaultTimeout(30000);
+      await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+      await page.locator("nav button.thread").first().waitFor();
+    };
+    const select = async (p, text) => {
+      await p.locator("nav button.thread").filter({ hasText: text }).click();
+      await p.locator(".view .mine .box p").filter({ hasText: text }).waitFor();
+    };
+    const [a, other] = pages;
+    await open(a);
+    for (const { id, text, gif } of data) {
+      await select(a, text);
+      await box(a).fill(value);
+      await a.locator("main .composer input[type=file]").setInputFiles({ name: "test.gif", mimeType: "image/gif", buffer: Buffer.from(gif, "base64") });
+      await a.waitForFunction(({ id, gif }) => Object.keys(localStorage).some(k =>
+        k.endsWith(":" + id) && JSON.parse(localStorage[k]).images[0]?.data === gif), { id, gif });
+    }
+    await open(other);
+    let multiple = 0;
+    for (const [i, { id, text, gif }] of data.entries()) {
+      const revisions = await both(async p => {
+        await select(p, text);
+        await p.locator("main button.send:enabled").waitFor();
+        assert.equal(await box(p).inputValue(), value);
+        return p.evaluate(({ id, delayed }) => {
+          const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
+          const snapshot = localStorage.getItem(key);
+          if (delayed) {
+            // Hold only this read stale until the current window performs its own clear.
+            const get = Storage.prototype.getItem, remove = Storage.prototype.removeItem;
+            let cleared = false;
+            Storage.prototype.getItem = function(k) {
+              return !cleared && this === localStorage && k === key ? snapshot : get.call(this, k);
+            };
+            Storage.prototype.removeItem = function(k) {
+              if (this === localStorage && k === key) cleared = true;
+              return remove.call(this, k);
+            };
+          }
+          return JSON.parse(snapshot).revision;
+        }, { id, delayed });
+      });
+      assert(revisions[0] && revisions[0] === revisions[1]);
+      // Alternate normal concurrent Enter with both requests already queued on a real Web Lock.
+      if (i % 2) await a.evaluate(id => new Promise(resolve => {
+        const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
+        navigator.locks.request(key, () => new Promise(done => { window.release = done; resolve(true); }));
+      }), id);
+      await both(p => box(p).press("Enter"));
+      if (i % 2) await a.evaluate(() => window.release());
+      await both(p => p.locator("main .row.mine[data-key]").nth(1).waitFor());
+      await sleep(120);
+      const rows = async () => (await api("threads/" + id)).items.filter(i => i.kind === "user");
+      const history = await rows(), batch = posted.get(id);
+      if (batch.length > 1) multiple++;
+      if (history.length !== 2) console.log({ delayed, i, posts: batch.length, ids: new Set(batch).size, copies: history.length - 1 });
+      assert.equal(history.length, 2);
+      assert(batch.length > 0 && batch.every(uuid => uuid === history[1].uuid));
+      assert.equal(history[1].text, value);
+      await checkPicture(server, history[1], gif);
+      if (i === 0) {
+        const winner = (await box(a).inputValue()) === "" ? a : other;
+        await box(winner).fill(value);
+        await winner.locator("main .composer input[type=file]").setInputFiles({ name: "again.gif", mimeType: "image/gif", buffer: Buffer.from(gif, "base64") });
+        await winner.locator("main .composer img").waitFor();
+        await box(winner).press("Enter");
+        await winner.locator("main .row.mine[data-key]").nth(2).waitFor();
+        const again = await rows();
+        assert.equal(again.length, 3);
+        assert.notEqual(again[2].uuid, history[1].uuid);
+        await checkPicture(server, again[2], gif);
+      }
+    }
+    console.log(delayed ? "Delayed snapshot" : "Simultaneous Enter", runs, "rounds,", multiple, "with multiple requests");
+  } finally { await context.close(); }
+}
+
+// Closing right after Enter can keep the outbox record while the removal of its draft is lost.
+async function closedAfterEnter(browser, { origin, token, api }, cwd, scenario) {
+  const context = await browser.newContext();
+  const errors = [], rounds = scenario === "real" ? Number(process.env.ROUNDS ?? 24) : 1;
+  let collisions = 0;
+  try {
+    await serve(context, [origin]);
+    const gif = { name: "c.gif", mimeType: "image/gif", buffer: Buffer.from(c, "base64") };
+    for (let round = 0; round < rounds; round++) {
+      const { id } = await api("threads", { cwd, text: "initial", images: [], uuid: crypto.randomUUID() });
+      const open = async setup => {
+        const page = await context.newPage();
+        page.setDefaultTimeout(9000);
+        page.on("pageerror", e => errors.push(e.message.split("\n")[0]));
+        await page.addInitScript(id => {
+          localStorage.open = id;
+          const keys = Object.keys(localStorage);
+          window.collided = keys.some(k => k.startsWith("thread-draft:") && k.endsWith(":" + id)) &&
+            keys.some(k => k.startsWith("server-outgoing:") && JSON.parse(localStorage[k]).thread === id);
+        }, id);
+        if (setup) await page.addInitScript(setup, id);
+        await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+        await page.locator("main .row.mine").first().waitFor();
+        return page;
+      };
+      const box = page => page.locator("main .composer textarea");
+      const mine = (page, text) => page.locator("main .row.mine").filter({ hasText: text });
+      const sent = async () => (await api("threads/" + id)).items.filter(i => i.kind === "user").slice(1);
+      const first = await open(scenario === "real" ? undefined : id => {
+        const remove = Storage.prototype.removeItem;
+        Storage.prototype.removeItem = function(k) { if (!k.endsWith(":" + id)) remove.call(this, k); };
+        const fetch = window.fetch.bind(window);
+        window.fetch = (...args) => String(args[0]).endsWith("/send") ? new Promise(() => {}) : fetch(...args);
+      });
+      await box(first).fill("shared");
+      await first.locator("main .composer input[type=file]").setInputFiles(gif);
+      await first.waitForFunction(id => Object.keys(localStorage).some(k => k.endsWith(":" + id) &&
+        JSON.parse(localStorage[k]).text === "shared" && JSON.parse(localStorage[k]).images.length), id);
+      await box(first).press("Enter");
+      if (scenario === "real") await sleep(round % 2);
+      else await first.waitForFunction(() => Object.keys(localStorage).some(k => k.startsWith("server-outgoing:")));
+      await first.close();
+
+      // "refused" and "edited" keep the leftover draft on the screen, as when its cleanup cannot be saved.
+      const page = await open(scenario === "pending-edit" ? id => {
+        if (sessionStorage.heldOnce) return;
+        sessionStorage.heldOnce = "1";
+        const request = LockManager.prototype.request;
+        LockManager.prototype.request = function(name, ...rest) {
+          if (!name.endsWith(":" + id) || window.releaseDraft) return request.call(this, name, ...rest);
+          return request.call(this, name, async lock => {
+            window.draftKey = name;
+            await new Promise(resolve => window.releaseDraft = resolve);
+            return rest[0](lock);
+          });
+        };
+      } : scenario === "real" || scenario === "closed" ? undefined : id => {
+        const request = LockManager.prototype.request;
+        let refused = false;
+        LockManager.prototype.request = function(name, ...rest) {
+          if (refused || !name.endsWith(":" + id)) return request.call(this, name, ...rest);
+          refused = true;
+          return Promise.reject(new Error("refused"));
+        };
+      });
+      const collided = await page.evaluate(() => window.collided);
+      if (collided) collisions++;
+      if (scenario !== "real") assert(collided, "Both records must survive the close");
+      if (scenario === "refused" || scenario === "edited") assert.equal(await box(page).inputValue(), "shared");
+      await sleep(50);
+      if (scenario === "pending-edit") {
+        await page.waitForFunction(() => !!window.releaseDraft);
+        await box(page).fill("shared\n");
+        await page.evaluate(() => {
+          window.releaseDraft();
+          return navigator.locks.request(window.draftKey, () => {});
+        });
+        assert.equal(await box(page).inputValue(), "shared\n");
+        await page.reload();
+        await box(page).waitFor();
+        assert.equal(await box(page).inputValue(), "shared\n");
+        assert.equal((await sent()).length, 0);
+        await page.close();
+        continue;
+      }
+      if (scenario === "edited") await box(page).fill("newer edit");
+      // What the user would do: the draft is back, so send it.
+      const offered = await box(page).inputValue();
+      if (offered) await box(page).press("Enter");
+      if (scenario === "closed") assert.equal(offered, "", "The outbox already has this message");
+      const retry = page.getByRole("button", { name: "Try again", exact: true });
+      if (scenario === "closed" || scenario === "edited") await retry.click();
+      else if (scenario === "real" && !offered && await retry.count()) await retry.click({ timeout: 1000 }).catch(() => {});
+      const expected = scenario === "edited" ? ["newer edit", "shared"] : ["shared"];
+      for (let i = 0; i < 80 && (await sent()).length < expected.length; i++) await sleep(25);
+      await page.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("server-outgoing:")));
+      const rows = await sent();
+      assert.deepEqual(rows.map(i => i.text).sort(), expected);
+      for (const row of rows) await checkPicture({ origin, token }, row, c);
+      assert.equal(await mine(page, "shared").count(), 1);
+      assert.equal(await box(page).inputValue(), "");
+      if (scenario !== "real") {
+        await box(page).fill("Send still works");
+        await page.locator("main button.send:enabled").click();
+        await mine(page, "Send still works").waitFor();
+        for (let i = 0; i < 80 && (await sent()).length <= expected.length; i++) await sleep(25);
+        assert.equal((await sent()).length, expected.length + 1);
+      }
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
+    console.log("closed after Enter:", scenario, rounds, "rounds,", collisions, "with both records");
+  } catch (error) {
+    // Only Svelte's own code, never page content.
+    console.error("closed after Enter:", scenario, "page errors", errors.map(e => /[a-z]+(_[a-z]+)+/.exec(e)?.[0] ?? "other"));
+    throw error;
+  } finally { await context.close(); }
+}
+
+// Both tabs load a large first draft before either can start a thread or edit it.
+async function competingFirst(browser, server, cwd, edit) {
+  const { origin, token, api } = server;
+  const context = await browser.newContext();
+  try {
+    await serve(context, [origin]);
+    const pages = [await context.newPage(), await context.newPage()];
+    const both = fn => Promise.all(pages.map(fn));
+    const box = p => p.locator("main .composer textarea");
+    const posts = [];
+    context.on("request", r => {
+      if (r.method() === "POST" && r.url().endsWith("/api/threads")) posts.push(r.postDataJSON().uuid);
+    });
+    const [a, other] = pages;
+    const before = (await api("state")).threads.length;
+    const gif = Buffer.concat([Buffer.from(b, "base64"), Buffer.alloc(1000000)]).toString("base64");
+    for (const p of pages) {
+      p.setDefaultTimeout(30000);
+      await p.addInitScript(cwd => localStorage.folder = cwd, cwd);
+      await p.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+      await p.locator("nav button.new").click();
+      if (p === a) {
+        await box(a).fill("first message");
+        await a.locator("main .composer input[type=file]").setInputFiles({ name: "big.gif", mimeType: "image/gif", buffer: Buffer.from(gif, "base64") });
+        await a.waitForFunction(() => Object.keys(localStorage).some(k => k.endsWith(":new") && JSON.parse(localStorage[k]).images.length === 1));
+      }
+      await p.locator("main .composer img").waitFor();
+      await p.locator("main button.send:enabled").waitFor();
+    }
+    const rev = await both(p => p.evaluate(() => JSON.parse(localStorage[Object.keys(localStorage).find(k => k.endsWith(":new"))]).revision));
+    assert(rev[0] && rev[0] === rev[1]);
+    if (edit) {
+      await both((p, i) => box(p).fill("edit " + i));
+      await sleep(500);
+      await both(async p => { await p.reload(); await p.locator("main .composer img").first().waitFor(); });
+      const versions = await both(async p => [await box(p).inputValue(), ...await p.locator(".composer .recovery pre").allTextContents()]);
+      assert.deepEqual([...new Set(versions.flat())].sort(), ["edit 0", "edit 1"]);
+      const copies = await both(p => p.locator(".composer .recovery img").count());
+      assert.equal(copies[0] + copies[1], 1);
+      assert.equal(posts.length, 0);
+      console.log("Both edits and attachments recovered");
+      return;
+    }
+    await both(p => box(p).press("Enter"));
+    await Promise.any([a, other].map(p => p.locator("main .row.mine").first().waitFor()));
+    await sleep(600);
+    const threads = (await api("state")).threads;
+    console.log("First with 1 MB", { posts: posts.length, ids: new Set(posts).size, created: threads.length - before });
+    assert.equal(new Set(posts).size, 1);
+    assert.equal(threads.length, before + 1);
+    const match = [];
+    for (const t of threads) {
+      const { items } = await api("threads/" + t.id);
+      match.push(...items.filter(i => i.kind === "user" && i.uuid === posts[0]));
+    }
+    assert.equal(match.length, 1);
+    assert.equal(match[0].text, "first message");
+    await checkPicture(server, match[0], gif);
+  } finally { await context.close(); }
+}
+
+async function interruptedFirst(browser, { origin, token, api }, cwd) {
+  const context = await browser.newContext();
+  try {
+    await serve(context, [origin]);
+    const { id } = await api("threads", { cwd, text: "saved thread", uuid: crypto.randomUUID(), images: [] });
+    const box = p => p.locator("main .composer textarea");
+    async function open() {
+      const p = await context.newPage();
+      p.setDefaultTimeout(20000);
+      await p.addInitScript(cwd => localStorage.folder = cwd, cwd);
+      await p.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+      await p.locator("nav button.new").click();
+      return p;
+    }
+    const a = await open();
+    const thread = a.locator("nav button.thread").filter({ hasText: "saved thread" });
+    await thread.click();
+    await box(a).fill("preserve this");
+    await a.waitForFunction(id => Object.keys(localStorage).some(k => k.endsWith(":" + id) && JSON.parse(localStorage[k]).text === "preserve this"), id);
+    await a.evaluate(() => {
+      const write = Storage.prototype.setItem;
+      const remove = Storage.prototype.removeItem;
+      Storage.prototype.setItem = function(k, v) {
+        if (k.startsWith("server-outgoing:")) throw new DOMException("full", "QuotaExceededError");
+        return write.call(this, k, v);
+      };
+      Storage.prototype.removeItem = function(k) {
+        if (k.startsWith("thread-draft:")) window.removed = true;
+        return remove.call(this, k);
+      };
+    });
+    await box(a).press("Enter");
+    await a.locator("nav .toast").waitFor();
+    assert.equal(await a.evaluate(() => !!window.removed), false, "Never clear before the outbox is saved");
+    assert.equal(await box(a).inputValue(), "preserve this");
+    assert.equal((await api("threads/" + id)).items.filter(i => i.kind === "user").length, 1);
+    await a.locator("nav button.new").click();
+    await box(a).fill("pending");
+    let held;
+    const pending = new Promise(resolve => held = resolve);
+    await a.route("**/api/threads", route => held(route));
+    await a.locator("main button.send:enabled").click();
+    const route = await pending;
+    const other = await open();
+    assert.equal(await box(other).inputValue(), "pending");
+    await box(other).fill("replacement");
+    await other.waitForFunction(() => Object.keys(localStorage).some(k => k.endsWith(":new") && JSON.parse(localStorage[k]).text === "replacement"));
+    await a.reload();
+    await route.abort().catch(() => {});
+    await a.locator("nav button.new").click();
+    assert.equal(await box(a).inputValue(), "replacement");
+    assert.equal(await a.locator(".composer .recovery pre").textContent(), "pending");
+    await a.getByRole("button", { name: "Dismiss local copy" }).click();
+    await fillSession(a);
+    await box(other).fill("newer");
+    await a.locator(".composer [role=alert]").waitFor();
+    await box(a).fill("unsaved");
+    const warning = a.locator(".composer .recovery").filter({ hasText: "could not save" });
+    await warning.waitFor();
+    await thread.click();
+    await a.locator("nav button.new").click();
+    assert.equal(await box(a).inputValue(), "unsaved");
+    assert.equal(await warning.count(), 1, "The full-storage warning must survive a thread switch");
+  } finally { await context.close(); }
+}
+
+async function largeFollowups(browser, server, cwd) {
+  const { api, token, origin } = server;
+  const context = await browser.newContext();
+  try {
+    await serve(context, [origin]);
+    const create = text => api("threads", { cwd, text, images: [], uuid: crypto.randomUUID() });
+    const first = await create("Large first");
+    const second = await create("Large second");
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    await page.addInitScript(id => localStorage.open = id, first.id);
+    await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+    const box = page.locator("main .composer textarea");
+    const picture = page.locator("main .composer img");
+    const pick = page.locator("main .composer input[type=file]");
+    async function attach(size, fill) {
+      const buffer = Buffer.concat([Buffer.from(b, "base64"), Buffer.alloc(Math.floor(size * 1024 * 1024), fill)]);
+      await box.fill("Attachment " + fill);
+      await pick.setInputFiles({ name: "large.gif", mimeType: "image/gif", buffer });
+      await picture.waitFor();
+      return buffer.toString("base64");
+    }
+    const select = title => page.locator("button.thread").filter({ hasText: title }).click();
+    let falseFailure = false;
+    await page.route("**/api/images/*", async route => {
+      await sleep(2000);
+      await route.continue().catch(() => {});
+    });
+    async function send(id, data, fill) {
+      assert.equal(await box.inputValue(), "Attachment " + fill);
+      assert(await picture.evaluate((img, expected) => img.src.endsWith(expected), data));
+      const posted = page.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
+      await page.locator("main button.send").click();
+      assert.equal((await posted).status(), 200);
+      const rows = (await api("threads/" + id)).items.filter(i => i.text === "Attachment " + fill);
+      assert.equal(rows.length, 1);
+      await checkPicture(server, rows[0], data);
+      await page.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("server-outgoing:")));
+      falseFailure ||= await page.evaluate(() => window.failed);
+      console.log("exact image", fill);
+    }
+    await box.waitFor();
+    await page.evaluate(() => {
+      window.failed = false;
+      new MutationObserver(() => {
+        if (document.querySelector(".row.mine .bad")) window.failed = true;
+      }).observe(document.body, { childList: true, subtree: true });
+    });
+    await send(first.id, await attach(2, 1), 1);
+    const a = await attach(1.5, 2);
+    await select("Large second");
+    const d = await attach(1.5, 3);
+    await select("Large first");
+    await send(first.id, a, 2);
+    await select("Large second");
+    await send(second.id, d, 3);
+    await select("Large first");
+    // The edit must survive even if pagehide interrupts a queued draft write.
+    await page.evaluate(async ({ id, token }) => {
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+      const scope = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+      await new Promise(resolve => {
+        navigator.locks.request("thread-draft:" + scope + ":" + id, () => new Promise(() => resolve(true)));
+      });
+    }, { id: first.id, token });
+    const big = await attach(4.9, 4);
+    await page.reload();
+    await picture.waitFor();
+    await send(first.id, big, 4);
+    assert(!falseFailure, "Delayed image checks must not mark the message as failed");
+    // Crash-safe handoff: a failed request must retain one shared picture on reload.
+    await page.route("**/send", route => route.abort());
+    const kept = await attach(4.9, 5);
+    await page.locator("main button.send").click();
+    await page.locator("main .row.mine .bad").waitFor();
+    await page.reload();
+    await page.locator("main .row.mine .bad").waitFor();
+    const row = page.locator("main .row.mine").filter({ hasText: "Attachment 5" });
+    assert(await row.locator("button img").evaluate((img, expected) => img.src.endsWith(expected), kept));
+    assert(!(await api("threads/" + first.id)).items.some(i => i.text === "Attachment 5"));
+    await row.getByRole("button", { name: "Remove", exact: true }).click();
+    await page.reload();
+    await box.waitFor();
+    const scope = require("node:crypto").createHash("sha256").update(token).digest("hex");
+    const count = await page.evaluate(scope => new Promise((resolve, reject) => {
+      const open = indexedDB.open("styr-pictures:" + scope);
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const request = open.result.transaction("pictures").objectStore("pictures").count();
+        request.onsuccess = () => { open.result.close(); resolve(request.result); };
+      };
+    }), scope);
+    assert.equal(count, 0, "Unused pictures should be collected when the sole tab reloads");
+    await page.addInitScript(() => Object.defineProperty(window, "indexedDB", { value: undefined }));
+    await page.reload();
+    await box.waitFor();
+    await attach(4.9, 6);
+    await page.locator("main .composer [role=alert]").filter({ hasText: "Keep this window open" }).waitFor();
+    assert.equal(await box.inputValue(), "Attachment 6");
+    console.log("Unconfirmed attachment restored, orphan cleanup and storage warning passed");
+  } finally { await context.close(); }
+}
+
+// A failed original is sent manually under a new ID while another window is closed.
+async function replacementReceipt(browser, home, cwd) {
+  const uuid = crypto.randomUUID();
+  const text = "egen tur";
+  const images = [{ media: "image/gif", data: b }];
+  let id;
+  await withServer(home, async ({ api }) => {
+    await api("trust", { cwd });
+    id = (await api("threads", { cwd, uuid, text, images })).id;
+    for (let n = 0; n < 100; n++) {
+      if ((await api("threads/" + id)).items.some(i => i.uuid === uuid && i.status === "queued")) return;
+      await sleep(50);
+    }
+    assert.fail("Message never queued");
+  });
+  fs.rmSync(path.join(home, "port"), { force: true });
+  const thread = "threads/" + id;
+  await withServer(home, async ({ api }) => {
+    await api(thread + "/again", { uuid });
+  });
+  fs.rmSync(path.join(home, "port"), { force: true });
+  await withServer(home, async server => {
+    const { api, origin, token } = server;
+    const receipt = await api(thread + "/withdraw?uuid=" + uuid);
+    const users = (await api(thread)).items.filter(i => i.kind === "user");
+    assert.equal(users.length, 1);
+    assert.notEqual(users[0].uuid, uuid);
+    assert.deepEqual(receipt, { withdrawn: false, replacement: users[0].uuid });
+    await checkPicture(server, users[0], b);
+    const scope = require("node:crypto").createHash("sha256").update(token).digest("hex");
+    const key = "server-outgoing:" + scope + ":" + uuid;
+    for (const data of [b, c]) {
+      const context = await browser.newContext();
+      try {
+        await serve(context, [origin]);
+        const page = await context.newPage();
+        let posts = 0;
+        page.on("request", r => { if (/\/(send|again)$/.test(r.url()) && r.method() === "POST") posts++; });
+        const message = { text, uuid, images: [{ media: "image/gif", data }] };
+        await page.addInitScript(({ key, id, message }) => {
+          localStorage.open = id;
+          localStorage.setItem(key, JSON.stringify({ thread: id, message }));
+        }, { key, id, message });
+        await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+        if (data === b) {
+          await page.waitForFunction(key => localStorage.getItem(key) === null, key);
+          assert.equal(await page.locator(".row.mine .bad").count(), 0);
+        } else {
+          await page.locator(".row.mine .bad").filter({ hasText: "could not be confirmed" }).waitFor();
+          assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage[key]).message, key), message);
+        }
+        assert.equal(posts, 0);
+      } finally { await context.close(); }
+    }
+  });
+}
+
+// Force a saved revision collision. Ordinary take-back generates a fresh revision.
+async function reusedWithdrawal(browser, home, cwd, otherThread) {
+  const context = await browser.newContext();
+  const uuid = crypto.randomUUID();
+  const text = "Keep this message and picture";
+  const images = [{ media: "image/gif", data: c }];
+  let id;
+  let posts = 0;
+  context.on("request", r => {
+    if (r.method() === "POST" && r.url().endsWith("/send")) posts++;
+  });
+  async function check(page, api) {
+    await page.locator("main .row.mine .bad").waitFor();
+    const row = page.locator("main .row.mine").filter({ hasText: text });
+    assert.equal(await row.count(), 1);
+    assert.equal(await row.locator("button img").getAttribute("src"), "data:image/gif;base64," + c);
+    assert.equal(await page.locator("main .composer textarea").inputValue(), "");
+    const saved = await page.evaluate(uuid => {
+      const key = Object.keys(localStorage).find(k => k.startsWith("server-outgoing:") && k.endsWith(":" + uuid));
+      return key && JSON.parse(localStorage[key]);
+    }, uuid);
+    assert.equal(saved.thread, id);
+    assert.equal(saved.message.text, text);
+    assert.deepEqual(saved.message.images, images);
+    assert(!(await api("threads/" + id)).items.some(i => i.uuid === uuid || i.text === text));
+    assert.equal(posts, 1);
+  }
+  async function open({ origin, token }) {
+    await serve(context, [origin]);
+    const page = await context.newPage();
+    page.setDefaultTimeout(9000);
+    await page.addInitScript(id => localStorage.open = id, id);
+    await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+    await page.locator("main .composer textarea").waitFor();
+    return page;
+  }
+  try {
+    await withServer(home, async ({ api }) => {
+      await api("trust", { cwd });
+      const create = text => api("threads", { cwd, text, images: [], uuid: crypto.randomUUID() });
+      const original = await create("långsamt original");
+      const thread = "threads/" + original.id;
+      await api(thread + "/send", { uuid, text: "Taken back", images: [{ media: "image/gif", data: b }] });
+      await api(thread + "/withdraw", { uuid });
+      assert(!(await api(thread)).items.some(i => i.uuid === uuid));
+      id = otherThread ? (await create("Another thread")).id : original.id;
+    });
+    fs.rmSync(path.join(home, "port"), { force: true });
+    await withServer(home, async server => {
+      const page = await open(server);
+      const scope = require("node:crypto").createHash("sha256").update(server.token).digest("hex");
+      await page.evaluate(({ key, draft }) => localStorage.setItem(key, JSON.stringify(draft)), {
+        key: "thread-draft:" + scope + ":" + id, draft: { text, images, pending: [], revision: uuid }
+      });
+      await page.reload();
+      await page.locator("main .composer img").waitFor();
+      const response = page.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
+      await page.locator("main button.send").click();
+      const receipt = await response;
+      assert.deepEqual(receipt.request().postDataJSON(), { uuid, text, images });
+      console.log("withdrawn ID", otherThread ? "other thread" : "same thread", receipt.status());
+      assert.equal(receipt.status(), otherThread || mode === "--replacement" ? 400 : 200);
+      await check(page, server.api);
+      await page.reload();
+      await check(page, server.api);
+      await page.close();
+    });
+    fs.rmSync(path.join(home, "port"), { force: true });
+    await withServer(home, async server => {
+      const page = await open(server);
+      await check(page, server.api);
+      await page.close();
+    });
+  } finally { await context.close(); }
+}
+
 async function withServer(home, use) {
   const child = spawn(exe("styrd"), [], { stdio: "ignore", windowsHide: true,
-    env: { ...process.env, STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: "25" } });
+    env: { ...process.env, STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: mode === "--revision" ? "1" : "25" } });
   const exited = new Promise(resolve => child.once("exit", resolve));
   let api;
   try {
@@ -432,19 +1503,92 @@ async function runEngine(name, engine) {
   await new Promise(resolve => windowServer.listen(0, "127.0.0.1", resolve));
   windowOrigin = "http://127.0.0.1:" + windowServer.address().port;
   try {
+    if (mode === "--withdrawn-id" || mode === "--replacement") {
+      const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+      try {
+        if (mode === "--replacement") {
+          await replacementReceipt(browser, home, cwd);
+          console.log(name, "verified replacement and rejected wrong image");
+        }
+        for (const other of [false, true]) {
+          const data = path.join(home, other ? "other" : "same");
+          fs.mkdirSync(data);
+          await reusedWithdrawal(browser, data, cwd, other);
+        }
+        console.log(name, "withdrawn ID recovery");
+      } finally { await browser.close(); }
+      return;
+    }
     await withServer(home, async server => {
       const { api, origin, token } = server;
       await api("trust", { cwd });
-      if (process.argv.includes("--outbox")) return compareServers(home, server, cwd);
+      if (mode === "--outbox") return compareServers(home, server, cwd);
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
-        if (process.argv.includes("--decisions")) {
+        if (mode === "--tab-pictures") {
+          await competingDrafts(browser, server, cwd, "resume");
+          await competingDrafts(browser, server, cwd, "large-copy");
+          console.log(name, "tab picture recovery passed");
+          return;
+        }
+        if (mode === "--large") return await largeFollowups(browser, server, cwd);
+        if (mode === "--revision") {
+          console.log("Loopback ports", new URL(origin).port, new URL(windowOrigin).port);
+          await interruptedFirst(browser, server, cwd);
+          await competingFirst(browser, server, cwd, false);
+          await competingFirst(browser, server, cwd, true);
+          await raceRevision(browser, server, cwd, false, Number(process.env.ROUNDS ?? 10));
+          await raceRevision(browser, server, cwd, true, 2);
+          return;
+        }
+        if (mode === "--close") {
+          for (const scenario of ["pending-edit", "closed", "refused", "edited", "real"]) {
+            try {
+              await closedAfterEnter(browser, server, cwd, scenario);
+              console.log(name, scenario, "passed");
+            } catch (error) {
+              console.error(name, scenario, error.name, error.stack.split("\n").filter(s => s.includes("withdraw-recovery.test.cjs:")).join("\n"));
+              process.exitCode = 1;
+            }
+          }
+          return;
+        }
+        if (mode === "--drafts") {
+          for (const scenario of ["race", "conflict", "quota", "first", "receipt"]) {
+            try {
+              await competingDrafts(browser, server, cwd, scenario);
+              console.log(name, scenario, "passed");
+            } catch (error) {
+              console.error(name, scenario, error.name, error.stack.split("\n").filter(s => s.includes("withdraw-recovery.test.cjs:")).join("\n"));
+              process.exitCode = 1;
+            }
+          }
+          return;
+        }
+        if (mode === "--first") {
+          for (const [what, how] of Object.entries({
+            live: { concurrent: "live" }, concurrent: { restart: true, concurrent: true }, reload: {}, withdrawn: { withdraw: true },
+            restart: { restart: true }, edited: { change: "edited message" }, "edited after restart": { restart: true, change: "edited message" },
+          })) {
+            const own = path.join(home, what.replaceAll(" ", "-"));
+            fs.mkdirSync(own);
+            await firstMessage(browser, own, cwd, how);
+            console.log(name, "first message with a lost answer:", what);
+          }
+          return;
+        }
+        if (mode === "--response") {
+          console.log("Loopback ports", new URL(origin).port, new URL(windowOrigin).port);
+          return await require("./response.cjs")(browser, server, cwd, windowOrigin, serve);
+        }
+        if (mode === "--decisions") {
           await decisions(browser, server, cwd);
           console.log(name, "two decisions with one agent request ID");
           await decisions(browser, server, cwd, true);
           console.log(name, "reconnect and 503 before and after decision delivery");
           return;
         }
+        assert.equal(mode, "", "Missing probe implementation");
         for (const scenario of ["crowded", "exhausted", "replace", "full", "stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
           console.log(name, scenario);
           await probe(browser, scenario, origin, token, api, cwd);
@@ -458,8 +1602,9 @@ async function runEngine(name, engine) {
 }
 // Do not carry outstanding fake turns or browser state between engines.
 async function run() {
-  if (process.argv.includes("--outbox")) return runEngine();
-  for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) await runEngine(name, engine);
+  console.log("Recovery probe", mode || "default", engines.join(", "));
+  if (mode === "--outbox") return runEngine();
+  for (const name of engines) await runEngine(name, browsers[name]);
 }
 
 run().catch(error => {

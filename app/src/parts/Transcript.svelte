@@ -4,7 +4,7 @@
   import { styr } from "../lib/styr.svelte";
   import type { AskItem, Item, Thread, ToolItem, UserItem } from "../lib/types";
   import { keepsList } from "../lib/steps";
-  import { ago, GO_ON, plain, took } from "../lib/words";
+  import { ago, GO_ON, leave as decisionLabel, plain, took } from "../lib/words";
   import Answered from "./Answered.svelte";
   import Icon from "./Icon.svelte";
   import Mine from "./Mine.svelte";
@@ -36,8 +36,7 @@
     }
     return [...all, ...waiting];
   });
-  /** What the user said about a tool, by the tool's id. */
-  const leave = $derived(new Map((items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.what === "permission").map((a) => [a.tool_id ?? "", a.status === "open" ? "waiting for you" : a.answer?.choice === "allow_thread" ? "you allowed in this thread" : a.status === "allowed" ? "you allowed" : a.answer ? "you denied" : ""])));
+  const leave = $derived(new Map((items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.what === "permission").map((a) => [a.tool_id ?? "", decisionLabel(a)])));
   const shown = $derived(rows.slice(-most));
   const waiting = $derived((items ?? []).filter((i) => i.kind === "user" && i.status === "queued").length);
 
@@ -198,8 +197,13 @@
           <Mine text={o.text} sources={o.images.map((p) => `data:${p.media};base64,${p.data}`)}>
             {#snippet receipt()}
               {#if o.error}
-                <span class="bad">Not sent: {o.error}</span>
-                <button onclick={() => styr.deliver(thread.id, o.uuid)}>Try again</button>
+                {#if o.takenBack}
+                  <span class="bad">{o.error}</span>
+                  <button onclick={() => styr.resend(thread.id, o.uuid)}>Send again</button>
+                {:else}
+                  <span class="bad">Delivery unconfirmed. {o.error}</span>
+                  <button onclick={() => styr.deliver(thread.id, o.uuid)}>Try again</button>
+                {/if}
                 <button onclick={() => styr.forget(thread.id, o.uuid)}>Remove</button>
               {:else}<span>Sending</span>{/if}
             {/snippet}
