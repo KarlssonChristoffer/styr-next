@@ -105,7 +105,7 @@ All four probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebK
 
 - `window` covers SSH selection, draft recovery, withdrawal across thread switches, layout, search and permission decisions.
 - `read-thread` checks the unread list, scroll position, navigation to the next question and live completion.
-- `approval-style` checks permission controls, keyboard focus and status placement at three widths.
+- `approval-style` checks permission controls, keyboard focus and status placement at three widths. The decision panel reserves room for its heading and controls. Long commands scroll inside the panel. Keep outer scrolling available for oversized controls or permission explanations. See `tools/preview/decisions.test.cjs` for the two-button layout.
 - `take-back` checks competing notices and two confirmed withdrawals before the corresponding WebSocket removals.
 
 Set `SHOTS` to a temporary file prefix for Chrome screenshots of the window fixtures and approval views in all three engines.
