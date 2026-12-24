@@ -56,6 +56,10 @@ jobs:
       - run: npm ci --prefix app
       - run: bash build.sh
       - run: cargo test --release --locked -p styr
+      - run: |
+          set -o pipefail
+          cargo test --release --locked -p styr --bin styr startup_test::simultaneous_starts -- --ignored --exact --format pretty | tee target/startup.log
+          grep -F 'test result: ok. 1 passed;' target/startup.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: styr-windows

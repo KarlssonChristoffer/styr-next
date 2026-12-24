@@ -54,7 +54,7 @@ Each request requires a fresh unauthenticated `/health` response with HTTP 200 a
 
 `--quit` cannot see a server that has not taken the lock within that half second, or version 0.2.0, which has no lock. `installer.nsh` runs the installed program, so an upgrade uses the previous version's `--quit`. It ignores the exit code and continues after a failure.
 
-Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The ordinary tests use private data folders without listening on ports. The two-process startup test above is opt-in.
+Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The ordinary tests use private data folders without listening on ports. The same job then runs only the ignored two-process startup test above on loopback. A failure or zero matching tests stops the upload.
 
 ## Evidence
 
