@@ -46,6 +46,8 @@ class Styr {
   limit = $state<Json>(null);
   hasClaude = $state(true);
   decisionIds = $state(false);
+  /** An older server cannot tell what a thread changed. */
+  changesKnown = $state(false);
   link = $state<"connecting" | "on" | "lost">("connecting");
   problem = $state<string | null>(null);
   /** The open thread. Null is the page for a new one. */
@@ -158,6 +160,7 @@ class Styr {
     this.limit = s.limit;
     this.hasClaude = s.claude;
     this.decisionIds = s.decision_ids === 1;
+    this.changesKnown = s.changes === 1;
     // Kept on the screen until it is read again. No message follows on -1, so none is taken for old or added to it.
     const kept = this.current && this.talks[this.current];
     this.talks = this.current && kept ? { [this.current]: { rev: -1, items: kept.items } } : {};
@@ -207,6 +210,11 @@ class Styr {
   /** The server stops reading when `signal` hangs up. */
   search(q: string, signal: AbortSignal): Promise<Record<string, string>> {
     return this.call("GET", `/api/search?${new URLSearchParams({ q })}`, undefined, signal).catch(() => ({}));
+  }
+
+  /** What a thread changed, with the lines or only how many. The server stops reading when `signal` hangs up. */
+  changes(id: string, lines: boolean, signal: AbortSignal): Promise<Json> {
+    return this.call("GET", `/api/threads/${id}/changes${lines ? "?lines=true" : ""}`, undefined, signal);
   }
 
   async #picture(id: number): Promise<Blob> {

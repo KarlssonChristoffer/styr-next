@@ -5,6 +5,7 @@
   import type { AskItem, Thread, UserItem } from "../lib/types";
   import { inCopy, project, SEPARATE_COPY, sshFolder, TESTS } from "../lib/words";
   import Ask from "./Ask.svelte";
+  import Changes from "./Changes.svelte";
   import Choices from "./Choices.svelte";
   import Composer from "./Composer.svelte";
   import Icon from "./Icon.svelte";
@@ -77,7 +78,7 @@
 
 <svelte:window onkeydowncapture={(e) => {
     // Under the list nobody sees what these would do.
-    if (styr.listing) return;
+    if (styr.listing || (e.target as Element).closest?.("dialog")) return;
     const page = { PageUp: -1, PageDown: 1 }[e.key];
     const edge = (e.target as HTMLTextAreaElement).value ? undefined : { Home: -1, End: 1 }[e.key];
     if (!page && !(edge && e.ctrlKey)) return;
@@ -123,6 +124,7 @@
     </div>
   {/if}
   {#if thread.state === "working" || (readyToSend && (working || ask))}<Now {thread} />{/if}
+  <Changes {thread} />
   <Composer blocked={!readyToSend || needsUpdate} name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
     {#snippet choices()}
       <Choices model={thread.model} mode={thread.mode} modelNow={thread.model_now} modeNow={thread.mode_now} onmodel={(model) => styr.change(thread.id, { model })} onmode={(mode) => styr.change(thread.id, { mode })} />
