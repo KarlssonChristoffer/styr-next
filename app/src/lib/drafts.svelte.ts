@@ -75,7 +75,7 @@ export function preserveConflict(id: string, leaving = false) {
     }
     if (localCopies[id]) return false;
     try {
-      checkpoint(copyKey(id), draft);
+      if (checkpoint(copyKey(id), draft) === false) return false;
     } catch (error) {
       // Keep the text separate from an earlier incomplete edit. Never offer
       // this as a complete draft when the pictures could not be saved.

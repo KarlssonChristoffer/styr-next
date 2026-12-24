@@ -582,17 +582,25 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
   } finally { await context.close(); }
 }
 
-async function checkCollected(page, token) {
+async function pictureKeys(page, token, seed = false) {
   const scope = require("node:crypto").createHash("sha256").update(token).digest("hex");
-  const count = await page.evaluate(scope => new Promise((resolve, reject) => {
+  return page.evaluate(({ scope, seed }) => new Promise((resolve, reject) => {
     const open = indexedDB.open("styr-pictures:" + scope);
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
-      const request = open.result.transaction("pictures").objectStore("pictures").count();
-      request.onsuccess = () => { open.result.close(); resolve(request.result); };
+      const tx = open.result.transaction("pictures", seed ? "readwrite" : "readonly");
+      const store = tx.objectStore("pictures");
+      if (seed) store.add("unused", "collection-control");
+      const keys = store.getAllKeys();
+      tx.oncomplete = () => { open.result.close(); resolve(keys.result); };
+      tx.onabort = () => reject(tx.error);
     };
-  }), scope);
-  assert.equal(count, 0, "Unused pictures should be collected when the sole tab reloads");
+  }), { scope, seed });
+}
+
+async function checkCollected(page, token) {
+  assert.deepEqual(await pictureKeys(page, token), [], "Unused pictures should be collected when the sole tab reloads");
+  assert.equal(await page.evaluate(() => Object.keys(localStorage).filter(k => k.includes(":picture-pin:")).length), 0);
 }
 
 // Two pages share a real origin, server, draft storage and Web Locks.
@@ -669,6 +677,35 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
     }
     const other = await open();
     assert.equal(await box(other).inputValue(), "shared");
+    // Make the collector the sole Styr document before returning to the
+    // original history entry. A new tab can inherit storage without its lock.
+    async function away(clone) {
+      let duplicate;
+      if (clone) {
+        const popup = a.waitForEvent("popup");
+        await a.evaluate(() => { window.open("about:blank", "_blank"); });
+        duplicate = await popup;
+      }
+      await a.goto("about:blank");
+      if (duplicate) {
+        await duplicate.goto(windowOrigin);
+        await duplicate.locator(".recovery img").waitFor();
+        await duplicate.getByRole("button", { name: "Dismiss local copy" }).click();
+        await duplicate.close();
+      }
+      // Space can return while the original is away. Force real collection,
+      // not just a successful reload with collection suspended at quota.
+      if (!clone) await other.evaluate(() => Object.keys(localStorage)
+        .filter(k => k.startsWith("fill-")).forEach(k => localStorage.removeItem(k)));
+      const before = await pictureKeys(other, token, true);
+      assert(before.includes("collection-control"));
+      await other.reload();
+      await box(other).waitFor();
+      const after = await pictureKeys(other, token);
+      assert(!after.includes("collection-control"), "The other tab must actually collect unused pictures");
+      await a.goBack();
+      await box(a).waitFor();
+    }
     if (scenario === "resaved" || scenario === "full-3" || scenario === "full-5") {
       const key = await a.evaluate(id => Object.keys(localStorage).find(k => k.endsWith(":" + id)), id);
       const resume = scenario === "resaved";
@@ -701,16 +738,23 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
         await a.locator("main .composer input[type=file]").setInputFiles({ name: "new.gif", mimeType: "image/gif", buffer: bytes });
         await a.locator(".images img").waitFor();
         await a.getByText("Draft not saved", { exact: true }).waitFor();
-        await a.reload();
-        await box(a).waitFor();
+        await away(false);
         const copy = text => a.locator(".recovery").filter({hasText: text});
         assert.equal(await copy("second interruption").count(), 1, "Keep second text even at quota");
         for (const [label, expected] of [["earlier interruption", image(3)], ["second interruption", bytes]]) {
+          assert.equal(await copy(label).locator("img").count(), 1, "Missing " + label);
           assert(await copy(label).locator("img").evaluate((el, data) => el.src.endsWith(data), expected.toString("base64")));
         }
         assert.equal(await box(a).inputValue(), "shared");
         assert(await a.locator("main button.send").isDisabled());
         assert.equal(posts, 0);
+        await other.close();
+        for (const label of ["earlier interruption", "second interruption"]) {
+          await copy(label).getByRole("button", { name: "Dismiss local copy" }).click();
+        }
+        await a.reload();
+        await box(a).waitFor();
+        await checkCollected(a, token);
       }
       return;
     }
@@ -800,7 +844,16 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
     if (scenario === "quota") await fillSession(a);
     await box(a).fill("local version");
     const racing = scenario === "pin-race" || scenario === "pin-immediate";
-    const big = scenario === "large-copy" || racing;
+    const big = scenario === "large-copy" || scenario === "away" || scenario === "blocked-pin" || racing;
+    if (scenario === "blocked-pin") {
+      await a.evaluate(() => {
+        const set = Storage.prototype.setItem;
+        Storage.prototype.setItem = function(k, v) {
+          if (this === localStorage && k.includes(":picture-pin:")) throw new DOMException("full", "QuotaExceededError");
+          set.call(this, k, v);
+        };
+      });
+    }
     if (scenario === "pin-race") {
       // Hold even the first request across the keystroke and pagehide.
       await a.evaluate(() => {
@@ -814,6 +867,25 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
     if (big) {
       const key = await a.evaluate(id => Object.keys(sessionStorage).find(k => k.endsWith(":copy:" + id)), id);
       await a.waitForFunction(k => JSON.parse(sessionStorage[k]).images.length === 1, key);
+      if (scenario === "blocked-pin") {
+        await a.getByText(/could not save your latest edits/i).waitFor();
+        assert(await a.locator("main button.send").isDisabled());
+        assert.equal(posts, 0);
+        return;
+      }
+      if (scenario === "away") {
+        await a.reload();
+        await a.locator(".recovery img").waitFor();
+        await away(true);
+        assert.equal(await a.locator(".recovery img").count(), 1, "Inactive original lost its picture");
+        assert(await a.locator(".recovery img").evaluate((el, data) => el.src.endsWith(data), bytes.toString("base64")));
+        await other.close();
+        await a.getByRole("button", { name: "Dismiss local copy" }).click();
+        await a.reload();
+        await box(a).waitFor();
+        await checkCollected(a, token);
+        return;
+      }
       if (racing) {
         await other.close();
         await box(a).press("x");
@@ -821,8 +893,6 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
         await a.getByRole("button", { name: "Dismiss local copy" }).click();
         await a.reload();
         await box(a).waitFor();
-        const remaining = await a.evaluate(() => Object.keys(localStorage).filter(k => k.includes(":picture-pin:")).length);
-        assert.equal(remaining, 0, "Dismissed picture still pinned");
         await checkCollected(a, token);
         return;
       }
@@ -1588,7 +1658,7 @@ async function runEngine(name, engine) {
       try {
         if (process.argv.includes("--tab-pictures")) {
           await competingDrafts(browser, server, cwd, "resume");
-          for (const scenario of ["resaved", "full-3", "full-5", "pin-race", "pin-immediate"]) {
+          for (const scenario of ["resaved", "full-3", "full-5", "away", "blocked-pin", "pin-race", "pin-immediate"]) {
             console.log(name, scenario);
             await competingDrafts(browser, server, cwd, scenario);
           }
