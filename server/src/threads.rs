@@ -24,6 +24,8 @@ const UNCONFIRMED: &str = "Styr could not confirm delivery of your answer.";
 pub const PICTURES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const LONG_TEXT: usize = 20_000;
 const LONG_OUTPUT: usize = 12_000;
+/// Finished messages still remembered while the engine is not known to have read a reply sent before them.
+const FINISHED_KEPT: usize = 32;
 
 /// The latest reply under one request ID, from the user or from Styr itself. Only the engine knows when it has read it.
 struct Reply {
@@ -2132,6 +2134,108 @@ mod tests {
         assert_eq!(left("before second", "started"), ["second"]);
         assert_eq!(left("last", "cancelled"), ["second"]);
         assert_eq!(left("last", "queued"), [""; 0]);
+        Ok(())
+    }
+
+    /// A thread with an engine that says only what the test makes it say.
+    async fn with_silent_engine(path: &std::path::Path) -> Result<(Arc<Threads>, Arc<Mutex<Live>>, String, impl Send + use<>)> {
+        let hub = Threads::new(Store::open(path)?)?;
+        let folder = tempfile::tempdir()?;
+        let cwd = folder.path().to_string_lossy().to_string();
+        hub.trust(&cwd)?;
+        let id = hub.create(&cwd, None, None, false, "test").await?.id;
+        folder.close()?; // Nothing may start there.
+        let handle = hub.get(&id)?;
+        let (proc, line) = Proc::never_reads();
+        {
+            let mut live = handle.lock().await;
+            (live.run, live.proc) = (7, Some(proc));
+        }
+        Ok((hub, handle, id, line))
+    }
+
+    fn message_state(uuid: &str, state: &str) -> Value {
+        json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": state })
+    }
+
+    /// An engine may finish a message without ever saying that it queued or started it. It lives for many turns, so what is
+    /// remembered about such messages must not grow with them.
+    #[tokio::test]
+    async fn finished_messages_are_not_remembered_forever() -> Result<()> {
+        for state in ["completed", "cancelled"] {
+            for turns in [1, 100] {
+                for unread_reply in [false, true] {
+                    let case = format!("{state}, {turns} turns, unread reply: {unread_reply}");
+                    let dir = tempfile::tempdir()?;
+                    let (hub, handle, id, _line) = with_silent_engine(&dir.path().join("test.db")).await?;
+                    if unread_reply {
+                        handle.lock().await.reply("shared", json!({}));
+                    }
+                    let mut most = 0;
+                    for _ in 0..turns {
+                        hub.on_line(&mut *handle.lock().await, &json!({ "type": "system", "subtype": "init" }));
+                        for _ in 0..200 / turns {
+                            let uuid = uuid::Uuid::new_v4().to_string();
+                            hub.send(&id, &uuid, "hello", vec![]).await?;
+                            let mut live = handle.lock().await;
+                            hub.on_line(&mut live, &message_state(&uuid, state));
+                            assert!(live.sent.is_empty(), "{case}");
+                            most = most.max(live.after_reply.len());
+                        }
+                        hub.on_line(&mut *handle.lock().await, &json!({ "type": "result", "subtype": "success" }));
+                    }
+                    // Without an unread reply there is nothing a late word about them could tell.
+                    let room = if unread_reply { FINISHED_KEPT } else { 0 };
+                    assert_eq!(most, room, "{case}");
+                    assert_eq!(handle.lock().await.replies.len(), usize::from(unread_reply), "{case}: finishing is no receipt");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Forgetting a finished message never frees an ID, and a late word about one still remembered counts as before.
+    #[tokio::test]
+    async fn a_late_word_about_a_finished_message_still_counts() -> Result<()> {
+        for state in ["completed", "cancelled"] {
+            for late in ["queued", "started"] {
+                let dir = tempfile::tempdir()?;
+                let (hub, handle, id, _line) = with_silent_engine(&dir.path().join("test.db")).await?;
+                handle.lock().await.reply("first", json!({}));
+                let mut uuids = vec![];
+                for n in 0..FINISHED_KEPT + 2 {
+                    if n == FINISHED_KEPT + 1 {
+                        handle.lock().await.reply("second", json!({}));
+                    }
+                    let uuid = uuid::Uuid::new_v4().to_string();
+                    hub.send(&id, &uuid, "hello", vec![]).await?;
+                    uuids.push(uuid);
+                }
+                // Not finished, so never forgotten however many others are.
+                let waiting = uuid::Uuid::new_v4().to_string();
+                hub.send(&id, &waiting, "hello", vec![]).await?;
+                handle.lock().await.reply("third", json!({}));
+                let mut live = handle.lock().await;
+                for uuid in &uuids {
+                    // Said twice, it still takes only one place.
+                    hub.on_line(&mut live, &message_state(uuid, state));
+                    hub.on_line(&mut live, &message_state(uuid, state));
+                }
+                assert_eq!(live.after_reply.len(), FINISHED_KEPT + 1);
+                let mut left = |uuid: &str| {
+                    hub.on_line(&mut live, &message_state(uuid, late));
+                    let mut ids: Vec<_> = live.replies.keys().cloned().collect();
+                    ids.sort();
+                    (ids.join(" "), live.after_reply.len())
+                };
+                // The oldest gives way first. The next word from the agent about a later message frees the ID instead.
+                assert_eq!(left(&uuids[0]), ("first second third".into(), FINISHED_KEPT + 1));
+                // Sent after the first reply only. The others like it have nothing more to tell.
+                assert_eq!(left(&uuids[FINISHED_KEPT]), ("second third".into(), 2));
+                assert_eq!(left(&uuids[FINISHED_KEPT + 1]), ("third".into(), 1));
+                assert_eq!(left(&waiting), ("third".into(), 0));
+            }
+        }
         Ok(())
     }
 
