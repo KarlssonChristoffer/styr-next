@@ -25,7 +25,9 @@ with [3939250c](https://github.com/KarlssonChristoffer/styr-next/tree/3939250ca7
 Tauri's default feature `compression` packs the window's files with Brotli inside the program and unpacks them when they are read.
 `shell/Cargo.toml` now lists Tauri's other default features by name and leaves that one out. `brotli`, `brotli-decompressor`,
 `alloc-stdlib` and `alloc-no-stdlib` are gone from the program, the build and the lockfile, also on macOS and Linux. No version changed.
-Because the list is explicit, check it against Tauri's defaults when Tauri is updated.
+The Windows shell test stops on every Tauri version change, even if the defaults stayed the same. Before updating the reviewed
+version in `shell/src/main.rs`, compare `features.default` for `tauri` in `cargo metadata --locked --format-version 1` with
+`shell/Cargo.toml` and `tests/package.test.mjs`. Only `compression` should be missing.
 
 **The cost is a slightly larger program.** The window's files are about 0.6 MB. The Linux release build of `styr` grew from 11,135,144 to
 11,260,456 bytes, about 1 percent. Compressed with xz it shrank from 2,871,236 to 2,778,604 bytes. The Windows installer was not measured.
