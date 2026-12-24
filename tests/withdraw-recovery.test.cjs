@@ -1811,11 +1811,11 @@ async function runEngine(name, engine) {
         }
         if (mode === "--narrow") {
           const { id } = await api("threads", { cwd, text: "lov", images: [], uuid: crypto.randomUUID() });
-          const page = await browser.newPage();
+          const page = await browser.newPage({ hasTouch: true });
           page.setDefaultTimeout(5000);
           await serve(page.context(), [origin]);
           await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
-          await require("./narrow-window.test.cjs")(page, api, id);
+          await require("./narrow-window.test.cjs")(page, api, id, cwd);
           console.log(name, "narrow permissions passed");
           return;
         }

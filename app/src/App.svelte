@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { flushSync } from "svelte";
+  import { MediaQuery } from "svelte/reactivity";
   import { checkpointDrafts } from "./lib/drafts.svelte";
   import { styr } from "./lib/styr.svelte";
-  import { byNeed, shelf } from "./lib/words";
+  import { asksUser, byNeed, shelf } from "./lib/words";
   import List from "./parts/List.svelte";
   import NewThread from "./parts/NewThread.svelte";
   import Thread from "./parts/Thread.svelte";
@@ -23,28 +25,80 @@
     document.title = waiting ? `(${waiting}) Styr` : "Styr";
   });
 
+  // Beside the 232px list the chat keeps at least 320px. Below that they take turns. Same width as in the styles.
+  const narrow = new MediaQuery("width < 552px");
+  let bar = $state<HTMLElement>();
+  /** The preview hides the bar, since it has a switch of its own. */
+  const alternates = () => narrow.current && !!bar && getComputedStyle(bar).display !== "none";
+  const others = $derived(styr.list.filter((t) => asksUser(t) && (styr.listing || t.id !== styr.current)).length);
+  let shownAt = -Infinity;
+  let holding = false;
+  function toList() {
+    holding = true;
+    flushSync(() => styr.show(true));
+    document.querySelector<HTMLElement>("nav .here")?.focus();
+  }
+  function toChat() {
+    if (!styr.listing) return;
+    holding = true;
+    flushSync(() => styr.show(false));
+    // An open question keeps its place in a low window instead of giving way to the message box.
+    document.querySelector<HTMLElement>("main textarea")?.focus({ preventScroll: true });
+    shownAt = performance.now();
+  }
+  // Whichever pane has the keyboard stays when the window narrows. A wide one shows both. Decided before either is
+  // hidden, since that takes the focus away.
+  $effect.pre(() => {
+    if (!narrow.current) styr.show(false);
+    else if (alternates() && document.activeElement?.closest("nav")) styr.show(true);
+  });
+  const stop = (e: Event) => (e.preventDefault(), e.stopImmediatePropagation());
+  /** What was meant for the list must not reach the chat behind it: a held key, a second Enter or Esc, or a double click. */
+  const early = (e: Event) => !styr.listing && e.timeStamp - shownAt < 400;
+  function guardKey(e: KeyboardEvent) {
+    if (!e.repeat) holding = false;
+    const acts = e.key === "Enter" || e.key === "Escape";
+    if ((holding && (acts || e.key === " ")) || (acts && early(e))) return stop(e);
+    if (styr.listing && e.key === "Escape" && !(e.target instanceof HTMLInputElement)) {
+      stop(e);
+      toChat();
+    }
+  }
+  function guardClick(e: MouseEvent) {
+    if (early(e) && (e.target as Element).closest("main")) stop(e);
+  }
+
   function key(e: KeyboardEvent) {
+    // Letters go to the message box. While the list covers it, they go to the search.
+    if (styr.listing && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1 && e.key !== " " && !(e.target instanceof HTMLInputElement)) list?.find();
     if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
     if (e.key === "n") styr.open(null);
-    else if (e.key === "k") list?.find();
-    else if (e.key === "j") styr.nextWaiting();
+    else if (e.key === "k") {
+      if (alternates()) flushSync(() => styr.show(true));
+      list?.find();
+    } else if (e.key === "j") styr.nextWaiting();
     else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       const order = (["you", "working", "rest"] as const).flatMap((s) => styr.list.filter((t) => shelf(t) === s).sort(s === "you" ? byNeed : () => 0));
       const at = order.findIndex((t) => t.id === styr.current);
       const next = order[at < 0 ? 0 : at + (e.key === "ArrowDown" ? 1 : -1)];
       if (next) styr.open(next.id);
     } else return;
+    if (e.key !== "k") toChat();
     e.preventDefault();
   }
 </script>
 
-<svelte:window onkeydown={key} onpagehide={checkpointDrafts} />
+<svelte:window onkeydowncapture={guardKey} onkeyupcapture={() => (holding = false)} onclickcapture={guardClick} onkeydown={key} onpagehide={checkpointDrafts} />
 
 {#if styr.problem}
   <p class="problem">{styr.problem}</p>
 {:else}
-  <div class="app">
-    <List bind:this={list} />
+  <div class={["app", { listing: styr.listing }]}>
+    <div class="switch" bind:this={bar}>
+      <button onclick={() => (styr.listing ? toChat() : toList())} aria-describedby="waiting">{styr.listing ? "Chat" : "Threads"}</button>
+      <span id="waiting">{#if others}<i></i>{others} {styr.listing || !styr.current ? "" : others === 1 ? "other " : "others "}waiting{/if}</span>
+    </div>
+    <List bind:this={list} covered={narrow.current && !styr.listing} onchat={toChat} />
     <main>
       {#if styr.thread}
         {#key styr.thread.id}<Thread thread={styr.thread} />{/key}
@@ -57,6 +111,20 @@
 <style>
   .app { display: flex; height: 100%; }
   main { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; }
+  .switch { display: none; }
+  @media (width < 552px) {
+    .app { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
+    .switch { display: flex; align-items: center; justify-content: space-between; padding: 0 16px 0 8px; background: var(--side); border-bottom: 1px solid var(--line); font-size: 13px; color: var(--text-2); }
+    .switch button { height: 28px; padding: 0 8px; color: var(--accent); font-weight: 500; }
+    .switch button:focus-visible { outline-offset: -2px; }
+    .switch span { display: flex; align-items: center; gap: 6px; }
+    .switch i { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); }
+    /* Both panes keep their size, so neither loses its place while the other one covers it. */
+    .app > :global(nav), main { grid-area: 2 / 1; }
+    main { min-height: 0; overflow-y: auto; }
+    .listing main { visibility: hidden; }
+    .listing .lost { visibility: visible; }
+  }
   .problem { display: grid; place-items: center; height: 100%; padding: 32px; text-align: center; color: var(--text-2); }
   .wait { margin: auto; color: var(--muted); animation: late 0.3s 0.4s both; }
   @keyframes late { from { opacity: 0; } }

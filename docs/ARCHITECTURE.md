@@ -93,7 +93,7 @@ When an ask is gone, a saved answer records an attempt only. Show the choice or 
 A tool row uses the past tense only for a tool that finished, and the present only while it runs. Pending, denied, stopped and failed tools use the neutral form (“Run npm test · you denied”), because the engine's error alone does not tell whether anything happened. A collapsed group describes its finished steps and counts the others by state. If none finished it says how many steps there were. No question records when it was answered, so a tool row omits its time whenever a question could have been waiting during it, including one from another tool or a subagent. A written refusal names its command when no tool row does.
 
 ## Reading the window
-<!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/deny-reflow.test.cjs, tests/take-back.test.cjs, tests/reply-redraw.test.cjs, tests/reading-jump.test.cjs, tests/queued-group.test.cjs, tests/interrupt-focus.test.cjs, tests/decision-race.test.cjs -->
+<!-- covers: app/src/App.svelte, app/src/app.css, app/src/parts/, tests/narrow-window.test.cjs, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/deny-reflow.test.cjs, tests/take-back.test.cjs, tests/reply-redraw.test.cjs, tests/reading-jump.test.cjs, tests/queued-group.test.cjs, tests/interrupt-focus.test.cjs, tests/decision-race.test.cjs -->
 
 The window and sample preview use English even with a Swedish browser locale. Dates and times use en-GB in the device's time zone. Keep agent output, command descriptions and user messages in their original language. A message matching the retry prompt still shows its text and images. Permission scope describes what choosing “Allow in this thread” would grant before the user decides. Both Swedish and English server messages identify a pending queue warning or an unexpected Claude Code exit.
 
@@ -106,6 +106,10 @@ When switching threads, the window remembers the first displayed row, the expand
 Only rows with pictures watch for late image resizing. If a row was above the viewport and changes height at the same width, the window adds the height difference to the current scroll position. This respects wheel movement between images. At the end, normal reply following takes precedence.
 
 Transcript.svelte reuses single rows by item identity and checks completed text for blanks only when it changes. Whole-item replacements get fresh rows. Tool groups, permissions and queue order still follow the full history. Reply.svelte derives its `text` and `done` props before using them, so only a reply whose text or state changed is parsed and sanitized again.
+
+Below 552 CSS pixels, such as the minimum 760 × 480 window at 150% or 200% zoom, the thread list and the chat take turns in the whole window. A bar above them has one button, Threads or Chat, and says how many threads wait for the user. App.svelte decides which pane shows, and `styr.listing` is true while the list covers the chat. The covered pane keeps its size and is only made invisible, because removing it from the layout would lose its scroll position and the saved reading place. An answer that ends under the list counts as read only once the chat is back. The list opens at the current thread, Ctrl+K opens its search and typed letters go there. Choosing a thread, Escape, Ctrl+N, Ctrl+J and Ctrl+arrows lead to the chat with focus in the message box. In the search field the arrow keys still move among the matches. If the window narrows while focus is in the list, the list stays. Notices normally shown in the list appear over the top of the chat.
+
+Nothing meant for the list may reach the chat behind it, since Allow, Deny and Stop can end up under the pointer. For 400 ms after the chat returns, the window ignores clicks in it as well as Enter and Escape. A held key does nothing until it is released. A choice marked before the list opened is forgotten. While the list covers the chat, Escape cannot stop the agent and Ctrl+E cannot archive the thread. When such a window is also below 400 pixels high, the chat scrolls as one page and opens with the request and all its answers in view if they fit. Enter first reveals a marked answer that has scrolled out of sight. The sample preview has its own switch at 760 pixels, so tools/preview/demo.css hides this bar and its layout there.
 
 Take back restores a queued or failed message to the composer after a successful withdrawal. Remove discards a local outbox entry. Only the original queue warning for this thread clears when the last waiting message is withdrawn.
 
@@ -203,6 +207,8 @@ All five probes intercept HTTP and WebSocket traffic. Real-server withdrawal rec
 
 Set `SHOTS` to a temporary file prefix for Chrome screenshots of the window fixtures and approval views in all three engines.
 These probes cannot certify native behavior, connectivity or authentication.
+
+Run `node tests/withdraw-recovery.test.cjs --narrow` with a built window, the debug server and the fake agent. It checks the ordinary window at the minimum size, at the sizes that 150% and 200% zoom give and on both sides of the 552 pixel limit. It reaches every answer, reason and command by mouse, touch and keyboard, tries double clicks and held keys on the way back from the list, and then denies one request.
 
 Run `node tests/deny-reflow.test.cjs` separately with the same workshop build and NODE_PATH. This probe narrows the permission controls a pixel at a time and checks that focus never moves or resizes a button, then presses Deny where it only just wraps. It covers two and three buttons.
 

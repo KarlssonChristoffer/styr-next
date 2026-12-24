@@ -62,6 +62,10 @@ class Styr {
   rememberPlace?: () => void;
   /** Words to go to in the thread that opens, after a search. */
   seek = $state("");
+  /** A narrow window has room for one pane at a time. True while the list covers the chat. */
+  listing = $state(false);
+  /** The open thread, when its end came on the screen under the list. */
+  #covered: string | null = null;
   toast = $state<{ text: string; undo?: () => void; archiveQueue?: { thread: string; withdrawn: string[] } } | null>(null);
 
   thread = $derived(this.current ? this.threads[this.current] : undefined);
@@ -414,8 +418,20 @@ class Styr {
   seen() {
     const t = this.thread;
     if (!t?.unread) return;
+    if (this.listing) {
+      this.#covered = t.id;
+      return;
+    }
     t.unread = false;
     void this.call("PATCH", `/api/threads/${t.id}`, { seen: true }).catch(() => {});
+  }
+
+  /** Shows the list or the chat in a narrow window. */
+  show(list: boolean) {
+    this.listing = list;
+    const covered = this.#covered;
+    this.#covered = null;
+    if (!list && covered && covered === this.current) this.seen();
   }
 
   /** Whether the user has said that agents may start in a folder, and whether it has git. Null when nobody could answer. */

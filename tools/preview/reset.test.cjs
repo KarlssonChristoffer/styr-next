@@ -21,6 +21,9 @@ async function resetHint(page) {
     }, { zoom, font });
     await page.setViewportSize({ width, height });
     const narrow = width <= 760;
+    // The window has a switch of its own below 552 pixels. Two would disagree about which pane shows.
+    assert.equal(await page.locator(".app > .switch").isVisible(), false, "One switch at " + size);
+    assert.equal(await page.locator("#switch").isVisible(), narrow, "The preview's own switch at " + size);
     await page.locator(narrow ? "#switch" : "nav button.new").focus();
     await page.keyboard.press(narrow ? "Tab" : "Shift+Tab");
     assert(await button.evaluate(el => el === document.activeElement), "Reach Reset by keyboard at " + width);

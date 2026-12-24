@@ -70,12 +70,14 @@
 </script>
 
 <svelte:window onkeydowncapture={(e) => {
+    // Under the list nobody sees what these would do.
+    if (styr.listing) return;
     const page = { PageUp: -1, PageDown: 1 }[e.key];
     const edge = (e.target as HTMLTextAreaElement).value ? undefined : { Home: -1, End: 1 }[e.key];
     if (!page && !(edge && e.ctrlKey)) return;
     e.preventDefault();
     transcript.scroll(page ?? 0, edge ?? 0);
-  }} onkeydown={(e) => e.ctrlKey && e.key === "e" ? (e.preventDefault(), finish()) : e.key === "Escape" && !e.defaultPrevented && (readyToSend || thread.state === "working") && thread.state !== "idle" && thread.state !== "failed" && styr.stop(thread.id)} />
+  }} onkeydown={(e) => styr.listing ? undefined : e.ctrlKey && e.key === "e" ? (e.preventDefault(), finish()) : e.key === "Escape" && !e.defaultPrevented && (readyToSend || thread.state === "working") && thread.state !== "idle" && thread.state !== "failed" && styr.stop(thread.id)} />
 
 <header>
   <div class="names">
@@ -153,5 +155,13 @@
     header p { margin-top: 0; }
     h1 { font-size: 16px; }
     .foot { max-width: calc(var(--column) + 32px); padding: 0 16px 8px; }
+  }
+  /* Zoomed in, a panel within the chat would hide some of the answers. Let the chat scroll as one page instead. */
+  @media (width < 552px) and (height < 400px) {
+    header { padding-block: 4px; }
+    .names { display: flex; align-items: center; gap: 12px; }
+    .names p { flex: none; max-width: 50%; }
+    .talk { min-height: 72px; }
+    .decision { max-height: none; }
   }
 </style>
