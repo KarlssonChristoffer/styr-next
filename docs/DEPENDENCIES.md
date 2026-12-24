@@ -2,11 +2,19 @@
 <!-- för: Christoffer -->
 <!-- covers: Cargo.toml, Cargo.lock, server/Cargo.toml, shell/Cargo.toml, server/src/, server/tests/, shell/src/, shell/build.rs, app/package.json, app/package-lock.json, app/src/, app/vite.config.ts, app/tsconfig.json, build.sh -->
 
-**Samla först WebSocket-testerna på version 0.29.** Det bör ta bort tre paketversioner från testbygget. Jag hittade inget helt oanvänt direkt paket som kan strykas ur dagens manifest utan följdändringar. För själva servern är nästa lilla steg att begränsa användningen av `futures`. Inga paket, manifest, låsfiler eller program har ändrats i granskningen.
+## Utfall på Windows x64 den 24 december 2026
+
+**Servern och testerna använder nu samma WebSocket-version, 0.29.0.** [Ändringen i #17](https://github.com/KarlssonChristoffer/styr-next/pull/17) ingår i [99773d97](https://github.com/KarlssonChristoffer/styr-next/tree/99773d9786193af589dcc66e908139d9b49f9ad9). Jämfört med 09c2ad22 minskade antalet Rust-paketversioner som bara behövs för tester från 8 till 5. Tre försvann ur både Windows-trädet och låsfilen – `tokio-tungstenite` 0.27.0, `tungstenite` 0.27.0 och `utf-8` 0.7.6.
+
+Med [samma räknemetod](#så-kontrolleras-siffrorna) är de 203 ordinarie paketversionerna och de 90 som tillkommer vid bygge oförändrade. Med tester sjönk summan från 301 till **298**. Hela Cargo.lock gick från 497 till 494 externa poster. npm ligger kvar på 71 paketversioner för Windows x64.
+
+Installationsprogrammet levererar Styrs fönster och server. Användaren installerar varken byggverktygen eller testpaketen separat. Räkningen säger inget om installationsfilens storlek.
+
+## Historisk jämförelse före #17
 
 Jämförelsen gäller [gamla Styr · 40c2655c](https://github.com/KarlssonChristoffer/styr/tree/40c2655cfdcb3600820be0a0338dea62e7315362) och [styr-next · 09c2ad22](https://github.com/KarlssonChristoffer/styr-next/tree/09c2ad22c706939c0001123ae805112ece4fd8e1) på Windows x64 med MSVC. Gamla Styr hade fler uppgifter. En del av minskningen kommer av att dessa funktioner har lämnats utanför [nya Styrs mål](PROJECT.md).
 
-## Hur många paket behöver vi följa?
+### Hur många paket behövde vi följa?
 
 Direkta paket är de projektet själv väljer. Indirekta paket kommer med dem. Tabellen räknar varje externt namn och version en gång inom respektive ekosystem. En version som både programmet och testerna använder räknas till programmet.
 
@@ -35,7 +43,7 @@ Servern ensam går från 239 till 96 ordinarie paketversioner (`hubd` och `styrd
 
 npm beskriver hur appen byggs. Svelte är exempelvis deklarerat som utvecklingsverktyg men används i fönstret. Den enda indirekta posten under dependencies i nya appen är typdefinitioner, `@types/trusted-types` via DOMPurify. De två platserna för `magic-string` 1.5.3 räknas som en version. Gamla appen hade motsvarande dubblering för `obug` 3.0.0.
 
-## Vad försvann och vad används fortfarande?
+### Vad försvann och vad användes fortfarande?
 
 - **Server.** Direktkontakt med Claude Code ersätter behovet av agent-client-protocol. Bland de gamla direkta valen finns även terminalhantering, nyckelring, kalkylblad, QR-koder, systemstatistik och loggverktyg. Nya servern använder anyhow för fel, axum och tower-http för API och åtkomst från fönstret, tokio och futures för asynkront arbete, rusqlite med inbyggd SQLite för historik, serde och serde_json för data, base64 för bilder samt uuid för identifierare och slumpvärden. Både v4 och v7 används.
 - **Skal.** Tauri, dialog och aviseringar används i `shell/src/main.rs`. serde_json används av både skal och server. Därför ger elva direkta val i servern och fem i skalet femton unika. tauri-build är det direkta byggberoendet i båda generationerna. Det registrerar bland annat tillåtna kommandon i `shell/build.rs`.
@@ -45,9 +53,9 @@ npm beskriver hur appen byggs. Svelte är exempelvis deklarerat som utvecklingsv
 - **Servertester.** reqwest används som HTTP-klient, tempfile isolerar provdata och tokio-tungstenite ansluter en provklient. I gamla Styr var både reqwest och tokio-tungstenite direkta ordinarie beroenden. Att testkolumnen växer beror delvis på den flytten. Övriga fem tillkommande versioner i nya testträdet är ipnet, try-lock, want, tungstenite 0.27 och utf-8.
 - **Utanför pakethanterarna.** Windows-fönstret behöver WebView2. Claude Code kör själva arbetet. Git och gh används för projekt- och PR-information, OpenSSH för fjärrtrådar. Playwright används separat i webbläsarprovet. De ingår inte som egna poster i tabellernas summering av projektpaket.
 
-## Rekommenderad ordning
+## Historiska rekommendationer för 09c2ad22
 
-### 1. Ta bort det äldre WebSocket-spåret i testerna
+### 1. Ta bort det äldre WebSocket-spåret i testerna (genomfört i #17)
 
 Axum drar redan in tokio-tungstenite 0.29.0 med anslutning och handskakning. `server/Cargo.toml` väljer 0.27 till testerna. I Windows-trädet kommer utf-8 0.7.6 enbart via tungstenite 0.27.0 och tokio-tungstenite 0.27.0. Behåll testets direkta deklaration men rikta den mot 0.29. Ingen ändring av serverns kommunikation behövs för det.
 
@@ -77,4 +85,4 @@ cargo tree --locked --target x86_64-pc-windows-msvc --workspace --prefix none -e
 
 Räkna unika par av de första två orden per paketlinje efter att arbetsytans egna paket tagits bort. Skillnaden mellan mängderna ger tillkommande bygg- respektive testpaket. Jämför sista mängden med externa poster i Cargo.lock. För npm, läs `packages` i `app/package-lock.json`, hoppa över roten, välj poster som tillåter win32 och x64 enligt os och cpu, dela efter dev och räkna unika paketnamn efter sista node_modules/ tillsammans med version. Valfria kompatibla poster ingår. Det är en inventering av låst urval, ingen mätning av installerad storlek.
 
-På nya basen gick paketkontrollen, appens typkontroll, 46 apptester, produktionsbygget av appen, 16 Rust-bibliotekstester, två SSH-tester med provdata, återställningsprovet och Clippy igenom på Windows. Ett valfritt prestandaprov var avstängt. Inget installationspaket byggdes. Gamla Styr lästes enbart för jämförelsen.
+Vid den ursprungliga jämförelsen på 09c2ad22 gick paketkontrollen, appens typkontroll, 46 apptester, produktionsbygget av appen, 16 Rust-bibliotekstester, två SSH-tester med provdata, återställningsprovet och Clippy igenom på Windows. Ett valfritt prestandaprov var avstängt. Inget installationspaket byggdes. Gamla Styr lästes enbart för jämförelsen.
