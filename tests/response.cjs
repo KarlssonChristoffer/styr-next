@@ -13,6 +13,18 @@ function instrument() {
   document.addEventListener("click", e => {
     if (!trial || !e.target.closest(trial.type === "send" ? "button.send" : "button.thread")) return;
     trial.start = e.timeStamp;
+    if (trial.type !== "switch") return;
+    const active = trial;
+    function inspect() {
+      if (trial !== active) return;
+      const box = view.querySelector(".composer textarea");
+      if (box?.getClientRects().length) {
+        if (box.value && box.value !== "Draft " + active.text) window.times.wrongDraft = true;
+        if (box.value === "Draft " + active.text) window.times.correctDraft = true;
+      }
+      requestAnimationFrame(inspect);
+    }
+    requestAnimationFrame(inspect);
   }, true);
   new MutationObserver(() => {
     if (!trial?.start) return;
@@ -69,9 +81,9 @@ module.exports = async function measure(browser, { api, token, origin }, cwd, wi
     page.setDefaultTimeout(8000);
     const errors = [];
     page.on("pageerror", e => errors.push(e.name));
-    let reads = 0;
+    const reads = [];
     page.on("request", r => {
-      if (r.method() === "GET" && /\/api\/threads\/[^/?]+$/.test(r.url())) reads++;
+      if (r.method() === "GET" && /\/api\/threads\/[^/?]+$/.test(r.url())) reads.push(new URL(r.url()).pathname.split("/").pop());
     });
     let last = 0;
     page.on("websocket", ws => ws.on("framereceived", ({ payload }) => {
@@ -85,20 +97,31 @@ module.exports = async function measure(browser, { api, token, origin }, cwd, wi
       for (let i = 0; i < 150 && Date.now() - last > 100; i++) await sleep(20);
       assert(Date.now() - last <= 100, "Missing background stream");
     }
-    stage = "preload";
-    await page.addInitScript(id => localStorage.open = id, ids[0]);
-    await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+    const scope = require("node:crypto").createHash("sha256").update(token).digest("hex");
+    await page.addInitScript(({ ids, scope }) => {
+      if (location.protocol !== "http:") return;
+      localStorage.open = ids[0];
+      ids.forEach((id, i) => {
+        localStorage["thread-draft:" + scope + ":" + id] = JSON.stringify({
+          text: "Draft Bench " + String(i).padStart(2, "0"), images: [], pending: [], revision: crypto.randomUUID()
+        });
+      });
+    }, { ids, scope });
     const select = i => page.locator("nav button.thread").filter({ hasText: title(i) });
-    await page.locator(".view .row.answer").first().waitFor();
-    await page.evaluate(() => document.fonts.ready);
-    for (const i of [1, 2, 0]) {
-      await select(i).click();
-      await page.locator(".view .mine .box p").filter({ hasText: title(i) }).waitFor();
-    }
-    await page.evaluate(instrument);
-    // Warm threads 0 and 1 are kept short. Sends accumulate separately in 2 and 3.
     const search = page.getByLabel("Search threads");
     for (const filter of [false, true]) {
+      stage = "preload";
+      if (filter) await page.goto("about:blank");
+      reads.length = 0;
+      last = 0;
+      await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+      await page.locator(".view .row.answer").first().waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      for (const i of [1, 2, 0]) {
+        await select(i).click();
+        await page.locator(".view .mine .box p").filter({ hasText: title(i) }).waitFor();
+      }
+      await page.evaluate(instrument);
       if (filter) {
         const found = page.waitForResponse(r => r.url().includes("/api/search?") && r.status() === 200);
         await search.fill("Bench");
@@ -106,19 +129,30 @@ module.exports = async function measure(browser, { api, token, origin }, cwd, wi
         await sleep(100);
       }
       const suffix = filter ? "filtered" : "unfiltered";
-      const times = [];
-      const before = reads;
-      for (let i = 0; i < 10; i++) {
-        const target = i % 2 ? 0 : 1;
-        stage = "switch " + suffix + " " + i;
-        await streaming();
-        await page.evaluate(value => window.arm("switch", value), title(target));
-        await select(target).click();
-        await page.waitForFunction(() => window.times.own !== undefined);
-        times.push(await page.evaluate(() => window.times.own));
+      for (const cold of [true, false]) {
+        const label = (cold ? "cold " : "warm ") + suffix;
+        const times = [];
+        for (let i = 0; i < 10; i++) {
+          const target = cold ? 4 + i : (i % 2 ? 0 : 1);
+          stage = label + " " + i;
+          await streaming();
+          const id = String(ids[target]);
+          assert.equal(reads.includes(id), !cold, "Unexpected history before switch");
+          const before = reads.length;
+          await page.evaluate(value => window.arm("switch", value), title(target));
+          await select(target).click();
+          await page.waitForFunction(() => window.times.own !== undefined && window.times.correctDraft);
+          const sample = await page.evaluate(() => {
+            const result = window.times;
+            window.arm("idle", "");
+            return result;
+          });
+          assert(!sample.wrongDraft, "Another draft appeared during switch");
+          assert.deepEqual(reads.slice(before), cold ? [id] : []);
+          times.push(sample.own);
+        }
+        report(label, times);
       }
-      assert.equal(reads, before, "A switch fetched cold history");
-      report("switch " + suffix, times);
       const target = filter ? 3 : 2;
       await select(target).click();
       await page.locator(".view .mine .box p").filter({ hasText: title(target) }).waitFor();
