@@ -599,9 +599,10 @@ const { chromium } = playwright();
 const orders = ["fresh", "clone-only", "original-only", "original-first", "clone-first", "reset",
   "address", "address-clone", "later", "live", "older-tab", "mixed", "mixed-back", "full", "full-new", "running", "running-two", "three", "cycles", "interrupted", "opened", "growth"];
 // Optional filters let independent cases run in separate processes.
-const [wanted, room] = process.argv.slice(2);
-if ((wanted && !orders.includes(wanted)) || (room && !["normal", "crowded"].includes(room))) {
-  console.error("Usage: node tests/duplicate-picture.cjs [" + orders.join("|") + "] [normal|crowded]");
+const rooms = ["normal", "crowded"], args = process.argv.slice(2);
+const [wanted, room] = rooms.includes(args[0]) ? [undefined, ...args] : args;
+if (args.length > (wanted ? 2 : 1) || (wanted && !orders.includes(wanted)) || (room && !rooms.includes(room))) {
+  console.error("Usage: node tests/duplicate-picture.cjs [" + orders.join("|") + "] [" + rooms.join("|") + "]");
   process.exit(2);
 }
 const needsOlder = order => order.startsWith("mixed") && !older;
@@ -613,8 +614,8 @@ if (wanted && needsOlder(wanted)) {
   const left = [false, true].flatMap(crowded => orders.map(order => [crowded, order]))
     .filter(([crowded, order]) => (!wanted || order === wanted) && (!room || crowded === (room === "crowded")));
   // Each case has a browser of its own.
-  await Promise.all(Array.from({ length: 3 }, async () => { while (left.length) await one(...left.shift()); }));
-  if (!process.exitCode) require("./probe-result.cjs")("duplicate-picture", "chrome");
+  await Promise.all(Array.from({ length: 2 }, async () => { while (left.length) await one(...left.shift()); }));
+  if (!process.exitCode) require("./probe-result.cjs")(["duplicate-picture", ...args].join("-"), "chrome");
   async function one(crowded, order) {
     if (needsOlder(order)) return console.log("SKIPPED", crowded ? "crowded" : "normal", order, "without OLDER_DIST");
     const dir = mkdtempSync(path.join(require("node:os").tmpdir(), "hub-styr-duplicate-"));

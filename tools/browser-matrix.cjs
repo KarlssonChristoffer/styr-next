@@ -18,7 +18,8 @@ const browsers = ["firefox", "chrome", "webkit"];
 
 // Slowest first, so that none of them is left to run alone at the end.
 const tests = [
-  ["tests/duplicate-picture.cjs", { only: "chrome", preview: true }],
+  ["tests/duplicate-picture.cjs crowded", { only: "chrome", preview: true }],
+  ["tests/duplicate-picture.cjs normal", { only: "chrome", preview: true }],
   ["tests/withdraw-recovery.test.cjs --tab-pictures"],
   ["tests/withdraw-recovery.test.cjs"],
   ["tests/withdraw-recovery.test.cjs --close"],
@@ -50,7 +51,7 @@ const tests = [
   ["tests/scroll-frames.test.cjs", { only: "chrome" }],
 ].map(([command, options]) => {
   const [file, ...args] = command.split(" ");
-  const name = (file.startsWith("tools/preview/") ? "preview-" : "") + path.basename(file).replace(/([.]test)?[.]cjs$/, "") + args.join("").replace("--", "-");
+  const name = (file.startsWith("tools/preview/") ? "preview-" : "") + path.basename(file).replace(/([.]test)?[.]cjs$/, "") + args.map(arg => "-" + arg.replace("--", "")).join("");
   return { command, file, args, name, ...options };
 });
 
@@ -139,8 +140,8 @@ async function matrix(wanted, scratch) {
       const ok = code === 0 && !late && ended;
       const why = late ? `, stopped after ${limit()} s` : code === 0 && !ended ? ", but it never reached its end" : "";
       console.log(`${ok ? "ok    " : "FAILED"} ${seconds.toFixed(1).padStart(6)} s  exit ${code}  ${test.name} ${browser}${why}`);
-      // What a passing test did not try is worth knowing. Of a failing one, everything is.
-      for (const line of ok ? lines.filter(line => line.startsWith("SKIPPED")) : lines) console.log("    " + line);
+      // What a passing test did not try is worth knowing, and that WebKit crashed under it. Of a failing one, everything is.
+      for (const line of ok ? lines.filter(line => /^SKIPPED|^WebKit's network process crashed/.test(line)) : lines) console.log("    " + line);
       if (!ok) failed.push(`${test.name} ${browser}`);
     }
   }));

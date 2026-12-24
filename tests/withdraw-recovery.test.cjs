@@ -1384,6 +1384,8 @@ async function closedAfterEnter(browser, { origin, token, api }, cwd, scenario) 
       const rows = await sent();
       assert.deepEqual(rows.map(i => i.text).sort(), expected);
       for (const row of rows) await checkPicture({ origin, token }, row, c);
+      // The server can have the message a moment before this window does.
+      await mine(page, "shared").first().waitFor();
       assert.equal(await mine(page, "shared").count(), 1);
       assert.equal(await box(page).inputValue(), "");
       if (scenario !== "real") {
