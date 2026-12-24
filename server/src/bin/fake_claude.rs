@@ -191,17 +191,25 @@ impl Fake {
     }
 
     /// Requests under one ID, in the order the message says, and replies read only where it says `read`. `result` ends the
-    /// command as the last reply it read says, `error` without having read any.
+    /// command as the last reply it read says, `error` without having read any. `fresh` asks under an ID of its own and reads.
     fn one_id(&mut self, steps: &str) -> Step {
         let mut told = Value::Null;
         for step in steps.split(", ") {
             match step.split_once(' ').unwrap_or((step, "")) {
-                ("ask", command) => say(
-                    json!({"type":"control_request","request_id":"shared","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":command,"input":{"command":command}}}),
-                ),
+                (kind @ ("ask" | "also" | "another"), command) => {
+                    let request = if kind == "ask" { "shared" } else { kind };
+                    say(json!({"type":"control_request","request_id":request,"request":{
+                        "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":command,"input":{"command":command}
+                    }}));
+                }
                 ("tool", command) => say(json!({"type":"assistant","message":{"content":[
                     {"type":"tool_use","id":command,"name":"Bash","input":{"command":command}}
                 ]}})),
+                ("fresh", command) => {
+                    told = self.ask("Bash", json!({"command":command}), json!({"tool_use_id":command}))?;
+                    self.decided(command, &told);
+                    self.text(&format!("[{}]", told["behavior"].as_str().unwrap_or("error")))?;
+                }
                 ("ok", command) => self.decided(command, &json!({"behavior":"allow"})),
                 ("no", command) => self.decided(command, &json!({"behavior":"deny","message":"not now"})),
                 ("result", command) => self.decided(command, &told),
