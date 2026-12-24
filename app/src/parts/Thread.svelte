@@ -4,7 +4,7 @@
   import { canPickFolder, openFolder, openUrl } from "../lib/native";
   import { styr, type Picture } from "../lib/styr.svelte";
   import type { AskItem, Thread, UserItem } from "../lib/types";
-  import { inCopy, project, sshFolder, TESTS } from "../lib/words";
+  import { inCopy, project, SEPARATE_COPY, sshFolder, TESTS } from "../lib/words";
   import Ask from "./Ask.svelte";
   import Choices from "./Choices.svelte";
   import Composer from "./Composer.svelte";
@@ -18,6 +18,7 @@
   let card = $state<Ask>();
   let naming = $state(false);
 
+  const folderLabel = $derived(project(thread.cwd) + (inCopy(thread.cwd) ? `, ${SEPARATE_COPY}` : ""));
   const asks = $derived((styr.talks[thread.id]?.items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.status === "open"));
   const ask = $derived(asks[0]);
   /** Asks once before putting away something that is not done. */
@@ -82,7 +83,7 @@
     {#if naming}<input class="title" value={thread.title} aria-label="Thread title" {@attach ready} onblur={rename} onkeydown={nameKey} />
     {:else}<button class="title" onclick={() => (naming = true)} title="Rename"><h1>{thread.title}</h1></button>{/if}
     <p>
-      {#if canPickFolder && !sshFolder(thread.cwd)}<button class="folder" onclick={() => openFolder(thread.cwd).catch((e) => styr.say(String(e)))} title="Open {thread.cwd}">{project(thread.cwd)}{inCopy(thread.cwd) ? ", egen kopia" : ""}</button>{:else}<span title={thread.cwd}>{project(thread.cwd)}{inCopy(thread.cwd) ? ", egen kopia" : ""}</span>{/if}
+      {#if canPickFolder && !sshFolder(thread.cwd)}<button class="folder" onclick={() => openFolder(thread.cwd).catch((e) => styr.say(String(e)))} title="Open {thread.cwd}">{folderLabel}</button>{:else}<span title={thread.cwd}>{folderLabel}</span>{/if}
       {#if thread.branch}<span class="branch"><Icon name="branch" size={12} />{thread.branch}</span>{/if}
       {#if thread.pr}<button onclick={() => openUrl(thread.pr!.url)} title={thread.pr.title}>Pull request {thread.pr.number ?? thread.pr.url.split("/").pop()}{thread.pr.state === "MERGED" ? ", merged" : thread.pr.state === "CLOSED" ? ", closed" : thread.pr.isDraft ? ", draft" : ""}</button>
         {#if thread.pr.state === "OPEN" && thread.pr.checks}<span class={thread.pr.checks}>{TESTS[thread.pr.checks]}</span>{/if}{/if}

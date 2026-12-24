@@ -21,6 +21,7 @@ export function base(path: string) {
 
 /** The name of the project a thread works in, also when it has a working copy of its own there. */
 export const project = (cwd: string) => base(cwd.replace(/[\\/]\.claude[\\/]worktrees[\\/].*$/, ""));
+export const SEPARATE_COPY = "Separate copy";
 export const inCopy = (cwd: string) => /[\\/]\.claude[\\/]worktrees[\\/]/.test(cwd);
 /** A path as seen from the thread's folder. */
 export function inside(path: string, cwd: string): string {

@@ -17,7 +17,7 @@
       </div>
     {/if}
     {#if text}<p class={{ cut: cut && !long }}>{text}</p>{/if}
-    {#if cut}<button onclick={() => (long = !long)}>{long ? "Visa mindre" : "Visa allt"}</button>{/if}
+    {#if cut}<button onclick={() => (long = !long)}>{long ? "Show less" : "Show all"}</button>{/if}
   </div>
   {#if receipt}<div class="receipt">{@render receipt()}</div>{/if}
 </div>

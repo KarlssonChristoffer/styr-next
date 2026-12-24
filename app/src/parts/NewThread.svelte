@@ -2,7 +2,7 @@
 <script lang="ts">
   import { canPickFolder, pickFolder } from "../lib/native";
   import { styr, type Picture } from "../lib/styr.svelte";
-  import { base, sshFolder } from "../lib/words";
+  import { base, SEPARATE_COPY, sshFolder } from "../lib/words";
   import Choices from "./Choices.svelte";
   import Composer from "./Composer.svelte";
   import Icon from "./Icon.svelte";
@@ -19,7 +19,7 @@
   const folder = $derived(cwd || styr.folders[0] || "");
   const PLACES = [
     { value: "here", name: "In this folder", about: "The agent edits project files directly" },
-    { value: "copy", name: "Separate copy", about: "The agent works on a new branch from the latest commit. Uncommitted changes stay in your original folder." },
+    { value: "copy", name: SEPARATE_COPY, about: "The agent works on a new branch from the latest commit. Uncommitted changes stay in your original folder." },
   ];
   const options = $derived([...new Set([folder, ...styr.folders])].filter(Boolean).map((f) => ({ value: f, name: base(f), about: f })));
 
@@ -112,7 +112,7 @@
         <Choices {model} {mode} onmodel={(m) => ((model = m), (localStorage.model = m ?? ""))} onmode={(m) => ((mode = m), (localStorage.mode = m ?? ""))} />
         {#if git}
           <Pick up label="Workspace" value={copy ? "copy" : "here"} options={PLACES} onpick={(p) => ((copy = p === "copy"), (localStorage.copy = copy ? "yes" : ""))}>
-            {#snippet button()}<span>{copy ? "Separate copy" : "In this folder"}</span>{/snippet}
+            {#snippet button()}<span>{copy ? SEPARATE_COPY : "In this folder"}</span>{/snippet}
           </Pick>
         {/if}
       {/snippet}
