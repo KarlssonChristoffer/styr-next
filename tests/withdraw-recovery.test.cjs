@@ -41,7 +41,7 @@ async function reloadWhileSaving(page, scenario, id, read) {
     const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
     navigator.locks.request(key, () => new Promise(done => { window.release = done; resolve(true); }));
   }), id);
-  if (scenario === "crowded" || scenario === "exhausted") {
+  if (scenario === "crowded" || scenario === "crowded-staged" || scenario === "exhausted") {
     const foreign = "thread-draft:" + "f".repeat(64) + ":" + id;
     const saved = JSON.stringify({ revision: null, text: "Other server", images: [{ media: "image/gif", data: large(b).buffer.toString("base64") }] });
     await page.evaluate(({ foreign, saved }) => sessionStorage.setItem(foreign, saved), { foreign, saved });
@@ -53,6 +53,13 @@ async function reloadWhileSaving(page, scenario, id, read) {
     for (let i = 0; i < 2; i++) {
       await page.reload();
       await box.waitFor();
+      if (scenario === "crowded-staged") {
+        assert.equal(await box.inputValue(), "Latest edit");
+        assert(await picture.evaluate((img, expected) => img.src.split(",")[1] === expected, large(c).buffer.toString("base64")));
+        assert.equal(await warning.count(), 0);
+        assert(await page.evaluate(({ foreign, saved }) => sessionStorage.getItem(foreign) === saved, { foreign, saved }));
+        continue;
+      }
       assert.equal(await box.inputValue(), "previous");
       assert.equal(await picture.count(), 0);
       assert(await warning.isVisible(), "Show a persistent warning in the affected composer");
@@ -62,6 +69,10 @@ async function reloadWhileSaving(page, scenario, id, read) {
       await box.press("Enter");
       assert.equal(await box.inputValue(), "previous");
       assert(await page.evaluate(({ foreign, saved }) => sessionStorage.getItem(foreign) === saved, { foreign, saved }));
+    }
+    if (scenario === "crowded-staged") {
+      assert.equal((await read()).items.some(item => item.text === "previous" || item.text === "Latest edit"), false);
+      return;
     }
     await warning.getByRole("button", { name: "Dismiss" }).click();
     await page.reload();
@@ -113,6 +124,9 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   await serve(context, [origin]);
   await page.addInitScript(({ id, scenario }) => {
     localStorage.open = id;
+    // Without IndexedDB the second image cannot fit. With staging, the same
+    // session quota must retain the exact bytes instead of a partial warning.
+    if (scenario === "crowded") Object.defineProperty(window, "indexedDB", { value: undefined });
     const fetch = window.fetch.bind(window);
     window.fetch = async (...args) => {
       if (scenario === "older" && String(args[0]).includes("/withdraw?")) return new Response("", { status: 405 });
@@ -131,7 +145,7 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   const pictures = page.locator("main .composer img");
   const take = page.getByRole("button", { name: "Take back", exact: true });
   await take.waitFor();
-  if (["replace", "full", "crowded", "exhausted"].includes(scenario)) {
+  if (["replace", "full", "crowded", "crowded-staged", "exhausted"].includes(scenario)) {
     await reloadWhileSaving(page, scenario, id, () => api(thread));
     assert.deepEqual(errors, []);
     await context.close();
@@ -1723,6 +1737,8 @@ async function runEngine(name, engine) {
           console.log(name, scenario);
           await probe(browser, scenario, origin, token, api, cwd);
         }
+        console.log(name, "crowded-staged");
+        await probe(browser, "crowded-staged", origin, token, api, cwd);
       } finally { await browser.close(); }
     });
   } finally {
