@@ -74,6 +74,10 @@ pub struct Thread {
     /// Messages needing review: failed or uncertain, not yet retried or taken back.
     #[serde(default)]
     pub unsent: usize,
+    /// The user answered over SSH between two turns, and the agent is not known to have it. Kept on disk, since both the connection
+    /// and the server can go before anybody knows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answer_unconfirmed: bool,
     pub branch: Option<String>,
     pub pr: Option<Value>,
 }

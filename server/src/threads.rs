@@ -127,6 +127,8 @@ pub struct Live {
     replies: HashMap<String, Reply>,
     /// The number of the latest reply.
     replied: u64,
+    /// The number of the latest answer behind `Thread::answer_unconfirmed`.
+    unconfirmed: u64,
     /// Messages the engine is not known to have, by uuid, with the latest reply sent before each. It reads in order, so
     /// having the message means having those replies.
     after_reply: HashMap<String, u64>,
@@ -224,6 +226,9 @@ impl Live {
     fn has_message(&mut self, uuid: &str) {
         if let Some(read) = self.after_reply.remove(uuid) {
             self.replies.retain(|_, reply| reply.number > read);
+            if read >= self.unconfirmed {
+                self.thread.answer_unconfirmed = false;
+            }
             self.forget_finished();
         }
     }
@@ -280,6 +285,7 @@ impl Live {
             answering: HashMap::new(),
             replies: HashMap::new(),
             replied: 0,
+            unconfirmed: 0,
             after_reply: HashMap::new(),
             finished: VecDeque::new(),
             sent: HashMap::new(),
@@ -314,6 +320,10 @@ const SHARED_TOOL_NOTE: &str = "The agent used the same ID for overlapping tool 
                                 cannot tell which result belongs to which command. Check what ran before continuing.";
 
 const UNREADABLE: &str = "Styr cannot read the thread history. The thread is still here. Restore its history before continuing.";
+
+const INTERRUPTED: &str = "Styr restarted while the agent was working. Type \"continue\" to resume.";
+const ANSWER_AT_RESTART: &str = "The SSH connection closed when Styr restarted. Styr cannot tell if the agent got your answer and will not \
+                                 send it again. Check what ran on the remote computer before continuing.";
 
 /// Said to the agent, which is the one that can tell the user: a note about it could not be saved either.
 const UNSAVED_REQUEST: &str = "Styr could not save this request, so it was refused without asking the user. \
@@ -357,6 +367,10 @@ impl Threads {
         let mut threads = store.threads()?;
         let mut interrupted = store.threads_with_open_questions()?;
         interrupted.extend(threads.iter().filter(|t| matches!(t.state, State::Working | State::NeedsYou)).map(|t| t.id.clone()));
+        // The connection went with the server, and with it perhaps an answer that already reads as given.
+        let answered: HashSet<_> =
+            threads.iter().filter(|t| t.answer_unconfirmed && !interrupted.contains(&t.id)).map(|t| t.id.clone()).collect();
+        interrupted.extend(answered.iter().cloned());
         store.recover_pending(&mut threads, &interrupted)?;
         for mut thread in threads {
             // No engine survives the server, so whatever ran was cut off.
@@ -365,6 +379,7 @@ impl Threads {
                 thread.activity = None;
                 thread.wants = None;
                 thread.unread = true;
+                thread.answer_unconfirmed = false;
                 let items = match store.items(&thread.id) {
                     Ok(items) => items,
                     Err(error) if error.is::<serde_json::Error>() => {
@@ -385,7 +400,7 @@ impl Threads {
                     }
                     close(&mut item.body, "gone").then_some(item)
                 });
-                let text = "Styr restarted while the agent was working. Type \"continue\" to resume.".to_string();
+                let text = if answered.contains(&thread.id) { ANSWER_AT_RESTART } else { INTERRUPTED }.to_string();
                 store.recover_interrupted(&mut thread, closed, Item { id: 0, ts: now(), body: Body::Note { text } })?;
             }
             lives.insert(thread.id.clone(), Arc::new(Mutex::new(Live::new(thread))));
@@ -629,6 +644,7 @@ impl Threads {
             question: None,
             asked: false,
             unsent: 0,
+            answer_unconfirmed: false,
             branch: None,
             pr: None,
         }))
@@ -845,6 +861,7 @@ impl Threads {
         live.proc = Some(proc);
         live.results.clear();
         live.owed = Owed::default();
+        live.thread.answer_unconfirmed = false;
         live.replies.clear();
         live.after_reply.clear();
         live.finished.clear();
@@ -1187,6 +1204,7 @@ impl Threads {
         mut receipt: oneshot::Receiver<()>,
     ) -> Result<()> {
         let run = live.run;
+        let mut between = live.turn.is_none();
         let mine = live.answering.get(&item).cloned();
         let arrived = match tokio::time::timeout(ANSWER_HOLD, &mut receipt).await {
             Ok(receipt) => receipt.is_ok(),
@@ -1209,6 +1227,17 @@ impl Threads {
             bail!(failure);
         }
         live.asks.remove(&engine_id);
+        between |= live.turn.is_none();
+        if arrived && live.run == run {
+            // A cancellation may already have seen Written while we waited to regain the lock.
+            live.remember_reply(&engine_id);
+            if between && live.thread.cwd.starts_with("ssh://") {
+                // In a turn, losing the connection fails the turn. Here nothing else would tell. On disk before the answer reads as given.
+                live.unconfirmed = live.replied;
+                live.thread.answer_unconfirmed = true;
+                saved(self.store.save_thread(&live.thread));
+            }
+        }
         self.edit(&mut live, item, false, |b| {
             if let Body::Ask { status: s, .. } = b {
                 *s = if arrived { status } else { "gone" }.into();
@@ -1216,10 +1245,6 @@ impl Threads {
         });
         self.after_ask(&mut live);
         if arrived {
-            // A cancellation may already have seen Written while we waited to regain the lock.
-            if live.run == run {
-                live.remember_reply(&engine_id);
-            }
             return Ok(());
         }
         if let Some(proc) = live.proc.as_ref().filter(|_| live.run == run) {
@@ -1301,6 +1326,7 @@ impl Threads {
             live.thread.archived = archived;
             if archived {
                 live.thread.unread = false;
+                live.thread.answer_unconfirmed = false;
                 self.drop_engine(&mut live);
                 self.forget_asks(&mut live);
             }
@@ -1315,6 +1341,7 @@ impl Threads {
             live.stale = false;
             live.proc = None;
             live.run = 0;
+            live.thread.answer_unconfirmed = false;
             live.thread.mode_now = None;
         }
     }
@@ -1344,9 +1371,12 @@ impl Threads {
                 && now() - live.used > after
                 && live.first_pending_message().is_none()
             {
-                // Closing its input lets it end by itself.
+                // Closing its input lets it end by itself, after what is already there.
                 live.proc = None;
                 live.run = 0;
+                if std::mem::take(&mut live.thread.answer_unconfirmed) {
+                    self.changed(&mut live);
+                }
                 if live.spare {
                     held(&self.lives).remove(&live.thread.id);
                 }
@@ -1905,6 +1935,7 @@ impl Threads {
             live.sent.clear();
             live.repeats.clear();
             live.withdrawn.clear();
+            live.thread.answer_unconfirmed = false;
         }
         live.thread.error = error.as_deref().map(|e| clip_str(e, 300));
         self.add(live, Body::Turn { ms, result: result.into(), error });
@@ -1948,6 +1979,9 @@ impl Threads {
                 answer.failure.get_or_init(|| "The agent ended. Styr could not confirm delivery of your answer.");
             }
         }
+        // An answer of the user's that the agent may never have got. Its question can already read as answered.
+        let unheard = live.thread.cwd.starts_with("ssh://")
+            && (live.thread.answer_unconfirmed || live.asks.values().any(|item| live.answering.contains_key(item)));
         live.proc = None;
         live.run = 0;
         live.background.clear();
@@ -1958,7 +1992,7 @@ impl Threads {
             self.add(live, Body::Note { text: text.into() });
             self.changed(live);
         }
-        if live.turn.is_some() || !live.sent.is_empty() {
+        if live.turn.is_some() || !live.sent.is_empty() || unheard {
             let stopped = live.stopping;
             let why = if said.trim().is_empty() {
                 format!("exit code {}", code.map_or("unknown".into(), |c| c.to_string()))
@@ -2759,6 +2793,32 @@ mod tests {
 
     fn message_state(uuid: &str, state: &str) -> Value {
         json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": state })
+    }
+
+    /// An agent Styr lets go of at rest gets what is already in its input first. A later restart must not call that a lost answer.
+    #[tokio::test]
+    async fn an_agent_let_go_at_rest_leaves_no_answer_in_doubt() -> Result<()> {
+        for archive in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let (hub, handle, id, _line) = with_silent_engine(&dir.path().join("test.db")).await?;
+            {
+                let mut live = handle.lock().await;
+                hub.on_line(&mut live, &json!({ "type": "result", "subtype": "success" }));
+                live.thread.cwd = "ssh://example.invalid/tmp".into();
+                live.thread.answer_unconfirmed = true;
+                hub.changed(&mut live);
+            }
+            let on_disk = || -> Result<bool> { Ok(hub.store.threads()?.iter().any(|t| t.answer_unconfirmed)) };
+            assert!(on_disk()?);
+            if archive {
+                hub.patch(&id, &json!({ "archived": true })).await?;
+            } else {
+                hub.stop_idle(-1).await;
+            }
+            assert!(!hub.has_engine(&id).await);
+            assert!(!on_disk()?, "archive: {archive}");
+        }
+        Ok(())
     }
 
     /// An engine can live for days and leave a result out in every turn. What is remembered of that has a limit, and past it no

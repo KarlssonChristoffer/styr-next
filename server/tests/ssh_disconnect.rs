@@ -1193,3 +1193,43 @@ async fn an_answer_between_turns_lost_with_the_server_is_told_once_and_not_sent_
     tokio::try_join!(answer_lost_with_the_server(false), answer_lost_with_the_server(true))?;
     Ok(())
 }
+
+/// Without an answer that may be lost, a connection that goes while the thread rests is no failure. `later` is a message the agent
+/// has read after the answer, so it has the answer too.
+async fn rests_after_a_cut(text: &str, later: bool, killed: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, text).await?;
+    let link = lab.accept(1, usize::MAX).await?;
+    let request = styr.until("the question", |v| v.thread["state"] == "needs_you").await?.asks()[0].0.clone();
+    styr.until("the end of the turn or a question in it", |v| text == "lov" || v.of("turn").len() == 1).await?;
+    styr.tell("v1/answer", json!({ "request": request, "choice": "allow" })).await?;
+    let turns = if later { 2 } else { 1 };
+    if later {
+        styr.send("vidare").await?;
+    }
+    styr.until("the answer", |v| v.thread["state"] == "idle" && v.of("turn").len() == turns).await?;
+    let ended = |link: &Link| link.wire.said.lock().unwrap().iter().filter(|v| v["state"] == "completed").count() == turns;
+    until("the end of the last message", async || ended(&link).then_some(())).await?;
+    // Heard after that, so nothing is still on its way.
+    let thread = styr.view().await?.thread;
+    let to = format!("{}/threads/{}", styr.base, thread["id"].as_str().context("no thread")?);
+    styr.http.patch(to).bearer_auth(&styr.token).json(&json!({ "mode": "plan" })).send().await?.error_for_status()?;
+    let before = styr.until("the mode", |v| v.thread["mode_now"] == "plan").await?;
+    assert_eq!(link.decisions(), ["allow"]);
+    link.cut()?;
+    link.client_ended().await?;
+    styr.waits_for_the_user(&lab).await?;
+    let after = styr.view().await?;
+    assert_eq!((after.told(), &after.items), (before.told(), &before.items), "a rest was told as a failure");
+    let styr = styr.restart(&lab, killed).await?;
+    let back = styr.view().await?;
+    assert_eq!((back.told(), &back.items), (before.told(), &before.items));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_connection_lost_at_rest_is_no_failure_when_no_answer_is_in_doubt() -> Result<()> {
+    tokio::try_join!(rests_after_a_cut("lov", false, false), rests_after_a_cut("kvar", true, true))?;
+    Ok(())
+}
