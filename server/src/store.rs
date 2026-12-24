@@ -193,7 +193,7 @@ impl Store {
 
     /// The threads, and those whose row cannot be read. The latter hold what is left of their name and folder, only to be shown:
     /// never save one, since that would write over the row.
-    pub(crate) fn all_threads(&self) -> Result<(Vec<Thread>, Vec<Thread>)> {
+    pub fn all_threads(&self) -> Result<(Vec<Thread>, Vec<Thread>)> {
         let db = self.db();
         let mut q = db.prepare("SELECT id, data, answer_unconfirmed FROM threads")?;
         let mut rows = q.query([])?;
