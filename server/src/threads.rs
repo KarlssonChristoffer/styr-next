@@ -732,7 +732,9 @@ impl Threads {
     /// user stopped it, `gone` when the engine went away. An answer already on its way to a running engine is left to `settle`.
     fn refuse_asks(&self, live: &mut Live, how: &str) {
         for (request, item) in std::mem::take(&mut live.asks) {
-            if live.proc.is_some() && live.answering.contains_key(&item) {
+            // Stop can retire the engine while a full write is waiting for settle to regain the lock.
+            // Keep only that receipt after a stop. A missing engine alone never proves delivery.
+            if live.answering.get(&item).is_some_and(|a| live.proc.is_some() || how == "stopped" && a.take_back() == Stage::Written) {
                 live.asks.insert(request, item);
                 continue;
             }
@@ -847,7 +849,9 @@ impl Threads {
         self.after_ask(&mut live);
         if arrived {
             // A cancellation may already have seen Written while we waited to regain the lock.
-            live.written.entry(engine_id).or_insert(WrittenReply::Sent);
+            if live.run == run {
+                live.written.entry(engine_id).or_insert(WrittenReply::Sent);
+            }
             return Ok(());
         }
         if let Some(proc) = live.proc.as_ref().filter(|_| live.run == run) {
