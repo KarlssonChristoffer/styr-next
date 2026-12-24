@@ -382,11 +382,21 @@ impl Store {
 
     /// Takes in a new thread with its first message, all of it or nothing. When the message is here already, nothing is
     /// saved and the thread it went to is given back.
-    pub(crate) fn take_first_message(&self, thread: &Thread, item: &mut Item, pictures: &[Image]) -> Result<Option<String>> {
+    /// `note` comes before the message, when there is one.
+    pub(crate) fn take_first_message(
+        &self,
+        thread: &Thread,
+        note: Option<&mut Item>,
+        item: &mut Item,
+        pictures: &[Image],
+    ) -> Result<Option<String>> {
         let Body::User { uuid, .. } = &item.body else { anyhow::bail!("Message not found.") };
         let uuid = uuid.clone();
         let mut db = self.db();
         let all = db.transaction()?;
+        if let Some(note) = note {
+            Self::insert_item(&all, &thread.id, note)?;
+        }
         if !Self::insert_message(&all, &thread.id, item, pictures)? {
             let Body::User { text, .. } = &item.body else { anyhow::bail!("Message not found.") };
             return Self::creation_receipt(&all, &uuid, text, pictures);
@@ -395,6 +405,11 @@ impl Store {
         all.execute("INSERT INTO threads (id, data) VALUES (?1, ?2)", params![thread.id, serde_json::to_string(thread)?])?;
         all.commit()?;
         Ok(None)
+    }
+
+    /// Whether a message with this ID was ever taken in.
+    pub(crate) fn knows(&self, uuid: &str) -> Result<bool> {
+        Ok(Self::receipt(&self.db(), uuid)?.is_some())
     }
 
     fn insert_message(db: &Connection, thread: &str, item: &mut Item, pictures: &[Image]) -> Result<bool> {

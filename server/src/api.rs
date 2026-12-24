@@ -42,6 +42,8 @@ pub fn router(app: App) -> Router {
     let closed = Router::new()
         .route("/api/state", get(state))
         .route("/api/threads", post(create))
+        .route("/api/conversations", get(earlier).post(carry_on))
+        .route("/api/threads/{id}/terminal", post(terminal))
         .route("/api/prepare", post(prepare))
         .route("/api/trust", get(trusts).post(trust))
         .route("/api/threads/{id}", get(read).patch(change))
@@ -120,6 +122,8 @@ async fn state(State(app): State<App>) -> Json<Value> {
     Json(json!({
         "threads": threads,
         "decision_ids": 1,
+        // Can move conversations to and from a terminal.
+        "terminal": 1,
         "folders": folders,
         "engine": engine,
         "limit": limit,
@@ -223,7 +227,7 @@ async fn to_the_end<T: Send + 'static>(work: impl Future<Output = anyhow::Result
 
 /// Runs slow reading where it holds up nothing else. The work can ask if anyone still waits for it. Nobody does once the
 /// window has hung up or the server is closing, because this is then dropped.
-async fn while_wanted<T: Send + 'static>(work: impl FnOnce(&dyn Fn() -> bool) -> Result<T> + Send + 'static) -> Result<T> {
+pub(crate) async fn while_wanted<T: Send + 'static>(work: impl FnOnce(&dyn Fn() -> bool) -> Result<T> + Send + 'static) -> Result<T> {
     struct Leaving(Arc<AtomicBool>);
     impl Drop for Leaving {
         fn drop(&mut self) {
@@ -243,6 +247,35 @@ async fn create(State(app): State<App>, Json(new): Json<New>) -> Answer {
     let begin = async move { threads.begin(&new.cwd, new.model, new.mode, new.copy, &first.uuid, &first.text, pictures).await };
     let id = to_the_end(begin).await?;
     receipt(&app, &id, &uuid, json!({ "id": id }))
+}
+
+/// On its own address, so an older server refuses it instead of starting without the conversation.
+#[derive(Deserialize)]
+struct CarryOn {
+    conversation: String,
+    #[serde(flatten)]
+    new: New,
+}
+
+async fn carry_on(State(app): State<App>, Json(CarryOn { conversation, new }): Json<CarryOn>) -> Answer {
+    let first = new.first;
+    let pictures = images(first.images)?;
+    let threads = app.threads.clone();
+    let uuid = first.uuid.clone();
+    let begin = async move {
+        threads.begin_from(&new.cwd, new.model, new.mode, new.copy, &first.uuid, &first.text, pictures, Some(conversation)).await
+    };
+    let id = to_the_end(begin).await?;
+    receipt(&app, &id, &uuid, json!({ "id": id }))
+}
+
+/// Conversations had in a folder outside Styr. Nothing of them is kept.
+async fn earlier(State(app): State<App>, Query(f): Query<Folder>) -> Answer {
+    Ok(Json(app.threads.earlier(&f.cwd).await?))
+}
+
+async fn terminal(State(app): State<App>, Path(id): Path<String>) -> Answer {
+    Ok(Json(json!({ "commands": app.threads.hand_over(&id).await? })))
 }
 
 #[derive(Deserialize)]

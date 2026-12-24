@@ -574,6 +574,12 @@ fn main() {
         return;
     }
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "agents") {
+        // `claude agents --json`: who has a conversation now, as the test wrote it in `FAKE_AGENTS`.
+        let open = std::env::var_os("FAKE_AGENTS").and_then(|file| std::fs::read_to_string(file).ok());
+        println!("{}", open.unwrap_or_else(|| "[]".into()));
+        return;
+    }
     if args.iter().any(|a| a == "--left-behind") {
         // Asks when its parent has had the time to end, so the test knows that nobody can hear the answer.
         std::thread::sleep(Duration::from_millis(700));

@@ -77,6 +77,9 @@ pub struct Thread {
     /// The agent may not have read an answer given between turns before the server or connection ended.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answer_unconfirmed: bool,
+    /// The user has had the command for going on in a terminal, so somebody else may have the conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
     pub branch: Option<String>,
     pub pr: Option<Value>,
 }

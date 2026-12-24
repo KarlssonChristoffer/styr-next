@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
 use std::time::Duration;
 use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, oneshot};
 
+mod handover;
+
 const FOLLOW_CHECKS: i64 = 6 * 60 * 60 * 1000;
 /// An engine nobody has used for this long is stopped; the next message starts it again.
 const IDLE_STOP: i64 = 30 * 60_000;
@@ -169,6 +171,8 @@ pub struct Live {
     certain: bool,
     /// Uncertain messages sent again with a yes, by uuid, until they are read. An earlier one may have been read, so they are never just unread.
     repeats: HashSet<String>,
+    /// Claude Code's own file of the conversation as it was when nobody else had added to it. See `handover.rs`.
+    followed: Option<crate::conversations::Stamp>,
     /// Last sign of use, for `IDLE_STOP`.
     used: i64,
     /// Started ahead of its first message. Nobody sees it and nothing is saved until then.
@@ -312,6 +316,7 @@ impl Live {
             read_now: false,
             certain: false,
             repeats: HashSet::new(),
+            followed: None,
             used: now(),
             spare: false,
         }
@@ -699,6 +704,7 @@ impl Threads {
             asked: false,
             unsent: 0,
             answer_unconfirmed: false,
+            terminal: false,
             branch: None,
             pr: None,
         }))
@@ -751,7 +757,7 @@ impl Threads {
         copy: bool,
         title: &str,
     ) -> Result<Thread> {
-        let mut live = self.new_thread(cwd, model, mode, copy, title).await?;
+        let mut live = self.new_thread(cwd, model, mode, copy, title, None).await?;
         self.changed(&mut live);
         Ok(live.thread.clone())
     }
@@ -770,6 +776,22 @@ impl Threads {
         text: &str,
         images: Vec<Image>,
     ) -> Result<String> {
+        self.begin_from(cwd, model, mode, copy, uuid, text, images, None).await
+    }
+
+    /// Like `begin`, but goes on with a conversation the user has had in this folder outside Styr.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin_from(
+        self: &Arc<Self>,
+        cwd: &str,
+        model: Option<String>,
+        mode: Option<String>,
+        copy: bool,
+        uuid: &str,
+        text: &str,
+        images: Vec<Image>,
+        conversation: Option<String>,
+    ) -> Result<String> {
         check_message(uuid, text, &images)?;
         // A saved retry need not wait for an unrelated start. Only contention costs an extra
         // lookup: after waiting, check again in case the previous holder saved this UUID.
@@ -785,10 +807,14 @@ impl Threads {
         if let Some(thread) = self.store.thread_of_message(uuid, text, &images)? {
             return Ok(thread);
         }
-        let mut live = self.new_thread(cwd, model, mode, copy, text).await?;
+        if let Some(id) = &conversation {
+            self.may_carry_on(cwd, copy, id).await?;
+        }
+        let mut note = conversation.is_some().then(Self::from_terminal);
+        let mut live = self.new_thread(cwd, model, mode, copy, text, conversation).await?;
         // Locked from here on, so shutdown either comes before all of it or finds the message saved.
         let mut item = sending(uuid, text);
-        match self.store.take_first_message(&live.thread, &mut item, &images) {
+        match self.store.take_first_message(&live.thread, note.as_mut(), &mut item, &images) {
             Ok(None) => {}
             other => {
                 // Nobody has seen this one.
@@ -801,6 +827,9 @@ impl Threads {
         drop(beginning);
         let thread = json!(live.thread);
         self.say_in(&mut live, json!({ "t": "thread", "data": thread }));
+        if let Some(note) = &note {
+            self.announce(&mut live, note);
+        }
         self.deliver(&mut live, uuid, text, &images, item).await?;
         Ok(live.thread.id.clone())
     }
@@ -814,12 +843,13 @@ impl Threads {
         mode: Option<String>,
         copy: bool,
         title: &str,
+        conversation: Option<String>,
     ) -> Result<OwnedMutexGuard<Live>> {
         if copy && !can_copy(cwd) {
             bail!("Styr cannot make a separate copy of this folder. Choose the root folder of a Git project with at least one commit.");
         }
-        // The one started ahead stands in the folder itself.
-        let ready = if copy { None } else { self.take_spare(cwd, &model, &mode).await };
+        // The one started ahead stands in the folder itself, and remembers nothing.
+        let ready = if copy || conversation.is_some() { None } else { self.take_spare(cwd, &model, &mode).await };
         let live = match ready {
             Some(ready) => ready,
             None => Arc::new(Mutex::new(self.new_live(cwd, model, mode)?)),
@@ -827,6 +857,7 @@ impl Threads {
         let mut l = live.clone().lock_owned().await;
         self.list_live(&l.thread.id, &live)?;
         l.spare = false;
+        l.thread.session = conversation.or(l.thread.session.take());
         l.thread.copy = copy;
         l.thread.copying = copy.then_some(Copying::Planned);
         l.thread.project = if copy { identity::of(cwd) } else { None };
@@ -848,6 +879,7 @@ impl Threads {
             // Its start was cut off. Finding the copy again can take a while, and only a message is worth that.
             return Ok(());
         }
+        self.catch_up(&mut live).await?;
         self.ensure(&mut live).await
     }
 
@@ -965,6 +997,10 @@ impl Threads {
         let live = self.get(id)?;
         let mut live = live.lock().await;
         self.still_open()?;
+        // One that is here already sends nothing.
+        if !self.store.knows(uuid)? {
+            self.catch_up(&mut live).await?;
+        }
         let mut item = sending(uuid, text);
         if !self.store.take_message(&live.thread.id, &mut item, &images)? {
             return Ok(());
@@ -1002,6 +1038,9 @@ impl Threads {
             live.thread.activity = None;
             self.changed(live);
             return Ok(());
+        }
+        if !live.thread.cwd.starts_with("ssh://") {
+            live.thread.terminal = false;
         }
         live.sent.insert(uuid.into(), item_id);
         if live.turn.is_none() {
@@ -1068,6 +1107,7 @@ impl Threads {
             // Reject before replacing the original message and its receipt.
             copy::is_own(&live.thread.cwd, &copy::name(id), live.copy_project()?)?;
         }
+        self.catch_up(&mut live).await?;
         let mut pictures = vec![];
         for &image in &images {
             let (media, bytes) = self.store.image(image)?.context("This image is no longer available.")?;
@@ -1434,12 +1474,10 @@ impl Threads {
 
     /// Lets go of an engine with a choice that was taken back. The next message starts one that never had it.
     fn renew(&self, live: &mut Live) {
-        if live.stale && live.turn.is_none() && live.sent.is_empty() && live.background.is_empty() && live.asks.is_empty() {
-            live.stale = false;
-            live.proc = None;
-            live.run = 0;
-            live.thread.answer_unconfirmed = false;
-            live.thread.mode_now = None;
+        // Over there nobody can see what a terminal adds, so the next message always reads the conversation again.
+        let elsewhere = live.thread.terminal && live.proc.is_some() && live.thread.cwd.starts_with("ssh://");
+        if (live.stale || elsewhere) && live.rests() {
+            live.let_go();
         }
     }
 
@@ -2358,7 +2396,7 @@ mod tests {
         hub.trust(&cwd)?;
         let saved = hub.new_live(&cwd, None, None)?.thread;
         let uuid = uuid::Uuid::now_v7().to_string();
-        hub.store.take_first_message(&saved, &mut sending(&uuid, "saved"), &[])?;
+        hub.store.take_first_message(&saved, None, &mut sending(&uuid, "saved"), &[])?;
 
         // Hold the prepared thread before it can be claimed. No process has to start.
         let mut spare = hub.new_live(&cwd, None, None)?;
