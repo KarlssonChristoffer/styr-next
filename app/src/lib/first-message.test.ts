@@ -22,7 +22,10 @@ function memoryStore() {
   });
 }
 
-beforeEach(() => {
+let serverToken: string;
+function resetWindow() {
+  // A digest already in progress can finish after Vitest moves on. Only reloads within this test share drafts.
+  serverToken = crypto.randomUUID();
   threads = new Map();
   posts = [];
   answer = "ok";
@@ -45,14 +48,15 @@ beforeEach(() => {
     if (answer === "lost") throw new TypeError("connection reset");
     return Response.json({ id: "thread-" + [...threads.keys()].indexOf(post.uuid) });
   }));
-});
+}
+beforeEach(resetWindow);
 afterEach(() => vi.unstubAllGlobals());
 
 /** A window opened anew: only what was stored is left. */
 async function boot() {
   vi.resetModules();
   const drafts = await duringTest(import("./drafts.svelte"));
-  await duringTest(drafts.openDrafts("test-server"));
+  await duringTest(drafts.openDrafts(serverToken));
   const { styr } = await duringTest(import("./styr.svelte"));
   vi.spyOn(styr, "pictureData").mockImplementation(async id => threads.get(posts.at(-1)!.uuid)!.images[id - 1]);
   const send = ({ cwd, text, images, model, mode, copy }: Request) => styr.create(cwd, text, images, model, mode, copy);
@@ -379,4 +383,25 @@ test.each([{}, null, "x", { uuid: 1, digest: 2 }, { uuid: "not-an-id", digest: "
   expect(await w.submit()).toBe(true);
   expect(ids()[1]).toMatch(/^[0-9a-f-]{36}$/);
   expect(ids()[1]).not.toBe(ids()[0]);
+});
+
+test("opening drafts late cannot take the next test's checkpoint", async () => {
+  const previous = await boot();
+  const previousToken = serverToken;
+  resetWindow();
+  const first = await boot();
+  await first.keep("new", "saved");
+  const next = await boot();
+  expect(next.drafts.new).toBe("saved");
+
+  const key = Object.keys(localStorage).find(k => k.endsWith(":new"))!;
+  vi.spyOn(navigator.locks, "request").mockResolvedValueOnce(false);
+  await next.keep("new", "pending");
+  next.checkpointDrafts();
+  const checkpoint = sessionStorage.getItem(key);
+  expect(checkpoint).toBeTruthy();
+
+  await previous.openDrafts(previousToken);
+  expect(sessionStorage.getItem(key)).toBe(checkpoint);
+  expect(record()).toContain("saved");
 });
