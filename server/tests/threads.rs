@@ -594,12 +594,16 @@ async fn unread_reply_then_reuse(steps: &str, act: &str, kept: &[&str]) {
     let styr = Styr::start(&dir).await;
     let t = styr.begin(&format!("one id: {steps}")).await;
     let mut old = vec![];
-    if steps.starts_with("ask") {
+    if steps.starts_with("ask") || steps.starts_with("tool ") {
         let stop = act == "stop";
         let between = |t: &Value, i: &[Value]| open_ask(i).is_some() && (!stop || t["state"] == "needs_you" && !of(i, "turn").is_empty());
         let request = open_ask(&styr.until(&t, "first question", between).await).unwrap();
-        let (path, body) =
-            if stop { ("stop", json!({})) } else { ("v1/answer", json!({ "request": request, "choice": act.split(' ').next() })) };
+        let (path, body) = if stop {
+            ("stop", json!({}))
+        } else {
+            let reason = (act == "deny with reason").then_some("not now");
+            ("v1/answer", json!({ "request": request, "choice": act.split(' ').next(), "message": reason }))
+        };
         assert_eq!(styr.post(&format!("/api/threads/{t}/{path}"), body).await.0, 200);
         if act == "allow then stop" {
             assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({})).await.0, 200);
@@ -686,12 +690,42 @@ async fn an_unread_answer_from_the_user_is_remembered_after_the_turn() {
     unread_reply_then_reuse("ask FIRST, until go, fail, ask SECOND, read", "allow then stop", &["allowed"]).await;
 }
 
+/// An unrelated success or a matching refusal under the recycled tool ID must not unlock an unread answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recycled_tool_cannot_confirm_an_approval() {
+    for steps in ["error FIRST, tool FIRST, ok FIRST", "tool FIRST, ok FIRST", "error FIRST, ok FIRST"] {
+        let steps = format!("ask FIRST, until go, {steps}, ask SECOND, read");
+        unread_reply_then_reuse(&steps, "allow", &["allowed"]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recycled_tool_cannot_confirm_a_denial() {
+    let steps = "ask FIRST, until go, error FIRST, tool FIRST, no FIRST, ask SECOND, read";
+    unread_reply_then_reuse(steps, "deny with reason", &["denied"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_tools_cannot_confirm_an_approval() {
+    let steps = "tool FIRST, ask FIRST, until go, tool FIRST, ok FIRST, error FIRST, ask SECOND, read";
+    unread_reply_then_reuse(steps, "allow", &["allowed"]).await;
+}
+
 /// An agent whose tool results show that it read each answer gets a decision of its own every time it uses the ID again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn true_reuse_works_after_the_users_own_answers() {
+    three_decisions("one id: ask A, read, result A, ask B, read, result B, ask C, read").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn true_reuse_works_with_distinct_tool_rows() {
+    three_decisions("one id: tool A, ask A, read, result A, tool B, ask B, read, result B, tool C, ask C, read").await;
+}
+
+async fn three_decisions(steps: &str) {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
-    let t = styr.begin("one id: ask A, read, result A, ask B, read, result B, ask C, read").await;
+    let t = styr.begin(steps).await;
     for (command, choice) in [("A", "allow"), ("B", "deny"), ("C", "allow")] {
         let asked = |_: &Value, i: &[Value]| open_ask(i).is_some() && of(i, "ask").last().unwrap()["input"]["command"] == command;
         let request = open_ask(&styr.until(&t, command, asked).await);

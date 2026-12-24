@@ -199,6 +199,11 @@ impl Fake {
                 ("ask", command) => say(
                     json!({"type":"control_request","request_id":"shared","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":command,"input":{"command":command}}}),
                 ),
+                ("tool", command) => say(json!({"type":"assistant","message":{"content":[
+                    {"type":"tool_use","id":command,"name":"Bash","input":{"command":command}}
+                ]}})),
+                ("ok", command) => self.decided(command, &json!({"behavior":"allow"})),
+                ("no", command) => self.decided(command, &json!({"behavior":"deny","message":"not now"})),
                 ("result", command) => self.decided(command, &told),
                 ("error", command) => self.decided(command, &json!({"behavior":"deny","message":"gave up"})),
                 ("hook", _) => say(json!({"type":"control_request","request_id":"shared","request":{"subtype":"hook_callback"}})),
