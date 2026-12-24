@@ -5,6 +5,7 @@
 //! The test plays the remote computer. It decides which lines get through in each direction, so it knows both what the agent there
 //! did and what Styr could see of it. Styr knows only the latter, and must not claim more.
 #![cfg(unix)]
+mod common;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -343,7 +344,7 @@ impl Styr {
         let home = lab.at("home");
         // The one before this may have been killed and left its port behind.
         std::fs::remove_file(home.join("port")).ok();
-        let process = Command::new(env!("CARGO_BIN_EXE_styrd"))
+        let process = common::styrd()
             .env_clear()
             .env("STYR_HOME", &home)
             .env("STYR_PORT", "0")
@@ -351,7 +352,6 @@ impl Styr {
             .env("PATH", lab.at("bin"))
             .env("LAB", lab.0.path())
             .stdin(Stdio::null())
-            .kill_on_drop(true)
             .spawn()?;
         let port = until("the server", async || std::fs::read_to_string(home.join("port")).ok()?.parse::<u16>().ok()).await?;
         let token = std::fs::read_to_string(home.join("token"))?;
