@@ -10,6 +10,20 @@ Med [samma räknemetod](#så-kontrolleras-siffrorna) är de 203 ordinarie paketv
 
 Installationsprogrammet levererar Styrs fönster och server. Användaren installerar varken byggverktygen eller testpaketen separat. Räkningen säger inget om installationsfilens storlek.
 
+## Uppdatering av win32job till 2.1.0
+
+`win32job` 2.0.3 var ensam om att dra in den äldre familjen `windows` 0.61. Version 2.1.0 använder 0.62, som Tauri redan har med sig. Bara Cargo.lock ändras. Jämfört med 20beb636 försvinner nio poster – `windows` 0.61.3, `windows-collections` 0.2.0, `windows-core` 0.61.2, `windows-future` 0.2.1, `windows-link` 0.1.3, `windows-numerics` 0.2.0, `windows-result` 0.3.4, `windows-strings` 0.4.2 och `windows-threading` 0.1.0.
+
+| Externa Rust-paket, Windows x64 | Före | Efter |
+|---|---:|---:|
+| Ordinarie | 203 | 194 |
+| Tillkommer vid bygge | 90 | 90 |
+| Tillkommer för tester | 5 | 5 |
+| **Sammanlagt** | **298** | **289** |
+| Externa poster i Cargo.lock | 494 | 485 |
+
+Räkningen gjordes på Linux, där byggdelen visar 87. `vswhom`, `vswhom-sys` och `winreg` tillkommer när bygget körs på Windows och är medräknade här. De ändrade raderna i `win32job` lägger till en ny fråga om resursanvändning. Anropen i `server/src/main.rs` är oförändrade. Servern har typkontrollerats för Windows men inte körts där. Kontrollera på Windows att underprocesserna avslutas när `styrd` avbryts.
+
 ## Historisk jämförelse före #17
 
 Jämförelsen gäller [gamla Styr · 40c2655c](https://github.com/KarlssonChristoffer/styr/tree/40c2655cfdcb3600820be0a0338dea62e7315362) och [styr-next · 09c2ad22](https://github.com/KarlssonChristoffer/styr-next/tree/09c2ad22c706939c0001123ae805112ece4fd8e1) på Windows x64 med MSVC. Gamla Styr hade fler uppgifter. En del av minskningen kommer av att dessa funktioner har lämnats utanför [nya Styrs mål](PROJECT.md).
