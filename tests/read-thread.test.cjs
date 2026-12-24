@@ -86,7 +86,7 @@ async function checkList(browser, native) {
       const labels = [await checkList(browser, false), await checkList(browser, true)];
       assert.deepEqual(labels, ["project, Separate copy", "project, Separate copy"], "Browser and desktop folder labels");
       console.log(name, "read answer, steady scroll, next question and live completion passed");
-      console.log("PROBE_OK", "read-thread", name);
+      require("./probe-result.cjs")("read-thread", name);
     } finally {
       await browser.close();
     }

@@ -212,7 +212,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await denials(page);
  console.log(name,"denial by button and with a reason passed");
  assert.equal(errors.length,0);
- console.log("PROBE_OK", "window", name);
+ require("./probe-result.cjs")("window", name);
  } catch(e){console.log(name,e.name,String(e.message).split("\n")[0].slice(0,125)); process.exitCode=1}
  finally {await browser?.close()}
 }

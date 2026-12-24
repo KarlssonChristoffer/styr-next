@@ -11,13 +11,44 @@ function requiredJob(name) {
   assert.ok(job, "Missing job " + name);
   const [settings, ...steps] = job.split(/^      - /m);
   assert.doesNotMatch(settings, /^    (?:if|continue-on-error|defaults)\s*:/m, name + " must keep the workflow failure rules");
-  return { settings, steps: steps.map(step => step.trimEnd()) };
+  const clean = steps.map(step => step.trimEnd());
+  assert.equal(clean.filter(step => step.includes("actions/checkout@")).length, 1, name + " requires one checkout");
+  assert.match(clean[0], /^uses: actions\/checkout@[a-f0-9]{40}(?: #.*)?\n        with: \{ persist-credentials: false \}$/);
+  return { settings, steps: clean };
 }
 
-test("the window job requires preview rollback and the build dependency audit", () => {
-  const { steps } = requiredJob("window");
-  assert.ok(steps.includes("run: python3 tools/preview/switch.test.py"), "Require preview rollback");
-  assert.ok(steps.includes("run: npm audit --prefix app --include=dev --audit-level=high"), "Require npm audit");
+test("the window job checks the whole app and delivery workflow", () => {
+  const { settings, steps } = requiredJob("window");
+  assert.match(settings, /^    runs-on: ubuntu-latest$/m);
+  const scripts = JSON.parse(readFileSync("app/package.json", "utf8")).scripts;
+  assert.equal(scripts.test, "vitest run");
+  assert.equal(scripts.check, "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings");
+  assert.equal(scripts.build, "vite build");
+  for (const command of [
+    "npm ci --prefix app",
+    "node --test tests/package.test.mjs tests/delivery.test.mjs",
+    "python3 tools/preview/switch.test.py",
+    "npm run check --prefix app",
+    "npm test --prefix app",
+    "npm run build --prefix app",
+    "npm audit --prefix app --include=dev --audit-level=high",
+  ]) assert.ok(steps.includes("run: " + command), "Missing or optional command: " + command);
+});
+
+test("both server platforms require Clippy and the full locked suite, with formatting on Linux", () => {
+  const { settings, steps } = requiredJob("server");
+  assert.match(settings, /^    runs-on: \$\{\{ matrix\.os \}\}$/m);
+  assert.ok(steps.includes("run: cargo fmt --check -p styrd\n        if: matrix.os == 'ubuntu-latest'"));
+  assert.ok(steps.includes("run: cargo clippy --locked -p styrd --all-targets -- -D warnings"));
+  assert.ok(steps.includes("run: cargo test --locked -p styrd"));
+});
+
+test("the workshop runner requests all five committed probes", () => {
+  const runner = readFileSync("tools/browser-probes.sh", "utf8");
+  const names = ["window", "read-thread", "approval-style", "take-back", "reply-redraw"];
+  assert.ok(runner.includes('node "$scratch/tools/verify-probes.mjs" "$1" "$scratch" ' + names.join(" ")));
+  for (const file of ["tools/verify-probes.mjs", "tests/probe-result.cjs"]) assert.ok(readFileSync(file, "utf8").length);
+  for (const name of names) assert.ok(readFileSync("tests/" + name + ".test.cjs", "utf8").includes("probe-result.cjs"));
 });
 
 test("Windows packaging waits only for the window and both server matrix jobs", () => {
@@ -34,14 +65,15 @@ test("macOS independently requires the locked server tests for the same checkout
   const { settings, steps } = requiredJob("macos");
   assert.match(settings, /^    runs-on: macos-latest$/m);
   assert.doesNotMatch(settings, /^    needs\s*:/m);
-  assert.match(steps[0], /^uses: actions\/checkout@[a-f0-9]{40}(?: #.*)?\n        with: \{ persist-credentials: false \}$/);
   assert.ok(steps.includes("run: cargo test --locked -p styrd"), "Require the full macOS server suite");
 });
 
 test("the installer requires shell, startup and shutdown tests before upload", () => {
   // GitHub's built-in bash shell stops on the first failure, including the first probe in the loop.
   assert.match(workflow, /^defaults:\n  run:\n    shell: bash$/m);
-  const { steps } = requiredJob("installer");
+  const { settings, steps } = requiredJob("installer");
+  assert.match(settings, /^    runs-on: windows-latest$/m);
+  assert.ok(steps.includes("run: npm ci --prefix app"));
   const build = steps.indexOf("run: bash build.sh");
   const shellTest = steps.indexOf("run: cargo test --release --locked -p styr --features tauri/custom-protocol");
   const lifecycle = steps.indexOf(`run: |

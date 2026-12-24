@@ -60,6 +60,6 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  assert.equal(count.note, 0);
  assert.deepEqual(errors, []);
  } finally { await browser.close(); }
- console.log("PROBE_OK", "reply-redraw", name);
+ require("./probe-result.cjs")("reply-redraw", name);
 }
 })().catch(e=>{ console.error(e); process.exitCode=1; });

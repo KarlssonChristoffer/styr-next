@@ -154,6 +154,6 @@ async function probe(page, name) {
     const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
     try { await probe(await browser.newPage(), name); }
     finally { await browser.close(); }
-    console.log("PROBE_OK", "approval-style", name);
+    require("./probe-result.cjs")("approval-style", name);
   }
 })();
