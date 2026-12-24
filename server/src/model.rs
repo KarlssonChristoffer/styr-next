@@ -37,6 +37,9 @@ pub struct Thread {
     /// is that copy.
     #[serde(default)]
     pub copy: bool,
+    /// How far that has come, while `copy` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copying: Option<crate::copy::Copying>,
     /// None means what the user's own Claude Code settings say.
     pub model: Option<String>,
     pub mode: Option<String>,

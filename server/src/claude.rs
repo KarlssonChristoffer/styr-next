@@ -23,8 +23,8 @@ pub struct Start<'a> {
     pub model: Option<&'a str>,
     pub mode: Option<&'a str>,
     pub resume: Option<&'a str>,
-    /// Lets Claude Code make a working copy of the folder and start in it.
-    pub copy: bool,
+    /// Lets Claude Code make a working copy of the folder with this name and start in it.
+    pub copy: Option<&'a str>,
 }
 
 pub enum Out {
@@ -163,8 +163,8 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
             let program = find().context("Claude Code was not found on this computer. Install it and sign in, then try again.")?;
             let mut local = std::process::Command::new(program);
             local.args(args).current_dir(s.cwd);
-            if s.copy {
-                local.arg("--worktree");
+            if let Some(name) = s.copy {
+                local.args(["--worktree", name]);
             }
             local
         }
@@ -427,7 +427,7 @@ mod tests {
     #[test]
     fn window_context_is_appended_on_start_and_resume() -> Result<()> {
         for resume in [None, Some("session")] {
-            let args = arguments(&Start { cwd: ".", model: None, mode: None, resume, copy: false });
+            let args = arguments(&Start { cwd: ".", model: None, mode: None, resume, copy: None });
             assert!(!args.contains(&"--system-prompt"));
             let context = args.windows(2).find(|pair| pair[0] == "--append-system-prompt").context("missing window context")?[1];
             for word in ["Styr", "Archive", "Ctrl+E"] {

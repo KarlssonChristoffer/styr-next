@@ -14,7 +14,8 @@ is next. Keep the former Hub implementation outside this repository.
 ## Layout
 
 - `server/`: `styrd`, the threads. `claude.rs` starts Claude Code and speaks its `stream-json`; `threads.rs` turns that into
-  items, one lock per thread; `store.rs` is SQLite; `api.rs` is the only way in. It outlives the window.
+  items, one lock per thread; `copy.rs` finds a thread's separate copy again; `store.rs` is SQLite;
+  `api.rs` is the only way in. It outlives the window.
 - `app/`: the window, Svelte 5. `lib/styr.svelte.ts` holds the state, `lib/talk.ts` applies the server's messages,
   `lib/words.ts` has the words for what an agent does. `parts/` is what you see.
 - `shell/`: the Windows program around it, Tauri. It starts `styrd` and hands the page its port and key.

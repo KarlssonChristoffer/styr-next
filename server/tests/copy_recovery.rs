@@ -53,10 +53,10 @@ impl Styr {
         Ok(self.post("/api/threads", new).await?["id"].as_str().context("id")?.into())
     }
 
+    /// The first thread that was made.
     async fn thread(&self) -> Result<Value> {
         let threads = self.get("/api/state").await?["threads"].clone();
-        ensure!(threads.as_array().is_some_and(|t| t.len() == 1), "not one thread: {threads}");
-        Ok(threads[0].clone())
+        threads.as_array().context("threads")?.iter().min_by_key(|t| t["id"].to_string()).cloned().context("no thread")
     }
 
     /// The only message there is, with its UUID and status.
@@ -133,6 +133,15 @@ fn new_project() -> Result<tempfile::TempDir> {
     git(&project(dir.path()), &["add", "a.txt"])?;
     git(&project(dir.path()), &["commit", "--quiet", "-m", "one"])?;
     Ok(dir)
+}
+
+/// What the thread's copy is called, and where it belongs.
+fn name(id: &str) -> String {
+    styrd::copy::name(id)
+}
+
+fn place(dir: &Path, id: &str) -> PathBuf {
+    project(dir).join(".claude").join("worktrees").join(name(id))
 }
 
 /// What Git knows of as copies.
@@ -267,6 +276,28 @@ async fn a_copy_with_an_agent_still_in_it_is_left_alone() -> Result<()> {
     styr.quit().await
 }
 
+/// The user went on in a new thread in the copy, and then comes back to the old one.
+#[tokio::test]
+async fn a_copy_another_thread_works_in_is_left_to_it() -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let id = interrupted(dir, "held").await?;
+    let styr = Styr::start(dir, "").await?;
+    let new = json!({ "cwd": copies(dir)?[0], "text": "hej", "uuid": uuid::Uuid::new_v4().to_string() });
+    let other = styr.post("/api/threads", new).await?["id"].as_str().context("id")?.to_string();
+    styr.refused(&id, "Another thread").await?;
+    // Once that is put away it has no agent.
+    until("the other thread", async || {
+        let patch = styr.http.patch(format!("http://127.0.0.1:{}/api/threads/{other}", styr.port)).bearer_auth(&styr.token);
+        patch.json(&json!({ "archived": true })).send().await.ok()?.status().is_success().then_some(())
+    })
+    .await?;
+    styr.again(&id).await?;
+    styr.done(&id).await?;
+    in_only_copy(&styr, dir).await?;
+    styr.quit().await
+}
+
 #[tokio::test]
 async fn a_half_made_copy_is_left_as_it_is() -> Result<()> {
     let dir = new_project()?;
@@ -290,8 +321,7 @@ async fn a_folder_or_branch_that_is_not_surely_its_own_is_left_alone() -> Result
         let dir = dir.path();
         let at = project(dir);
         let id = interrupted(dir, if ["other branch", "removed"].contains(&what) { "held" } else { "none" }).await?;
-        let name = format!("styr-{id}");
-        let place = at.join(".claude").join("worktrees").join(&name);
+        let (name, place) = (name(&id), place(dir, &id));
         match what {
             "folder" => std::fs::create_dir_all(&place)?,
             "branch" => drop(git(&at, &["branch", &format!("worktree-{name}")])?),
@@ -318,10 +348,11 @@ async fn a_folder_or_branch_that_is_not_surely_its_own_is_left_alone() -> Result
     Ok(())
 }
 
-/// Before copies had names of their own, nothing told which one a thread had, or whether its agent was gone.
+/// Before copies had names of their own, nothing told which one a thread had, or whether its agent was gone. And what is there
+/// before the first start is never the thread's own.
 #[tokio::test]
 async fn a_start_without_a_trace_is_not_made_again() -> Result<()> {
-    for trace in [None, Some("starting")] {
+    for trace in [None, Some("starting"), Some("planned")] {
         let dir = new_project()?;
         let dir = dir.path();
         let id = interrupted(dir, "none").await?;
@@ -331,9 +362,16 @@ async fn a_start_without_a_trace_is_not_made_again() -> Result<()> {
         thread["copying"] = json!(trace);
         db.execute("UPDATE threads SET data = ?1", [thread.to_string()])?;
         drop(db);
+        if trace == Some("planned") {
+            git(
+                &project(dir),
+                &["worktree", "add", "--quiet", "-b", &format!("worktree-{}", name(&id)), &place(dir, &id).to_string_lossy()],
+            )?;
+        }
+        let before = copies(dir)?;
         let styr = Styr::start(dir, "").await?;
         styr.refused(&id, "cannot be sure").await.with_context(|| format!("{trace:?}"))?;
-        assert!(copies(dir)?.is_empty());
+        assert_eq!(copies(dir)?, before, "{trace:?}");
         styr.quit().await?;
     }
     Ok(())

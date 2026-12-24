@@ -1,6 +1,7 @@
 //! Runs the threads. One lock per thread: everything that changes a thread happens under it, is saved, and goes to the
 //! window as a numbered message, so a window that missed one notices and reads the thread again.
 use crate::claude::{self, Answer, Out, Proc, Stage, Start};
+use crate::copy::{self, Copying};
 use crate::model::{Activity, Body, Image, Item, State, Thread, clip, clip_str, last_question, now, title_of};
 use crate::store::Store;
 use crate::trust;
@@ -390,6 +391,7 @@ impl Threads {
             title: String::new(),
             cwd: cwd.into(),
             copy: false,
+            copying: None,
             model,
             mode,
             model_now: None,
@@ -443,7 +445,7 @@ impl Threads {
         self.list_live(&id, &live)?;
         let mut l = live.lock().await;
         self.still_open()?;
-        self.ensure(&mut l)?;
+        self.ensure(&mut l).await?;
         drop(l);
         *held(&self.spare) = Some(id);
         Ok(())
@@ -492,7 +494,7 @@ impl Threads {
         }
         let thread = json!(live.thread);
         self.say_in(&mut live, json!({ "t": "thread", "data": thread }));
-        self.deliver(&mut live, uuid, text, &images, item)?;
+        self.deliver(&mut live, uuid, text, &images, item).await?;
         Ok(live.thread.id.clone())
     }
 
@@ -519,6 +521,7 @@ impl Threads {
         self.list_live(&l.thread.id, &live)?;
         l.spare = false;
         l.thread.copy = copy;
+        l.thread.copying = copy.then_some(Copying::Planned);
         l.thread.title = title_of(title);
         l.thread.created = now();
         l.thread.updated = now();
@@ -533,10 +536,10 @@ impl Threads {
             return Ok(());
         }
         self.still_open()?;
-        self.ensure(&mut live)
+        self.ensure(&mut live).await
     }
 
-    fn ensure(self: &Arc<Self>, live: &mut Live) -> Result<()> {
+    async fn ensure(self: &Arc<Self>, live: &mut Live) -> Result<()> {
         live.used = now();
         if live.proc.is_some() {
             return Ok(());
@@ -546,9 +549,12 @@ impl Threads {
         if !self.trusts(&t.cwd)? {
             bail!("Approve the folder in New thread before continuing.");
         }
+        let copy = self.plan_copy(live).await?;
+        let t = &live.thread;
         let run = self.runs.fetch_add(1, Ordering::Relaxed) + 1;
         let (hub, id) = (Arc::downgrade(self), t.id.clone());
-        let start = Start { cwd: &t.cwd, model: t.model.as_deref(), mode: t.mode.as_deref(), resume: t.session.as_deref(), copy: t.copy };
+        let start =
+            Start { cwd: &t.cwd, model: t.model.as_deref(), mode: t.mode.as_deref(), resume: t.session.as_deref(), copy: copy.as_deref() };
         let proc = claude::start(&start, move |out| {
             let (hub, id) = (hub.clone(), id.clone());
             Box::pin(async move {
@@ -563,11 +569,52 @@ impl Threads {
                     Out::Gone(code, said) => hub.on_gone(&mut live, code, &said),
                 }
             })
-        })?;
+        });
+        if copy.is_some() {
+            live.thread.copying = match &proc {
+                Ok(proc) => proc.pid.map_or(Some(Copying::Starting), |pid| Some(Copying::Started(pid))),
+                Err(_) => Some(Copying::Planned),
+            };
+            // Unless this is saved, a restart finds only that something was started, and starts nothing.
+            saved(self.store.save_thread(&live.thread));
+        }
+        live.proc = Some(proc?);
         live.run = run;
         live.stale = false;
-        live.proc = Some(proc);
         Ok(())
+    }
+
+    /// The name of the copy the engine is to make, if any. When an earlier start already made it, the thread moves there.
+    async fn plan_copy(&self, live: &mut Live) -> Result<Option<String>> {
+        if !live.thread.copy {
+            return Ok(None);
+        }
+        let name = copy::name(&live.thread.id);
+        if let Some(found) = copy::left(&live.thread.cwd, &name, live.thread.copying).await? {
+            // From disk, since their locks may be held. One that is put away has no agent.
+            let others = self.store.threads()?;
+            if others.iter().any(|t| t.id != live.thread.id && !t.archived && copy::inside(&t.cwd, &found)) {
+                bail!(
+                    "Nothing was started. Another thread already works in this thread's separate copy: {}. Go on there, or archive \
+                     that thread and send again.",
+                    found.display()
+                );
+            }
+            live.thread.cwd = found.to_string_lossy().into();
+            live.thread.copy = false;
+            live.thread.copying = None;
+            let text = "Styr continues in the separate copy from the interrupted start. The agent may already have worked there.";
+            self.add(live, Body::Note { text: text.into() });
+            self.changed(live);
+            return Ok(None);
+        }
+        // On disk before anything runs, so a copy never exists that nobody knows was asked for.
+        let before = live.thread.copying.replace(Copying::Starting);
+        if let Err(e) = self.store.save_thread(&live.thread) {
+            live.thread.copying = before;
+            return Err(e).context("Styr could not save that a separate copy is being made, so nothing was started.");
+        }
+        Ok(Some(name))
     }
 
     pub async fn send(self: &Arc<Self>, id: &str, uuid: &str, text: &str, images: Vec<Image>) -> Result<()> {
@@ -579,11 +626,11 @@ impl Threads {
         if !self.store.take_message(&live.thread.id, &mut item, &images)? {
             return Ok(());
         }
-        self.deliver(&mut live, uuid, text, &images, item)
+        self.deliver(&mut live, uuid, text, &images, item).await
     }
 
     /// The receipt and item have committed before either the window or the agent sees them.
-    fn deliver(self: &Arc<Self>, live: &mut Live, uuid: &str, text: &str, images: &[Image], item: Item) -> Result<()> {
+    async fn deliver(self: &Arc<Self>, live: &mut Live, uuid: &str, text: &str, images: &[Image], item: Item) -> Result<()> {
         let mut content = vec![];
         for image in images {
             use base64::Engine;
@@ -602,7 +649,7 @@ impl Threads {
         live.thread.error = None;
         live.thread.archived = false;
         let cold = live.proc.is_none();
-        if let Err(e) = self.ensure(live) {
+        if let Err(e) = self.ensure(live).await {
             self.edit(live, item_id, false, |b| set_status(b, "failed"));
             self.add(live, Body::Turn { ms: 0, result: "failed".into(), error: Some(format!("{e:#}")) });
             live.thread.error = Some(clip_str(&format!("{e:#}"), 300));
@@ -676,7 +723,7 @@ impl Threads {
         live.thread.unsent = self.store.retry_message(id, item, &mut replacement)?;
         live.left.retain(|pending| pending.id != item);
         self.say_in(&mut live, json!({ "t": "drop", "id": item }));
-        self.deliver(&mut live, &next, &text, &pictures, replacement)
+        self.deliver(&mut live, &next, &text, &pictures, replacement).await
     }
 
     fn unread(&self, thread: &str, uuid: &str) -> Result<(i64, Body)> {
@@ -1163,6 +1210,7 @@ impl Threads {
                 if let (true, Some(cwd)) = (live.thread.copy, text("cwd")) {
                     live.thread.cwd = cwd;
                     live.thread.copy = false;
+                    live.thread.copying = None;
                 }
                 // The engine can start a turn of its own, when something it left running is done.
                 live.turn.get_or_insert(now());

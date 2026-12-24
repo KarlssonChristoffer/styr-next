@@ -1,6 +1,7 @@
 //! Pretends to be Claude Code, for tests and for trying the window without spending anything. It answers to words in the
 //! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar", "döv", "abandoned", "busy".
-//! Everything else is echoed.
+//! Everything else is echoed. `FAKE_COPY` cuts off its start in a separate copy: "none" before it is made, "partial" halfway, "held"
+//! after, and "outlive" also when the server has gone.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
