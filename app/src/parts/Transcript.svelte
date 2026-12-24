@@ -152,7 +152,7 @@
 
 <div class="view" bind:this={view} onscroll={scrolled}>
   {#if !items}
-    <p class="loading">Loading thread</p>
+    {#if !styr.historyIssue[thread.id]}<p class="loading">Loading thread</p>{/if}
   {:else}
     <div class="inner" bind:this={inner}>
       {#if rows.length > shown.length}<button class="btn quiet older" onclick={older}>Show earlier messages</button>{/if}

@@ -19,7 +19,9 @@
 
   const folderLabel = $derived(project(thread.cwd) + (inCopy(thread.cwd) ? `, ${SEPARATE_COPY}` : ""));
   const asks = $derived((styr.talks[thread.id]?.items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.status === "open"));
-  const ask = $derived(asks[0]);
+  const readyToSend = $derived(styr.historyReady(thread.id));
+  const issue = $derived(styr.historyIssue[thread.id]);
+  const ask = $derived(readyToSend ? asks[0] : undefined);
   /** Asks once before putting away something that is not done. */
   let sure = $state(false);
   const loose = $derived(ask ? "The question will go unanswered." : thread.unsent ? "One message is unsent." : "");
@@ -36,7 +38,7 @@
     transcript.toEnd();
   }
   function finish() {
-    if (thread.archived || thread.state === "working") return;
+    if (!readyToSend || thread.archived || thread.state === "working") return;
     if (loose && !sure) sure = true;
     else void styr.finish(thread.id);
   }
@@ -72,7 +74,7 @@
     if (!page && !(edge && e.ctrlKey)) return;
     e.preventDefault();
     transcript.scroll(page ?? 0, edge ?? 0);
-  }} onkeydown={(e) => e.ctrlKey && e.key === "e" ? (e.preventDefault(), finish()) : e.key === "Escape" && !e.defaultPrevented && thread.state !== "idle" && thread.state !== "failed" && styr.stop(thread.id)} />
+  }} onkeydown={(e) => e.ctrlKey && e.key === "e" ? (e.preventDefault(), finish()) : e.key === "Escape" && !e.defaultPrevented && (readyToSend || thread.state === "working") && thread.state !== "idle" && thread.state !== "failed" && styr.stop(thread.id)} />
 
 <header>
   <div class="names">
@@ -88,11 +90,11 @@
   {#if thread.archived}
     <button class="btn quiet" onclick={() => styr.change(thread.id, { archived: false })}>Archived<span class="back">Restore</span></button>
   {:else if thread.state !== "working"}
-    <button class="btn quiet" onclick={finish} onblur={() => (sure = false)} title="Archive thread (Ctrl+E). Find it under Archived.">{#if sure && loose}<span class="loose">{loose}</span>Archive anyway{:else}Archive{/if}</button>
+    <button class="btn quiet" disabled={!readyToSend} onclick={finish} onblur={() => (sure = false)} title="Archive thread (Ctrl+E). Find it under Archived.">{#if sure && loose}<span class="loose">{loose}</span>Archive anyway{:else}Archive{/if}</button>
   {/if}
 </header>
 
-<div class="talk"><Transcript {thread} ontakeback={takeBack} bind:this={transcript} /></div>
+<div class="talk" inert={!readyToSend}><Transcript {thread} ontakeback={takeBack} bind:this={transcript} /></div>
 {#if ask}
   <div class="decision">
     {#key ask.id}
@@ -103,8 +105,14 @@
 {/if}
 
 <div class="foot">
-  {#if working || ask}<Now {thread} />{/if}
-  <Composer name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
+  {#if issue}
+    <div class="history" role="status">
+      <span>{issue === "retrying" ? "Refreshing thread history…" : "Could not load the latest messages. Refresh before replying."}</span>
+      <button class="btn quiet" disabled={issue === "retrying" || styr.link !== "on"} onclick={() => styr.retryHistory(thread.id)}>Refresh history</button>
+    </div>
+  {/if}
+  {#if thread.state === "working" || (readyToSend && (working || ask))}<Now {thread} />{/if}
+  <Composer blocked={!readyToSend} name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
     {#snippet choices()}
       <Choices model={thread.model} mode={thread.mode} modelNow={thread.model_now} modeNow={thread.mode_now} onmodel={(model) => styr.change(thread.id, { model })} onmode={(mode) => styr.change(thread.id, { mode })} />
     {/snippet}
@@ -132,6 +140,8 @@
   .decision { flex: none; width: min(var(--column), 100% - 48px); margin: 0 auto; max-height: 44vh; overflow-y: auto; border-radius: var(--r-l); border: 1px solid var(--line); }
   @media (max-height: 640px) { .decision { width: min(var(--column), 100% - 32px); } }
   .decision + .foot :global(textarea) { max-height: 16vh; }
+  .history { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; color: var(--text-2); font-size: 13px; }
+  .history button { flex: none; color: var(--accent); }
   .foot { flex: none; width: 100%; max-width: calc(var(--column) + 48px); margin: auto auto 0; padding: 0 24px 20px; }
   @media (max-height: 640px) {
     header { padding: 8px max(16px, (100% - var(--column)) / 2); }
