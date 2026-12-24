@@ -38,3 +38,29 @@ expect empty 1
 expect duplicate 1
 expect failed 101
 expect other 42
+
+# Signal only the runner. Both Cargo jobs and their children must be gone when it returns.
+if [[ $OSTYPE == linux* ]]; then
+    cargo() {
+        sleep 15 &
+        echo "$!" >> "$scratch/children"
+        wait
+    }
+    export -f cargo
+    bash tools/test-server.sh >"$scratch/stopped" 2>&1 &
+    runner=$!
+    for ((i=0; i<200; i++)); do
+        if [[ -s $scratch/children && $(wc -l < "$scratch/children") == 2 ]]; then break; fi
+        sleep 0.02
+    done
+    kill -TERM "$runner"
+    rc=0
+    wait "$runner" || rc=$?
+    [[ $rc == 143 && $(wc -l < "$scratch/children") == 2 ]]
+    while read -r child; do
+        if kill -0 "$child" 2>/dev/null; then
+            echo "Cargo descendant survived cancellation" >&2
+            exit 1
+        fi
+    done < "$scratch/children"
+fi
