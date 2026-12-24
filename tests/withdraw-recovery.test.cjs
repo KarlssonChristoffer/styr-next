@@ -655,6 +655,52 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
     }
     const other = await open();
     assert.equal(await box(other).inputValue(), "shared");
+    if (scenario === "resume") {
+      const key = await a.evaluate(id => Object.keys(localStorage).find(k => k.endsWith(":" + id)), id);
+      await a.evaluate(key => new Promise(ready => {
+        navigator.locks.request(key, () => new Promise(() => ready(true)));
+      }), key);
+      await box(a).fill("waiting in this tab");
+      let resume;
+      const wait = new Promise(resolve => resume = resolve);
+      await a.route("**/*.js", async route => { await wait; await route.fallback(); });
+      const requested = a.waitForEvent("request", r => r.url().endsWith(".js"));
+      const reload = a.reload();
+      try {
+        await requested;
+        await box(other).fill("saved while reloading");
+        await saved(other, "saved while reloading");
+      } finally { resume(); }
+      await reload;
+      await box(a).waitFor();
+      assert.equal(await box(a).inputValue(), "saved while reloading");
+      await a.locator(".recovery pre").filter({ hasText: "waiting in this tab" }).waitFor();
+      assert(await a.locator("main button.send").isDisabled());
+      await a.getByRole("button", { name: "Dismiss local copy" }).click();
+      // Keep the earlier partial recovery on screen while the user types again.
+      await a.evaluate(key => sessionStorage.setItem(key, JSON.stringify({ text: "partial recovery", incomplete: true })), key);
+      await a.reload();
+      await a.getByText("Latest draft not saved").waitFor();
+      await a.evaluate(key => {
+        const set = Storage.prototype.setItem;
+        Storage.prototype.setItem = function(k, v) {
+          if (this === localStorage && k === key) throw new DOMException("full", "QuotaExceededError");
+          set.call(this, k, v);
+        };
+      }, key);
+      await box(a).fill("new words while full");
+      await a.getByText("Draft not saved", { exact: true }).waitFor();
+      for (let i = 0; i < 2; i++) {
+        await a.reload();
+        await box(a).waitFor();
+        assert.equal(await box(a).inputValue(), "saved while reloading");
+        assert.deepEqual((await a.locator(".recovery pre").allTextContents()).sort(), ["new words while full", "partial recovery"]);
+        assert(await a.locator("main button.send").isDisabled());
+      }
+      assert.equal(posts, 0);
+      console.log("Kept edits across another tab's save and a second edit during quota recovery");
+      return;
+    }
     if (scenario === "race" || first) {
       await Promise.all([a, other].map(p => p.locator("main button.send:enabled").waitFor()));
       const before = (await api("state")).threads.length;
@@ -726,6 +772,27 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
       await Promise.all([a.reload(), other.reload()]);
       await verify();
       console.log("5 MiB conflict survived ordered and simultaneous reloads");
+      // A duplicate tab inherits a copy of sessionStorage. Dismissing its
+      // inherited copy must not release the original's only reference.
+      const duplicate = await context.newPage();
+      const session = await a.evaluate(key => sessionStorage.getItem(key), key);
+      await duplicate.addInitScript(({ key, session, id }) => {
+        sessionStorage.setItem(key, session);
+        localStorage.open = id;
+      }, { key, session, id });
+      await duplicate.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+      await duplicate.getByRole("button", { name: "Dismiss local copy" }).click();
+      await duplicate.close();
+      assert(await a.evaluate(() => Object.keys(localStorage).some(k => k.includes(":picture-pin:"))), "Duplicate must not unpin the original");
+      const broken = await a.evaluate(() => {
+        const key = Object.keys(localStorage).find(k => k.includes(":picture-pin:")).split(":picture-pin:")[0] + ":picture-pin:" + crypto.randomUUID();
+        localStorage.setItem(key, "{");
+        return key;
+      });
+      await a.reload();
+      await verify();
+      await a.evaluate(key => localStorage.removeItem(key), broken);
+      console.log("Inherited copy and malformed foreign pin passed");
       // Disabling IndexedDB must leave the session copy recoverable.
       await a.addInitScript(() => {
         if (sessionStorage.offline) Object.defineProperty(window, "indexedDB", { value: undefined });
@@ -1450,6 +1517,7 @@ async function runEngine(name, engine) {
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
         if (process.argv.includes("--tab-pictures")) {
+          await competingDrafts(browser, server, cwd, "resume");
           await competingDrafts(browser, server, cwd, "large-copy");
           console.log(name, "tab picture recovery passed");
           return;

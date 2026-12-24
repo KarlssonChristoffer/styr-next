@@ -406,7 +406,10 @@ test("a newer write from another window beats a reload checkpoint", async () => 
   const resumed = await boot();
   expect(resumed.drafts.a).toBe("new");
   expect(resumed.pictures.a).toEqual(c);
-  expect(Object.keys(sessionStorage).filter(key => key.startsWith("thread-draft:"))).toEqual([]);
+  expect(resumed.interrupted.a).toMatchObject({ text: "stale", images: [] });
+  expect((await boot()).interrupted.a?.text).toBe("stale");
+  resumed.dismissCopy("a", true);
+  expect((await boot()).interrupted.a).toBeUndefined();
 });
 
 test("a pending edit reuses a saved attachment instead of storing its bytes twice", async () => {
@@ -493,4 +496,29 @@ test("a second confirmed first send has no unsaved draft when the other window a
   await first.keep("new", "");
   await second.keep("new", "");
   expect(await second.transferNewDraft("a")).toBe("done");
+});
+
+test("a new edit under an incomplete checkpoint cannot replace the earlier warning", async () => {
+  const d = await boot();
+  await d.keep("a", "saved");
+  const key = Object.keys(localStorage).find(k => k.endsWith(":a"))!;
+  sessionStorage.setItem(key, JSON.stringify({ text: "earlier", incomplete: true }));
+  const again = await boot();
+  vi.stubGlobal("navigator", { locks: { request: () => new Promise(() => {}) } });
+  void again.keep("a", "new local edit", c);
+  again.checkpointDrafts();
+  const after = await boot();
+  expect(after.incomplete.a).toBe("earlier");
+  expect(after.localCopies.a).toMatchObject({ text: "new local edit", images: c });
+  expect(after.drafts.a).toBe("saved");
+});
+
+test("a conflict with one unavailable picture still offers the others", async () => {
+  const d = await boot();
+  await d.keep("a", "saved");
+  const key = Object.keys(localStorage).find(k => k.endsWith(":a"))!.replace(/:a$/, ":copy:a");
+  sessionStorage.setItem(key, JSON.stringify({ text: "recover", images: [...c, { media: "image/png", data: { picture: crypto.randomUUID() } }] }));
+  const after = await boot();
+  expect(after.localCopies.a).toEqual({ text: "recover", images: c, missing: true });
+  expect(after.drafts.a).toBe("saved");
 });

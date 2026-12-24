@@ -39,13 +39,15 @@ function update(id: string, { text, images }: Content) {
 
 // A conflict copy stays in this tab, outside the sendable draft and the outbox.
 export const unavailable = $state<Record<string, string>>({});
-export const localCopies = $state<Record<string, Content & { missing?: boolean }>>({});
+type Recovery = Content & { missing?: boolean };
+export const localCopies = $state<Record<string, Recovery>>({});
+export const interrupted = $state<Record<string, Recovery>>({});
 const copyKey = (id: string) => prefix + "copy:" + id;
 
-export function dismissCopy(id: string) {
+export function dismissCopy(id: string, fromEdit = false) {
   try {
-    forgetCheckpoint(copyKey(id));
-    delete localCopies[id];
+    forgetCheckpoint(fromEdit ? prefix + id : copyKey(id));
+    delete (fromEdit ? interrupted : localCopies)[id];
   } catch {
     // Leave the copy visible if the browser refuses to remove it.
   }
@@ -109,7 +111,7 @@ export function dismissIncomplete(id: string) {
   try {
     const key = prefix + id;
     const raw = sessionStorage.getItem(key);
-    if (raw && (JSON.parse(raw).incomplete || JSON.parse(raw).picturePin)) forgetCheckpoint(key);
+    if (raw && JSON.parse(raw).incomplete) forgetCheckpoint(key);
   } catch {
     // The session store may be unavailable.
   }
@@ -140,6 +142,10 @@ export function checkpointDrafts() {
       // Remounting the saved draft must not replace a still-visible recovery notice.
       if (Object.hasOwn(incomplete, id) && draft.text === (prior?.text ?? "") &&
         images.length === saved.length && images.every((image, i) => image === i)) continue;
+      if (interrupted[id] || incomplete[id] !== undefined) {
+        if (edited.has(id)) preserveConflict(id, true);
+        continue;
+      }
       const revision = base?.revision ?? null;
       try {
         checkpoint(key, { revision, text: draft.text, images });
@@ -193,42 +199,53 @@ function resumeEdits() {
   }
   for (const key of keys) {
     if (!key.startsWith(prefix)) continue;
-    const id = key.slice(prefix.length);
-    let raw;
+    const suffix = key.slice(prefix.length);
+    const copy = suffix.startsWith("copy:");
+    const id = copy ? suffix.slice(5) : suffix;
+    if (!id || Object.hasOwn(Object.prototype, id)) continue;
     try {
-      raw = sessionStorage.getItem(key);
-      if (!raw || !id || Object.hasOwn(Object.prototype, id)) continue;
-      if (id.startsWith("copy:")) {
-        const copy = unpack(raw);
-        if (valid(copy) && !Object.hasOwn(Object.prototype, id.slice(5))) localCopies[id.slice(5)] = copy;
-        continue;
-      }
-      const { revision, text, images, incomplete: partial } = unpack(raw);
-      if (partial && typeof text === "string") {
+      const raw = sessionStorage.getItem(key);
+      if (!raw) continue;
+      const { revision, text, images, incomplete: partial } = unpack(raw, true);
+      if (typeof text !== "string") continue;
+      if (partial) {
         incomplete[id] = text;
         continue;
       }
-      forgetCheckpoint(key);
+      if (!Array.isArray(images)) continue;
       const base = stored.get(id);
-      if (revision !== (base?.revision ?? null)) continue;
-      const saved: Picture[] = base ? unpack(base.raw).images : [];
-      const draft = { text, images: images.map((p: Picture | number) => typeof p === "number" ? saved[p] : p) };
-      // A later edit supersedes an earlier clear. Issue just one locked save.
-      if (valid(draft)) {
-        delete incomplete[id];
-        markEdit(id, "styrImages", false);
-        edits.set(id, draft);
+      // An index can only address a picture in the exact revision it came from.
+      const stale = !copy && (revision !== (base?.revision ?? null) || draftChanged(id));
+      const saved: Picture[] = !copy && !stale && base ? unpack(base.raw).images : [];
+      const resolved = images.map(p => typeof p === "number" ? saved[p] : p);
+      const available = resolved.filter(p => typeof p?.media === "string" && typeof p.data === "string");
+      const draft = { text, images: available };
+      const missing = available.length !== images.length;
+      if (copy || stale || missing) {
+        if (!copy && !text && !images.length) {
+          forgetCheckpoint(key);
+          continue;
+        }
+        const copies = copy ? localCopies : interrupted;
+        copies[id] = missing ? { ...draft, missing } : draft;
+        if (!copy) edits.delete(id);
+        continue;
       }
-    } catch (error) {
-      if (error instanceof MissingPicture && raw) {
-        const { text } = JSON.parse(raw);
-        if (typeof text !== "string") continue;
-        if (id.startsWith("copy:")) {
-          const thread = id.slice(5);
-          if (thread && !Object.hasOwn(Object.prototype, thread)) localCopies[thread] = { text, images: [], missing: true };
-        } else incomplete[id] = text;
-      }
-      // Never replace a shared draft with an incomplete checkpoint.
+      // A later edit supersedes an earlier clear. Keep the checkpoint until
+      // the locked write succeeds, even when another document wins the lock.
+      delete incomplete[id];
+      markEdit(id, "styrImages", false);
+      edits.delete(id);
+      void keep(id, text, available).then(saved => {
+        if (!saved) return;
+        try {
+          if (sessionStorage.getItem(key) === raw) forgetCheckpoint(key);
+        } catch {
+          // A repeated startup can offer the copy again.
+        }
+      });
+    } catch {
+      // Ignore damaged data without discarding the original record.
     }
   }
   for (const [id, draft] of edits) {
@@ -368,7 +385,7 @@ export function retireSent(id: string, uuid: string, sent: Content) {
     if (edited.has(id)) return false;
     const draft = current(id);
     const text = draft.text.trim();
-    if (incomplete[id] !== undefined || !sameDraft({ ...draft, text }, sent) || savedId(id, { ...draft, text }) !== uuid) return false;
+    if (interrupted[id] || incomplete[id] !== undefined || !sameDraft({ ...draft, text }, sent) || savedId(id, { ...draft, text }) !== uuid) return false;
     const empty = { text: "", images: [] };
     save(id, empty, waiting);
     update(id, empty);

@@ -2,7 +2,7 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from "svelte";
   import { innerHeight, innerWidth } from "svelte/reactivity/window";
-  import { claimDraft, dismissCopy, dismissIncomplete, draftChanged, drafts, incomplete, keep, localCopies, unavailable,
+  import { claimDraft, dismissCopy, dismissIncomplete, draftChanged, drafts, incomplete, keep, localCopies, interrupted, unavailable,
     pictures, preserveConflict, receiveDraft, returnDraft } from "../lib/drafts.svelte";
   import { styr, type Picture } from "../lib/styr.svelte";
   import { stagePicture } from "../lib/pictureStore";
@@ -27,7 +27,7 @@
   let images = $state<Picture[]>(untrack(() => pictures[name] ?? []));
   let conflict = $state(untrack(() => draftChanged(name)));
   let copyFailed = $state(untrack(() => conflict && !preserveConflict(name)));
-  const local = $derived(localCopies[name]);
+  const copies = $derived([localCopies[name], interrupted[name]]);
   const missing = $derived(unavailable[name]);
   const recovery = $derived(incomplete[name]);
   let box: HTMLTextAreaElement;
@@ -71,7 +71,7 @@
     void styr.files(cwd, q).then((f) => old || ((files = f), (at = 0)));
     return () => (old = true);
   });
-  const cannotSend = $derived((!text.trim() && !images.length) || blocked || busy || reading > 0 || missing !== undefined || conflict || !!local || recovery !== undefined);
+  const cannotSend = $derived((!text.trim() && !images.length) || blocked || busy || reading > 0 || missing !== undefined || conflict || copies.some(Boolean) || recovery !== undefined);
 
   $effect(() => {
     void text;
@@ -244,7 +244,7 @@
     </div>
   {/if}
   {@render top?.()}
-  {#if savingFailed && !conflict && recovery === undefined}
+  {#if savingFailed && !conflict}
     <div class="recovery" role="alert">
       <strong>Draft not saved</strong>
       <p>Keep this window open. Copy your text and images before reloading or switching threads.</p>
@@ -266,6 +266,7 @@
       {/if}
     </div>
   {/if}
+  {#each copies as local, slot}
   {#if local}
     <div class="recovery" role="alert">
       <strong>Local edits from this tab</strong>
@@ -282,9 +283,10 @@
           </a>
         {/if}
       {/each}
-      <button class="btn" onclick={() => dismissCopy(name)}>Dismiss local copy</button>
+      <button class="btn" onclick={() => dismissCopy(name, slot === 1)}>Dismiss local copy</button>
     </div>
   {/if}
+  {/each}
   {#if recovery !== undefined}
     <div class="recovery" role="alert">
       <strong>Latest draft not saved</strong>
