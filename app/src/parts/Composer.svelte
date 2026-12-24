@@ -6,8 +6,12 @@
     pictures, preserveConflict, protectCopies, receiveDraft, returnDraft } from "../lib/drafts.svelte";
   import { styr, type Picture } from "../lib/styr.svelte";
   import { stagePicture } from "../lib/pictureStore";
+  import { Dictation } from "../lib/dictation.svelte";
+  import { source } from "../lib/speechSource";
   import { base } from "../lib/words";
+  import Dictate from "./Dictate.svelte";
   import Icon from "./Icon.svelte";
+  import Microphone from "./Microphone.svelte";
 
   let { name, cwd, placeholder, onsend, ontype, choices, top, blocked = false, sendLabel = "Send" }: {
     /** Which draft this is: a thread's id, or "new". */
@@ -71,7 +75,8 @@
     void styr.files(cwd, q).then((f) => old || ((files = f), (at = 0)));
     return () => (old = true);
   });
-  const cannotSend = $derived((!text.trim() && !images.length) || blocked || busy || reading > 0 || missing !== undefined || conflict || copies.some(Boolean) || recovery !== undefined);
+  const dictation = source && new Dictation(source);
+  const cannotSend = $derived(!!dictation?.busy || (!text.trim() && !images.length) || blocked || busy || reading > 0 || missing !== undefined || conflict || copies.some(Boolean) || recovery !== undefined);
 
   $effect(() => {
     void text;
@@ -322,12 +327,14 @@
       {/each}
     </div>
   {/if}
+  {#if dictation}<Dictate {dictation} {name} box={() => box} />{/if}
   <textarea bind:this={box} bind:value={text} {placeholder} aria-label="Message" rows="1" onkeydown={key} onpaste={paste} oninput={() => ((at = 0), (caret = box.selectionStart), ontype?.())} onselect={(e) => (caret = e.currentTarget.selectionStart)} onclick={() => (caret = box.selectionStart)}></textarea>
   <div class="row">
     {@render choices?.()}
     <span class="gap"></span>
     <input bind:this={picker} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden onchange={() => (add(picker.files ?? []), (picker.value = ""))} />
     <button class="icon-btn" onclick={() => picker.click()} aria-label="Attach image" title="Attach or paste an image"><Icon name="image" /></button>
+    {#if dictation}<Microphone {dictation} {focus} />{/if}
     <button class="send" onclick={send} disabled={cannotSend} aria-label={sendLabel} title="{sendLabel} (Enter)"><Icon name="up" /></button>
   </div>
 </div>

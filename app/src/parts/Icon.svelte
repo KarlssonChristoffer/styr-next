@@ -12,6 +12,7 @@
     copy: "M9 9h10v11H9zM5 15V4h10",
     search: "M11 5a6 6 0 1 0 0 12 6 6 0 0 0 0-12zM15.5 15.5L20 20",
     image: "M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 5M15.5 9.5v0",
+    mic: "M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21",
   };
   export type IconName = keyof typeof paths;
 </script>

@@ -1,0 +1,505 @@
+// Dictation in the message box, and text that Windows' own dictation (Win+H) writes there.
+// The first part runs a window built here with the made-up source in tests/pretend-speech.ts. No microphone is opened.
+// The second part runs the ordinary window in app/dist, where nothing about dictation may show.
+// Uses a private loopback styrd and fake_claude, with scratch data only. Needs `cargo build -p styrd`, the built app and
+// playwright-core on NODE_PATH. CHROMIUM_EXE picks another Chromium than the installed Chrome. Give words to run only cases with them.
+const { chromium } = require("playwright-core");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const { pathToFileURL } = require("node:url");
+const { setTimeout: sleep } = require("node:timers/promises");
+
+const root = path.resolve(__dirname, "..");
+const bin = path.resolve(process.env.CARGO_TARGET_DIR || path.join(root, "target"), "debug");
+const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe" : ""));
+
+async function until(what, get, ok = Boolean) {
+  for (let i = 0; i < 160; i++) {
+    const got = await get();
+    if (ok(got)) return got;
+    await sleep(50);
+  }
+  throw Error(`Timed out: ${what}`);
+}
+
+/** The window with the made-up source in place of the real one, outside the checkout. */
+async function buildPretend(outDir) {
+  const { build } = await import(pathToFileURL(path.join(root, "app/node_modules/vite/dist/node/index.js")).href);
+  await build({
+    root: path.join(root, "app"), configFile: path.join(root, "app/vite.config.ts"), logLevel: "error",
+    build: { outDir, emptyOutDir: true },
+    plugins: [{
+      name: "pretend-speech", enforce: "pre",
+      resolveId: id => /\/speechSource$/.test(id) ? path.join(root, "tests/pretend-speech.ts") : undefined,
+    }],
+  });
+}
+
+function serve(dist) {
+  const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+  const server = require("node:http").createServer((req, res) => {
+    const name = new URL(req.url, "http://127.0.0.1").pathname;
+    const file = path.join(dist, name === "/" ? "index.html" : name);
+    if (!file.startsWith(dist + path.sep) || !fs.existsSync(file)) return res.writeHead(404).end();
+    res.writeHead(200, { "Content-Type": types[path.extname(file)] || "application/octet-stream" });
+    res.end(fs.readFileSync(file));
+  });
+  return new Promise(done => server.listen(0, "127.0.0.1", () => done(server)));
+}
+
+/** What a test does with one page: the box, and what the made-up source says and was told. */
+function handle(page, acts) {
+  const t = {
+    page, acts,
+    box: page.locator("main .composer textarea"),
+    sign: page.locator(".dictation strong"),
+    button: page.locator(".composer .row button[aria-pressed]"),
+    text: () => t.box.inputValue(),
+    log: () => page.evaluate(() => window.speech.log),
+    say: (what, ...args) => page.evaluate(([what, args]) => window.speech.on[what](...args), [what, args]),
+    shows: words => page.locator(".dictation strong", { hasText: words }).waitFor(),
+    caret: at => t.box.evaluate((el, at) => { el.focus(); el.setSelectionRange(at, at); }, at),
+    async listen() {
+      await page.keyboard.press("Control+d");
+      await t.say("listening");
+      await t.shows("Microphone on");
+    },
+    settle: () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))),
+  };
+  return t;
+}
+
+const cases = {
+  async "the button, the sign and the words at the cursor"(t) {
+    await t.box.fill("Byt på knappen");
+    await t.caret(3);
+    assert.equal(await t.sign.innerText().catch(() => ""), "");
+    await t.button.click();
+    await t.shows("Opening the microphone");
+    assert.equal(await t.button.getAttribute("aria-pressed"), "true");
+    await t.say("listening");
+    await t.shows("Microphone on");
+    await t.say("guess", "nam");
+    await t.page.getByText("nam", { exact: true }).waitFor();
+    assert.equal(await t.text(), "Byt på knappen", "a guess is not in the box");
+    await t.say("words", "namnet");
+    assert.equal(await t.text(), "Byt namnet på knappen");
+    await t.say("words", "i checkout-flödet");
+    assert.equal(await t.text(), "Byt namnet i checkout-flödet på knappen");
+    await t.button.click();
+    assert.deepEqual(await t.log(), ["start", "stop"]);
+    await t.shows("Microphone off");
+    await t.say("done");
+    await t.settle();
+    assert.equal(await t.button.getAttribute("aria-pressed"), "false");
+    assert.equal(await t.page.evaluate(() => document.activeElement.tagName), "TEXTAREA");
+    assert.deepEqual(t.acts, [], "nothing is sent");
+  },
+  async "undo takes back the spoken words and keeps the draft"(t) {
+    await t.box.click();
+    await t.page.keyboard.type("Skrivet först");
+    await t.listen();
+    await t.say("words", "sedan talat");
+    await t.say("done");
+    assert.equal(await t.text(), "Skrivet först sedan talat");
+    await t.page.keyboard.press("Control+z");
+    const once = await t.text();
+    assert.equal(once, "Skrivet först");
+    await t.page.keyboard.press("Control+z");
+    assert.equal(await t.text(), "");
+    await t.page.keyboard.press("Control+Shift+z");
+    await t.page.keyboard.press("Control+Shift+z");
+    assert.equal(await t.text(), "Skrivet först sedan talat");
+  },
+  async "a selection is kept, not replaced"(t) {
+    await t.box.fill("Behåll allt detta");
+    await t.box.selectText();
+    await t.listen();
+    await t.say("words", "och mer");
+    assert.equal(await t.text(), "Behåll allt detta och mer");
+  },
+  async "a tap turns it on until the next, and a held key only while held"(t) {
+    await t.box.click();
+    await t.listen();
+    await sleep(500);
+    assert.deepEqual(await t.log(), ["start"]);
+    await t.page.keyboard.press("Control+d");
+    assert.deepEqual(await t.log(), ["start", "stop"]);
+    await t.page.keyboard.press("Control+d");
+    assert.deepEqual(await t.log(), ["start", "stop"], "a new start waits for the last words");
+    await t.say("done");
+    for (const release of ["d", "Control"]) {
+      const n = (await t.log()).length;
+      await t.page.keyboard.down("Control");
+      await t.page.keyboard.down("d");
+      await t.say("listening");
+      await sleep(450);
+      for (let i = 0; i < 3; i++) await t.page.keyboard.down("d");
+      assert.deepEqual((await t.log()).slice(n), ["start"]);
+      await t.page.keyboard.up(release);
+      assert.deepEqual((await t.log()).slice(n), ["start", "stop"], "release of " + release);
+      await t.page.keyboard.up("d");
+      await t.page.keyboard.up("Control");
+      await t.say("done");
+    }
+    assert.equal(await t.text(), "");
+  },
+  async "a held key whose release goes to another window closes the microphone"(t) {
+    await t.box.click();
+    await t.page.keyboard.down("Control");
+    await t.page.keyboard.down("d");
+    await t.say("listening");
+    await t.page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    assert.deepEqual(await t.log(), ["start", "stop"]);
+  },
+  async "Enter ends the speaking, and only a new Enter sends"(t) {
+    await t.box.click();
+    await t.listen();
+    await t.say("words", "Hej");
+    for (let i = 0; i < 3; i++) await t.page.keyboard.down("Enter");
+    await t.page.keyboard.up("Enter");
+    assert.deepEqual(await t.log(), ["start", "stop"]);
+    await t.page.keyboard.press("Enter");
+    assert.equal(await t.page.locator(".composer .send").isDisabled(), true);
+    await t.say("words", "igen");
+    await t.say("done");
+    await sleep(300);
+    assert.deepEqual(t.acts, []);
+    assert.equal(await t.text(), "Hej igen");
+    await t.page.keyboard.press("Enter");
+    await until("the message is sent", () => t.acts.length);
+    assert.deepEqual(t.acts.map(([what, body]) => [what, body.text]), [["send", "Hej igen"]]);
+  },
+  async "Esc closes the microphone and does not stop the agent"(t) {
+    await t.api(`threads/${t.id}/send`, { text: "långsamt", images: [], uuid: crypto.randomUUID() });
+    await until("the agent works", async () => (await t.api("threads/" + t.id)).thread?.state ?? "working", s => s === "working");
+    await t.page.locator(".foot .now, .foot").first().waitFor();
+    await t.box.click();
+    await t.listen();
+    await t.say("guess", "nej");
+    for (let i = 0; i < 4; i++) await t.page.keyboard.down("Escape");
+    await t.page.keyboard.up("Escape");
+    assert.deepEqual(await t.log(), ["start", "cancel"]);
+    await t.say("words", "nej");
+    await sleep(300);
+    assert.equal(await t.text(), "");
+    assert.deepEqual(t.acts, []);
+  },
+  ...Object.fromEntries([["permission", "lov"], ["question", "fråga"], ["plan", "plan"]].map(([what, word]) => [
+    `a ${what} that appears while speaking is not answered`, async t => {
+      await t.box.click();
+      await t.page.keyboard.down("Control");
+      await t.page.keyboard.down("d");
+      await t.say("listening");
+      await t.api(`threads/${t.id}/send`, { text: word, images: [], uuid: crypto.randomUUID() });
+      await t.page.locator("main .ask").waitFor();
+      await sleep(500); // The card ignores presses meant for the one before it.
+      for (let i = 0; i < 3; i++) await t.page.keyboard.down("d");
+      await t.say("words", "1");
+      await t.page.keyboard.up("d");
+      await t.page.keyboard.up("Control");
+      await t.say("words", "ja, allow once");
+      await t.say("done");
+      assert.equal(await t.text(), "1 ja, allow once");
+      // The key again, with the focus on an answer.
+      await t.page.locator("main .ask button").first().focus();
+      await t.page.keyboard.press("Control+d");
+      await t.say("listening");
+      await t.say("words", "yes\n");
+      assert.equal(await t.page.evaluate(() => !!document.activeElement.closest(".ask")), true, "the focus stays");
+      // Enter meant for the microphone.
+      await t.box.focus();
+      await t.page.keyboard.press("Enter");
+      await t.say("done");
+      await sleep(300);
+      assert.deepEqual(t.acts, []);
+      const open = (await t.api("threads/" + t.id)).items.filter(i => i.kind === "ask");
+      assert.deepEqual(open.map(i => i.status), ["open"]);
+      assert.equal(await t.text(), "1 ja, allow once yes");
+    },
+  ])),
+  async "switching thread closes the microphone, and late words go to the thread they were said in"(t) {
+    const other = await t.thread("Annan tråd");
+    await t.box.fill("före efter");
+    await t.caret(4);
+    await t.listen();
+    await t.page.locator("nav").getByText("Annan tråd").first().click();
+    await t.page.locator("header h1", { hasText: "Annan tråd" }).waitFor();
+    assert.deepEqual(await t.log(), ["start", "stop"]);
+    await t.say("words", "mitt i");
+    assert.equal(await t.text(), "");
+    await t.box.fill("eget");
+    await t.say("words", "två");
+    await t.say("done");
+    assert.equal(await t.text(), "eget");
+    await t.page.evaluate(id => { localStorage.open = id; }, t.id);
+    await t.page.locator("nav").getByText(t.title).first().click();
+    await t.page.locator("header h1", { hasText: t.title }).waitFor();
+    assert.equal(await t.text(), "före mitt i två efter");
+    assert.ok(other);
+    assert.deepEqual(t.acts, []);
+  },
+  async "back in the thread before the last words come, they go to its box"(t) {
+    await t.thread("Annan tråd");
+    await t.box.fill("A");
+    await t.listen();
+    await t.page.locator("nav").getByText("Annan tråd").first().click();
+    await t.page.locator("header h1", { hasText: "Annan tråd" }).waitFor();
+    await t.page.locator("nav").getByText(t.title).first().click();
+    await t.page.locator("header h1", { hasText: t.title }).waitFor();
+    await t.say("words", "B");
+    assert.equal(await t.text(), "A B");
+  },
+  async "closing the window closes the microphone and saves what could be read"(t) {
+    await t.box.fill("Sagt:");
+    await t.listen();
+    await t.say("words", "ett");
+    await t.say("guess", "två");
+    // The page is gone after this, so what it did on its way out is kept beside it.
+    await t.page.evaluate(() => addEventListener("pagehide", () => { sessionStorage.gone = JSON.stringify([window.speech.log, window.speech.open]); }));
+    await t.page.reload();
+    await t.box.waitFor();
+    assert.equal(await t.page.evaluate(() => sessionStorage.gone), JSON.stringify([["start", "cancel"], false]));
+    assert.equal(await until("the draft", t.text), "Sagt: ett två");
+    assert.deepEqual(await t.log(), [], "it does not start by itself");
+  },
+  async "a hidden window closes the microphone"(t) {
+    await t.listen();
+    await t.page.evaluate(() => {
+      Object.defineProperty(document, "hidden", { value: true, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    assert.deepEqual(await t.log(), ["start", "stop"]);
+  },
+  async "of two windows only the last one listens, and words stay in the window they were said in"(t) {
+    const b = await t.window();
+    await t.box.fill("");
+    await t.listen();
+    await b.page.bringToFront();
+    await b.listen();
+    await until("the first lets go", t.log, l => l.length === 2);
+    assert.deepEqual(await t.log(), ["start", "stop"]);
+    assert.deepEqual(await b.log(), ["start"]);
+    await b.say("words", "andra");
+    assert.equal(await b.text(), "andra");
+    assert.equal(await t.text(), "");
+    assert.deepEqual([...t.acts, ...b.acts], []);
+  },
+  async "what goes wrong is said, keeps the words, and can be tried again"(t) {
+    await t.box.fill("Kvar");
+    for (const [why, words] of [["failed", "Dictation stopped working"], ["no-microphone", "No microphone found"], ["refused", "not allowed"]]) {
+      await t.page.keyboard.press("Control+d");
+      await t.say("fail", why);
+      await t.shows(words);
+      assert.equal(await t.button.getAttribute("aria-pressed"), "false");
+      assert.equal(await t.text(), "Kvar");
+      assert.equal(await t.page.locator(".composer .send").isEnabled(), true);
+    }
+    await t.page.getByRole("button", { name: "Dismiss" }).click();
+    await t.settle();
+    assert.equal(await t.sign.count() && await t.sign.innerText(), "");
+  },
+  async "words wait while the user writes in another field"(t) {
+    await t.listen();
+    await t.page.locator("header button.title").click();
+    await t.page.keyboard.type("Nytt namn");
+    await t.say("words", "till rutan");
+    await t.say("done");
+    await t.shows("Go back to the message box");
+    assert.equal(await t.page.locator("header input.title").inputValue(), "Nytt namn");
+    assert.equal(await t.text(), "");
+    await t.box.click();
+    await until("the words", t.text, x => x === "till rutan");
+  },
+  async "words wait for a composition to end"(t) {
+    await t.box.click();
+    await t.listen();
+    const cdp = await t.page.context().newCDPSession(t.page);
+    await cdp.send("Input.imeSetComposition", { text: "ni", selectionStart: 2, selectionEnd: 2 });
+    await t.say("words", "talat");
+    assert.equal(await t.text(), "ni");
+    await cdp.send("Input.insertText", { text: "你" });
+    await until("the words", t.text, x => x === "你 talat");
+  },
+  async "the list over the chat closes the microphone in a narrow window"(t) {
+    await t.page.setViewportSize({ width: 420, height: 700 });
+    await t.box.click();
+    await t.listen();
+    await t.page.locator(".switch button").click();
+    assert.deepEqual(await t.log(), ["start", "stop"]);
+    await t.say("words", "sent");
+    await t.say("done");
+    await t.page.keyboard.press("Control+d");
+    assert.deepEqual(await t.log(), ["start", "stop"], "no microphone the user cannot see");
+    await t.page.locator(".switch button").click();
+    await until("the words", t.text, x => x === "sent");
+  },
+  async "a first message can be spoken, and is not sent"(t) {
+    await t.page.keyboard.press("Control+n");
+    await t.page.getByText("New thread in").waitFor();
+    await t.listen();
+    await t.say("words", "Ny uppgift");
+    await t.say("done");
+    assert.equal(await t.text(), "Ny uppgift");
+    await sleep(200);
+    assert.deepEqual(t.acts, []);
+  },
+};
+
+// Win+H writes through the system's text input, so the page sees text and compositions but no key presses.
+const plain = {
+  async "nothing about dictation shows without a real source"(t) {
+    await t.box.fill("Kvar");
+    assert.equal(await t.button.count(), 0);
+    assert.equal(await t.page.locator(".dictation").count(), 0);
+    await t.page.keyboard.press("Control+d");
+    assert.equal(await t.text(), "Kvar");
+    assert.equal(await t.page.evaluate(() => "speech" in window), false);
+  },
+  async "text without key presses goes in at the cursor, is saved, and can be undone"(t) {
+    await t.box.click();
+    await t.page.keyboard.type("Byt på knappen");
+    await t.caret(4);
+    await t.page.keyboard.insertText("namnet ");
+    assert.equal(await t.text(), "Byt namnet på knappen");
+    await t.page.keyboard.insertText("i flödet\n");
+    assert.equal(await t.text(), "Byt namnet i flödet\npå knappen");
+    await sleep(200);
+    assert.deepEqual(t.acts, [], "a new line does not send");
+    await t.page.keyboard.press("Control+z");
+    assert.match(await t.text(), /^Byt .*på knappen$/);
+    const kept = await t.text();
+    await t.page.reload();
+    assert.equal(await until("the draft", t.text), kept);
+  },
+  async "a phrase that is rewritten while it is spoken ends up once"(t) {
+    await t.box.fill("Först. ");
+    await t.caret(7);
+    const cdp = await t.page.context().newCDPSession(t.page);
+    for (const text of ["byt", "byt namn", "byt namn på"]) {
+      await cdp.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+      await t.settle();
+    }
+    assert.equal(await t.text(), "Först. byt namn på");
+    await cdp.send("Input.insertText", { text: "Byt namn på knappen." });
+    assert.equal(await t.text(), "Först. Byt namn på knappen.");
+    assert.equal(await t.page.locator(".composer .send").isEnabled(), true);
+    assert.deepEqual(t.acts, []);
+  },
+  async "text without key presses does not answer a question or permission"(t) {
+    for (const word of ["fråga", "lov"]) {
+      await t.api(`threads/${t.id}/send`, { text: word, images: [], uuid: crypto.randomUUID() });
+      await t.page.locator("main .ask").waitFor();
+      await sleep(500);
+      await t.box.click();
+      await t.page.keyboard.insertText("1");
+      await t.page.keyboard.insertText(" ja\n");
+      // Some programs send each letter as a key press without a physical key.
+      await t.box.fill("");
+      const cdp = await t.page.context().newCDPSession(t.page);
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "1", code: "", text: "1" });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "1", code: "" });
+      await sleep(300);
+      const open = (await t.api("threads/" + t.id)).items.filter(i => i.kind === "ask" && i.status === "open");
+      assert.equal(open.length, 1, word);
+      assert.deepEqual(t.acts, []);
+      await t.api(`threads/${t.id}/v1/answer`, { request: open[0].request, choice: "deny" });
+      await t.page.locator("main .ask").waitFor({ state: "detached" });
+    }
+  },
+};
+
+(async () => {
+  const dist = path.resolve(process.env.APP_DIST || path.join(root, "app/dist"));
+  assert.ok(fs.existsSync(path.join(dist, "index.html")), "Build the app first.");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "styr-dictation-"));
+  const servers = [];
+  let browser;
+  /** One styrd per window build, since it lets in one page address. */
+  async function set(name, dist, cases) {
+    const site = await serve(dist);
+    const windowOrigin = "http://127.0.0.1:" + site.address().port;
+    const data = path.join(home, name);
+    fs.mkdirSync(data);
+    const child = spawn(exe("styrd"), [], { stdio: "ignore", windowsHide: true, env: { ...process.env, HOME: data, USERPROFILE: data,
+      STYR_HOME: data, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: "1" } });
+    const exited = new Promise((resolve, reject) => { child.once("exit", resolve); child.once("error", reject); });
+    exited.catch(() => {});
+    const server = { site, child, exited };
+    servers.push(server);
+    await until("styrd starts", () => fs.existsSync(path.join(data, "port")));
+    const read = file => fs.readFileSync(path.join(data, file), "utf8").trim();
+    const origin = "http://127.0.0.1:" + read("port"), token = read("token");
+    const api = server.api = async (url, body) => {
+      const r = await fetch(origin + "/api/" + url, { method: body ? "POST" : "GET",
+        headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(r.status, 200, url.replace(/[0-9a-f-]{20,}/g, "id"));
+      return r.json();
+    };
+    async function run(name) {
+      const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
+      try {
+        const cwd = fs.mkdtempSync(path.join(data, "project-"));
+        await api("trust", { cwd });
+        const thread = async text => {
+          const { id } = await api("threads", { cwd, text, images: [], uuid: crypto.randomUUID() });
+          await until("the first turn", async () => (await api("threads/" + id)).items, all => all.some(i => i.kind === "turn" || i.kind === "end" || i.kind === "text"));
+          return id;
+        };
+        const title = "Tråd " + crypto.randomUUID().slice(0, 8);
+        const id = await thread(title);
+        await context.addInitScript(id => { localStorage.open ??= id; }, id);
+        const window = async () => {
+          const page = await context.newPage();
+          page.setDefaultTimeout(8000);
+          const acts = [];
+          page.on("request", r => {
+            const what = new URL(r.url()).pathname.match(/\/(send|answer|stop|threads)$/)?.[1];
+            if (what && r.method() === "POST") acts.push([what, r.postDataJSON()]);
+          });
+          await page.goto(`${windowOrigin}/#port=${new URL(origin).port}&token=${token}`);
+          const t = handle(page, acts);
+          await page.locator("header h1", { hasText: title }).waitFor();
+          await page.locator("main .talk:not([inert])").waitFor();
+          return t;
+        };
+        const t = await window();
+        await cases[name](Object.assign(t, { api, id, title, thread, window }));
+        console.log("ok  ", name);
+      } catch (e) {
+        console.log("FAIL", name);
+        return [`${name}: ${e.message}`];
+      } finally { await context.close(); }
+      return [];
+    }
+    const left = Object.keys(cases).filter(name => process.argv.slice(2).every(word => name.includes(word))), failed = [];
+    await Promise.all(Array.from({ length: 4 }, async () => { while (left.length) failed.push(...await run(left.shift())); }));
+    return failed;
+  }
+  let failed;
+  try {
+    for (const file of fs.readdirSync(path.join(dist, "assets")).filter(f => f.endsWith(".js"))) {
+      assert.doesNotMatch(fs.readFileSync(path.join(dist, "assets", file), "utf8"), /window,\s*\{\s*speech/, "the made-up source is not shipped");
+    }
+    const pretend = path.join(home, "dist");
+    await buildPretend(pretend);
+    browser = await chromium.launch(process.env.CHROMIUM_EXE ? { executablePath: process.env.CHROMIUM_EXE } : { channel: "chrome" });
+    console.log("Chrome", browser.version());
+    failed = [...await set("speech", pretend, cases), ...await set("plain", dist, plain)];
+  } finally {
+    await browser?.close();
+    for (const { site, child, exited, api } of servers) {
+      if (api) await api("quit", {}).catch(() => {});
+      if (await Promise.race([exited, sleep(5000, "timeout")]) === "timeout") child.kill();
+      await exited;
+      site.closeAllConnections();
+      await new Promise(done => site.close(done));
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+  assert.equal(failed.length, 0, "\n" + failed.join("\n"));
+  require("./probe-result.cjs")("dictation", "chrome");
+})().catch(e => { console.error(e.message); process.exitCode = 1; });
