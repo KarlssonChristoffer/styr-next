@@ -1,6 +1,6 @@
 body #app{height:calc(100% - 44px)}
-#demo{height:44px;background:#1a222b;border-bottom:1px solid #354354;color:#c5d5e5;display:flex;align-items:center;gap:12px;padding:0 14px;font:13px system-ui}
-#demo button{color:#e2ecff;padding:6px;border-radius:6px;background:#293645}
+#demo{height:44px;background:#202020;border-bottom:1px solid #363636;color:#d6d5d3;display:flex;align-items:center;gap:12px;padding:0 14px;font:13px system-ui}
+#demo button{color:#f2f1ef;padding:6px;border-radius:6px;background:#363636}
 #demo #reset{margin-left:auto}
 #switch{display:none}
 @media(max-width:760px){
@@ -8,4 +8,17 @@ body #app{height:calc(100% - 44px)}
  #demo{padding:0 6px;gap:6px;font-size:12px}
  body:not(.show-list) .app>nav,.show-list .app>main{display:none}
  .show-list .app>nav{width:100%!important}
+ /* A full-width list has no neighbouring pane to resize. */
+ .show-list nav .edge{display:none}
+}
+@media(max-height:360px) and (orientation:landscape){
+ /* Leave a scrollable conversation above the command on short phones. */
+ #demo{height:36px}
+ body #app{height:calc(100% - 36px)}
+ #app main>header{padding-block:2px}
+ #app .names{display:flex;align-items:center;gap:12px}
+ #app .decision :is(header,footer){padding-block:4px}
+ #app .composer textarea{margin-block:2px}
+ #app .composer .row{padding-block:1px}
+ #app .foot{padding-bottom:4px}
 }
