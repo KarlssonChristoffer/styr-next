@@ -38,7 +38,7 @@ is next. Keep the former Hub implementation outside this repository.
 
 - `main` gets a change through a pull request that Christoffer has said yes to. Nobody merges their own.
 - Ask before adding a dependency.
-- Tests use `fake_claude`. A change to how Claude Code is spoken with is also tried against the real one, in a scratch repo.
+- Tests use `fake_claude`. A change to how Claude Code is spoken with is also tried against the real one: `cargo test --locked -p styrd --test real_claude -- --ignored`, free and in scratch folders.
 
 ## Change process
 
