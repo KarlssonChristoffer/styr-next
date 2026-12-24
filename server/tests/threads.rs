@@ -736,6 +736,11 @@ async fn search_finds_words_as_the_window_shows_them() {
     for q in ["says%20Pay%20in", "in%20cart.ts%20now"] {
         assert!(styr.get(&format!("/api/search?q={q}")).await[&t].is_string(), "{q} is on the screen but was not found");
     }
+    let line = |said: Value| said[&t].as_str().map(String::from);
+    let found = line(styr.get("/api/search?q=pay%20in").await).unwrap();
+    assert!(found.ends_with("The button says Pay in cart.ts now"), "{found}");
+    // The user's own message is shown as it was written, and the source of a reply can be pasted into the search.
+    assert!(line(styr.get("/api/search?q=**pay**%20in").await).is_some());
 }
 
 /// A message's first sentence names a new thread. A name the user types is theirs.

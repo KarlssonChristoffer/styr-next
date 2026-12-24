@@ -172,6 +172,26 @@ pub fn clip_str(s: &str, max: usize) -> String {
     format!("{}\n… ({} more characters)", &s[..end], s[end..].chars().count())
 }
 
+/// A reply as the window shows it, without its marks for bold and code. A star used as a sign stays, as in 2 * 3 or a*b.
+/// `unmarked` in app/src/lib/words.ts must do the same, or a search opens the thread at the wrong place.
+pub fn unmarked(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['*', '`']) {
+        shown.push_str(&rest[..at]);
+        let stars = rest[at..].bytes().take_while(|b| *b == b'*').count();
+        let after = &rest[at + stars.max(1)..];
+        let (left, right) = (text[..text.len() - rest.len() + at].chars().next_back(), after.chars().next());
+        let apart = left.is_none_or(char::is_whitespace) && right.is_none_or(char::is_whitespace);
+        let within = stars == 1 && left.is_some_and(char::is_alphanumeric) && right.is_some_and(char::is_alphanumeric);
+        if stars > 0 && (apart || within) {
+            shown.push_str(&rest[at..at + stars]);
+        }
+        rest = after;
+    }
+    shown + rest
+}
+
 /// The question a text ends with, if it does.
 pub fn last_question(text: &str) -> Option<String> {
     let plain = text.replace(['*', '`'], "");
@@ -212,6 +232,21 @@ mod tests {
         assert_eq!(last_question("Klart.\n\nTesterna går igenom. Vill du **byta** färg?").as_deref(), Some("Vill du byta färg?"));
         assert_eq!(last_question("Vad är det? Jo, en knapp."), None);
         assert_eq!(last_question(""), None);
+    }
+
+    #[test]
+    fn marks_for_bold_and_code_are_not_shown() {
+        // The same pairs are in app/src/lib/words.test.ts.
+        for (raw, shown) in [
+            ("says **Pay** in `cart.ts` now", "says Pay in cart.ts now"),
+            ("*Pay*, **P**ay and ***Pay***", "Pay, Pay and Pay"),
+            ("* 2 * 3, 2 ** 3 and a*b", "* 2 * 3, 2 ** 3 and a*b"),
+            ("```ts\nå\n```", "ts\nå\n"),
+            ("**å**", "å"),
+            ("", ""),
+        ] {
+            assert_eq!(unmarked(raw), shown);
+        }
     }
 
     #[test]

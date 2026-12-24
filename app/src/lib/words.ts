@@ -339,6 +339,15 @@ export const MODES: Record<string, { name: string; about: string }> = {
   plan: { name: "Plan first", about: "Read files and draft a plan for your approval" },
 };
 
+/** A reply without its marks for bold and code, as `unmarked` in server/src/model.rs. A star used as a sign stays. */
+export function unmarked(text: string): string {
+  const [space, letter] = [/^\s?$/, /[\p{L}\p{N}]/u];
+  return text.replace(/`|\*+/g, (mark, at: number) => {
+    const sides = [text[at - 1] ?? "", text[at + mark.length] ?? ""];
+    return mark !== "`" && (sides.every((s) => space.test(s)) || (mark === "*" && sides.every((s) => letter.test(s)))) ? mark : "";
+  });
+}
+
 /** Where a thread belongs in the list. */
 export function shelf(t: Thread): "you" | "working" | "rest" | "done" {
   if (t.archived) return "done";

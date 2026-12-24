@@ -223,6 +223,18 @@ const cases = {
       await until("the turn ends", () => t.thread().state === "idle");
     }
   },
+  "a search finds and marks words that go across bold and code": async t => {
+    await t.box.fill("The button says **Pay** in `cart.ts` now");
+    await t.box.press("Enter");
+    await t.page.locator("main .row.turn").waitFor();
+    await t.page.keyboard.press("Control+k");
+    await t.page.keyboard.type("says pay in cart");
+    await t.page.locator("nav .thread .meta", { hasText: "says Pay in cart.ts now" }).waitFor();
+    await t.page.keyboard.press("Enter");
+    const marked = () => t.page.evaluate(() => [...CSS.highlights.get("hit") ?? []].map(r => [r.toString(), !!r.startContainer.parentElement.closest(".answer")]));
+    await until("the words are marked", async () => (await marked()).length);
+    assert.deepEqual(await marked(), [["says Pay in cart", true]]);
+  },
   "Ctrl+E twice archives": async t => {
     await asks(t, "lov");
     await t.page.keyboard.press("Control+e");

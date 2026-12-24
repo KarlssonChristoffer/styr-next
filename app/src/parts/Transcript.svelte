@@ -4,7 +4,7 @@
   import { styr } from "../lib/styr.svelte";
   import type { Item, Thread, ToolItem, UserItem } from "../lib/types";
   import { keepsList } from "../lib/steps";
-  import { ago, decisions, GO_ON, plain, took, waits } from "../lib/words";
+  import { ago, decisions, GO_ON, plain, took, unmarked, waits } from "../lib/words";
   import Answered from "./Answered.svelte";
   import Icon from "./Icon.svelte";
   import Mine from "./Mine.svelte";
@@ -276,7 +276,11 @@
   });
   /** Goes to the newest place with these words, and marks them. */
   function seek(words: string) {
-    const at = rows.findLastIndex((r) => "item" in r && "text" in r.item && r.item.text.toLowerCase().includes(words));
+    const at = rows.findLastIndex((r) => {
+      if (!("item" in r) || (r.item.kind !== "user" && r.item.kind !== "text")) return false;
+      const small = r.item.text.toLowerCase();
+      return small.includes(words) || (r.item.kind === "text" && unmarked(small).includes(words));
+    });
     if (at < 0) return;
     restoring = undefined;
     most = Math.max(most, rows.length - at + 10);
@@ -285,12 +289,26 @@
       if (!row) return;
       const walk = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
       const hits: Range[] = [];
+      // Bold and code split a line into several nodes, and the words can go across them.
+      const lines: { box: Element | null; nodes: Text[] }[] = [];
       while (walk.nextNode()) {
-        const from = walk.currentNode.textContent!.toLowerCase().indexOf(words);
+        const node = walk.currentNode as Text;
+        const box = node.parentElement!.closest("p, li, pre, td, th, h1, h2, h3, h4, h5, h6");
+        const last = lines.at(-1);
+        if (last && last.box === box) last.nodes.push(node);
+        else lines.push({ box, nodes: [node] });
+      }
+      for (const { nodes } of lines) {
+        const from = nodes.map((n) => n.data).join("").toLowerCase().indexOf(words);
         if (from < 0) continue;
         const range = new Range();
-        range.setStart(walk.currentNode, from);
-        range.setEnd(walk.currentNode, from + words.length);
+        let before = 0;
+        for (const node of nodes) {
+          const [start, stop] = [from - before, from + words.length - before];
+          if (start >= 0 && start < node.length) range.setStart(node, start);
+          if (stop > 0 && stop <= node.length) range.setEnd(node, stop);
+          before += node.length;
+        }
         hits.push(range);
       }
       const box = (hits[0] ?? row).getBoundingClientRect();
