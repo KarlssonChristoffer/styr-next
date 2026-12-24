@@ -106,9 +106,10 @@ fn project_of(thread: &str, folder: &str) -> Option<String> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        refuse_emptied(path)?;
-        // Only now, since it makes the file. The one SQLite makes could be read by everyone.
+        // A database in memory has no files, and Windows does not even take its name for one.
         if path != Path::new(":memory:") {
+            refuse_emptied(path)?;
+            // Only now, since it makes the file. The one SQLite makes could be read by everyone.
             crate::private::file(path).with_context(|| format!("Styr could not open its database {}.", path.display()))?;
         }
         Self::connect(path).with_context(|| format!("Styr could not open its database {}.", path.display()))

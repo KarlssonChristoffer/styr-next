@@ -39,7 +39,7 @@ If the connection drops during your first message, Styr restores the message. Se
 
 ## If Styr does not start, or something is missing
 
-When Styr refuses to start it says why and has not changed your threads. Copy the whole data folder before you try anything.
+When Styr refuses to start it says why and has not removed any of your messages. At most it has marked work that was cut off as interrupted, as the next start would. Copy the whole data folder before you try anything.
 
 - **The database is empty or missing, but Styr has been used here.** Put `styr.db` back from a backup, together with the `styr.db-wal` of the same backup if it has one. Do not mix files from different copies. To start over without your threads, move every file out of the folder.
 - **One thread cannot be read.** The others work as usual. The damaged thread stays in the list and cannot be opened. Styr never changes it, so a backup can still bring it back.
