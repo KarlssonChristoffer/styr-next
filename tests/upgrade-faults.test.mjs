@@ -1,8 +1,7 @@
 // Faults that were found when moving to the new Styr and back. Every test here says what should happen.
 //   unshare -Urm node --test tests/upgrade-faults.test.mjs
 // Without unshare the two about a full disk are skipped. Needs what upgrade-data, upgrade-disk and upgrade-window need.
-// One still FAILS: 0.2.0 does not know a separate copy that was cut off. Only a guard in the data can stop it, and that is
-// not decided. See "Going back to an earlier version" in docs/ARCHITECTURE.md.
+// See "Going back to an earlier version" in docs/ARCHITECTURE.md.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -73,30 +72,65 @@ describe("old to new", () => {
 });
 
 describe("new to old", () => {
-  test("a thread whose separate copy was cut off never works in the user's own folder in 0.2.0", { skip: process.platform !== "linux" && "reads /proc" }, async t => {
-    const place = scratch(t);
-    const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: place.project });
-    git("init", "-q");
-    git("commit", "-q", "--allow-empty", "-m", "start");
-    const server = await start(t, NEW, place, { env: { FAKE_COPY: "held" } });
-    await server.call("POST", "trust", { cwd: place.project });
-    const id = await talk(server, place.project).begin("i en egen kopia", [], { copy: true });
-    await until("the copy is cut off", () => fs.existsSync(path.join(place.project, "stuck")));
-    await server.kill();
+  for (const old of Object.keys(OLD)) {
+    test(`only a thread whose separate copy was cut off is stopped in ${old}`, { skip: process.platform !== "linux" && "reads /proc" }, async t => {
+      const place = scratch(t);
+      const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: place.project }).toString();
+      git("init", "-q");
+      git("commit", "-q", "--allow-empty", "-m", "start");
+      const project = fs.realpathSync(place.project);
+      const server = await start(t, NEW, place, { env: { FAKE_COPY: "held" } });
+      const me = talk(server, place.project);
+      await server.call("POST", "trust", { cwd: place.project });
+      const other = await me.whole("Alfa heter tråden");
+      const id = await me.begin("i en egen kopia", [], { copy: true });
+      await until("the copy is cut off", () => fs.existsSync(path.join(place.project, "stuck")));
+      assert.equal((await server.thread(id)).cwd, place.project, "the window is told of the project");
+      await server.kill();
+      const left = () => [git("worktree", "list", "--porcelain"), fs.readdirSync(place.project).sort(), fs.readdirSync(path.join(place.project, ".claude/worktrees"))];
+      const before = left();
 
-    const older = await start(t, "0.2.0", place);
-    const known = new Set(agents());
-    await older.call("POST", `threads/${id}/send`, { uuid: crypto.randomUUID(), text: "långsamt", images: [] });
-    const { fake } = await build("0.2.0");
-    let where;
-    await until("the agent works or the message is refused", async () => {
-      for (const pid of agents().filter(p => !known.has(p))) {
-        try { if (fs.readlinkSync(`/proc/${pid}/exe`) === fake) where = fs.readlinkSync(`/proc/${pid}/cwd`); } catch {}
-      }
-      return where || (await older.thread(id)).state === "failed";
+      const older = await start(t, old, place);
+      const known = new Set(agents());
+      const { fake } = await build(old);
+      const seen = new Set();
+      const look = () => {
+        for (const pid of agents().filter(p => !known.has(p))) {
+          try { if (fs.readlinkSync(`/proc/${pid}/exe`) === fake) seen.add(fs.readlinkSync(`/proc/${pid}/cwd`)); } catch {}
+        }
+      };
+      // Typing starts an agent ahead of the message.
+      await older.ask("POST", `threads/${id}/warm`, {});
+      look();
+      await older.call("POST", `threads/${id}/send`, { uuid: crypto.randomUUID(), text: "långsamt", images: [] });
+      await until("the agent works or the message is refused", async () => {
+        look();
+        return seen.size || (await older.thread(id)).state === "failed";
+      });
+      assert.deepEqual([...seen], [], "an agent was started");
+      const { status } = await talk(older, place.project).row(id, "långsamt");
+      assert.equal(status, "failed", "the message is kept, to send again");
+      assert.ok(await talk(older, place.project).row(id, "i en egen kopia"));
+      // The rest of that version works, and an agent that is started is seen.
+      await talk(older, place.project).say(other, "långsamt");
+      await until("the other thread's agent", () => { look(); return seen.has(project); });
+      fs.writeFileSync(path.join(project, "go"), "");
+      await talk(older, place.project).rest(other);
+      fs.rmSync(path.join(project, "go"));
+      // It saves the thread in its own way.
+      await older.call("PATCH", "threads/" + id, { title: "Nytt namn" });
+      await older.quit();
+      assert.deepEqual(left(), before);
+
+      const back = await start(t, NEW, place), thread = await back.thread(id);
+      assert.deepEqual([thread.title, thread.cwd, thread.copy], ["Nytt namn", place.project, true]);
+      const again = await back.ask("POST", `threads/${id}/again`, { uuid: (await talk(back, place.project).row(id, "långsamt")).uuid });
+      const why = again.ok ? (await back.thread(id)).error : (await again.json()).error;
+      assert.match(why, /Nothing was (sent|started)/);
+      assert.equal((await talk(back, place.project).row(id, "långsamt")).status, "failed");
+      assert.deepEqual(left(), before);
     });
-    assert.notEqual(where, fs.realpathSync(place.project), "the agent works in the user's own folder");
-  });
+  }
 
   for (const old of Object.keys(OLD)) {
     test(`a message nobody knows was read does not look delivered in ${old}`, async t => {
@@ -189,6 +223,17 @@ describe("a full disk", () => {
 });
 
 describe("mixed versions", () => {
+  test("a start beside a running 0.2.0 leaves that server where its window and --quit find it", async t => {
+    const { place, server: older, ids } = await begun(t, "0.2.0", ["Alfa"]);
+    // It holds no lock, so only its port is in the way.
+    const { refused } = await start(t, NEW, place, { env: { STYR_PORT: String(older.port) } });
+    assert.match(refused, /already in use.*earlier version/);
+    assert.equal(fs.readFileSync(path.join(place.home, "port"), "utf8"), String(older.port));
+    await older.quit();
+    const next = await start(t, NEW, place, { env: { STYR_PORT: String(older.port) } });
+    assert.ok((await next.items(ids.Alfa)).length);
+  });
+
   test("this version can be told from the 0.3.0 that was installed before", async t => {
     const [now, earlier] = await Promise.all([NEW, "later 0.3.0"].map(async v => {
       const server = await start(t, v, scratch(t));

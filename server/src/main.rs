@@ -121,15 +121,30 @@ async fn serve(dir: &Path, ours: &mut bool) -> Result<()> {
         .with_context(|| format!("Styr could not make its data folder {}.", dir.display()))?;
     let port: u16 = std::env::var("STYR_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7979);
     // First of all: a second server stops here, before it touches the port file and the threads of the first.
-    let _held = hold(dir).await?;
+    let held = hold(dir).await?;
     *ours = true;
+    let earlier = std::fs::read_to_string(dir.join("port")).ok().and_then(|p| p.trim().parse().ok());
     // The port of an earlier server can belong to any program now. No window may be sent there while this one starts.
     if let Err(e) = put_away_port(dir)
         && e.kind() != std::io::ErrorKind::NotFound
     {
         return Err(e).context("Styr could not remove the port of the previous server.");
     }
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("Port {port} is already in use."))?;
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Err(e) if earlier == Some(port) => {
+            // Version 0.2.0 holds no lock, so it may be what runs there. Its window and its `--quit` need the file. The lock goes
+            // first: together they would vouch for whatever answers on the port.
+            drop(held);
+            *ours = false;
+            if !dir.join("port").exists() {
+                std::fs::rename(dir.join("used"), dir.join("port")).ok();
+            }
+            return Err(e).with_context(|| {
+                format!("Port {port} is already in use, maybe by an earlier version of Styr. Stop that one first, or restart the computer.")
+            });
+        }
+        opened => opened.with_context(|| format!("Port {port} is already in use."))?,
+    };
     let port = listener.local_addr()?.port();
     #[cfg(windows)]
     if let Err(e) = tie_children() {

@@ -511,6 +511,9 @@ impl Threads {
                     INTERRUPTED.to_string()
                 };
                 store.recover_interrupted(&mut thread, closed, Item { id: 0, ts: now(), body: Body::Note { text } })?;
+            } else if thread.copy {
+                // One that an earlier version saved has no guard on disk yet. See `unfinished` in store.rs.
+                store.save_thread(&thread)?;
             }
             lives.insert(thread.id.clone(), Arc::new(Mutex::new(Live::new(thread))));
         }

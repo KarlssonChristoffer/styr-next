@@ -92,6 +92,18 @@ fn salvaged(data: &str, name: &str) -> Option<String> {
     serde_json::Deserializer::from_str(value).into_iter::<String>().next()?.ok()
 }
 
+/// What a thread's folder ends with on disk until its separate copy is there. No such folder is ever made, so an earlier version
+/// cannot start an agent in that thread. Version 0.2.0 knows nothing of separate copies and would start it in the project itself.
+fn unfinished(thread: &str) -> String {
+    format!("/.claude/worktrees/{}.unfinished", crate::copy::name(thread))
+}
+
+/// The project behind such a folder. This holds also when an earlier version has saved the thread since. That drops everything
+/// else about the copy, so the folder itself has to tell.
+fn project_of(thread: &str, folder: &str) -> Option<String> {
+    folder.strip_suffix(&unfinished(thread)).map(String::from)
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         refuse_emptied(path)?;
@@ -188,7 +200,13 @@ impl Store {
                 Ok(value.as_bytes_or_null().ok().flatten().map_or_else(String::new, |bytes| String::from_utf8_lossy(bytes).into_owned()))
             };
             let (id, data) = (text(0)?, text(1)?);
-            let read = serde_json::from_str::<Thread>(&data).ok().filter(|thread| thread.id == id);
+            let mut read = serde_json::from_str::<Thread>(&data).ok().filter(|thread| thread.id == id);
+            if let Some(thread) = &mut read
+                && let Some(project) = project_of(&id, &thread.cwd)
+            {
+                thread.cwd = project;
+                thread.copy = true;
+            }
             match (read, row.get::<_, bool>(2)) {
                 (Some(mut thread), Ok(marked)) => {
                     thread.answer_unconfirmed |= marked; // Also accept earlier JSON-only markers.
@@ -210,7 +228,7 @@ impl Store {
             .and_then(|text| Some(text.lines().find(|line| !line.trim().is_empty())?.trim().chars().take(70).collect()));
         Ok(Thread {
             title: title.unwrap_or_else(|| format!("Damaged thread {id}")),
-            cwd: salvaged(data, "cwd").unwrap_or_default(),
+            cwd: salvaged(data, "cwd").map(|cwd| project_of(&id, &cwd).unwrap_or(cwd)).unwrap_or_default(),
             id,
             copy: false,
             copying: None,
@@ -248,12 +266,18 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    // Keep only one durable marker. Otherwise a JSON-only server could consume it and leave a second warning pending.
+    /// The row as it is kept.
     fn thread_data(thread: &Thread) -> serde_json::Result<String> {
-        if thread.answer_unconfirmed {
-            return serde_json::to_string(&Thread { answer_unconfirmed: false, ..thread.clone() });
+        if !thread.answer_unconfirmed && !thread.copy {
+            return serde_json::to_string(thread);
         }
-        serde_json::to_string(thread)
+        let mut row = thread.clone();
+        // Keep only one durable marker. Otherwise a JSON-only server could consume it and leave a second warning pending.
+        row.answer_unconfirmed = false;
+        if row.copy {
+            row.cwd.push_str(&unfinished(&row.id));
+        }
+        serde_json::to_string(&row)
     }
 
     pub fn save_thread(&self, t: &Thread) -> Result<()> {
@@ -672,7 +696,7 @@ impl Store {
             return Self::creation_receipt(&all, &uuid, text, pictures);
         }
         all.execute("INSERT INTO first_messages (thread, uuid) VALUES (?1, ?2)", params![thread.id, uuid])?;
-        all.execute("INSERT INTO threads (id, data) VALUES (?1, ?2)", params![thread.id, serde_json::to_string(thread)?])?;
+        all.execute("INSERT INTO threads (id, data) VALUES (?1, ?2)", params![thread.id, Self::thread_data(thread)?])?;
         all.commit()?;
         Ok(None)
     }
@@ -749,6 +773,54 @@ mod tests {
 
     fn asked(uuid: &str) -> Item {
         Item { id: 0, ts: 1, body: Body::User { uuid: uuid.into(), text: "Find me".into(), images: vec![], status: "sending".into() } }
+    }
+
+    /// No earlier version may find a folder it can work in. Version 0.2.0 saves only what it knows, so its row has no `copy`.
+    #[test]
+    fn an_unfinished_copy_has_no_folder_on_disk_and_its_project_is_found_again() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let id = "0f0e0d0c-0000-4000-8000-00000000abcd";
+        for project in ["/work/my project", "/", r"D:\Dev\app", "/work/app/.claude/worktrees/one"] {
+            let row = || -> Result<Value> {
+                let data: String = store.db().query_row("SELECT data FROM threads WHERE id = ?1", [id], |r| r.get(0))?;
+                Ok(serde_json::from_str(&data)?)
+            };
+            let new = json!({"id": id, "title": "t", "cwd": project, "copy": true, "copying": "planned", "project": "p", "state": "idle",
+                "created": 1, "updated": 1, "archived": false, "unread": false});
+            let mut thread: Thread = serde_json::from_value(new)?;
+            store.db().execute_batch("DELETE FROM threads; DELETE FROM first_messages;")?;
+            store.take_first_message(&thread, &mut asked(project), &[])?;
+            let guarded = format!("{project}/.claude/worktrees/styr-00000000abcd.unfinished");
+            for save in [false, true, true] {
+                if save {
+                    store.save_thread(&thread)?;
+                }
+                assert_eq!(row()?["cwd"], guarded);
+                thread = store.threads()?.remove(0);
+                assert_eq!((thread.cwd.as_str(), thread.copy, thread.project.as_deref()), (project, true, Some("p")));
+            }
+
+            let mut earlier = row()?;
+            for unknown in ["copy", "copying", "project"] {
+                earlier.as_object_mut().unwrap().remove(unknown);
+            }
+            let set = "UPDATE threads SET data = ?1";
+            store.db().execute(set, [earlier.to_string()])?;
+            let read = store.threads()?.remove(0);
+            assert_eq!((read.cwd.as_str(), read.copy, read.project), (project, true, None));
+            // Cut off after the folder.
+            let cut = earlier.to_string();
+            store.db().execute(set, [&cut[..cut.find("\"state\"").unwrap()]])?;
+            assert_eq!(store.all_threads()?.1[0].cwd, project);
+
+            thread.cwd = format!("{project}/.claude/worktrees/styr-00000000abcd");
+            thread.copy = false;
+            store.db().execute_batch("DELETE FROM threads; DELETE FROM first_messages;")?;
+            store.save_thread(&thread)?;
+            assert_eq!(row()?["cwd"], thread.cwd, "the copy is there");
+            assert!(!store.threads()?[0].copy);
+        }
+        Ok(())
     }
 
     /// The search stands still halfway through its reading until every kind of write is done. The long wait only passes when

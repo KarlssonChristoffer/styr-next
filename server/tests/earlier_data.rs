@@ -131,3 +131,19 @@ async fn everything_an_earlier_version_wrote_opens_and_only_cut_off_work_changes
     }
     Ok(())
 }
+
+/// The later 0.3.0 left the project itself as the folder of a thread whose copy never came. 0.2.0 would work there.
+#[tokio::test]
+async fn an_unfinished_copy_from_an_earlier_version_is_guarded_from_the_first_start() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("styr.db");
+    write(&path, &json!({"copy": true, "copying": {"started": 1}, "error": null}), true)?;
+    let hub = Threads::new(Store::open(&path)?)?;
+    let db = Connection::open(&path)?;
+    for thread in hub.list().await {
+        assert_eq!((thread.cwd.as_str(), thread.copy), ("scratch", true), "the window is told of the project");
+        let saved: String = db.query_row("SELECT data ->> 'cwd' FROM threads WHERE id = ?1", [&thread.id], |r| r.get(0))?;
+        assert_eq!(saved, format!("scratch/.claude/worktrees/styr-{}.unfinished", thread.id));
+    }
+    Ok(())
+}
