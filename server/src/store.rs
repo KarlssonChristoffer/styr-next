@@ -2,7 +2,7 @@
 use crate::model::{Body, Image, Item, Thread};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -19,6 +19,8 @@ impl Store {
              CREATE INDEX IF NOT EXISTS items_by_thread ON items (thread, id);
              CREATE INDEX IF NOT EXISTS pending_messages ON items (thread)
                  WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued');
+             CREATE INDEX IF NOT EXISTS failed_messages ON items (thread)
+                 WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' = 'failed';
              CREATE TABLE IF NOT EXISTS sent (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY AUTOINCREMENT, media TEXT NOT NULL, bytes BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS trusted (folder TEXT PRIMARY KEY);
@@ -123,9 +125,26 @@ impl Store {
             )?;
             update.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?
         };
-        for thread in threads.iter_mut().filter(|t| affected.contains(&t.id)) {
-            thread.unsent = Self::count_unsent(&tx, &thread.id)?;
-            thread.archived = false;
+        // A crash can also separate a failed insert or a withdrawal from its count.
+        // Read the failed-message index once. A missing entry means zero, even after the last failure was withdrawn.
+        let counts = {
+            let mut query = tx.prepare(
+                "SELECT thread, COUNT(*) FROM items
+                 WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' = 'failed'
+                 GROUP BY thread",
+            )?;
+            query
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize)))?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?
+        };
+        for thread in threads {
+            let unsent = counts.get(&thread.id).copied().unwrap_or_default();
+            if affected.contains(&thread.id) {
+                thread.archived = false;
+            } else if thread.unsent == unsent {
+                continue;
+            }
+            thread.unsent = unsent;
             tx.execute("UPDATE threads SET data = ?2 WHERE id = ?1", params![thread.id, serde_json::to_string(thread)?])?;
         }
         tx.commit()?;
