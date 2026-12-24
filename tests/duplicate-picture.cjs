@@ -3,11 +3,13 @@
 // profile loads only this test worker, which invokes the browser's own
 // tabs.duplicate. No script copies or seeds session storage or history.
 const { chromium } = require("playwright-core");
-const { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync } = require("node:fs");
+const { mkdtempSync, readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
 const origin = "http://127.0.0.1:1430";
 const root = path.resolve("app/dist");
+// A prepared preview of an earlier commit, for tabs left open across an update.
+const older = process.env.OLDER_DIST && path.resolve(process.env.OLDER_DIST);
 const scope = require("node:crypto").createHash("sha256").update("demo").digest("hex");
 const attachment = () => Buffer.concat([Buffer.from("R0lGODlhAQABAIAAAAD/AP///ywAAAAAAQABAAACAUwAOw==", "base64"),
   require("node:crypto").randomBytes(5 * 1024 * 1024 - 64)]);
@@ -79,6 +81,22 @@ async function size(page) {
     };
   }), scope);
 }
+// Leave no room for even one more short entry, nor the reserve for pins.
+async function fill(page) {
+  await page.evaluate(() => {
+    localStorage.removeItem("styr-picture-reserve-v1");
+    for (let size = 1024 * 1024; size > 0; size = Math.floor(size / 2)) {
+      try {
+        for (;;) localStorage.setItem("fill-" + localStorage.length, "x".repeat(size));
+      } catch (e) {
+        if (e.name !== "QuotaExceededError") throw e;
+      }
+    }
+  });
+}
+async function empty(page) {
+  await page.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith("fill-")).forEach(k => localStorage.removeItem(k)));
+}
 async function run(order, dir, crowded) {
   // Without private room each picture stays pinned once, for a duplicate
   // nobody can see. Navigating or duplicating again must not add more.
@@ -99,6 +117,8 @@ async function run(order, dir, crowded) {
     const worker = ctx.serviceWorkers()[0] || await ctx.waitForEvent("serviceworker");
     // Set before duplicating to keep the duplicate's own document from loading.
     let held;
+    // Which build the next page load gets.
+    let serving = order === "mixed" ? older : root;
     await ctx.route("**/*", async route => {
       const url = new URL(route.request().url());
       if (held && route.request().isNavigationRequest()) {
@@ -109,8 +129,14 @@ async function run(order, dir, crowded) {
       }
       if (url.origin !== origin) return route.abort();
       if (["/prior", "/away"].includes(url.pathname)) return route.fulfill({ contentType: "text/html", body: "<p>Paused</p>" });
-      const file = path.resolve(root, "." + (url.pathname === "/" ? "/index.html" : url.pathname));
-      return file.startsWith(root + path.sep) && existsSync(file) ? route.fulfill({ path: file }) : route.abort();
+      // The older page asks for its own scripts, also after the update.
+      if (url.pathname === "/" && serving === older) {
+        return route.fulfill({ contentType: "text/html", body: readFileSync(path.join(older, "index.html"), "utf8").replaceAll(/(src|href)="\//g, '$1="/older/') });
+      }
+      const early = older && url.pathname.startsWith("/older/");
+      const base = early ? older : root;
+      const file = path.resolve(base, "." + (url.pathname === "/" ? "/index.html" : early ? url.pathname.slice(6) : url.pathname));
+      return file.startsWith(base + path.sep) && existsSync(file) ? route.fulfill({ path: file }) : route.abort();
     });
     // The preview answers in the page, so count sends there instead of on the network.
     await ctx.exposeFunction("countPost", url => {
@@ -126,7 +152,9 @@ async function run(order, dir, crowded) {
     const [original] = ctx.pages();
     const writer = await ctx.newPage();
     await original.goto(origin + "/prior");
-    await original.addInitScript(() => window.addEventListener("storage", e => e.stopImmediatePropagation(), true));
+    await original.addInitScript(() => window.addEventListener("storage", e => {
+      if (!sessionStorage.hears) e.stopImmediatePropagation();
+    }, true));
     await show(original);
     await save(original, "initial");
     await show(writer);
@@ -366,6 +394,115 @@ async function run(order, dir, crowded) {
       console.log("older tab dismissed, exact bytes");
       return;
     }
+    if (order === "mixed" || order === "mixed-back") {
+      // Two real builds at once: a tab left open across an update, or one that
+      // still gets the older page from a cache. It releases its pin itself.
+      const build = page => page.evaluate(() => document.querySelector("script[type=module]").src.includes("/older/"));
+      serving = order === "mixed" ? root : older;
+      const twin = await duplicate(original);
+      assert.deepEqual([await build(original), await build(twin)], order === "mixed" ? [true, false] : [false, true]);
+      await verify(twin, bytes);
+      const [early, late] = order === "mixed" ? [original, twin] : [twin, original];
+      await dismiss(early);
+      await early.close();
+      await late.goto(origin + "/away");
+      // Both builds must leave the picture alone when they clean up.
+      for (const next of [older, root]) {
+        serving = next;
+        const seed = await ctx.newPage();
+        await show(seed);
+        assert((await counts(seed, true)).control);
+        await seed.close();
+        assert(!(await collect()).control, "Cleanup did not run");
+      }
+      const left = await finish(late);
+      console.log(order, "exact bytes,", left.count, "pictures", left.pins, "pins remain");
+      assert.equal(left.count, Number(crowded));
+      // An older build that never releases pins leaves its own as well.
+      assert(crowded ? left.pins === 1 || left.pins === 2 : left.pins === 0);
+      assert.equal(posts, 0);
+      return;
+    }
+    if (order === "full") {
+      // Two pictures never fit in the tab, and local storage has no room for a pin.
+      await dismiss(original);
+      await original.reload();
+      const other = await ctx.newPage();
+      await show(other);
+      await save(other, "newer shared");
+      const before = await counts(other);
+      await fill(other);
+      bytes = [attachment(), attachment()];
+      await attach(original, bytes);
+      await original.getByText(/could not save your latest edits/).waitFor();
+      const warning = original.locator(".recovery").filter({ hasText: "not protected" });
+      for (let i = 0; i < 2; i++) {
+        await original.reload();
+        await verify(original, bytes);
+        assert.equal(await warning.count(), 1, "The warning disappeared on reload");
+        assert.equal((await counts(original)).pins, before.pins);
+      }
+      // Room returns in another window. Nothing needs to be typed here.
+      await original.evaluate(() => { sessionStorage.hears = "1"; });
+      await empty(other);
+      await warning.waitFor({ state: "detached" });
+      assert.equal((await counts(original)).pins, before.pins + 1);
+      await other.close();
+      await original.goto(origin + "/away");
+      await collect();
+      await original.goBack();
+      await verify(original, bytes);
+      assert.equal(await warning.count(), 0);
+      const kept = await counts(original);
+      await box(original).focus();
+      await original.reload();
+      await verify(original, bytes);
+      assert.deepEqual(await counts(original), kept, "Reloading must not add anything");
+      assert.equal(posts, 0);
+      console.log("full, warned twice, then protected with exact bytes,", kept.count, "pictures", kept.pins, "pins remain");
+      return;
+    }
+    if (order === "full-new") {
+      await dismiss(original);
+      await original.reload();
+      await box(original).waitFor();
+      await fill(original);
+      const start = original.locator("nav button.new");
+      const warning = original.getByText("Draft not saved", { exact: true });
+      await start.click();
+      await original.getByRole("heading", { name: /New thread/ }).waitFor();
+      await box(original).fill("first words");
+      await original.locator(".composer input[type=file]").setInputFiles(files([bytes]));
+      await original.locator(".composer .images img").waitFor();
+      await warning.waitFor();
+      for (let i = 0; i < 2; i++) {
+        await original.reload();
+        await box(original).waitFor();
+        await start.click();
+        await original.getByRole("heading", { name: /New thread/ }).waitFor();
+        assert.equal(await box(original).inputValue(), "first words");
+        const image = original.locator(".composer .images img");
+        assert.equal(await image.count(), 1);
+        assert(await image.evaluate((el, data) => el.src.endsWith(data), bytes.toString("base64")));
+        await warning.waitFor({ timeout: 3000 });
+      }
+      await original.evaluate(() => { sessionStorage.hears = "1"; });
+      const other = await ctx.newPage();
+      await show(other);
+      await empty(other);
+      await warning.waitFor({ state: "detached" });
+      await other.close();
+      await original.reload();
+      await box(original).waitFor();
+      await start.click();
+      await original.getByRole("heading", { name: /New thread/ }).waitFor();
+      assert.equal(await box(original).inputValue(), "first words");
+      assert.equal(await original.locator(".composer .images img").count(), 1);
+      assert.equal(await warning.count(), 0);
+      assert.equal(posts, 0);
+      console.log("full, new thread warned twice, then saved");
+      return;
+    }
     if (["address", "address-clone", "later", "live", "three"].includes(order)) {
       let last = original;
       if (order === "live") {
@@ -458,16 +595,25 @@ async function run(order, dir, crowded) {
 }
 
 const orders = ["fresh", "clone-only", "original-only", "original-first", "clone-first", "reset",
-  "address", "address-clone", "later", "live", "older-tab", "running", "running-two", "three", "cycles", "interrupted", "opened", "growth"];
+  "address", "address-clone", "later", "live", "older-tab", "mixed", "mixed-back", "full", "full-new", "running", "running-two", "three", "cycles", "interrupted", "opened", "growth"];
 // Optional filters let independent cases run in separate processes.
 const [wanted, room] = process.argv.slice(2);
 if ((wanted && !orders.includes(wanted)) || (room && !["normal", "crowded"].includes(room))) {
   console.error("Usage: node tests/duplicate-picture.cjs [" + orders.join("|") + "] [normal|crowded]");
   process.exit(2);
 }
+const needsOlder = order => order.startsWith("mixed") && !older;
+if (wanted && needsOlder(wanted)) {
+  console.error("Set OLDER_DIST to a prepared preview of an earlier commit");
+  process.exit(2);
+}
 (async () => {
   for (const crowded of [false, true]) for (const order of orders) {
     if ((wanted && order !== wanted) || (room && crowded !== (room === "crowded"))) continue;
+    if (needsOlder(order)) {
+      console.log("SKIPPED", order, "without OLDER_DIST");
+      continue;
+    }
     const dir = mkdtempSync(path.join(require("node:os").tmpdir(), "hub-styr-duplicate-"));
     console.log(crowded ? "crowded" : "normal", order);
     try { await run(order, dir, crowded); }
