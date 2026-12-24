@@ -20,6 +20,7 @@ const IDLE_STOP: i64 = 30 * 60_000;
 const STOP_GRACE: Duration = Duration::from_secs(8);
 /// How long an answer keeps the thread to itself. Getting it to the engine takes far less, unless the engine is not reading.
 const ANSWER_HOLD: Duration = Duration::from_millis(250);
+const REFUSED: &str = "The user said no to this. Do not try it another way; ask what they want instead.";
 const UNCONFIRMED: &str = "Styr could not confirm delivery of your answer.";
 /// Kinds of pictures that go both ways.
 pub const PICTURES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -28,12 +29,36 @@ const LONG_OUTPUT: usize = 12_000;
 
 /// The latest reply under one request ID, from the user or from Styr itself. Only the engine knows when it has read it.
 struct Reply {
-    /// Styr said it by itself, to a request nobody will answer. Such an agent may not be waiting for it.
-    own: bool,
+    /// What would show that the engine has read it. None for what Styr said by itself.
+    proof: Option<Proof>,
     /// The engine cancelled something under this ID after a reply, so it may never have taken that reply as read.
     cancelled: bool,
     /// Its place among the replies to this engine.
     number: u64,
+}
+
+/// How the result of a tool shows that the engine has read the user's answer about it.
+struct Proof {
+    tool: String,
+    /// The reason a refused tool gives back. None when the answer was yes, and the tool must have succeeded.
+    no: Option<String>,
+}
+
+impl Proof {
+    fn of(ask: &Body) -> Option<Self> {
+        let Body::Ask { tool_id: Some(tool), answer: Some(answer), .. } = ask else { return None };
+        let why = answer["message"].as_str().filter(|m| !m.trim().is_empty()).unwrap_or(REFUSED);
+        Some(Self { tool: tool.clone(), no: (answer["choice"] == "deny").then(|| why.into()) })
+    }
+
+    /// An error after a yes proves nothing: the engine may have given up without reading.
+    fn shown(&self, tool: &str, failed: bool, said: &str) -> bool {
+        self.tool == tool
+            && match &self.no {
+                Some(why) => failed && said.trim() == why.trim(),
+                None => !failed,
+            }
+    }
 }
 
 /// One thread while the server runs.
@@ -127,10 +152,21 @@ impl Live {
         torn
     }
 
-    fn remember_reply(&mut self, request: &str, own: bool) {
+    fn remember_reply(&mut self, request: &str, proof: Option<Proof>) {
         self.replied += 1;
         let cancelled = self.replies.get(request).is_some_and(|r| r.cancelled);
-        self.replies.insert(request.into(), Reply { own, cancelled, number: self.replied });
+        self.replies.insert(request.into(), Reply { proof, cancelled, number: self.replied });
+    }
+
+    /// Frees the ID of an answer that this result shows was read. Not after a cancellation: what the engine did then is unclear.
+    fn has_result(&mut self, tool: &str, failed: bool, said: &str) {
+        self.replies.retain(|_, r| r.cancelled || !r.proof.as_ref().is_some_and(|p| p.shown(tool, failed, said)));
+        for (item, answer) in &self.answering {
+            let proof = self.open.get(item).and_then(|i| Proof::of(&i.body));
+            if answer.sent() && proof.is_some_and(|p| p.shown(tool, failed, said)) {
+                answer.read.set(()).ok();
+            }
+        }
     }
 
     /// The engine has this message, and so every reply that was sent before it. Their IDs are free again.
@@ -144,7 +180,7 @@ impl Live {
     fn reply(&mut self, request: &str, message: Value) {
         if let Some(proc) = &self.proc {
             proc.send(message);
-            self.remember_reply(request, true);
+            self.remember_reply(request, None);
         }
     }
 
@@ -968,7 +1004,7 @@ impl Threads {
             }
             (_, "deny") => {
                 let why = message.clone().filter(|m| !m.trim().is_empty());
-                let said = why.unwrap_or_else(|| "The user said no to this. Do not try it another way; ask what they want instead.".into());
+                let said = why.unwrap_or_else(|| REFUSED.into());
                 ("denied", json!({ "behavior": "deny", "message": said }))
             }
             _ => bail!("Unknown answer."),
@@ -1018,6 +1054,7 @@ impl Threads {
             bail!(failure);
         }
         live.asks.remove(&engine_id);
+        let proof = live.open.get(&item).and_then(|i| Proof::of(&i.body));
         self.edit(&mut live, item, false, |b| {
             if let Body::Ask { status: s, .. } = b {
                 *s = if arrived { status } else { "gone" }.into();
@@ -1026,8 +1063,8 @@ impl Threads {
         self.after_ask(&mut live);
         if arrived {
             // A cancellation may already have seen Written while we waited to regain the lock.
-            if live.run == run {
-                live.remember_reply(&engine_id, false);
+            if live.run == run && mine.is_some_and(|a| a.read.get().is_none()) {
+                live.remember_reply(&engine_id, proof);
             }
             return Ok(());
         }
@@ -1433,12 +1470,14 @@ impl Threads {
 
     fn on_results(&self, live: &mut Live, content: &Value) {
         for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
-            let Some(item) = block["tool_use_id"].as_str().and_then(|id| live.tools.remove(id)) else { continue };
+            let Some(tool) = block["tool_use_id"].as_str() else { continue };
             let said = match &block["content"] {
                 Value::String(s) => s.clone(),
                 Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
                 _ => String::new(),
             };
+            live.has_result(tool, block["is_error"] == true, &said);
+            let Some(item) = live.tools.remove(tool) else { continue };
             let mut pictures = vec![];
             for part in block["content"].as_array().into_iter().flatten().filter(|p| p["type"] == "image") {
                 match self.keep_picture(&part["source"]) {
@@ -1496,9 +1535,10 @@ impl Threads {
         let item = live.asks.get(request).copied();
         let stage = item.and_then(|item| live.answering.get(&item)).map(|answer| answer.take_back());
         if stage == Some(Stage::Written) {
-            live.remember_reply(request, false);
+            let proof = item.and_then(|item| live.open.get(&item)).and_then(|i| Proof::of(&i.body));
+            live.remember_reply(request, proof);
         }
-        // Also when a newer question is what closes here: an earlier reply under the ID may be unread all the same.
+        // Also when no question is open: the reply that closed it may be unread all the same.
         if let Some(reply) = live.replies.get_mut(request) {
             reply.cancelled = true;
         }
@@ -1524,9 +1564,9 @@ impl Threads {
     fn on_ask(self: &Arc<Self>, live: &mut Live, m: &Value) {
         let Some(request) = m["request_id"].as_str() else { return };
         // The old reply may still be unread. Do not invite a second answer or claim the tool was stopped in time.
-        // That the reply is whole in its input says nothing about that, so only a later message it has read frees the ID.
-        // The user's own answers are the exception: an agent that waited for one may use the ID again, unless it cancelled.
-        if let Some(reply) = live.replies.get(request).filter(|r| r.cancelled || r.own) {
+        // That the reply is whole in its input says nothing about that. Only the result of the tool it was about or a later
+        // message the agent has read frees the ID.
+        if let Some(reply) = live.replies.get(request) {
             let why = if reply.cancelled {
                 "The agent reused a cancelled question ID. Styr requested a stop. Check what ran before continuing."
             } else {
@@ -2298,7 +2338,7 @@ mod tests {
         let mut live = handle.lock().await;
         for (step, name) in ["first", "second"].into_iter().enumerate() {
             live.after_reply.insert(format!("before {name}"), step as u64);
-            live.remember_reply(name, step == 1);
+            live.remember_reply(name, None);
             hub.on_line(&mut live, &json!({ "type": "control_cancel_request", "request_id": name }));
         }
         live.after_reply.insert("last".into(), 2);
@@ -2313,6 +2353,79 @@ mod tests {
         assert_eq!(left("before second", "started"), ["second"]);
         assert_eq!(left("last", "cancelled"), ["second"]);
         assert_eq!(left("last", "queued"), [""; 0]);
+        Ok(())
+    }
+
+    /// The result of the tool frees the ID only when it could not have come without the answer.
+    #[tokio::test]
+    async fn only_a_result_that_fits_the_answer_frees_the_id() -> Result<()> {
+        let failed = json!({ "is_error": true, "content": "gave up" });
+        let ran = json!({ "content": "gave up" });
+        let refused = json!({ "is_error": true, "content": [{ "type": "text", "text": REFUSED }] });
+        let reason = json!({ "is_error": true, "content": "not now" });
+        // The answer, its reason, the result and whether that shows the answer was read.
+        let cases = [
+            ("allow", None, &ran, true),
+            ("allow_thread", None, &ran, true),
+            ("allow", None, &failed, false),
+            ("deny", None, &refused, true),
+            ("deny", Some(" "), &refused, true),
+            ("deny", Some("not now"), &reason, true),
+            ("deny", Some("not now"), &refused, false),
+            ("deny", Some("up"), &failed, false),
+            ("deny", None, &failed, false),
+            ("deny", None, &ran, false),
+        ];
+        for (choice, why, result, frees) in cases {
+            for (tool, cancelled, stage) in [
+                ("asked", false, Stage::Written),
+                ("other", false, Stage::Written),
+                ("asked", true, Stage::Written),
+                ("asked", false, Stage::Waiting),
+            ] {
+                // The result is heard after the receipt, or before it.
+                for settled in [true, false] {
+                    if settled && stage == Stage::Waiting || !settled && cancelled {
+                        continue;
+                    }
+                    let dir = tempfile::tempdir()?;
+                    let (hub, handle, _) = with_waiting(&dir.path().join("test.db")).await?;
+                    let mut live = handle.clone().lock_owned().await;
+                    let (proc, _line) = Proc::never_reads();
+                    (live.run, live.proc) = (7, Some(proc));
+                    let asked = json!({ "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "asked", "input": {} });
+                    let asked = json!({ "type": "control_request", "request_id": "shared", "request": asked });
+                    hub.on_line(&mut live, &asked);
+                    let item = live.asks["shared"];
+                    if let Some(Body::Ask { answer, .. }) = live.open.get_mut(&item).map(|i| &mut i.body) {
+                        *answer = Some(json!({ "choice": choice, "message": why }));
+                    }
+                    live.answering.insert(item, Arc::new(if stage == Stage::Written { Answer::written() } else { Answer::waiting() }));
+                    let mut block = result.clone();
+                    block["type"] = "tool_result".into();
+                    block["tool_use_id"] = tool.into();
+                    let heard = json!({ "type": "user", "message": { "content": [block] } });
+                    if !settled {
+                        hub.on_line(&mut live, &heard);
+                    }
+                    let (written, receipt) = oneshot::channel();
+                    written.send(()).ok();
+                    hub.clone().settle(live, "shared".into(), item, "allowed", receipt).await?;
+                    let mut live = handle.lock().await;
+                    if cancelled {
+                        hub.on_line(&mut live, &json!({ "type": "control_cancel_request", "request_id": "shared" }));
+                    }
+                    if settled {
+                        hub.on_line(&mut live, &heard);
+                    }
+                    let free = frees && tool == "asked" && !cancelled && stage == Stage::Written;
+                    let case = format!("{choice} {why:?} {result} {tool}, cancelled: {cancelled}, settled: {settled}, free: {free}");
+                    assert_eq!(live.replies.is_empty(), free, "{case}");
+                    hub.on_line(&mut live, &asked);
+                    assert_eq!((live.asks.len(), live.proc.is_some()), if free { (1, true) } else { (0, false) }, "{case}");
+                }
+            }
+        }
         Ok(())
     }
 
