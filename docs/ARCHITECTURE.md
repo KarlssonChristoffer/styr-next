@@ -101,6 +101,13 @@ done
 
 All four probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebKit. Check all three results per file.
 
+### Windows response timing
+<!-- covers: tests/response.cjs, tests/withdraw-recovery.test.cjs -->
+
+With the built app, debug server and fake agent, installed Chrome, playwright-core on NODE_PATH and permission for two temporary loopback ports, run `node tests/withdraw-recovery.test.cjs --response`. This uses a fresh profile and test data. Let it finish so both listeners close. It prints the ports, browser version, individual samples, median and maximum in milliseconds.
+
+Chrome Element Timing reports the first painted text intersecting the viewport after the button click. A warm switch must show the target thread's own text without another history GET. Sending and the first visible agent text are separate samples from the same click. The test creates 20 threads, checks for a recent streaming update from thread 20 before each action, and runs ten trials per case at 1440 × 900. The second pass keeps a search for Bench active after its results arrive. Search latency, cold history reads, the installed desktop shell and physical display latency are outside this measurement.
+
 - `window` covers SSH selection, draft recovery, withdrawal across thread switches, layout, search and permission decisions.
 - `read-thread` checks the unread list, scroll position, navigation to the next question and live completion.
 - `approval-style` checks permission controls, keyboard focus and status placement at three widths.

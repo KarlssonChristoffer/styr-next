@@ -438,6 +438,10 @@ async function runEngine(name, engine) {
       if (process.argv.includes("--outbox")) return compareServers(home, server, cwd);
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
+        if (process.argv.includes("--response")) {
+          console.log("Loopback ports", new URL(origin).port, new URL(windowOrigin).port);
+          return await require("./response.cjs")(browser, server, cwd, windowOrigin, serve);
+        }
         if (process.argv.includes("--decisions")) {
           await decisions(browser, server, cwd);
           console.log(name, "two decisions with one agent request ID");
@@ -458,6 +462,7 @@ async function runEngine(name, engine) {
 }
 // Do not carry outstanding fake turns or browser state between engines.
 async function run() {
+  if (process.argv.includes("--response")) return runEngine("chrome", chromium);
   if (process.argv.includes("--outbox")) return runEngine();
   for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) await runEngine(name, engine);
 }
