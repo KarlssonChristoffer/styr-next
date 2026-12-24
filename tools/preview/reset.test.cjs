@@ -8,6 +8,33 @@ const scope = createHash("sha256").update("demo").digest("hex");
 const key = "thread-draft:" + scope + ":chat";
 const origin = "http://127.0.0.1:1430";
 
+async function resetHint(page) {
+  const button = page.getByRole("button", { name: "Reset", exact: true });
+  const hint = "Backup images and copies in other tabs may remain.";
+  for (const [width, height] of [[1366,820], [320,568], [390,844], [430,932], [320,300], [480,320], [568,320], [601,350]]) {
+    await page.setViewportSize({ width, height });
+    const narrow = width <= 760;
+    await page.locator(narrow ? "#switch" : "nav button.new").focus();
+    await page.keyboard.press(narrow ? "Tab" : "Shift+Tab");
+    assert(await button.evaluate(el => el === document.activeElement), "Reach Reset by keyboard at " + width);
+    const description = await button.getAttribute("aria-describedby");
+    assert(description, "Describe what Reset leaves behind");
+    const note = page.locator("#" + description);
+    assert(await note.isVisible(), 'Show the Reset note at ' + width);
+    assert.equal(await note.innerText(), hint);
+    assert(await note.evaluate(el => {
+      const bar = el.closest("#demo");
+      const bounds = bar.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      return bar.scrollWidth <= bar.clientWidth && [...range.getClientRects()].every(r =>
+        r.left >= 0 && r.right <= innerWidth && r.top >= bounds.top && r.bottom <= bounds.bottom &&
+        [r.left + 1, r.right - 1].every(x => el.contains(document.elementFromPoint(x, r.y + r.height / 2))));
+    }), "Read the entire Reset note at " + width + "x" + height);
+  }
+  await page.setViewportSize({ width: 1366, height: 820 });
+}
+
 async function probe(page, reset) {
   page.setDefaultTimeout(6000);
   await page.routeWebSocket("**/*", socket => socket.close());
@@ -19,6 +46,7 @@ async function probe(page, reset) {
   await page.goto(origin);
   const box = page.locator("main .composer textarea");
   await box.waitFor();
+  if (reset) await resetHint(page);
   // Block the first write. There must be no previous record, so pagehide can save a checkpoint.
   await page.evaluate(key => new Promise(resolve => {
     for (const storage of [localStorage, sessionStorage]) {

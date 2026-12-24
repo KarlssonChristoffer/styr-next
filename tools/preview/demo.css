@@ -1,7 +1,8 @@
 body #app{height:calc(100% - 44px)}
 #demo{height:44px;background:#202020;border-bottom:1px solid #363636;color:#d6d5d3;display:flex;align-items:center;gap:12px;padding:0 14px;font:13px system-ui}
 #demo button{color:#f2f1ef;padding:6px;border-radius:6px;background:#363636}
-#demo #reset{margin-left:auto}
+#demo>div{flex:1;display:flex;align-items:center;justify-content:space-between;column-gap:8px}
+#reset-note{margin:0}
 #switch{display:none}
 @media(max-width:760px){
  #switch{display:block}
@@ -25,4 +26,12 @@ body #app{height:calc(100% - 44px)}
  #app .names{display:flex;align-items:center;gap:12px}
  #app .decision :is(header,footer){padding-block:4px}
  #app .foot{padding-bottom:4px}
+}
+
+@media(max-width:600px){
+ #demo>div{flex-direction:column;text-align:center;line-height:14px}
+}
+@media(max-width:479px) and (orientation:landscape){
+ #demo{height:44px}
+ body #app{height:calc(100% - 44px)}
 }
