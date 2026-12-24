@@ -3,11 +3,11 @@
   import { blocks, html, settled } from "../lib/markdown";
   import { openUrl } from "../lib/native";
 
-  let { text, done = true }: { text: string; done?: boolean } = $props();
+  let { text, done = true, exact = false }: { text: string; done?: boolean; /** Leaves nothing out, for a text the user says yes to. */ exact?: boolean } = $props();
   // A replacement item can carry the same text and state. These stop an unchanged reply from being drawn again.
   const said = $derived(text);
   const ended = $derived(done);
-  const parts = $derived(blocks(said));
+  const parts = $derived(blocks(said, exact));
 
   async function click(e: MouseEvent) {
     const el = e.target as HTMLElement;
@@ -32,7 +32,7 @@
 <div class={["reply", { writing: !done }]} onclick={click}>
   {#each parts as part, i (i)}
     <!-- eslint-disable-next-line svelte/no-at-html-tags -- html() has made it safe -->
-    <div class="block">{@html html(ended || i < parts.length - 1 ? part : settled(part), ended || i < parts.length - 1)}</div>
+    <div class="block">{@html html(ended || i < parts.length - 1 ? part : settled(part), ended || i < parts.length - 1, exact)}</div>
   {/each}
 </div>
 
@@ -48,6 +48,10 @@
   .reply :global(li + li) { margin-top: 4px; }
   .reply :global(li::marker) { color: var(--muted); }
   .reply :global(a) { color: var(--accent); text-underline-offset: 3px; text-decoration-color: rgb(119 186 255 / 40%); }
+  .reply :global(a) { unicode-bidi: isolate; }
+  /* Where a link leads, when its text says something else, and for whoever comes to it with the keyboard. */
+  .reply :global(a[data-to])::after, .reply :global(a:focus-visible:not([data-to]))::after { content: " (" attr(data-to) ")"; unicode-bidi: isolate; color: var(--muted); font-size: 0.87em; }
+  .reply :global(a:focus-visible:not([data-to]))::after { content: " (" attr(title) ")"; }
   .reply :global(strong) { font-weight: 600; }
   .reply :global(:not(pre) > code) { padding: 1px 4px; border-radius: 4px; background: var(--surface); }
   .reply :global(pre) { position: relative; margin: 0; padding: 12px 16px; border-radius: var(--r-m); background: var(--side); font-size: max(13px, 0.86em); line-height: 1.55; overflow-x: auto; }

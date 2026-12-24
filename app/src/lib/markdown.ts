@@ -1,9 +1,13 @@
 import DOMPurify from "dompurify";
 import hljs from "highlight.js/lib/common";
-import { marked } from "marked";
+import { Marked, marked } from "marked";
+import { address, destination } from "./links";
+import { pieces } from "./shown";
 
-/** Splits a text into its paragraphs, lists and code blocks, so a growing answer only redraws its last one. */
-export function blocks(text: string): string[] {
+/** Splits a text into its paragraphs, lists and code blocks, so a growing answer only redraws its last one. With `exact` as in `html`. */
+export function blocks(text: string, exact = false): string[] {
+  // Markdown would take a lone carriage return for a line break, and a page drops a null.
+  if (exact) text = text.replace(/\r(?!\n)/g, "␍").replaceAll("\0", "␀");
   return marked.lexer(text, { gfm: true, breaks: true }).filter((t) => t.type !== "space").map((t) => t.raw);
 }
 
@@ -19,11 +23,21 @@ export function settled(block: string): string {
 }
 
 const SAFE = /^(?:https?:|mailto:|#)/i;
+// What markdown needs and no more. A reply can neither draw a box over the window, fetch anything nor say something else
+// to a screen reader or a tooltip than it shows.
+const TAGS = "a abbr b blockquote br caption cite code col colgroup dd del details div dl dt em h1 h2 h3 h4 h5 h6 hr i ins kbd li ol p pre q s samp small span strong sub summary sup table tbody td tfoot th thead tr u ul var".split(" ");
+const ONLY = { ALLOWED_URI_REGEXP: SAFE, ALLOWED_TAGS: TAGS, ALLOWED_ATTR: ["align", "class", "colspan", "href", "open", "rowspan", "start"], ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false, RETURN_DOM_FRAGMENT: true };
 
-/** Safe HTML for one block. `colour` waits until the code is all there. */
-export function html(block: string, colour: boolean): string {
-  const raw = marked.parse(block, { async: false, gfm: true, breaks: true });
-  const page: DocumentFragment = DOMPurify.sanitize(raw, { ALLOWED_URI_REGEXP: SAFE, FORBID_TAGS: ["style", "img", "form", "input", "button", "video", "audio"], FORBID_ATTR: ["style", "id"], RETURN_DOM_FRAGMENT: true })!;
+const escaped = (raw: string) => raw.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+const raw = ({ raw }: { raw: string }) => escaped(raw);
+/** For a text the user says yes to: what markdown would leave out is shown as it is written. */
+const whole = new Marked({ renderer: { html: raw, def: raw, image: raw } });
+
+/** Safe HTML for one block. `colour` waits until the code is all there. `exact` shows every character, also those that would not show. */
+export function html(block: string, colour: boolean, exact = false): string {
+  const how = { async: false, gfm: true, breaks: true } as const;
+  const drawn = exact ? whole.parse(block, how) : marked.parse(block, how);
+  const page = DOMPurify.sanitize(drawn, ONLY) as unknown as DocumentFragment;
   // Only the language of a code block may stay: any other class could borrow the look of Styr's own buttons.
   for (const el of page.querySelectorAll("[class]")) if (!el.matches("pre > code") || !/^language-[\w+#-]+$/.test(el.className)) el.removeAttribute("class");
   for (const code of page.querySelectorAll("pre > code")) {
@@ -31,7 +45,31 @@ export function html(block: string, colour: boolean): string {
     if (colour && hljs.getLanguage(lang)) code.innerHTML = hljs.highlight(code.textContent ?? "", { language: lang }).value;
     if (lang) code.parentElement!.dataset.lang = lang;
   }
+  for (const link of page.querySelectorAll("a[href]")) {
+    const to = address(link.getAttribute("href")!);
+    link.setAttribute("title", to);
+    const tell = destination(link.textContent ?? "", to);
+    // Drawn beside the text by Reply.svelte, so that it is not part of what is copied or searched.
+    if (tell) link.setAttribute("data-to", tell);
+  }
+  if (exact) reveal(page);
   const box = document.createElement("div");
   box.append(page);
   return box.innerHTML;
+}
+
+function reveal(page: DocumentFragment) {
+  const walk = document.createTreeWalker(page, NodeFilter.SHOW_TEXT);
+  const texts: Text[] = [];
+  while (walk.nextNode()) texts.push(walk.currentNode as Text);
+  for (const text of texts) {
+    const all = pieces(text.data);
+    if (!all.some((p) => p.code)) continue;
+    text.replaceWith(...all.map((p) => {
+      if (!p.code) return p.text;
+      const mark = document.createElement("mark");
+      mark.textContent = p.code;
+      return mark;
+    }));
+  }
 }

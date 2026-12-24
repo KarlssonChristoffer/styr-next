@@ -2,7 +2,10 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { duringTest } from "./test-window";
 import type { Item, News } from "./types";
 
-vi.mock("./native", () => ({ server: async () => ({ port: 1, token: "test-server" }), notify: async () => {} }));
+/** What the program says when the window asks for the server. */
+const { native } = vi.hoisted(() => ({ native: { server: async () => ({ port: 1, token: "test-server" }), notify: async () => {} } }));
+vi.mock("./native", () => native);
+const found = native.server;
 
 /** The line to the server. The test decides when it opens, speaks and breaks. */
 class Line {
@@ -12,7 +15,7 @@ class Line {
   onclose = () => {};
   close = vi.fn();
   send = vi.fn();
-  constructor() {
+  constructor(public url: string) {
     Line.all.push(this);
   }
   say(news: News) {
@@ -21,6 +24,7 @@ class Line {
 }
 
 interface Asked {
+  url: string;
   uuid?: string;
   path: string;
   reply(body: object): Promise<void>;
@@ -37,6 +41,7 @@ const states = () => asks("/api/state");
 
 beforeEach(() => {
   vi.useFakeTimers();
+  native.server = found;
   vi.resetModules();
   Line.all = [];
   asked = [];
@@ -55,8 +60,9 @@ beforeEach(() => {
   vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
   // Answers come only from the test, in the order it chooses.
   vi.stubGlobal("fetch", (url: string, init?: RequestInit) => new Promise((resolve, reject) => asked.push({
+    url,
     uuid: init?.body ? JSON.parse(String(init.body)).uuid : undefined,
-    path: url.replace("http://127.0.0.1:1", ""),
+    path: url.replace(/^http:\/\/127\.0\.0\.1:\d+/, ""),
     reply: (body) => (resolve({ ok: true, status: 200, json: async () => body }), settle()),
     fail: () => (reject(new Error("broken")), settle()),
   })));
@@ -191,6 +197,7 @@ test("history asked for while away is asked for again after hello", async () => 
   const styr = await start();
   hangUp();
   styr.open("a");
+  await settle();
   expect(history()).toHaveLength(1);
   (await dial()).say({ t: "hello" });
   await states()[1].reply(state("second"));
@@ -362,4 +369,75 @@ test("after a failed history read only the fresh permission can be answered", as
   expect(asks("/api/threads/a/v1/answer")).toHaveLength(0);
   void styr.answer("a", { request: "fresh", choice: "deny" });
   expect(asks("/api/threads/a/v1/answer")).toHaveLength(1);
+});
+
+test("the key goes nowhere until the program has found the server again, and then to where it is", async () => {
+  const styr = await opened(5, [note(1)]);
+  const before = asked.length;
+  native.server = async () => { throw "The Styr server did not start."; };
+  hangUp();
+  // Also what the user does meanwhile, and long after the last try has failed.
+  styr.send("a", "written while away", []);
+  void styr.search("word", new AbortController().signal);
+  void styr.stop("a");
+  await expect(styr.picture(1)).rejects.toThrow();
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(Line.all).toHaveLength(1);
+  expect(asked).toHaveLength(before);
+  expect(styr.away).toBe("The Styr server did not start.");
+  expect(styr.talks.a.items).toEqual([note(1)]);
+  expect(styr.outbox.a).toMatchObject([{ text: "written while away", error: "Styr is not responding" }]);
+
+  native.server = async () => ({ port: 2, token: "test-server" });
+  const line = await dial();
+  expect(line.url).toBe("ws://127.0.0.1:2/ws");
+  line.onopen();
+  expect(line.send).toHaveBeenCalledWith("test-server");
+  line.say({ t: "hello" });
+  await states()[1].reply(state("second"));
+  expect(styr.away).toBeNull();
+  expect(styr.link).toBe("on");
+  const { uuid } = styr.outbox.a[0];
+  void styr.deliver("a", uuid);
+  expect(asks("/api/threads/a/send").map((a) => [a.uuid, a.url])).toEqual([[uuid, "http://127.0.0.1:2/api/threads/a/send"]]);
+});
+
+test("a message sent in a short break waits for the program instead of failing", async () => {
+  const styr = await opened(5, [note(1)]);
+  let find!: (server: { port: number; token: string }) => void;
+  native.server = () => new Promise((done) => (find = done));
+  hangUp();
+  styr.send("a", "hello", []);
+  await settle();
+  expect(asks("/api/threads/a/send")).toHaveLength(0);
+  expect(styr.outbox.a[0].error).toBeNull();
+  find({ port: 2, token: "test-server" });
+  await settle();
+  expect(asks("/api/threads/a/send").map((a) => a.url)).toEqual(["http://127.0.0.1:2/api/threads/a/send"]);
+});
+
+test("every request during a break asks the program again, since an answer is only good for that moment", async () => {
+  const styr = await opened(5, [note(1)]);
+  const server = vi.fn(found);
+  native.server = server;
+  hangUp();
+  void styr.stop("a");
+  await settle();
+  void styr.stop("a");
+  await settle();
+  expect(server).toHaveBeenCalledTimes(2);
+  expect(asks("/api/threads/a/stop")).toHaveLength(2);
+});
+
+test("a server with another key never gets this window's key or messages", async () => {
+  const styr = await opened(5, [note(1)]);
+  const before = asked.length;
+  native.server = async () => ({ port: 2, token: "another" });
+  hangUp();
+  styr.send("a", "mine", []);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(asked).toHaveLength(before);
+  expect(Line.all).toHaveLength(1);
+  expect(styr.problem).toContain("The server changed");
+  expect(styr.outbox.a[0]).toMatchObject({ text: "mine", error: "Styr is not responding" });
 });
