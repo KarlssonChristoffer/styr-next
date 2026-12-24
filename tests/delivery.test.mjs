@@ -28,7 +28,7 @@ const elsewhere = {
   "tests/sqlite-upgrade.test.sh": "opt-in: builds older versions from the full history",
   "tests/upgrade-data.test.mjs": "opt-in: builds three older versions from the full history",
   "tests/upgrade-disk.test.mjs": "opt-in: builds an older version and needs Linux namespaces for a full disk",
-  "tests/upgrade-faults.test.mjs": "opt-in: known faults, so it fails until they are fixed; builds older versions and needs a browser",
+  "tests/upgrade-faults.test.mjs": "opt-in: one known fault left, so it fails until that is decided; builds older versions and needs a browser",
   "tests/upgrade-kit.mjs": "helper: the upgrade tests",
   "tests/upgrade-window.test.mjs": "opt-in: builds older versions and windows and needs a browser",
   "tests/walkthrough.test.cjs": "opt-in: a browser, a built window and a private server",

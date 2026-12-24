@@ -1,7 +1,8 @@
-// Known faults when moving to the new Styr and back. Every test here says what should happen and FAILS until it does.
+// Faults that were found when moving to the new Styr and back. Every test here says what should happen.
 //   unshare -Urm node --test tests/upgrade-faults.test.mjs
-// Without unshare the two about a full disk are skipped. When one passes, move it to the file it belongs with:
-// upgrade-data, upgrade-disk or upgrade-window. Needs what they need.
+// Without unshare the two about a full disk are skipped. Needs what upgrade-data, upgrade-disk and upgrade-window need.
+// One still FAILS: 0.2.0 does not know a separate copy that was cut off. Only a guard in the data can stop it, and that is
+// not decided. See "Going back to an earlier version" in docs/ARCHITECTURE.md.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";

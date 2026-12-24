@@ -1,6 +1,6 @@
 # Operations and security
 <!-- för: Christoffer -->
-<!-- covers: server/src/main.rs, server/src/ssh.rs, server/src/api.rs, shell/src/main.rs, shell/installer.nsh, app/src/lib/outbox.ts, .github/workflows/styr.yml -->
+<!-- covers: server/src/main.rs, server/src/ssh.rs, server/src/api.rs, shell/src/main.rs, shell/installer.nsh, app/src/lib/outbox.ts, app/src/lib/earlier.svelte.ts, .github/workflows/styr.yml -->
 <a name="drift-och-säkerhet"></a>
 
 <a name="var-arbetet-körs"></a>
@@ -36,6 +36,21 @@ If the connection drops during your first message, Styr restores the message. Se
    The installer and uninstaller run the same step. If they can’t confirm that the server has stopped, they ask whether to try again. With `/S` or `/P` they stop without asking. If you chose to uninstall the previous version first, its uninstaller may already have removed some program files. If the message returns after you restart the computer, the installed `styr.exe` may be damaged. Check in Task Manager that `styrd.exe` isn’t running, rename `styr.exe` in the installation folder and run the installer again. Renaming the program does not move your data folder.
 2. **Back up the entire data folder.** Copy `%USERPROFILE%\.styr` or the folder specified by `STYR_HOME` to private storage with the same access restrictions. Keep the SQLite files together. The backup contains a local key. It excludes window drafts and files on the remote machine.
 3. **Keep the previous installer.** If the upgrade fails, stop the server and save the new data folder separately. Test the previous version with a copy of the backup in an isolated environment before switching back. Compare the last message and its images. Recovery on your PC still needs to be verified.
+
+## If Styr does not start, or something is missing
+
+When Styr refuses to start it says why and has not changed your threads. Copy the whole data folder before you try anything.
+
+- **The database is empty or missing, but Styr has been used here.** Put `styr.db` back from a backup, together with the `styr.db-wal` of the same backup if it has one. Do not mix files from different copies. To start over without your threads, move every file out of the folder.
+- **One thread cannot be read.** The others work as usual. The damaged thread stays in the list and cannot be opened. Styr never changes it, so a backup can still bring it back.
+- **Styr had lost its key.** It has made a new one, and your threads are the same. Drafts and unsent messages come back in their threads. Those Styr cannot place are under **New thread**. An empty file named `key-replaced` stays in the data folder. Leave it there, since drafts in another browser may still need it.
+- **The window and the server have different versions.** The list says so. Close the window, stop the server with `--quit` and start Styr again.
+
+## Upgrading to 0.4.0
+
+Drafts and unsent messages from 0.2.0 and 0.3.0 come back the first time the window opens. If a thread already has a newer draft, both are shown. Check the thread before you send an old message again, because it may have arrived.
+
+Going back: finish or stop every task first. A thread that was interrupted while Claude Code made its **Separate copy** must not be used in 0.2.0, which would work in your own folder instead. Drafts that have moved are not visible in the older window.
 
 <a name="vad-som-granskar-en-ändring"></a>
 

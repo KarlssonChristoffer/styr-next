@@ -23,6 +23,25 @@ Each window takes an exclusive OS lock on `startup.lock` in the data directory b
 
 On Windows, prepare the debug server and shell sidecar as in build.sh using the debug profile, then run `cargo test --locked -p styr startup_test::simultaneous_starts -- --ignored --exact --nocapture` with permission for temporary loopback ports. The probe copies the same `shell/bin/styrd-<target>.exe` that Tauri packages. It does not rely on a separate copy in Cargo's profile directory. The test uses a new profile, first occupies a port to check the error, then releases two independent processes together and checks both can connect to the same real server. It exercises the shell command without opening a WebView.
 
+A start that stops gives its reason twice: on standard output, which the window reads, and in `error.txt`. A full disk or a locked file can therefore not leave the user without one. With no room at all the server empties its own `port` file to fit the reason. If neither can be had, the window says how the program ended.
+
+### What a start may do to the data
+<!-- covers: server/src/store.rs, server/src/main.rs, server/src/threads.rs, server/tests/refused_start.rs, tests/upgrade-data.test.mjs, tests/upgrade-faults.test.mjs, tests/upgrade-disk.test.mjs, tests/upgrade-kit.mjs -->
+
+- **An emptied or missing `styr.db`.** SQLite takes it for a new one and throws away the `styr.db-wal` beside it, which can hold the latest work. The start is refused when that log has something in it or `port` exists, since `port` is only written once the database is there. A key or a `styr.db-journal` alone is no such sign: a first start that was cut off leaves both.
+- **One transaction.** Opening makes the tables in one transaction and puts interrupted work right in another. A refused start leaves the log beside the database too.
+- **A damaged thread row.** The rest open. The thread is listed as failed with what can still be read of its name and folder. It is never written, and every call about it gives the reason. If its folder cannot be read, no thread goes on in an interrupted separate copy, since the damaged one could be working there.
+- **A lost key.** One that cannot be read stops the start. One that is missing, empty or cut off is replaced, after the database has opened. If there are threads, the empty file `key-replaced` is written first and stays. `/api/state` then says `new_key`.
+- **Uncertain messages** are stored as `failed` with `"uncertain": true`, because every earlier version takes a status it does not know for delivered. The API still says `uncertain`.
+
+### Going back to an earlier version
+
+Versions 0.2.0 to 0.3.0 open the same database. They show an uncertain message as failed, without the warning that it may have been read. A thread whose separate copy was cut off is not safe in 0.2.0, which does not know `copying` and goes on in the project itself. Not solved: tests/upgrade-faults.test.mjs has one test that fails for it. Three guards were tried against the real old servers. `user_version` is ignored by all of them. A row they cannot read stops them from starting at all. A folder that does not exist, saved as the thread's `cwd` while its copy is unfinished, stops only that thread, in all three, with the message kept. The last is what to add if it is decided. It would also stop the later 0.3.0, which can go on in such a copy.
+
+### Versions
+
+The number is in Cargo.toml (Cargo.lock follows), shell/tauri.conf.json and app/package.json (app/package-lock.json follows). The window compares its own with the server's and says so in the list when they differ.
+
 ## Pending messages and resync
 <!-- covers: app/src/lib/outbox.ts, app/src/lib/outbox.test.ts, app/src/lib/handoff.test.ts, app/src/lib/styr.svelte.ts, app/src/lib/styr.svelte.test.ts, app/src/lib/drafts.svelte.ts, app/src/lib/answers.test.ts, tests/withdraw-recovery.test.cjs, server/src/threads.rs, server/src/store.rs, server/src/claude.rs, server/tests/answer_at_rest.rs, server/tests/queue_durability.rs, server/tests/refused_once.rs, server/tests/shutdown.rs, server/tests/unsaved_turn.rs, server/tests/waiting_rows.rs -->
 
@@ -324,6 +343,13 @@ A lost send response can leave the sender's only copy in the outbox after anothe
 Keep the original storage key as the slot. Replace its value in one write under a Web Lock after comparing the stored attempt, thread and content. Derive a new UUID from the server scope, thread, previous attempt and exact content so two windows seeing the same old value choose the same successor. Further network retries use that saved successor. A stale window cannot delete a visible successor by its earlier ID. Older clients skip records with a changed ID, so resolve outstanding retries before downgrading.
 
 Run `node tests/outbox-withdrawn.test.cjs firefox` and repeat with chrome and webkit using the isolated setup above. Two browser profiles share a scratch server and fake agent. Check a lost response, withdrawal on the other client, unavailable receipts, refused storage writes, a failed new attempt and reload. Keep unrelated messages, newer drafts and local-only words and pictures.
+
+### Drafts from earlier versions or another key
+<!-- covers: app/src/lib/earlier.svelte.ts, app/src/lib/earlier.test.ts, app/src/parts/Composer.svelte, tests/upgrade-window.test.mjs, tests/upgrade-faults.test.mjs -->
+
+Version 0.2.0 and the first 0.3.0 saved `draft:<thread>`, `creating` and `outgoing:<message>` without saying which server they belong to. Later ones save under a hash of the key, so a new key hides them. When the list of threads has come, `recover` looks for both. A thread's ID is only ever made by one server, so a record for a thread that is in the list is its own. Everything under the same lost key as such a record is this server's too. Those move to where the window looks. The old record is removed only after the new one can be read back, and only if it has not changed.
+
+Nothing is overwritten and nothing is sent. A thread with a newer draft shows the older one above the message box. What cannot be placed is shown under New thread, with **Add to message** and **Delete**. Records under another key are left alone unless the server says `new_key`, since they can belong to another server. A record that cannot be read is left where it is and not shown. Edits kept only for one tab are not looked for. An unsent message comes back with unconfirmed delivery, because nobody knows if it arrived.
 
 ### Large draft attachments
 <!-- covers: app/src/lib/pictureStore.ts, app/src/lib/drafts.svelte.ts, app/src/lib/outbox.ts, app/src/lib/styr.svelte.ts, app/src/parts/Composer.svelte, app/src/parts/Transcript.svelte, tests/withdraw-recovery.test.cjs -->
