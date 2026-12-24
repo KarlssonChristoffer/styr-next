@@ -28,6 +28,9 @@ export interface Changes {
   /** Files with changes from before that have changed again. Their lines are not in the sum. */
   mixed?: number;
   files: ChangedFile[];
+  /** Files whose changes from before are no longer where they were. */
+  lost?: number;
+  /** The commits since then are not only new ones on top of the one it began with. */
   moved?: boolean;
   part?: boolean;
   more_new?: boolean;
@@ -38,7 +41,7 @@ const some = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one
 export function headline(all: Changes): string {
   const what = all.since === "commit" ? "uncommitted file" : "changed file";
   if (!all.total) return `No ${what}s`;
-  return (all.more_new ? "At least " : "") + some(all.total, what) + (all.mixed ? `, ${all.mixed} also changed before` : "");
+  return (all.more_new ? "At least " : "") + some(all.total, what) + (all.mixed ? `, ${all.mixed} also changed before` : "") + (all.moved || all.lost ? ", may include earlier work" : "");
 }
 
 /** What is compared, then everything that is left out or uncertain. */
@@ -47,14 +50,15 @@ export function compared(all: Changes): string[] {
   const last = all.commit ? `the last commit (${all.commit})` : "an empty project, since nothing is committed";
   const first = {
     branch: `Compared with the commit where this thread's branch began (${all.commit}). Everything since then is included, committed or not.`,
-    start: `Compared with how this folder looked when the agent started, ${at}. Changes made by you or others since then are included.`,
+    start: `Compared with how this folder looked when the agent started, ${at}. Changes made by you or others since then are included, also what was brought in.`,
     commit: `Styr does not know how this folder looked when the agent started. This is compared with ${last}, and some of it may be from before.`,
   }[all.since];
   return [
     first,
     all.before && `${some(all.before, "file")} with changes from before the agent started, and the same now, ${all.before === 1 ? "is" : "are"} left out.`,
     all.mixed && "Files that had changes before and have changed again are not in the sum of lines.",
-    all.moved && "The folder no longer builds on the commit it was on then, so differences between the two are included.",
+    all.moved && "Commits from before, or merged or moved here from elsewhere, are included. Styr cannot tell them from the agent's.",
+    all.lost && "Earlier changes are gone from their place. If they were moved into another file, they count as new there.",
     all.part && "Only this thread's folder is shown. It is a part of a larger project.",
     all.more_new && "There are more new files than Styr reads. Only some of them are included.",
     all.total > all.files.length && `Only the first ${all.files.length} of ${all.total} files are listed.`,
@@ -91,6 +95,8 @@ export function why(no: string): string {
     ssh: "Styr cannot show changes in an SSH folder yet. Ask the agent what it changed.",
     no_git: "Changes are not shown, since this folder is not a Git project.",
     untrusted: "Changes are not shown, since this folder is not approved. Approve it in New thread.",
+    other: "Changes are not shown, since another project is in this folder now.",
+    large: "Changes are not shown, since the project has too many files.",
     gone: "Changes are not shown, since the folder is gone.",
     slow: "Reading the changes took too long.",
   };

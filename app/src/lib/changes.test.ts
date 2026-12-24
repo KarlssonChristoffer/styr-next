@@ -27,6 +27,8 @@ test("the quiet line", () => {
   expect(headline(all({ total: 1 }))).toBe("1 changed file");
   expect(headline(all({ total: 3, mixed: 1 }))).toBe("3 changed files, 1 also changed before");
   expect(headline(all({ total: 2, since: "commit" }))).toBe("2 uncommitted files");
+  // What cannot be told apart is not claimed, already here.
+  for (const unsure of [{ moved: true }, { lost: 1 }]) expect(headline(all({ total: 2, ...unsure }))).toMatch(/may include earlier work/);
   expect(headline(all({ total: 2500, more_new: true }))).toBe("At least 2500 changed files");
 });
 
@@ -38,6 +40,7 @@ test("says what is compared, and never that earlier work is the agent's", () => 
   expect(compared(all({ before: 2 })).join()).toMatch(/2 files .* left out/);
   expect(compared(all({ total: 600, files: [file()] })).join()).toMatch(/first 1 of 600/);
   for (const key of ["moved", "part", "more_new"] as const) expect(compared(all({ [key]: true }))).toHaveLength(compared(all()).length + 1);
+  expect(compared(all({ lost: 1 }))).toHaveLength(compared(all()).length + 1);
 });
 
 test("every file says what it is and why it has no lines", () => {
@@ -58,4 +61,9 @@ test("every file says what it is and why it has no lines", () => {
 test("a reason from a newer server is still a sentence", () => {
   expect(why("ssh")).toMatch(/SSH/);
   expect(why("something new")).toMatch(/could not/i);
+});
+
+// From an independent review. Fails on 70f4e47.
+test("letters that look like nothing are shown, also those that count as letters in code", () => {
+  for (const letter of ["\u3164", "\u00ad", "\u115f", "\u{e0061}"]) expect(visible(`a${letter}b`)).not.toBe(`a${letter}b`);
 });

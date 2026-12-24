@@ -204,7 +204,10 @@ async fn what_was_changed_before_the_thread_is_not_claimed() {
         assert_eq!(file(&all, lost)["kind"], "undone", "work from before that is no longer there");
     }
 
-    // Committing it moves nothing to the thread, and hides nothing the thread did.
+    assert_eq!(all["lost"], 2);
+
+    // Committing it moves nothing to the thread, and hides nothing the thread did. Git only knows the second it was made.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     git(&styr.dir, &["add", "-A"]);
     git(&styr.dir, &["commit", "-qm", "All of it"]);
     let after = styr.changes(&t).await;
@@ -572,4 +575,205 @@ async fn files_changed_again_are_counted_among_all_and_not_only_the_listed() {
     let all = styr.changes(&t).await;
     assert!(!paths(&all).contains(&"z.txt"));
     assert_eq!((&all["total"], &all["mixed"], &all["plus"]), (&json!(501), &json!(1), &json!(500)));
+}
+
+// From an independent review. Each of these fails on 70f4e47.
+
+/// A copy is checked out in the same second as its index, so Git compares the content of its files once more. Without the
+/// filter none of them is what the index says.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_files_with_a_filter_are_not_changed_only_because_the_copy_is_new() {
+    let styr = Styr::start().await;
+    git(&styr.dir, &["config", "filter.up.clean", "tr a-z A-Z"]);
+    git(&styr.dir, &["config", "filter.up.smudge", "tr A-Z a-z"]);
+    put(&styr.dir, ".gitattributes", "*.dat filter=up\n");
+    for n in 0..20 {
+        put(&styr.dir, &format!("{n}.dat"), "content\n");
+    }
+    git(&styr.dir, &["add", "-A"]);
+    git(&styr.dir, &["commit", "-qm", "Filtered"]);
+    let t = styr.begin("hej", true).await;
+    let all = styr.changes(&t).await;
+    // Asked last, since it writes the index.
+    let copy = PathBuf::from(styr.threads.list().await[0].cwd.clone());
+    assert_eq!(git(&copy, &["status", "--porcelain"]), "", "nothing has touched the copy");
+    assert_eq!(all["total"], 0, "{all:#}");
+}
+
+/// The same path, approved, with a clone of the project the thread began in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_another_project_at_the_same_path_is_not_what_the_thread_changed() {
+    let styr = Styr::start().await;
+    let t = styr.in_folder().await;
+    let clone = styr.dir.with_file_name("clone");
+    git(styr.dir.parent().unwrap(), &["clone", "-q", styr.dir.to_str().unwrap(), clone.to_str().unwrap()]);
+    put(&clone, "theirs.txt", "never touched by this thread\n");
+    std::fs::rename(&styr.dir, styr.dir.with_file_name("moved")).unwrap();
+    std::fs::rename(&clone, &styr.dir).unwrap();
+    let all = styr.changes(&t).await;
+    assert!(!all.to_string().contains("theirs.txt"), "{all:#}");
+}
+
+/// Written by the user before the thread. The agent only merged it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_commits_older_than_the_thread_are_not_counted_as_its_lines() {
+    let styr = Styr::start().await;
+    git(&styr.dir, &["switch", "-qc", "mine"]);
+    put(&styr.dir, "mine.txt", "my own work\n".repeat(30));
+    git(&styr.dir, &["add", "-A"]);
+    git(&styr.dir, &["commit", "-qm", "My earlier work"]);
+    git(&styr.dir, &["switch", "-q", "main"]);
+    let t = styr.in_folder().await;
+    git(&styr.dir, &["merge", "-q", "mine"]);
+    let all = styr.changes(&t).await;
+    assert!(all["plus"] == 0 || all["moved"] == true, "claimed without a word: {all:#}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_the_users_new_file_is_not_the_agents_lines_when_it_is_moved() {
+    let styr = Styr::start().await;
+    put(&styr.dir, "notes.txt", "my\nown\nnotes\n");
+    let t = styr.in_folder().await;
+    std::fs::rename(styr.dir.join("notes.txt"), styr.dir.join("moved.txt")).unwrap();
+    let all = styr.changes(&t).await;
+    assert_eq!(all["plus"], 0, "{all:#}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_a_file_from_before_that_can_now_be_run_is_told() {
+    use std::os::unix::fs::PermissionsExt;
+    let styr = Styr::start().await;
+    put(&styr.dir, "a.txt", "mine\n");
+    let t = styr.in_folder().await;
+    std::fs::set_permissions(styr.dir.join("a.txt"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let all = styr.changes(&t).await;
+    assert_eq!(paths(&all), ["a.txt"], "{all:#}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_an_untouched_file_from_before_with_a_name_that_is_not_utf8_is_left_out() {
+    use std::os::unix::ffi::OsStrExt;
+    let styr = Styr::start().await;
+    std::fs::write(styr.dir.join(std::ffi::OsStr::from_bytes(b"mine\xff.txt")), "mine\n").unwrap();
+    let t = styr.in_folder().await;
+    let all = styr.changes(&t).await;
+    assert_eq!((&all["total"], &all["before"]), (&json!(0), &json!(1)), "{all:#}");
+}
+
+/// A file far above the 2 MB limit must not be read to its end. It has no content on the disk, so this costs no space.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_one_huge_file_does_not_hide_everything_else() {
+    let styr = Styr::start().await;
+    let t = styr.in_folder().await;
+    put(&styr.dir, "a.txt", "changed\n");
+    std::fs::File::create(styr.dir.join("huge.img")).unwrap().set_len(200 << 30).unwrap();
+    let all = styr.changes(&t).await;
+    assert!(all["no"].is_null(), "{all:#}");
+    assert_eq!(file(&all, "huge.img")["large"], true);
+}
+
+/// A pipe with the name of the index's other part. Opening it waits for a writer that never comes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_reading_the_index_ends_with_the_time_for_the_look() {
+    let styr = Styr::start().await;
+    let t = styr.in_folder().await;
+    let index = std::fs::read(styr.dir.join(".git/index")).unwrap();
+    let sum: String = index[index.len() - 20..].iter().map(|b| format!("{b:02x}")).collect();
+    let pipe = styr.dir.join(".git").join(format!("sharedindex.{sum}"));
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let said = tokio::time::timeout(Duration::from_secs(18), styr.changes(&t)).await;
+    // Lets the reader go, or this test would never end either.
+    drop(std::fs::File::options().read(true).write(true).open(&pipe).unwrap());
+    assert!(said.is_ok(), "a look has 15 seconds");
+}
+
+// The other faults from the same review.
+
+/// What was made before the thread and then moved onto its branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn older_work_brought_into_a_separate_copy_is_told() {
+    let styr = Styr::start().await;
+    git(&styr.dir, &["switch", "-qc", "mine"]);
+    put(&styr.dir, "mine.txt", "my own work\n");
+    git(&styr.dir, &["add", "-A"]);
+    git(&styr.dir, &["commit", "-qm", "My earlier work"]);
+    git(&styr.dir, &["switch", "-q", "main"]);
+    let t = styr.begin("hej", true).await;
+    let copy = PathBuf::from(styr.threads.list().await[0].cwd.clone());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    put(&copy, "agent.txt", "work\n");
+    git(&copy, &["add", "-A"]);
+    git(&copy, &["commit", "-qm", "The agent's"]);
+    assert!(styr.changes(&t).await["moved"].is_null(), "only its own");
+    git(&copy, &["rebase", "-q", "mine"]);
+    let all = styr.changes(&t).await;
+    assert_eq!((&all["since"], &all["moved"]), (&json!("branch"), &json!(true)), "{all:#}");
+}
+
+/// The answer must not depend on whether there is something new too, which makes Git write the index again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_file_with_a_filter_is_told_and_its_neighbours_are_not() {
+    let styr = Styr::start().await;
+    git(&styr.dir, &["config", "filter.up.clean", "tr a-z A-Z"]);
+    git(&styr.dir, &["config", "filter.up.smudge", "tr A-Z a-z"]);
+    put(&styr.dir, ".gitattributes", "*.dat filter=up\n");
+    for name in ["a.dat", "b.dat", "c.dat"] {
+        put(&styr.dir, name, "content\n");
+    }
+    git(&styr.dir, &["add", "-A"]);
+    git(&styr.dir, &["commit", "-qm", "Filtered"]);
+    let t = styr.in_folder().await;
+    assert!(styr.changes(&t).await["before"] == 0, "nor are they the user's changes");
+    put(&styr.dir, "a.dat", "longer content\n");
+    put(&styr.dir, "new.dat", "new\n");
+    put(&styr.dir, "b.txt", "changed\n");
+    let all = styr.changes(&t).await;
+    assert_eq!(paths(&all), ["a.dat", "b.txt", "new.dat"], "{all:#}");
+    assert_eq!((&all["plus"], &file(&all, "a.dat")["filtered"]), (&json!(1), &json!(true)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_inside_that_had_moved_already_is_never_said_to_be_the_same() {
+    let styr = Styr::start().await;
+    let inner = styr.dir.with_file_name("inner");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    git(&inner, &["commit", "-q", "--allow-empty", "-m", "One"]);
+    git(&styr.dir, &["submodule", "--quiet", "add", inner.to_str().unwrap(), "inner"]);
+    git(&styr.dir, &["commit", "-qm", "Inner"]);
+    let inner = styr.dir.join("inner");
+    git(&inner, &["commit", "-q", "--allow-empty", "-m", "Two"]);
+    let t = styr.in_folder().await;
+    git(&inner, &["commit", "-q", "--allow-empty", "-m", "Three"]);
+    let all = styr.changes(&t).await;
+    assert_eq!((&file(&all, "inner")["mixed"], &all["before"], &all["plus"]), (&json!(true), &json!(0), &json!(0)), "{all:#}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn names_that_look_the_same_do_not_share_their_lines() {
+    use std::os::unix::ffi::OsStrExt;
+    let styr = Styr::start().await;
+    let t = styr.in_folder().await;
+    for (name, text) in [(b"\xfe.txt", "first\n"), (b"\xff.txt", "second\n")] {
+        std::fs::write(styr.dir.join(std::ffi::OsStr::from_bytes(name)), text).unwrap();
+    }
+    let all = styr.changes(&t).await;
+    let patches: Vec<_> = all["files"].as_array().unwrap().iter().map(|f| f["patch"].clone()).collect();
+    assert_eq!(patches, ["@@ -0,0 +1 @@\n+first\n", "@@ -0,0 +1 @@\n+second\n"]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_too_large_to_copy_is_told() {
+    let styr = Styr::start().await;
+    let t = styr.in_folder().await;
+    std::fs::File::options().write(true).open(styr.dir.join(".git/index")).unwrap().set_len(1 << 40).unwrap();
+    assert_eq!(styr.changes(&t).await, json!({ "no": "large" }));
 }
