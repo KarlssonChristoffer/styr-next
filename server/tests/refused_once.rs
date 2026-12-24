@@ -14,9 +14,10 @@ use styrd::{store::Store, threads::Threads};
 /// of the answer but the last few thousand bytes, so the rest is in the pipe and nobody has read it.
 /// It says that it has come so far with a file named `there`.
 #[cfg(unix)]
-static AGENT: LazyLock<(tempfile::TempDir, PathBuf)> = LazyLock::new(|| {
-    let dir = tempfile::tempdir().expect("a folder");
-    let path = dir.path().join("agent");
+static AGENT: LazyLock<PathBuf> = LazyLock::new(|| {
+    // Cargo's own scratch folder, since nothing tidies up after a static.
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("refused-once-agent");
+    let new = path.with_extension(std::process::id().to_string());
     let fake = env!("CARGO_BIN_EXE_fake_claude");
     let script = format!(
         r#"#!/bin/sh
@@ -38,12 +39,13 @@ fi
 exec '{fake}' "$@"
 "#
     );
-    std::fs::write(&path, script).expect("a script");
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("a program");
-    (dir, path)
+    std::fs::write(&new, script).expect("a script");
+    std::fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("a program");
+    std::fs::rename(new, &path).expect("a whole script");
+    path
 });
 #[cfg(not(unix))]
-static AGENT: LazyLock<((), PathBuf)> = LazyLock::new(|| ((), env!("CARGO_BIN_EXE_fake_claude").into()));
+static AGENT: LazyLock<PathBuf> = LazyLock::new(|| env!("CARGO_BIN_EXE_fake_claude").into());
 
 struct Styr {
     threads: Arc<Threads>,
@@ -56,7 +58,7 @@ impl Styr {
     async fn start() -> Result<Self> {
         static SET: std::sync::Once = std::sync::Once::new();
         // Every test uses the same value, set once.
-        SET.call_once(|| unsafe { std::env::set_var("STYR_CLAUDE", &AGENT.1) });
+        SET.call_once(|| unsafe { std::env::set_var("STYR_CLAUDE", &*AGENT) });
         let dir = tempfile::tempdir()?;
         std::fs::create_dir(dir.path().join("project"))?;
         let db = dir.path().join("styr.db");
