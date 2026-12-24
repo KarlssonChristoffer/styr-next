@@ -108,9 +108,11 @@ async function outbox(browser, a, other, id) {
   const uuid = crypto.randomUUID();
   const legacy = JSON.stringify({ thread: id, message: { uuid, text: "unknown owner", images: [] } });
   let attempts = 0;
+  let retry = false;
   await serve(context, [a.origin, other.origin]);
   await context.route("**/send", route => {
     attempts++;
+    if (retry && new URL(route.request().url()).origin === a.origin) return route.fallback();
     return route.abort();
   });
   async function open(server) {
@@ -156,7 +158,26 @@ async function outbox(browser, a, other, id) {
   assert.equal(await back.getByText("unknown owner").count(), 0);
   assert.equal(await back.evaluate(uuid => localStorage.getItem("outgoing:" + uuid), uuid), legacy);
   assert.equal(attempts, 2);
-  for (const server of [a, other]) assert.equal((await server.api(thread)).items.filter(i => i.uuid === uuid).length, 0);
+  const copies = async server => (await server.api(thread)).items.filter(i => i.uuid === uuid);
+  for (const server of [a, other]) assert.equal((await copies(server)).length, 0);
+
+  retry = true;
+  const response = back.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
+  await back.getByRole("button", { name: "Försök igen", exact: true }).click();
+  assert.equal((await response).status(), 200);
+  await back.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("server-outgoing:")));
+  await back.reload();
+  await back.getByText("private A", { exact: true }).waitFor();
+  assert.equal(await back.locator(".row.mine .bad").count(), 0);
+  assert.equal(await back.evaluate(uuid => localStorage.getItem("outgoing:" + uuid), uuid), legacy);
+  assert.equal(attempts, 3);
+  assert.equal((await copies(other)).length, 0);
+  const sent = await copies(a);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].text, "private A");
+  const image = await fetch(a.origin + "/api/images/" + sent[0].images[0], { headers: { authorization: "Bearer " + a.token } });
+  assert.equal(image.status, 200);
+  assert.equal(Buffer.from(await image.arrayBuffer()).toString("base64"), b);
   await context.close();
 }
 
