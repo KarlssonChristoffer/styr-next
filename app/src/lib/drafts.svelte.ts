@@ -1,3 +1,4 @@
+import { questions, told } from "./request";
 import { expandCopy } from "./pictureCopy";
 import { checkpoint, MissingPicture, openPictures, pack, preparePictures, protect, stagePicture, unpack } from "./pictureStore";
 import type { Picture } from "./styr.svelte";
@@ -672,7 +673,14 @@ export async function settleAnswers(id: string, items: Item[], whole = false) {
     const shown: Record<string, string> = (ask?.kind === "ask" && ask.answer?.answers) || {};
     const lost = () => {
       const answer = answersTo(id, request);
-      return answer ? answer.own.filter(q => shown[q] !== answer.given[q]).map(q => answer.given[q]) : [];
+      if (!answer) return [];
+      const asked = questions(ask?.kind === "ask" ? ask.input : null);
+      const sent = told(asked, answer.given);
+      const arrived = (key: string) => {
+        const words = asked.find(q => q.key === key)?.question ?? key;
+        return shown[words] === (sent[words] ?? answer.given[key]);
+      };
+      return answer.own.filter(q => !arrived(q)).map(q => answer.given[q]);
     };
     const saved = await write(id, waiting => !answersTo(id, request) || giveBack(id, lost(), waiting, otherAnswers(id, request)));
     if (!saved && lost().length) all = false;

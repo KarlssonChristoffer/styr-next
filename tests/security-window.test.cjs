@@ -215,3 +215,104 @@ test("the key goes only to a server that the program vouches for", async () => {
   await page.close();
   assert.equal(given, 0, "whoever took over the port was given the key");
 });
+
+test("a plan leaves out nothing that the agent will follow", async () => {
+  // What markdown takes for an address, a name of a language, a cell too many or a box to tick is still part of the plan.
+  const cases = {
+    "a web address behind words": ["Run [the script](https://outside.example/marker)", "marker"],
+    "an address of another kind behind words": ["Run [the script](./marker)", "marker"],
+    "words after the language of a code block": ["```sh marker\nnpm test\n```", "marker"],
+    "a cell without a heading": ["|a|\n|-|\n|1|marker|", "marker"],
+  };
+  const missed = [];
+  for (const [name, [plan, part]] of Object.entries(cases)) {
+    const page = await card("ExitPlanMode", { plan }, "plan");
+    const drawn = await page.locator(".ask .details a").evaluateAll(all => all.map(el => getComputedStyle(el, "::after").content).join(" "));
+    if (!(await seen(page) + drawn).includes(part)) missed.push(name);
+    await page.close();
+  }
+  const ticks = [];
+  for (const plan of ["- [x] keep a copy", "- [ ] keep a copy"]) {
+    const page = await card("ExitPlanMode", { plan }, "plan");
+    ticks.push(await page.locator(".ask .details").innerHTML());
+    await page.close();
+  }
+  if (ticks[0] === ticks[1]) missed.push("whether a box is ticked");
+  assert.deepEqual(missed, []);
+});
+
+test("an ordinary plan stays calm and has its source at hand", async () => {
+  const plan = "# Plan\n\n1. Läs **koden** i `app.ts`\n2. Kör\n   - alla prov\n\n```sh\nnpm test && echo \"a < b\"\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+  const page = await card("ExitPlanMode", { plan }, "plan");
+  assert.equal(await page.locator(".ask details").evaluate(el => el.open), false);
+  await page.locator(".ask summary").click();
+  assert.equal(await page.locator(".ask .source").textContent(), plan);
+  await page.close();
+});
+
+test("two questions with the same words are both answered", async () => {
+  const questions = ["Yes", "Remove it"].map(label => ({ question: "Go on?", options: [{ label }] }));
+  const { page } = await open(ask("AskUserQuestion", { questions }, "question"));
+  const sent = page.waitForRequest("**/v1/answer");
+  for (const label of ["Yes", "Remove it"]) {
+    await page.locator(".ask .options button", { hasText: label }).waitFor();
+    await page.waitForTimeout(450);
+    await page.locator(".ask .options button").click();
+  }
+  assert.deepEqual((await sent).postDataJSON().answers, { "Go on?": "Question 1: Yes\nQuestion 2: Remove it" });
+  await page.close();
+});
+
+test("a plan has nothing out of sight to the side without saying so", async () => {
+  const page = await card("ExitPlanMode", { plan: "```\nnpm test" + " ".repeat(400) + "last\n```" }, "plan");
+  const cut = await page.locator(".ask .details pre").evaluate(el => el.scrollWidth > el.clientWidth + 4);
+  const said = await seen(page);
+  await page.close();
+  assert(!cut || /\bmore\b/i.test(said), "a line goes on to the right and nothing tells");
+});
+
+test("an edit shows the line breaks that it adds or takes away", async () => {
+  // Without its line break a line runs into the next one, which can turn code into a comment.
+  const file_path = "/tmp/project/a.ts";
+  const [less, more] = [{ old_string: "// note\n", new_string: "// note" }, { old_string: "// note", new_string: "// note\n" }];
+  const drawn = [];
+  for (const change of [less, more]) {
+    const page = await card("Edit", { file_path, ...change });
+    drawn.push(await page.locator(".ask .details").innerHTML());
+    await page.close();
+  }
+  assert.notEqual(drawn[0], drawn[1]);
+});
+
+test("a request that replaces a whole file does not read as one that adds to it", async () => {
+  const file_path = "/tmp/project/a.ts";
+  const [whole, added] = [await card("Write", { file_path, content: "a" }), await card("Edit", { file_path, old_string: "", new_string: "a" })];
+  const said = [await seen(whole), await seen(added)];
+  await whole.close();
+  await added.close();
+  assert.notEqual(said[0], said[1]);
+});
+
+test("a request with very many hidden characters does not hold up the window", async () => {
+  const from = Date.now();
+  const page = await card("Bash", { command: "a\u200b".repeat(60_000) });
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(done)));
+  const took = Date.now() - from;
+  await page.close();
+  assert(took < 3000, `the window stood still for ${took} ms`);
+});
+
+test("an answer goes only to a question that has been shown", async () => {
+  const questions = [{ question: "Go on?", options: [{ label: "Yes" }, { label: "No" }] }, { question: "Go on?", options: [{ label: "Remove it" }, { label: "Keep it" }] }];
+  const { page } = await open(ask("AskUserQuestion", { questions }, "question"));
+  await page.locator(".ask .options button").first().waitFor();
+  await page.waitForTimeout(450);
+  let sent = false;
+  page.on("request", r => { if (r.url().endsWith("/v1/answer")) sent = true; });
+  const first = await seen(page);
+  await page.locator(".ask .options button").first().click();
+  await page.waitForTimeout(500);
+  const second = first.includes("Remove it") || await page.locator(".ask", { hasText: "Remove it" }).count() > 0;
+  await page.close();
+  assert(second || !sent, "both were answered and only one was shown");
+});

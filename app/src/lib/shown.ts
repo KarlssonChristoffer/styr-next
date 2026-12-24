@@ -1,4 +1,4 @@
-/** A stretch of a text. With `code` it is one character that the eye would miss, or that moves what is around it. */
+/** A stretch of a text. With `code` it is characters that the eye would miss, or that move what is around them, and `code` says which. */
 export interface Piece {
   text: string;
   code?: string;
@@ -13,24 +13,64 @@ const ARABIC = String.raw`\p{Script=Arabic}\p{Script=Syriac}`;
 const BELONGS = String.raw`\p{RGI_Emoji}|(?<=[${ARABIC}]\p{M}*)\u200c(?=[${ARABIC}])|(?<=[${INDIC}]\p{M}*)[\u200c\u200d](?=[${INDIC}])`;
 const hidden = new RegExp(HIDDEN, "gv");
 const both = new RegExp(`${BELONGS}|(?<miss>${HIDDEN})`, "gv");
+const onLine = new RegExp(`${BELONGS}|(?<miss>${HIDDEN}|[\\t\\n])`, "gv");
+/** More marks than this help nobody and hold up the window. */
+const MOST = 200;
 
 const name = (c: string) => "U+" + c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0");
 
-/** A text split so that every character the eye would miss can be drawn by its name. On `line`, breaks and tabs count too. */
-export function pieces(text: string, line = false): Piece[] {
-  const plain = text.search(hidden) < 0;
-  if (plain && !(line && /[\t\n]/.test(text))) return [{ text }];
-  const out: Piece[] = [];
-  let from = 0;
-  const miss = (at: number, c: string) => {
-    if (at > from) out.push({ text: text.slice(from, at) });
-    out.push({ text: c, code: name(c) });
-    from = at + c.length;
-  };
-  for (const m of text.matchAll(both)) if (m.groups!.miss) miss(m.index, m[0]);
-  if (from < text.length || !out.length) out.push({ text: text.slice(from) });
-  return line ? out.flatMap((p) => (p.code ? [p] : p.text.split(/([\t\n])/).flatMap((t) => (t === "" ? [] : /[\t\n]/.test(t) ? [{ text: t, code: name(t) }] : [{ text: t }])))) : out;
+/**
+ * Texts split so that every character the eye would miss can be drawn by its name. The same one many times in a row is one mark.
+ * When the texts together have too many, one mark says how many more there are and the rest are left out.
+ */
+export function split(texts: string[], line = false): Piece[][] {
+  let room = MOST;
+  let more = 0;
+  let rest: Piece | undefined;
+  const all = texts.map((text) => {
+    if (text.search(hidden) < 0 && !(line && /[\t\n]/.test(text))) return [{ text }];
+    const out: Piece[] = [];
+    const add = (part: string) => {
+      const last = out.at(-1);
+      if (last && !last.code) last.text += part;
+      else if (part) out.push({ text: part });
+    };
+    let from = 0;
+    let run: { piece: Piece; name: string; times: number } | undefined;
+    for (const m of text.matchAll(line ? onLine : both)) {
+      const c = m.groups!.miss;
+      if (!c) continue;
+      if (m.index > from) run = undefined;
+      add(text.slice(from, m.index));
+      from = m.index + c.length;
+      if (run?.name === name(c)) {
+        run.piece.text += c;
+        run.piece.code = `${run.name} ×${++run.times}`;
+      } else if (room) {
+        room--;
+        run = { piece: { text: c, code: name(c) }, name: name(c), times: 1 };
+        out.push(run.piece);
+      } else {
+        run = undefined;
+        more++;
+        if (!rest) out.push((rest = { text: "", code: "" }));
+        rest.code = `${more} more hidden characters, not marked`;
+      }
+    }
+    add(text.slice(from));
+    return out;
+  });
+  return all;
 }
+
+/** One text split. Windows line endings all through it are told once, at the end. */
+export function pieces(text: string, line = false): Piece[] {
+  if (line || !windows(text)) return split([text], line)[0];
+  return [...split([text.replaceAll("\r\n", "\n")])[0], { text: "", code: "Windows line endings" }];
+}
+
+/** Every line break is the kind Windows uses. */
+export const windows = (text: string) => text.includes("\r\n") && !/(^|[^\r])\n/.test(text);
 
 /** The text without what the eye would miss. */
 export const bare = (text: string) => text.replace(hidden, "");

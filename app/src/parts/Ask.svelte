@@ -8,8 +8,9 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { answersTo, claimAnswer, drafts, keepAnswer, returnAnswer } from "../lib/drafts.svelte";
-  import { parts, questions as readQuestions } from "../lib/request";
-  import { pieces } from "../lib/shown";
+  import { leavesOut } from "../lib/markdown";
+  import { parts, questions as readQuestions, told } from "../lib/request";
+  import { pieces, type Piece } from "../lib/shown";
   import { styr } from "../lib/styr.svelte";
   import type { AskItem } from "../lib/types";
   import { base, project, rule } from "../lib/words";
@@ -60,7 +61,7 @@
       if (view) panel.scrollIntoView({ block: q || panel.offsetHeight <= view.clientHeight ? "start" : "end" });
     });
   });
-  const at = $derived(questions.findIndex((q) => !(q.question in given)));
+  const at = $derived(questions.findIndex((q) => !(q.key in given)));
   const q = $derived(questions[Math.max(0, at)]);
   const shown = $derived(ask.what === "question" ? [] : parts(ask));
   const command = $derived(shown.some((p) => p.kind === "command"));
@@ -86,8 +87,8 @@
   /** The answers from before the user left the thread or the window was reloaded. */
   function resume() {
     const kept = { ...answersTo(thread, ask.request)?.given };
-    const last = questions.at(-1)?.question;
-    if (last !== undefined && questions.every((x) => x.question in kept)) {
+    const last = questions.at(-1)?.key;
+    if (last !== undefined && questions.every((x) => x.key in kept)) {
       // They were sent, but nothing says that they arrived. Never send them again unasked.
       delete kept[last];
       if (!flying[ask.request] && !ask.answer) void returnAnswer(thread, ask.request, last);
@@ -107,9 +108,9 @@
   /** Saved before the next question shows. False when the user's own words could not be, and then nothing has changed. */
   function reply(text: string, own = false): false | Promise<boolean> {
     if (sending || performance.now() - born < 400) return Promise.resolve(false);
-    const to = q.question;
+    const to = q.key;
     const next = { ...$state.snapshot(given), [to]: text };
-    const whole = questions.every((x) => x.question in next);
+    const whole = questions.every((x) => x.key in next);
     const { request } = ask;
     const said = { request, given: next, own: [...inWords.filter((x) => x !== to && x in next), ...(own ? [to] : [])] };
     if (own && !claimAnswer(thread, said)) return false;
@@ -128,10 +129,10 @@
       if (from instanceof HTMLElement && panel.contains(from)) typing ? from.blur() : focusComposer();
       return Promise.resolve(true);
     }
-    return send(thread, request, next, to, own);
+    return send(thread, request, next, to, own, questions);
   }
-  async function send(id: string, request: string, answers: Record<string, string>, to: string, own: boolean): Promise<boolean> {
-    if (await answer("allow", undefined, answers)) return true;
+  async function send(id: string, request: string, answers: Record<string, string>, to: string, own: boolean, asked: typeof questions): Promise<boolean> {
+    if (await answer("allow", undefined, told(asked, answers))) return true;
     delete given[to];
     // Its words go back to the message box here, together with the record of the answers. The box must not add them again.
     return own && returnAnswer(id, request, to);
@@ -281,7 +282,8 @@
 <!-- Before the message box gets the key: Enter there would mean send. -->
 <svelte:window onkeydowncapture={key} />
 
-{#snippet exact(text: string, line = false)}{#each pieces(text, line) as p, i (i)}{#if p.code}<mark>{p.code}</mark>{:else}{p.text}{/if}{/each}{/snippet}
+{#snippet draw(all: Piece[])}{#each all as p, i (i)}{#if p.code}<mark>{p.code}</mark>{:else}{p.text}{/if}{/each}{/snippet}
+{#snippet exact(text: string, line = false)}{@render draw(pieces(text, line))}{/snippet}
 
 <section bind:this={panel} class="ask" aria-label="Waiting for you">
   {#if ask.what === "question" && q}
@@ -312,16 +314,18 @@
       <div class="details" bind:clientHeight={contentHeight}>
         {#each shown as p, i (i)}
           {#if p.kind === "plan"}<Reply text={p.text} exact />
+            <!-- Open from the start when the drawn plan leaves out something that the agent reads. -->
+            <details open={leavesOut(p.text)}><summary>Plan as written</summary><div class="source">{@render exact(p.text)}</div></details>
           {:else if p.kind === "why"}<p class="why">{@render exact(p.text)}</p>
           {:else if p.kind === "command"}<pre>{@render exact(p.text)}</pre>
           {:else if p.kind === "file"}<p>{@render exact(p.text, true)}</p>
           {:else if p.kind === "change"}
-            {#if p.everywhere}<p class="all">Replaces every match in the file</p>{/if}
-            <pre class="diff">{#each p.lines as l, i (i)}<span class={l.sign === "+" ? "plus" : l.sign === "-" ? "minus" : ""}>{l.sign} {@render exact(l.text)}{"\n"}</span>{/each}</pre>
+            {#each p.notes as note (note)}<p class="all">{note}</p>{/each}
+            <pre class="diff">{#each p.lines as l, i (i)}<span class={l.sign === "+" ? "plus" : l.sign === "-" ? "minus" : ""}>{l.sign} {@render draw(l.text)}{"\n"}</span>{/each}</pre>
           {:else}<div class="field"><b>{@render exact(p.name, true)}</b><pre>{@render exact(p.text)}</pre></div>{/if}
         {/each}
         {#if ask.reason && !/requires approval/i.test(ask.reason)}<p>{@render exact(ask.reason)}</p>{/if}
-        {#if ask.what === "permission" && covers}<p class="covers">What “Allow in this thread” would permit<br />{@render exact(covers)}</p>{/if}
+        {#if ask.what === "permission" && ask.rules.length}<p class="covers">What “Allow in this thread” would permit<br />{@render exact(covers || "Styr cannot tell. The rule that came with the request is empty.")}</p>{/if}
       </div>
     </div>
     <footer>
@@ -361,6 +365,11 @@
   .what .why { overflow-wrap: anywhere; margin: 0 0 8px; font-size: 14px; color: var(--text-2); }
   .what p { white-space: pre-wrap; }
   .what p:not(.why) { margin: 8px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  /* A plan has no line that goes on out of sight to the side. */
+  .what :global(.reply pre), .source { white-space: break-spaces; overflow-wrap: anywhere; }
+  .what details { margin: 12px 0 8px; font-size: 13px; }
+  .what summary { color: var(--text-2); cursor: pointer; }
+  .source { margin-top: 4px; font-family: var(--mono); line-height: 20px; }
   pre { margin: 0; padding: 10px 12px; border-radius: var(--r-s); background: var(--bg); font-size: 14px; line-height: 20px; white-space: break-spaces; overflow-wrap: anywhere; overflow-x: hidden; }
   .plus, .minus { display: block; margin: 0 -12px; padding: 0 12px; }
   .plus { background: var(--green-bg); color: var(--green); }
