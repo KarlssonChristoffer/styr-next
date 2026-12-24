@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="icon" href="data:,">
+    <title>Styr, being changed</title>
+    <link rel="stylesheet" href="/gui/page.css">
+  </head>
+  <body>
+    <header>
+      <button id="back" title="Previous example">‹</button>
+      <select id="scene" aria-label="Example"></select>
+      <button id="next" title="Next example">›</button>
+      <fieldset aria-label="Width">
+        <button data-width="">Wide</button><button data-width="1024">1024</button><button data-width="760">760</button><button data-width="430">Narrow</button>
+      </fieldset>
+      <fieldset aria-label="Colours">
+        <button data-look="dark">Dark</button><button data-look="light">Light</button>
+      </fieldset>
+      <button id="again" title="Start this example from its beginning">Reload</button>
+      <span id="about" role="status"></span>
+      <span id="which"></span>
+    </header>
+    <div id="stage"><iframe id="window" title="Styr"></iframe></div>
+    <script type="module" src="/gui/page.js"></script>
+  </body>
+</html>

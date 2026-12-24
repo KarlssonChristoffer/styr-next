@@ -1,0 +1,93 @@
+// Serves the window with live reload, and the page around it that jumps between the examples. Only `tools/gui.mjs` adds this to
+// Vite, so nothing here can end up in the program.
+import { timingSafeEqual } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { root, trouble } from "./servers.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const FILES = { "/gui": ["page.html", "text/html"], "/gui/page.js": ["page.js", "text/javascript"], "/gui/page.css": ["page.css", "text/css"] };
+const slashes = file => file.replaceAll("\\", "/");
+
+function same(given, key) {
+  const [a, b] = [Buffer.from(String(given ?? "")), Buffer.from(key)];
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** `actions` are what the page may ask for. Every call shows `key`, since the answer holds the key to a server. */
+function around(key, actions) {
+  let port = 0;
+  return {
+    name: "styr-gui",
+    transformIndexHtml: {
+      order: "pre",
+      // Before the window's own code, so what it does is ready when the window starts.
+      handler: html => html.replace("<script", `<script type="module" src="/@fs/${slashes(path.join(here, "inside.js")).replace(/^\//, "")}"></script>\n    <script`),
+    },
+    /** App.svelte opens the line to the server when it starts. Swapping it in place would open one more each time. */
+    hotUpdate: {
+      order: "post",
+      handler({ file, modules }) {
+        if (this.environment.name !== "client" || path.basename(file) !== "App.svelte") return;
+        if (modules.every(m => m.type === "css" || m.url.includes("type=style"))) return;
+        this.environment.hot.send({ type: "full-reload" });
+        return [];
+      },
+    },
+    configureServer(vite) {
+      vite.httpServer.once("listening", () => (port = vite.httpServer.address().port));
+      vite.middlewares.use(async (request, response, next) => {
+        const { pathname } = new URL(request.url, "http://127.0.0.1");
+        if (pathname !== "/gui" && !pathname.startsWith("/gui/")) return next();
+        const answer = (status, type, body) => {
+          response.writeHead(status, { "content-type": `${type}; charset=utf-8`, "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" });
+          response.end(body);
+        };
+        const say = (status, body) => answer(status, "application/json", JSON.stringify(body));
+        const { host, origin } = request.headers;
+        if (host !== `127.0.0.1:${port}` || (origin && origin !== `http://${host}`)) return say(403, { error: "not from here" });
+        const file = FILES[pathname];
+        if (file && request.method === "GET") return answer(200, file[1], readFileSync(path.join(here, file[0])));
+        const name = pathname.slice("/gui/".length);
+        if (request.method !== "POST" || !Object.hasOwn(actions, name)) return say(404, { error: "no such page" });
+        if (!same(request.headers["x-gui-key"], key)) return say(401, { error: "This address belongs to an earlier start. Open the one in the terminal." });
+        try {
+          let body = "";
+          for await (const part of request) {
+            body += part;
+            if (body.length > 4096) return say(413, { error: "too much" });
+          }
+          say(200, (await actions[name](JSON.parse(body || "{}"))) ?? {});
+        } catch (error) {
+          say(500, { error: error.message });
+        }
+      });
+    },
+  };
+}
+
+/**
+ * Starts Vite on a free port, near `wanted` so the address is usually the same as last time. `app` can be an older copy of the
+ * window. The settings are its own, except where it listens.
+ */
+export async function serve({ app = path.join(root, "app"), wanted, key, actions, cacheDir }) {
+  const packages = realpathSync(path.join(app, "node_modules"));
+  const { createServer } = await import(pathToFileURL(path.join(packages, "vite/dist/node/index.js")));
+  for (let port = wanted; port < wanted + 50; port++) {
+    const vite = await createServer({
+      root: app, configFile: path.join(app, "vite.config.ts"), logLevel: "warn", ...(cacheDir ? { cacheDir } : {}),
+      plugins: [around(key, actions)],
+      server: { host: "127.0.0.1", port, strictPort: true, open: false, fs: { allow: [app, realpathSync(app), packages, here, realpathSync(here)] } },
+    });
+    try {
+      await vite.listen();
+      return { vite, port, origin: `http://127.0.0.1:${port}` };
+    } catch (error) {
+      await vite.close();
+      // Taken by another program, or kept by Windows for its own use.
+      if (!/EADDRINUSE|EACCES|already in use/.test(`${error.code} ${error.message}`)) throw error;
+    }
+  }
+  throw trouble(`No free port between ${wanted} and ${wanted + 49}.`);
+}
