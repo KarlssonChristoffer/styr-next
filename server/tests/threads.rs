@@ -307,14 +307,20 @@ async fn a_withdrawal_that_times_out_before_the_agent_is_replaced_keeps_the_mess
         styr.send(&t, text).await;
     }
     let items = styr.until(&t, "both wait", |_, i| i.iter().filter(|x| x["status"] == "queued").count() == 2).await;
+    // Stop starts the replacement timer. Start it only after withdrawal has timed out,
+    // or a delayed client can legitimately get a successful withdrawal at replacement.
     let since = std::time::Instant::now();
-    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await.0, 200);
     let (status, body) =
         styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": message_uuid(&items, "ångrat", "queued") })).await;
-    assert_ne!(status, 200, "{body}");
+    assert_eq!(status, 400, "{body}");
     assert!(body.to_string().contains("Agenten svarar inte just nu"), "{body}");
     assert!(since.elapsed() < Duration::from_secs(8), "the withdrawal must give up before the agent is replaced");
 
+    let waiting = styr.items(&t).await;
+    for text in ["ångrat", "andra"] {
+        assert_eq!(message_uuid(&waiting, text, "queued"), message_uuid(&items, text, "queued"));
+    }
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await.0, 200);
     let settled = |i: &[Value]| of(i, "user").iter().all(|u| u["status"] == "read" || u["status"] == "failed");
     let items = styr
         .until(&t, "the new agent is done", |t, i| {
