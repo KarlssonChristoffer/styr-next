@@ -64,7 +64,8 @@
     return new Set(styr.list.filter((t) => !t.archived).map((t) => t.title).filter((n) => seen.has(n) || !seen.add(n)));
   });
   const flat = $derived(groups.flatMap((g) => g.threads));
-  export function find() {
+  export function find(text?: string) {
+    if (text) query = text.replace(/\s+/g, " ").trim();
     field.focus();
     field.select();
   }

@@ -64,12 +64,13 @@
   const inChat = (e: Event) => !styr.listing && !!(e.target as Element).closest("main, .toast");
   function pressed(e: PointerEvent) {
     // Windows lets users have up to 900 ms between the presses of a double click. Touch and pen may not count them at all.
-    const again = chained && e.timeStamp - press.at <= 1000 && Math.hypot(e.clientX - press.x, e.clientY - press.y) <= 40;
+    // Counted from when the chat appeared, so an ignored press does not make the wait longer.
+    const again = chained && e.timeStamp - shownAt <= 1000 && Math.hypot(e.clientX - press.x, e.clientY - press.y) <= 40;
     press = { at: e.timeStamp, x: e.clientX, y: e.clientY, stale: again };
   }
   function mouseDown(e: MouseEvent) {
-    // The system's own count, which knows the time the user has set.
-    if (chained && e.detail > 1) press.stale = true;
+    // The system's own count, which knows the time the user has set. A third press is no longer part of a double click.
+    if (chained && e.detail === 2) press.stale = true;
     if (!press.stale && !early(press.at)) chained = false;
     // Without this a button would take the focus, and the next Enter with it.
     else if (inChat(e)) stop(e);
@@ -86,6 +87,18 @@
   function guardClick(e: MouseEvent) {
     // Judge a click by when its press began. One from the keyboard has none, and no count either.
     if (inChat(e) && (e.detail ? press.stale || early(press.at) : early(e.timeStamp))) stop(e);
+  }
+
+  /** Pasted and dropped text goes where typed letters go. A picture has no place there. Neither may reach the hidden chat. */
+  function guardInsert(e: ClipboardEvent | DragEvent) {
+    if (!styr.listing) return;
+    const data = "clipboardData" in e ? e.clipboardData : e.dataTransfer;
+    const text = data?.getData("text/plain");
+    if (e.type === "paste" && text && e.target instanceof HTMLInputElement) return;
+    stop(e);
+    if (e.type === "dragover") return;
+    if (text) list?.find(text);
+    else if (data?.files.length) styr.say("Open the chat to attach an image.");
   }
 
   function key(e: KeyboardEvent) {
@@ -108,7 +121,7 @@
   }
 </script>
 
-<svelte:window onkeydowncapture={guardKey} onkeyupcapture={() => (holding = false)} onpointerdowncapture={pressed} onmousedowncapture={mouseDown} onclickcapture={guardClick} onkeydown={key} onpagehide={checkpointDrafts} />
+<svelte:window onkeydowncapture={guardKey} onkeyupcapture={() => (holding = false)} onpointerdowncapture={pressed} onmousedowncapture={mouseDown} onclickcapture={guardClick} onpastecapture={guardInsert} ondragovercapture={guardInsert} ondropcapture={guardInsert} onkeydown={key} onpagehide={checkpointDrafts} />
 
 {#if styr.problem}
   <p class="problem">{styr.problem}</p>
