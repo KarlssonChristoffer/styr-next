@@ -1,6 +1,35 @@
 const {chromium, firefox, webkit} = require("playwright-core");
 const assert = require("node:assert/strict");
 const path = require("node:path");
+// Refusing must send one denial and never an approval. The "Neka" button leaves typed words in the box;
+// the send button is what delivers them as the reason.
+async function denials(page) {
+ const box = page.locator("main textarea");
+ const reason = "Läs bara, ändra ingenting.";
+ const sent = [];
+ const record = r => { if (new URL(r.url()).pathname.endsWith("/answer")) sent.push([r.method(), new URL(r.url()).pathname, r.postDataJSON()]); };
+ page.on("request", record);
+ for (const [button, body, left] of [
+   [/^Neka kommandot/, {request:"test",choice:"deny"}, reason],
+   ["Skicka", {request:"test",choice:"deny",message:reason}, ""],
+ ]) {
+   await page.reload();
+   await page.locator("nav button.thread").filter({hasText:"Granska backupjobbet"}).click();
+   await page.locator("main .ask").waitFor();
+   // The permission card ignores accidental input for its first 400 ms.
+   await page.waitForTimeout(450);
+   await box.fill(reason);
+   sent.length = 0;
+   const answered = page.waitForResponse("**/answer");
+   await page.getByRole("button",{name:button}).click();
+   await answered;
+   // Give a second, unwanted answer time to show up.
+   await page.waitForTimeout(300);
+   assert.deepEqual(sent, [["POST","/api/threads/review/answer",body]]);
+   assert.equal(await box.inputValue(), left);
+ }
+ page.off("request", record);
+}
 (async()=>{
 for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  let browser;
@@ -178,6 +207,8 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  assert.equal(await view.evaluate(el=>el.scrollTop),0);
  await page.keyboard.press("Control+End");
  assert(await view.evaluate(el=>el.scrollTop > 0));
+ await denials(page);
+ console.log(name,"denial by button and with a reason passed");
  assert.equal(errors.length,0);
  } catch(e){console.log(name,e.name,String(e.message).split("\n")[0].slice(0,125)); process.exitCode=1}
  finally {await browser?.close()}
