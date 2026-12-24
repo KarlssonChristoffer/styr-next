@@ -65,17 +65,28 @@
   const { rows, waiting, lastQueued, pendingCount } = $derived(history);
   const shown = $derived(rows.slice(-most));
 
-  // Group by persistent item ID, not visible position. Revealing an answered
-  // question must not remount later rows. Sending and queued messages share
-  // one group so an acknowledgement keeps the same element.
+  // Keep each unconfirmed message in its own group through sending, queueing
+  // and failure. A failed message can split a range of 128 stored IDs.
   const groups = $derived.by(() => {
-    const result: { page: number | "queue"; start: number; rows: Row[] }[] = [];
-    const queueStart = shown.length - pendingCount;
-    for (const [index, row] of shown.entries()) {
-      const page = index >= queueStart ? "queue" : Math.floor((row.key - 1) / 128);
+    const result: { page: number | string; start: number; rows: Row[] }[] = [];
+    // Include the hidden part of the first range when finding its split.
+    // Otherwise Show earlier messages can change a visible group's key.
+    const first = rows.length - shown.length;
+    let split = 0;
+    for (let i = Math.max(0, first - 128); i < rows.length; i++) {
+      const row = rows[i];
+      const range = Math.floor((row.key - 1) / 128);
+      let page: number | string = range;
+      if ("item" in row && row.item.kind === "user" && row.item.status !== "read") {
+        split = row.key;
+        page = `message-${row.key}`;
+      } else if (split > range * 128) {
+        page = `after-${split}`;
+      }
+      if (i < first) continue;
       const last = result.at(-1);
       if (last?.page === page) last.rows.push(row);
-      else result.push({ page, start: index, rows: [row] });
+      else result.push({ page, start: i - first, rows: [row] });
     }
     return result;
   });
@@ -279,7 +290,7 @@
           {#each group.rows as row, offset (row.key)}
             {const i = $derived(group.start + offset)}
             {#if "tools" in row}
-              <div class="row tools" data-key={row.key} {@attach row.tools.some(t => t.images?.length) && watchPictures}><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
+              <div class="row tools" data-key={row.key} {@attach row.tools.some(t => t.images?.length) && watchPictures}><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && i === shown.length - pendingCount - 1 && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
             {:else if row.item.kind === "user"}
               {const m = $derived(row.item)}
               <div class="row mine" data-key={row.key} {@attach m.images?.length && watchPictures}>
