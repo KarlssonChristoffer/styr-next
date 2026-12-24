@@ -32,6 +32,7 @@ If the connection drops during your first message, Styr restores the text. Check
 
 1. **Stop the correct server.** Let active tasks finish. Close the window for the version you want to back up, then run that version’s executable with `--quit`. Confirm that its server has stopped before copying any files. An open window can restart the server.
    If you set `STYR_HOME`, use the exact same data folder for `--quit`. This stops only that folder’s server. Never run `--quit` without `STYR_HOME` for a separate test copy. You could stop your regular Styr server.
+   In PowerShell, use `(Start-Process .\styr.exe --quit -Wait -PassThru).ExitCode`. It waits up to about 20 seconds. 0 means nothing holds the data folder’s lock. Any other number means the server may still be running, so don’t copy or replace files. Wait and try again. Builds from before this check can show 0 too early, and the installer doesn’t stop when this step fails. Always confirm that `styrd` has stopped.
 2. **Back up the entire data folder.** Copy `%USERPROFILE%\.styr` or the folder specified by `STYR_HOME` to private storage with the same access restrictions. Keep the SQLite files together. The backup contains a local key. It excludes window drafts and files on the remote machine.
 3. **Keep the previous installer.** If the upgrade fails, stop the server and save the new data folder separately. Test the previous version with a copy of the backup in an isolated environment before switching back. Compare the last message and its images. Recovery on your PC still needs to be verified.
 
