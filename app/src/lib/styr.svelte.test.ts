@@ -34,6 +34,15 @@ test("a message that did not get through stays, says why, and can be sent again 
   expect(sent.uuid).toBe(uuid);
 });
 
+test("a search that another one replaces hangs up, so the server can stop reading", async () => {
+  const fetch = vi.fn((_: string, { signal }: RequestInit) => new Promise<Response>((_, no) => signal?.addEventListener("abort", no)));
+  vi.stubGlobal("fetch", fetch);
+  const replaced = new AbortController();
+  const said = styr.search("knapp", replaced.signal);
+  replaced.abort();
+  expect(await said).toEqual({});
+});
+
 test("the next waiting thread is every one of them in turn", () => {
   const t = (id: string, over: object) => ({ id, title: id, state: "idle", archived: false, unread: false, updated: 1, ...over }) as any;
   styr.threads = { q: t("q", { state: "needs_you" }), f: t("f", { state: "failed" }), u: t("u", { unread: true }), r: t("r", {}) };

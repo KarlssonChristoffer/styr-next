@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
 
@@ -220,6 +221,20 @@ async fn to_the_end<T: Send + 'static>(work: impl Future<Output = anyhow::Result
     tokio::spawn(work).await?
 }
 
+/// Runs slow reading where it holds up nothing else. The work can ask if anyone still waits for it. Nobody does once the
+/// window has hung up or the server is closing, because this is then dropped.
+async fn while_wanted<T: Send + 'static>(work: impl FnOnce(&dyn Fn() -> bool) -> Result<T> + Send + 'static) -> Result<T> {
+    struct Leaving(Arc<AtomicBool>);
+    impl Drop for Leaving {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let left = Arc::new(AtomicBool::new(false));
+    let _leaving = Leaving(left.clone());
+    tokio::task::spawn_blocking(move || work(&|| !left.load(Ordering::Relaxed))).await?
+}
+
 async fn create(State(app): State<App>, Json(new): Json<New>) -> Answer {
     let first = new.first;
     let pictures = images(first.images)?;
@@ -384,7 +399,9 @@ async fn search(State(app): State<App>, Query(w): Query<Words>) -> Answer {
     if q.chars().count() < 2 {
         return Ok(Json(json!({})));
     }
-    let found = app.threads.store.search(&q)?.into_iter().map(|(thread, text)| {
+    let (threads, words) = (app.threads.clone(), q.clone());
+    let found = while_wanted(move |wanted| threads.store.search_while(&words, wanted)).await?;
+    let found = found.into_iter().map(|(thread, text)| {
         let line = text.lines().find(|l| l.to_lowercase().contains(&q)).unwrap_or(&text).trim();
         let line = line.trim_start_matches('#').strip_prefix(' ').unwrap_or(line).trim_start_matches("- ");
         let before = line.to_lowercase().find(&q).map_or(0, |at| line.to_lowercase()[..at].chars().count());
@@ -465,4 +482,60 @@ fn previous_windows_can_still_select_one_waiting_message() {
     for body in [json!({}), json!({"read":null}), json!({"read":"a-message-id"}), json!({"read":true}), json!({"read":false})] {
         assert!(serde_json::from_value::<Stop>(body.clone()).is_ok(), "{body}");
     }
+}
+
+/// Work that only ends when nobody waits for it, as a request to a server on a port of its own.
+#[cfg(test)]
+async fn endless() -> Result<(u16, std::sync::mpsc::Receiver<&'static str>)> {
+    let (tell, told) = std::sync::mpsc::channel();
+    let work = move || {
+        let tell = tell.clone();
+        async move {
+            let ended = while_wanted(move |wanted| {
+                tell.send("began")?;
+                while wanted() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(tell.send("stopped")?)
+            });
+            ended.await.map_err(Failed)
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move { axum::serve(listener, Router::new().route("/", get(work))).await });
+    Ok((port, told))
+}
+
+#[cfg(test)]
+fn ask(port: u16) -> Result<std::net::TcpStream> {
+    let mut window = std::net::TcpStream::connect(("127.0.0.1", port))?;
+    std::io::Write::write_all(&mut window, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+    Ok(window)
+}
+
+/// The waits are only for a failure. Nothing here depends on how fast the computer is.
+#[test]
+fn work_stops_when_the_window_hangs_up() -> Result<()> {
+    let server = tokio::runtime::Runtime::new()?;
+    let (port, told) = server.block_on(endless())?;
+    let window = ask(port)?;
+    assert_eq!(told.recv_timeout(Duration::from_secs(20))?, "began");
+    drop(window);
+    let ended = told.recv_timeout(Duration::from_secs(20));
+    server.shutdown_background();
+    assert_eq!(ended?, "stopped");
+    Ok(())
+}
+
+#[test]
+fn work_does_not_keep_a_closing_server_open() -> Result<()> {
+    let server = tokio::runtime::Runtime::new()?;
+    let (port, told) = server.block_on(endless())?;
+    let _window = ask(port)?;
+    assert_eq!(told.recv_timeout(Duration::from_secs(20))?, "began");
+    // As at the end of `main`, which waits for work that has begun. On a thread, so that a failure is not a hang.
+    std::thread::spawn(move || drop(server));
+    assert_eq!(told.recv_timeout(Duration::from_secs(20))?, "stopped");
+    Ok(())
 }

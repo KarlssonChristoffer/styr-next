@@ -38,11 +38,15 @@
       lines = {};
       return;
     }
+    const replaced = new AbortController();
     const timer = setTimeout(async () => {
-      const said = await styr.search(q);
-      if (q === query.trim()) lines = said;
+      const said = await styr.search(q, replaced.signal);
+      if (!replaced.signal.aborted) lines = said;
     }, 120);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      replaced.abort();
+    };
   });
   const named = (t: Thread) => `${t.title} ${t.cwd} ${t.branch ?? ""}`.toLowerCase().includes(query.trim().toLowerCase());
   const found = $derived(styr.list.filter((t) => named(t) || lines[t.id]));

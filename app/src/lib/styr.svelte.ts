@@ -166,11 +166,12 @@ class Styr {
     this.#opened = true;
   }
 
-  async call(method: string, path: string, body?: unknown): Promise<any> {
+  async call(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
     const r = await fetch(`http://127.0.0.1:${this.#server.port}${path}`, {
       method,
       headers: { authorization: `Bearer ${this.#server.token}`, ...(body ? { "content-type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
+      signal,
     }).catch(() => {
       throw new Error(AWAY);
     });
@@ -199,8 +200,9 @@ class Styr {
     return this.call("GET", `/api/files?${new URLSearchParams({ cwd, q })}`).catch(() => []);
   }
 
-  search(q: string): Promise<Record<string, string>> {
-    return this.call("GET", `/api/search?${new URLSearchParams({ q })}`).catch(() => ({}));
+  /** The server stops reading when `signal` hangs up. */
+  search(q: string, signal: AbortSignal): Promise<Record<string, string>> {
+    return this.call("GET", `/api/search?${new URLSearchParams({ q })}`, undefined, signal).catch(() => ({}));
   }
 
   async #picture(id: number): Promise<Blob> {
