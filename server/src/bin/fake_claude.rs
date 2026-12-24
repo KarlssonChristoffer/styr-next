@@ -210,6 +210,11 @@ impl Fake {
                     self.decided(command, &told);
                     self.text(&format!("[{}]", told["behavior"].as_str().unwrap_or("error")))?;
                 }
+                // An independent refusal with Styr's exact default wording. No reply was read.
+                ("refused", command) => {
+                    let why = "The user said no to this. Do not try it another way; ask what they want instead.";
+                    self.decided(command, &json!({"behavior":"deny","message":why}));
+                }
                 ("ok", command) => self.decided(command, &json!({"behavior":"allow"})),
                 ("no", command) => self.decided(command, &json!({"behavior":"deny","message":"not now"})),
                 ("result", command) => self.decided(command, &told),

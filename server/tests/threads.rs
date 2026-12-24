@@ -737,6 +737,11 @@ async fn a_result_before_the_cancellation_cannot_confirm_a_denial() {
     result_before_cancellation("deny with reason", "no", "denied").await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_independent_refusal_cannot_confirm_a_denial_without_a_reason() {
+    result_before_cancellation("deny", "refused", "denied").await;
+}
+
 /// The same agent, but with a message it has read after the old answer. Now that answer can settle nothing, and the ID is free.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_later_message_frees_the_id_after_a_result_and_a_cancellation() {
