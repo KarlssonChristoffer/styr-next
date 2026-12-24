@@ -548,7 +548,7 @@ impl Threads {
         }
         let (item, _) = self.unread(id, uuid)?;
         let remaining = self.store.unsent(id)?.saturating_sub(1);
-        self.store.delete_item(item).context("Styr could not take back the message.")?;
+        self.store.withdraw_message(id, uuid, item).context("Styr could not take back the message.")?;
         live.left.retain(|pending| pending.id != item);
         self.say_in(&mut live, json!({ "t": "drop", "id": item }));
         live.thread.unsent = remaining;

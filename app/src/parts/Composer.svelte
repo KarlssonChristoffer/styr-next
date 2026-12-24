@@ -73,8 +73,11 @@
     const lines = Math.max(1, Math.floor(height * (height < 480 ? 0.2 : 0.4) / 24));
     box.style.height = `${Math.min(box.scrollHeight, lines * 24)}px`;
   });
-  $effect(() => keep(name, text));
-  $effect(() => void (pictures[name] = $state.snapshot(images)));
+  $effect(() => {
+    void keep(name, text, $state.snapshot(images)).then(saved => {
+      if (!saved) styr.say("Draft not saved. Check other windows and available space. Keep this window open.");
+    });
+  });
 
   export function focus() {
     box?.focus();
@@ -86,8 +89,8 @@
     caret = box.selectionStart;
   }
   onMount(() => receiveDraft(name, (returned, more) => {
-    text = [returned, text].filter(Boolean).join("\n");
-    images = [...more, ...images];
+    text = returned;
+    images = more;
   }));
   /** Typing never goes nowhere: with no field in focus, it goes here. */
   const elsewhere = (e: Event) => !(e.target as HTMLElement).closest?.("input, textarea, dialog");
@@ -112,7 +115,7 @@
     const ok = await onsend(t, i);
     busy = false;
     // Not taken: the words come back instead of being lost.
-    if (ok === false) returnDraft(name, t, i);
+    if (ok === false) await returnDraft(name, t, i);
   }
 
   function key(e: KeyboardEvent) {

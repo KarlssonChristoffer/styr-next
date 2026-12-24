@@ -1,6 +1,5 @@
 <!-- One thread: its name, what has been said, and the message box with whatever the agent waits for above it. -->
 <script lang="ts">
-  import { returnDraft } from "../lib/drafts.svelte";
   import { canPickFolder, openFolder, openUrl } from "../lib/native";
   import { styr, type Picture } from "../lib/styr.svelte";
   import type { AskItem, Thread, UserItem } from "../lib/types";
@@ -44,10 +43,7 @@
   /** What the user takes back goes to the box, to be changed and sent again. */
   async function takeBack(m: UserItem) {
     const { id } = thread;
-    const images = await Promise.all(m.images.map((i) => styr.pictureData(i))).catch(() => null);
-    if (!images) return styr.say("Could not load the images. The message is still queued.");
-    if (!(await styr.withdraw(id, m.uuid))) return;
-    returnDraft(id, m.text, images);
+    await styr.withdraw(id, m);
   }
   function rename(e: Event) {
     naming = false;

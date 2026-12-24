@@ -199,6 +199,11 @@ async fn stop_gives_back_what_was_not_read() {
     assert_eq!(styr.post(&format!("/api/threads/{t}/again"), uuid("två")).await.0, 200);
     let items = styr.until(&t, "sent again", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
     assert_eq!(said(&items), "Du skrev: två");
+    for (text, withdrawn) in [("ett", true), ("två", false)] {
+        let id = uuid(text);
+        let receipt = styr.get(&format!("/api/threads/{t}/withdraw?uuid={}", id["uuid"].as_str().unwrap())).await;
+        assert_eq!(receipt["withdrawn"], withdrawn);
+    }
     assert_eq!(styr.thread(&t).await["unsent"], 0);
     assert!(!items.iter().any(|i| i["text"] == "ett"));
 }

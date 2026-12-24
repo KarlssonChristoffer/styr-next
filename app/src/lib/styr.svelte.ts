@@ -1,8 +1,8 @@
 import { forgetSaved, remember, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
-import type { Engine, Item, Json, News, Thread } from "./types";
-import { drafts, keep, recoveredFirst } from "./drafts.svelte";
+import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
+import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals } from "./drafts.svelte";
 import { byNeed, shelf, TESTS, wants } from "./words";
 
 export interface Picture {
@@ -21,6 +21,8 @@ const AWAY = "Styr is not responding";
 // The server supplies error text only. Never dismiss a different archive error.
 const WAITING_TO_ARCHIVE = "A message is waiting. Take it back or wait until the agent has read it.";
 type InThread = Extract<News, { thread: string }>;
+
+class Rejected extends Error {}
 
 class Styr {
   threads = $state<Record<string, Thread>>({});
@@ -49,6 +51,8 @@ class Styr {
   list = $derived(Object.values(this.threads).sort((a, b) => b.updated - a.updated));
 
   #server = { port: 0, token: "" };
+  #creating = false;
+  #withdrawing = new Set<string>();
   #ready = false;
   /** The thread from last time has been opened again. */
   #opened = false;
@@ -62,6 +66,7 @@ class Styr {
   async start() {
     try {
       this.#server = await native.server();
+      await openDrafts(this.#server.token);
     } catch (e) {
       this.problem = e instanceof Error ? e.message : String(e);
       return;
@@ -92,7 +97,12 @@ class Styr {
       this.#queue = [];
       setTimeout(async () => {
         // The server may have been started again, with another port.
-        this.#server = await native.server().catch(() => this.#server);
+        const next = await native.server().catch(() => this.#server);
+        if (next.token !== this.#server.token) {
+          this.problem = "The server changed. Reopen Styr to load its drafts.";
+          return;
+        }
+        this.#server = next;
         this.#connect(Math.min(retry * 2, 4000));
       }, retry);
     };
@@ -126,7 +136,7 @@ class Styr {
     if (!r.ok) {
       // Older servers identify this queue warning by its Swedish text.
       const legacy = "Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.";
-      throw new Error(said.error === legacy ? WAITING_TO_ARCHIVE : (said.error ?? `Styr returned ${r.status}`));
+      throw new Rejected(said.error === legacy ? WAITING_TO_ARCHIVE : (said.error ?? `Styr returned ${r.status}`));
     }
     return said;
   }
@@ -205,6 +215,7 @@ class Styr {
       waiting.push(news);
       return;
     }
+    if (news.t === "drop" && hasWithdrawals(news.thread)) void this.#read(news.thread);
     const talk = this.talks[news.thread];
     if (!talk) return;
     if (take(talk, news) === "gap") void this.#read(news.thread);
@@ -229,6 +240,7 @@ class Styr {
     this.#loading.set(id, waiting);
     try {
       const talk: Talk = await this.call("GET", `/api/threads/${id}`);
+      if (hasWithdrawals(id) && (!Array.isArray(talk.items) || !Number.isInteger(talk.rev))) throw new Error("Incomplete thread history.");
       for (const news of waiting) {
         if (take(talk, news) !== "gap") continue;
         if (!retryGap) throw new Error("Thread out of sync. Reopen the window.");
@@ -237,11 +249,27 @@ class Styr {
       }
       this.talks[id] = talk;
       this.#arrived(id, talk.items);
+      if (hasWithdrawals(id)) void this.#recover(id, talk.items);
     } catch (e) {
       if (this.link === "on") this.say((e as Error).message);
     } finally {
       this.#loading.delete(id);
       if (this.#refresh.delete(id)) await this.#read(id, false);
+    }
+  }
+
+  async #withdrawn(id: string, uuid: string): Promise<boolean> {
+    const receipt = await this.call("GET", `/api/threads/${id}/withdraw?${new URLSearchParams({ uuid })}`);
+    if (typeof receipt.withdrawn !== "boolean") throw new Error("Missing withdrawal receipt.");
+    return receipt.withdrawn;
+  }
+
+  async #recover(id: string, items: Item[]) {
+    try {
+      const ok = await reconcileWithdrawals(id, items, uuid => this.#withdrawn(id, uuid), this.#withdrawing);
+      if (!ok) this.say("Check other windows and available space, then reopen Styr to restore the saved message.");
+    } catch {
+      this.say("Could not verify the withdrawal. The saved copy will be checked on reconnect.");
     }
   }
 
@@ -287,14 +315,22 @@ class Styr {
   }
 
   async create(cwd: string, text: string, images: Picture[], model: string | null, mode: string | null, copy = false): Promise<boolean> {
+    if (this.#creating) {
+      this.say("Wait for the first thread to open before starting another.");
+      return false;
+    }
+    this.#creating = true;
     try {
-      localStorage.setItem("creating", text);
+      if (!await beginCreation(text, images)) {
+        this.say("Could not save your message. Check other windows and available space.");
+        return false;
+      }
       const { id } = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, copy, uuid: crypto.randomUUID() });
       await this.#read(id);
       this.held = id;
       // What was written while the thread was being made belongs in it.
-      keep(id, drafts.new ?? "");
-      keep("new", "");
+      endCreation();
+      if (!await transferNewDraft(id)) this.say("Could not move the draft. Check other windows and available space.");
       this.fresh = null;
       this.current = id;
       localStorage.open = id;
@@ -304,7 +340,8 @@ class Styr {
       this.say((e as Error).message);
       return false;
     } finally {
-      localStorage.removeItem("creating");
+      this.#creating = false;
+      endCreation();
     }
   }
 
@@ -341,9 +378,45 @@ class Styr {
 
   /** With `read` the agent goes on at once with the messages that wait. Without, they are given back. */
   stop = (id: string, read = false) => this.#ask("POST", `/api/threads/${id}/stop`, { read });
-  async withdraw(id: string, uuid: string) {
+  async withdraw(id: string, message: UserItem) {
+    const { uuid, text } = message;
+    if (this.#withdrawing.has(uuid)) return;
+    this.#withdrawing.add(uuid);
     const notice = this.toast;
-    if (!(await this.#ask("POST", `/api/threads/${id}/withdraw`, { uuid }))) return false;
+    try {
+      // Verify receipt support before deletion. A stale row may already have a receipt.
+      const withdrawn = await this.#withdrawn(id, uuid).catch(() => null);
+      if (withdrawn === null) {
+        this.say("Could not check the message. Reconnect or update the server before taking it back.");
+        return;
+      }
+      if (withdrawn) {
+        if (!await settleWithdrawal(id, uuid, true)) this.say("Check other windows and available space, then reopen Styr to restore the saved message.");
+        await this.#read(id);
+        return;
+      }
+      const images = await Promise.all(message.images.map(i => this.pictureData(i))).catch(() => null);
+      if (!images || !await prepareWithdrawal(id, { uuid, text, images })) {
+        this.say("Could not save a copy. The message is still in the thread.");
+        return;
+      }
+      try {
+        await this.call("POST", `/api/threads/${id}/withdraw`, { uuid });
+      } catch (e) {
+        this.say((e as Error).message);
+        if (e instanceof Rejected) {
+          const removed = await this.#withdrawn(id, uuid).catch(() => null);
+          if (removed !== null && !await settleWithdrawal(id, uuid, removed)) this.say("Check your saved draft after reopening Styr.");
+        }
+        this.#withdrawing.delete(uuid);
+        if (this.#loading.has(id)) this.#refresh.add(id);
+        else void this.#read(id);
+        return;
+      }
+      if (!await settleWithdrawal(id, uuid, true)) this.say("Check other windows and available space, then reopen Styr to restore the saved message.");
+    } finally {
+      this.#withdrawing.delete(uuid);
+    }
     if (notice?.archiveQueue?.thread === id && this.toast === notice) {
       // Several HTTP confirmations can arrive before their WebSocket removals.
       const { withdrawn } = notice.archiveQueue;

@@ -17,6 +17,7 @@ async function probe(page, name) {
     if (url.origin !== "http://127.0.0.1:1430") return route.abort();
     if (p === "/api/state") return route.fulfill({ json: { threads, folders: [], claude: true } });
     if (req.method() === "PATCH") return route.fulfill({ status: 400, json: { error: failure } });
+    if (p.endsWith("/withdraw") && req.method() === "GET") return route.fulfill({ json: { withdrawn: false } });
     if (p.endsWith("/withdraw")) {
       await blocked;
       return route.fulfill({ json: {} });
@@ -57,7 +58,7 @@ async function probe(page, name) {
     if (scenario === "new error") await refuse("Annat fel");
     release();
     await page.waitForFunction(both => {
-      const draft = localStorage.getItem("draft:Alfa");
+      const draft = document.querySelector("main .composer textarea")?.value;
       return both ? ["C\nB", "B\nC"].includes(draft) : draft === "B";
     }, scenario === "both");
     if (scenario === "last" || scenario === "both") assert.equal(await toast.count(), 0, "Stale archive warning");

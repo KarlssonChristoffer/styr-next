@@ -77,18 +77,20 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  if (url.pathname==="/api/trust") return route.fulfill({json:{trusted:false,git:false}});
  if (url.pathname==="/api/state") return route.fulfill({json:{folders:[],threads,claude:true,limit:null}});
  if (url.pathname==="/api/threads/trial") return route.fulfill({json:{rev:1,items:[item]}});
+ if (url.pathname==="/api/threads/trial/withdraw" && route.request().method()==="GET") return route.fulfill({json:{withdrawn:false}});
  if (url.pathname==="/api/threads/trial/withdraw") { await withdrawal; return route.fulfill({json:{}}); }
  if (url.pathname==="/api/threads") {await delay;return route.fulfill({status:503,json:{error:"Provfel"}})}
  if(url.pathname.startsWith("/api/")) return route.fulfill({json:{}});
  if(url.origin!=="http://127.0.0.1:1430")return route.abort();
  return route.fulfill({path:path.join("app/dist",url.pathname==="/"?"index.html":url.pathname)});
  });
- await page.addInitScript(() => {
+ const scope = require("node:crypto").createHash("sha256").update("fixture").digest("hex");
+ await page.addInitScript(scope => {
    if (!sessionStorage.probed) {
-     localStorage.setItem("creating", "Avbrutet");
+     localStorage.setItem("thread-draft:"+scope+":new", JSON.stringify({text:"",images:[],pending:[],creating:{text:"Avbrutet",images:[]}}));
      sessionStorage.probed = "yes";
    }
- });
+ },scope);
  await page.goto("http://127.0.0.1:1430/#port=1430&token=fixture");
  await page.getByText("choose folder",{exact:true}).first().click();
  await page.getByText("SSH folder",{exact:true}).first().click();
@@ -129,8 +131,8 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await page.locator("button.new").click();
  await page.locator("div.new").waitFor();
  acceptWithdrawal();
- await page.waitForFunction(()=>localStorage.getItem("draft:trial")==="Återtaget\nUtkast",null,{timeout:2500});
  await openThread.click();
+ await page.waitForFunction(()=>document.querySelector("main .composer textarea")?.value==="Återtaget\nUtkast",null,{timeout:2500});
  assert.equal(await box.inputValue(),"Återtaget\nUtkast");
  console.log(name,"withdrawal after switching threads passed");
  await page.setViewportSize({width:1360,height:850});

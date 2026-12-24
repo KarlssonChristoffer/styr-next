@@ -48,7 +48,7 @@ pub fn router(app: App) -> Router {
         .route("/api/threads/{id}/stop", post(stop))
         .route("/api/threads/{id}/warm", post(warm))
         .route("/api/threads/{id}/answer", post(answer))
-        .route("/api/threads/{id}/withdraw", post(withdraw))
+        .route("/api/threads/{id}/withdraw", get(withdrawal_receipt).post(withdraw))
         .route("/api/threads/{id}/again", post(again))
         .route("/api/search", get(search))
         .route("/api/files", get(files))
@@ -322,6 +322,11 @@ async fn stop(State(app): State<App>, Path(id): Path<String>, Json(s): Json<Stop
 #[derive(Deserialize)]
 struct Which {
     uuid: String,
+}
+
+async fn withdrawal_receipt(State(app): State<App>, Path(id): Path<String>, Query(w): Query<Which>) -> Answer {
+    let withdrawn = app.threads.store.was_withdrawn(&id, &w.uuid)?;
+    Ok(Json(json!({ "withdrawn": withdrawn })))
 }
 
 async fn withdraw(State(app): State<App>, Path(id): Path<String>, Json(w): Json<Which>) -> Answer {
