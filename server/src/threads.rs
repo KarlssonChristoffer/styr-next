@@ -35,6 +35,8 @@ const OWED_KEPT: usize = 4096;
 /// Rows of one thread that may wait for a disk that refuses them, and their bytes. Beyond either the agent is stopped.
 const WAITING_ROWS: usize = 1000;
 const WAITING_BYTES: usize = 32 * 1024 * 1024;
+/// How many of them an ordinary save of the thread finds refused before it leaves the rest for `save_again`.
+const REFUSED_IN_PASSING: usize = 4;
 
 /// The latest reply under one request ID, from the user or from Styr itself. Only the engine knows when it has read it.
 struct Reply {
@@ -553,6 +555,16 @@ impl Threads {
         for item in &mut items {
             if let Some(newer) = newest(&item.id) {
                 *item = newer.clone();
+                continue;
+            }
+            // Nothing changes it any more. Its end was never saved, since the server ended while SQLite still refused it.
+            match &mut item.body {
+                Body::Text { done, .. } => *done = true,
+                Body::Tool { status, inside, .. } if status == "running" => {
+                    *status = "stopped".into();
+                    *inside = None;
+                }
+                _ => {}
             }
         }
         let shown = |id: &&i64| live.waiting[*id].new && !shown_when_saved(&live.waiting[*id].item);
@@ -572,7 +584,11 @@ impl Threads {
     /// Every save of a listed thread goes through here, so a failed one is remembered and the next takes all that is newer too.
     /// The rows that wait are saved first, so that a disk that works again has all of the thread.
     fn save_thread(&self, live: &mut Live) -> Result<()> {
-        self.save_waiting(live);
+        self.save_waiting(live, REFUSED_IN_PASSING);
+        self.save_only_thread(live)
+    }
+
+    fn save_only_thread(&self, live: &mut Live) -> Result<()> {
         let result = if live.waiting.values().any(|row| row.warning) {
             self.store.save_thread(&Thread { answer_unconfirmed: true, ..live.thread.clone() })
         } else {
@@ -584,9 +600,9 @@ impl Threads {
 
     /// Tries once more to save what SQLite refused, oldest first and as it is now. Each row has had its number all along, so it is
     /// never there twice or in the wrong place, and one that is refused on its own does not hold up the others. When the disk
-    /// refuses everything, one attempt is enough.
-    fn save_waiting(&self, live: &mut Live) {
-        let mut told = false;
+    /// refuses everything, one attempt is enough. Otherwise it gives up after `refusals`.
+    fn save_waiting(&self, live: &mut Live, refusals: usize) {
+        let mut refused = 0;
         for id in live.waiting.keys().copied().collect::<Vec<_>>() {
             let Some(row) = live.waiting.remove(&id) else { continue };
             let item = live.open.get(&id).cloned().unwrap_or(row.item);
@@ -602,10 +618,11 @@ impl Threads {
             };
             live.wait(item, row.new, row.warning);
             let only_this = Store::refused_only_this(&e);
-            if !std::mem::replace(&mut told, true) {
+            refused += 1;
+            if refused == 1 {
                 saved(Err(e));
             }
-            if !only_this {
+            if !only_this || refused == refusals {
                 return;
             }
         }
@@ -619,10 +636,12 @@ impl Threads {
         }
     }
 
-    /// Tries again when anything about the thread could not be saved. The windows know it all already.
+    /// Tries again when anything about the thread could not be saved: when the agent is done with a message, when a turn ends, about
+    /// once a minute and at an orderly shutdown. The windows know it all already.
     fn save_again(&self, live: &mut Live) {
         if !live.spare && (live.thread_unsaved || !live.waiting.is_empty()) {
-            saved(self.save_thread(live));
+            self.save_waiting(live, usize::MAX);
+            saved(self.save_only_thread(live));
         }
     }
 
@@ -3371,6 +3390,29 @@ mod tests {
         sql.execute_batch("UPDATE threads SET data = json_set(data, '$.title', 'untouched')")?;
         hub.stop_idle(IDLE_STOP).await;
         assert_eq!(disk()?.title, "untouched", "saved without a failure to make up for");
+        Ok(())
+    }
+
+    /// The engine was replaced to have a message read at once. A stop that comes before the next one has it gives it back.
+    #[tokio::test]
+    async fn a_stop_before_the_next_agent_has_the_message_counts() -> Result<()> {
+        for stopped in [true, false] {
+            let (hub, handle, uuid) = with_waiting(std::path::Path::new(":memory:")).await?;
+            let id = {
+                let mut live = handle.lock().await;
+                (live.stopping, live.read_now) = (true, true);
+                hub.replace_engine(&mut live);
+                assert_eq!(live.next.front(), Some(&uuid));
+                live.thread.id.clone()
+            };
+            if stopped {
+                hub.stop(&id, false, None, None).await?;
+            }
+            hub.clone().read_next(id.clone()).await;
+            // Sent again it has another ID. Its folder is gone, so it goes no further than that.
+            let kept = hub.items(&*handle.lock().await)?.iter().any(|i| matches!(&i.body, Body::User { uuid: u, .. } if *u == uuid));
+            assert_eq!(kept, stopped);
+        }
         Ok(())
     }
 

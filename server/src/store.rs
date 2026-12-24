@@ -542,6 +542,29 @@ mod tests {
         q.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
     }
 
+    #[test]
+    fn a_refused_row_keeps_its_number_and_is_there_once() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let mut first = item(7);
+        store.add_item("a", &mut first)?;
+        let late = Item { id: store.number(), ..item(9) };
+        let mut other = item(7);
+        store.add_item("b", &mut other)?;
+        assert!(first.id < late.id && late.id < other.id, "{} {} {}", first.id, late.id, other.id);
+        for _ in 0..2 {
+            store.save_numbered("a", &late)?;
+        }
+        assert_eq!(store.items("a")?.iter().map(|i| i.id).collect::<Vec<_>>(), [first.id, late.id]);
+        assert!(store.save_numbered("b", &late).is_err(), "it took the place of another thread's row");
+
+        // One row refused says nothing about the next. A database that takes no writes refuses them all.
+        store.db().execute_batch("CREATE TRIGGER no BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT, 'no'); END;")?;
+        assert!(Store::refused_only_this(&store.add_item("a", &mut item(7)).unwrap_err()));
+        store.db().execute_batch("PRAGMA query_only = 1")?;
+        assert!(!Store::refused_only_this(&store.add_item("a", &mut item(7)).unwrap_err()));
+        Ok(())
+    }
+
     /// Writes only to a temporary folder. Times are warm unless they say otherwise; "reopened" still has the system's file cache.
     ///
     /// cargo test --release --locked -p styrd --lib history_speed -- --ignored --nocapture
