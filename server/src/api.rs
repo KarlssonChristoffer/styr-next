@@ -357,8 +357,15 @@ async fn withdraw(State(app): State<App>, Path(id): Path<String>, Json(w): Json<
     Ok(Json(json!({})))
 }
 
-async fn again(State(app): State<App>, Path(id): Path<String>, Json(w): Json<Which>) -> Answer {
-    to_the_end(async move { app.threads.again(&id, &w.uuid).await }).await?;
+#[derive(Deserialize)]
+struct Retry {
+    uuid: String,
+    #[serde(default)]
+    confirm_uncertain: bool,
+}
+
+async fn again(State(app): State<App>, Path(id): Path<String>, Json(w): Json<Retry>) -> Answer {
+    to_the_end(async move { app.threads.retry(&id, &w.uuid, w.confirm_uncertain).await }).await?;
     Ok(Json(json!({})))
 }
 

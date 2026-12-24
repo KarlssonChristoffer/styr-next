@@ -71,7 +71,7 @@ pub struct Thread {
     /// compat-until: 2027-01-23. Older windows only know the flag.
     #[serde(default)]
     pub asked: bool,
-    /// Messages the agent never read, which the user has not sent again or taken back.
+    /// Messages needing review: failed or uncertain, not yet retried or taken back.
     #[serde(default)]
     pub unsent: usize,
     pub branch: Option<String>,
@@ -89,7 +89,7 @@ pub struct Item {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Body {
-    /// `status`: sending, queued (waits for the agent's next step), read, failed (the agent never read it).
+    /// `status`: sending, queued (waits for the agent's next step), read, failed (not read), uncertain (no durable confirmation after restart).
     User {
         uuid: String,
         text: String,

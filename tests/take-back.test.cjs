@@ -65,6 +65,25 @@ async function probe(page, name) {
     else assert.equal(await toast.innerText(), scenario === "new error" ? failure : warning);
     await page.evaluate(() => localStorage.clear());
   }
+  message.status = "uncertain";
+  second = false;
+  await page.goto("about:blank");
+  await page.goto("http://127.0.0.1:1430/#port=1430&token=fixture");
+  await open("Alfa");
+  await page.getByText(/Delivery uncertain/).waitFor();
+  assert.equal(await page.getByText("Send now", { exact: true }).count(), 0);
+  const retries = [];
+  page.on("request", r => { if (r.url().endsWith("/again")) retries.push(r.postDataJSON()); });
+  const review = page.getByRole("button", { name: "Review retry" });
+  await review.click();
+  await page.getByRole("button", { name: "Cancel retry" }).click();
+  await review.click();
+  assert.deepEqual(retries, []);
+  const sent = page.waitForRequest("**/Alfa/again");
+  await page.getByRole("button", { name: "Send again anyway" }).click();
+  await sent;
+  assert.deepEqual(retries, [{ uuid: "b", confirm_uncertain: true }]);
+  message.status = "queued";
   // Delay only the shared write. The browser releases its real lock on reload.
   await page.goto("about:blank");
   await page.goto("http://127.0.0.1:1430/#port=1430&token=fixture");

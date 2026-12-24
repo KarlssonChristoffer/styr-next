@@ -44,7 +44,7 @@ export interface UserItem extends Base {
   uuid: string;
   text: string;
   images: number[];
-  status: "sending" | "queued" | "read" | "failed";
+  status: "sending" | "queued" | "read" | "failed" | "uncertain";
 }
 export interface TextItem extends Base {
   kind: "text";

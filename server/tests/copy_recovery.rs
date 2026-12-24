@@ -71,8 +71,8 @@ impl Styr {
     /// The user sends the only message again.
     async fn again(&self, id: &str) -> Result<()> {
         let (uuid, status) = self.message(id).await?;
-        ensure!(status == "failed", "nothing may be sent by itself, but the message is {status}");
-        self.post(&format!("/api/threads/{id}/again"), json!({ "uuid": uuid })).await?;
+        ensure!(matches!(status.as_str(), "failed" | "uncertain"), "nothing may be sent by itself, but the message is {status}");
+        self.post(&format!("/api/threads/{id}/again"), json!({ "uuid": uuid, "confirm_uncertain": status == "uncertain" })).await?;
         Ok(())
     }
 
@@ -221,7 +221,7 @@ async fn sending_again_after_a_shutdown_goes_on_in_the_same_copy() -> Result<()>
     let before = (git(&copy, &["rev-parse", "HEAD"])?, git(&copy, &["status", "--porcelain"])?);
 
     let styr = Styr::start(dir, "").await?;
-    assert_eq!(styr.message(&id).await?.1, "failed", "only the user sends it again");
+    assert_eq!(styr.message(&id).await?.1, "uncertain", "only the user sends it again");
     styr.again(&id).await?;
     styr.done(&id).await?;
     assert!(same(&in_only_copy(&styr, dir).await?, &copy)?);
@@ -241,7 +241,7 @@ async fn typing_after_each_restart_makes_no_more_copies() -> Result<()> {
         let styr = Styr::start(dir, "").await?;
         styr.post(&format!("/api/threads/{id}/warm"), json!({})).await?;
         assert_eq!(styr.thread().await?["copy"], true, "typing does not go into a copy either");
-        assert_eq!(styr.message(&id).await?.1, "failed", "typing sends nothing");
+        assert_eq!(styr.message(&id).await?.1, "uncertain", "typing sends nothing");
         styr.quit().await?;
     }
     assert_eq!(copies(dir)?.len(), 1);
@@ -405,7 +405,7 @@ async fn a_message_survives_a_window_that_leaves_while_it_is_sent() -> Result<()
     styr.thread().await?;
     assert!(since.elapsed() < Duration::from_secs(3), "typing took {:?}", since.elapsed());
     let again = styr.http.post(format!("http://127.0.0.1:{}/api/threads/{id}/again", styr.port)).bearer_auth(&styr.token);
-    let left = again.json(&json!({ "uuid": uuid })).timeout(Duration::from_millis(700)).send().await;
+    let left = again.json(&json!({ "uuid": uuid, "confirm_uncertain": true })).timeout(Duration::from_millis(700)).send().await;
     ensure!(left.is_err_and(|e| e.is_timeout()), "it was answered before the window left");
     let kept = async || {
         let sent_again = styr.message(&id).await.ok()?;

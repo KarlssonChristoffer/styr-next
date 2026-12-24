@@ -160,7 +160,7 @@ async fn closing_while_a_thread_is_made_keeps_its_first_message() -> Result<()> 
 
     let styr = Styr::start(dir.path()).await?;
     let (id, message) = styr.only_message("lång").await?;
-    assert_eq!(message["status"], "failed", "the user decides whether it is sent again");
+    assert_eq!(message["status"], "uncertain", "the user decides whether it is sent again");
     assert_eq!(styr.threads().await?[0]["unsent"], 1);
     // The same request again finds the thread, and starts nothing.
     let (status, body) = styr.post("/api/threads", &new).await?;

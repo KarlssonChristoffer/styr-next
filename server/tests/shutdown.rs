@@ -85,7 +85,7 @@ async fn shutdown_keeps_the_text_already_shown() -> Result<()> {
         let (_, items) = hub.read(&id).await?;
         assert!(texts(&items) == [shown.as_str()], "restart lost or repeated text");
         assert!(items.iter().all(|i| !matches!(i.body, Body::Text { done: false, .. })));
-        assert_eq!(messages(&items), [(first, "lång", "read"), (second, "wait for me", "failed")]);
+        assert_eq!(messages(&items), [(first, "lång", "read"), (second, "wait for me", "uncertain")]);
         assert_eq!(items.iter().filter(|i| matches!(i.body, Body::Note { .. })).count(), 1);
         let now = serde_json::to_value(items)?;
         assert!(before.is_none_or(|b| b == now), "a second restart changed the history");

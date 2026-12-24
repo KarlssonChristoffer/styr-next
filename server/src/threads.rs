@@ -109,6 +109,9 @@ pub struct Live {
     finished: VecDeque<String>,
     /// Messages the engine has not finished with, by uuid.
     sent: HashMap<String, i64>,
+    /// Messages the agent has read while the disk still says otherwise. They stay in `open` until that is saved: a restart
+    /// would offer them again, and the agent would do the same work twice.
+    unsaved: HashSet<i64>,
     /// Do not forward these to a replacement engine. Only withdraw can delete them.
     withdrawn: HashSet<String>,
     background: HashSet<String>,
@@ -265,6 +268,7 @@ impl Live {
             after_reply: HashMap::new(),
             finished: VecDeque::new(),
             sent: HashMap::new(),
+            unsaved: HashSet::new(),
             withdrawn: HashSet::new(),
             background: HashSet::new(),
             turn: None,
@@ -354,7 +358,16 @@ impl Threads {
                     }
                     Err(error) => return Err(error),
                 };
-                let closed = items.into_iter().filter_map(|mut item| close(&mut item.body, "gone").then_some(item));
+                let closed = items.into_iter().filter_map(|mut item| {
+                    if let Body::User { status, .. } = &mut item.body {
+                        if !matches!(status.as_str(), "sending" | "queued") {
+                            return None;
+                        }
+                        *status = "uncertain".into();
+                        return Some(item);
+                    }
+                    close(&mut item.body, "gone").then_some(item)
+                });
                 let text = "Styr restarted while the agent was working. Type \"continue\" to resume.".to_string();
                 store.recover_interrupted(&mut thread, closed, Item { id: 0, ts: now(), body: Body::Note { text } })?;
             }
@@ -468,14 +481,41 @@ impl Threads {
         let result = self.store.save_item(item);
         let kept = result.is_ok();
         saved(result);
+        if kept {
+            live.unsaved.remove(&item.id);
+        } else if matches!(&item.body, Body::User { status, .. } if status == "read") {
+            live.unsaved.insert(item.id);
+        }
         self.say_in(live, json!({ "t": "item", "item": item }));
         kept
     }
 
+    /// Tries again to save what the agent has read. The windows know already.
+    fn save_read(&self, live: &mut Live) {
+        for id in live.unsaved.iter().copied().collect::<Vec<_>>() {
+            if let Some(item) = live.open.get(&id) {
+                if let Err(e) = self.store.save_item(item) {
+                    saved(Err(e));
+                    continue;
+                }
+                if !live.sent.values().any(|sent| *sent == id) {
+                    live.open.remove(&id);
+                }
+            }
+            live.unsaved.remove(&id);
+        }
+    }
+
+    /// The end of a turn is shown only when it was saved: without a number it is nowhere on disk. The thread itself still
+    /// tells how the turn ended.
     fn add(&self, live: &mut Live, body: Body) -> Item {
         let mut item = Item { id: 0, ts: now(), body };
-        saved(self.store.add_item(&live.thread.id, &mut item));
-        self.announce(live, &item);
+        let result = self.store.add_item(&live.thread.id, &mut item);
+        let kept = result.is_ok();
+        saved(result);
+        if kept || !matches!(item.body, Body::Turn { .. }) {
+            self.announce(live, &item);
+        }
         item
     }
 
@@ -495,6 +535,7 @@ impl Threads {
                 return item;
             }
         };
+        live.unsaved.remove(&item.id);
         // Told only now, when both are true on disk.
         self.say_in(live, json!({ "t": "drop", "id": item.id }));
         self.announce(live, &moved);
@@ -883,7 +924,7 @@ impl Threads {
         Ok(())
     }
 
-    /// Takes back a message the agent has not read.
+    /// Restores a pending, failed or uncertain message to the window. This cannot undo work.
     pub async fn withdraw(&self, id: &str, uuid: &str) -> Result<()> {
         let thread = self.get(id)?;
         let mut live = thread.lock().await;
@@ -904,7 +945,7 @@ impl Threads {
                 bail!("The agent is not responding. Try again.");
             }
         }
-        let (item, _) = self.unread(id, uuid)?;
+        let (item, _) = self.recoverable(id, uuid)?;
         let remaining = self.store.unsent(id)?.saturating_sub(1);
         self.store.withdraw_message(id, uuid, item).context("Styr could not take back the message.")?;
         live.left.retain(|pending| pending.id != item);
@@ -914,17 +955,24 @@ impl Threads {
         Ok(())
     }
 
-    /// Sends a message the agent never read once more, with its pictures.
+    /// Legacy callers have not confirmed a possible duplicate.
     pub async fn again(self: &Arc<Self>, id: &str, uuid: &str) -> Result<()> {
+        self.retry(id, uuid, false).await
+    }
+
+    pub async fn retry(self: &Arc<Self>, id: &str, uuid: &str, confirm_uncertain: bool) -> Result<()> {
         let live = self.get(id)?;
         let mut live = live.lock().await;
         self.still_open()?;
-        let (item, body) = self.unread(id, uuid)?;
+        let (item, body) = self.recoverable(id, uuid)?;
+        let Body::User { text, images, status, .. } = body else { bail!("Message not found.") };
+        if status == "uncertain" && !confirm_uncertain {
+            bail!("Delivery uncertain. Check the work before confirming a retry. The agent may already have read this message.");
+        }
         if live.thread.copy {
             // Reject before replacing the original message and its receipt.
             copy::is_own(&live.thread.cwd, &copy::name(id), live.copy_project()?)?;
         }
-        let Body::User { text, images, .. } = body else { bail!("Message not found.") };
         let mut pictures = vec![];
         for &image in &images {
             let (media, bytes) = self.store.image(image)?.context("This image is no longer available.")?;
@@ -939,8 +987,9 @@ impl Threads {
         self.deliver(&mut live, &next, &text, &pictures, replacement).await
     }
 
-    fn unread(&self, thread: &str, uuid: &str) -> Result<(i64, Body)> {
-        let mine = |b: &Body| matches!(b, Body::User { uuid: u, status, .. } if u == uuid && status == "failed");
+    fn recoverable(&self, thread: &str, uuid: &str) -> Result<(i64, Body)> {
+        let mine =
+            |b: &Body| matches!(b, Body::User { uuid: u, status, .. } if u == uuid && matches!(status.as_str(), "failed" | "uncertain"));
         let found = self.store.items(thread)?.into_iter().find(|i| mine(&i.body));
         found.map(|i| (i.id, i.body)).context("The agent has already read this message.")
     }
@@ -1262,6 +1311,7 @@ impl Threads {
         let all: Vec<_> = held(&self.lives).values().cloned().collect();
         for live in all {
             let mut live = live.lock().await;
+            self.save_read(&mut live);
             if live.proc.is_some()
                 && live.turn.is_none()
                 && live.background.is_empty()
@@ -1297,6 +1347,7 @@ impl Threads {
             let mut live = live.lock().await;
             // Under the same lock, so nothing more can be shown after the save.
             self.drop_engine(&mut live);
+            self.save_read(&mut live);
             if let Some(item) = live.writing.and_then(|(id, _)| live.open.get(&id)) {
                 saved(self.store.save_item(item));
             }
@@ -1386,7 +1437,10 @@ impl Threads {
                 live.sent.remove(uuid);
                 live.withdrawn.remove(uuid);
                 if read {
-                    live.open.remove(&item);
+                    self.save_read(live);
+                    if !live.unsaved.contains(&item) {
+                        live.open.remove(&item);
+                    }
                 } else if let Some(mut unread) = live.open.remove(&item) {
                     set_status(&mut unread.body, "failed");
                     self.put(live, &unread);
@@ -1770,6 +1824,7 @@ impl Threads {
             self.drop_engine(live);
         }
         self.finish_text(live);
+        self.save_read(live);
         let waited = std::mem::take(&mut live.waited) + live.asked_at.take().map_or(0, |t| now() - t);
         live.engine_started = false;
         let ms = live.turn.take().map_or(0, |t| (now() - t - waited).max(0));
@@ -1785,7 +1840,7 @@ impl Threads {
         let waiting: HashSet<i64> = live.sent.values().copied().collect();
         let open: Vec<i64> = live.open.keys().copied().collect();
         for id in open {
-            if engine && waiting.contains(&id) || live.asks.values().any(|a| *a == id) {
+            if engine && waiting.contains(&id) || live.unsaved.contains(&id) || live.asks.values().any(|a| *a == id) {
                 continue;
             }
             self.edit(live, id, false, |b| {
@@ -2899,7 +2954,7 @@ mod tests {
             )?;
             let hub = Threads::new(Store::open(&path)?)?;
             assert_eq!(hub.read(&broken.id).await?.1.len(), 5);
-            assert_eq!(kept(&path, &broken.id)?, ["1 keep me failed [7]"]);
+            assert_eq!(kept(&path, &broken.id)?, ["1 keep me uncertain [7]"]);
             assert!(!hub.has_engine(&broken.id).await);
         }
         Ok(())

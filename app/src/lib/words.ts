@@ -362,7 +362,7 @@ export function status(t: Thread): string {
     const d = t.activity ? doing(t.activity) : { text: "Working", what: "" };
     return `${d.text} ${d.what}`.trim();
   }
-  if (t.unsent) return t.unsent > 1 ? `${t.unsent} unsent messages` : "One unsent message";
+  if (t.unsent) return t.unsent > 1 ? `${t.unsent} messages need review` : "One message needs review";
   if (t.question && !t.archived) return t.question;
   if (t.unread) return "Unread reply";
   return t.archived || t.pr?.state !== "OPEN" ? (t.pr?.state === "MERGED" ? "Merged" : "") : (TESTS[t.pr.checks ?? ""] ?? "Open pull request");

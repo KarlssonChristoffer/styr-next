@@ -144,7 +144,11 @@
     copied = rows[row].key;
     setTimeout(() => (copied = 0), 1400);
   }
-  const receipts = { sending: "Sending", queued: "Waiting", failed: "Unread by agent" } as Record<string, string>;
+  let reviewing = $state<UserItem | null>(null);
+  const receipts = {
+    sending: "Sending", queued: "Waiting", failed: "Unread by agent",
+    uncertain: "Delivery uncertain. The agent may already have read this message. Check the work before sending again.",
+  } as Record<string, string>;
 </script>
 
 <svelte:window onfocus={() => (focused = true)} onblur={() => (focused = false)} />
@@ -166,7 +170,13 @@
                 {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
                 {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
                 {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
-                {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>Take back</button>{/if}{/snippet}</Mine>
+                {#if m.status === "uncertain" && reviewing === m}
+                  <button onclick={() => reviewing = null}>Cancel retry</button>
+                  <button onclick={() => { reviewing = null; void styr.again(thread.id, m.uuid, true); }}>Send again anyway</button>
+                {:else}
+                  {#if m.status === "uncertain"}<button onclick={() => reviewing = m}>Review retry</button>{/if}
+                  {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>{m.status === "uncertain" ? "Move to draft" : "Take back"}</button>{/if}
+                {/if}{/snippet}</Mine>
             {:else}<Mine text={m.text} images={m.images} />{/if}
           </div>
         {:else if row.item.kind === "text"}
