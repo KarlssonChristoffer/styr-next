@@ -262,6 +262,8 @@ impl Threads {
 
     fn remove(&self, live: &mut Live, id: i64) {
         saved(self.store.delete_item(id));
+        // A cancelled message can still be waiting to move below the turn when the user takes it back.
+        live.left.retain(|item| item.id != id);
         self.say_in(live, json!({ "t": "drop", "id": id }));
     }
 
@@ -1549,6 +1551,42 @@ mod tests {
                 }
             }
             assert_eq!(told, [("drop", Some(old)), ("item", Some(new))]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn withdrawn_before_turn_end_stays_withdrawn() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let (threads, handle, uuid) = with_waiting(&path).await?;
+        let id = {
+            let mut live = handle.lock().await;
+            let body = Body::User { uuid: "other".into(), text: "keep this".into(), images: vec![], status: "queued".into() };
+            let mut other = Item { id: 0, ts: now(), body };
+            assert!(threads.store.take_message(&live.thread.id, &mut other, &[])?);
+            live.sent.insert("other".into(), other.id);
+            live.open.insert(other.id, other);
+            for command in [uuid.as_str(), "other"] {
+                threads.on_line(&mut live, &json!({"type":"command_lifecycle", "command_uuid":command, "state":"cancelled"}));
+            }
+            live.thread.id.clone()
+        };
+        threads.withdraw(&id, &uuid).await?;
+        let mut heard = threads.listen();
+        let mut live = handle.lock().await;
+        assert_eq!(live.thread.unsent, 1);
+        threads.end_turn(&mut live, "stopped", None);
+        let items = Store::open(&path)?.items(&id)?;
+        let users: Vec<_> = items.iter().filter(|i| matches!(i.body, Body::User { .. })).collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(items.last().context("remaining message")?.id, users[0].id);
+        assert!(matches!(&users[0].body, Body::User { uuid, text, status, .. }
+            if uuid == "other" && text == "keep this" && status == "failed"));
+        assert_eq!(live.thread.unsent, 1);
+        while let Ok(m) = heard.try_recv() {
+            let event: Value = serde_json::from_str(&m)?;
+            assert_ne!(event["item"]["uuid"], uuid);
         }
         Ok(())
     }
