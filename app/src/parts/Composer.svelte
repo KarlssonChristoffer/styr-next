@@ -161,7 +161,7 @@
     else if (!await claimDraft(name, { text: original, images: i }, () => box?.isConnected && !blocked, dispatch)) {
       busy = false;
       conflict = draftChanged(name);
-      if (!conflict) styr.say("Draft not sent. Check the message and available storage.");
+      if (!conflict) styr.say("Draft not sent. Check the message, other windows and available storage.");
       return;
     }
     const ok = await outgoing.delivery;

@@ -376,6 +376,8 @@
     copied = rows[row].key;
     setTimeout(() => (copied = 0), 1400);
   }
+  /** Written while the thread waits for the usage limit. */
+  const later = (m: UserItem) => !!thread.limit?.wait && m.status === "failed" && thread.limit.held.includes(m.uuid);
   let reviewing = $state<UserItem | null>(null);
   const receipts = {
     sending: "Sending", queued: "Waiting", failed: "Unread by agent",
@@ -403,9 +405,9 @@
               <div class="row mine" data-key={row.key} {@attach m.images?.length && watchPictures}>
                 {#if receipts[m.status]}
                   <Mine text={m.text} images={m.images}>{#snippet receipt()}
-                    {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === lastQueued}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
+                    {#if m.status !== "queued"}<span>{later(m) ? "Will be sent when the usage limit opens" : receipts[m.status]}</span>{:else if row === lastQueued}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
                     {#if m.status === "queued" && row === lastQueued}<button class="interrupt" bind:this={interrupt} onkeydown={(e) => e.repeat && e.key === "Enter" && e.preventDefault()} onpointerdown={() => (pressed = asked)} onclick={interruptNow} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
-                    {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
+                    {#if m.status === "failed" && !later(m)}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
                     {#if m.status === "uncertain" && reviewing === m}
                       <button onclick={() => reviewing = null}>Cancel retry</button>
                       <button onclick={() => { reviewing = null; void styr.again(thread.id, m.uuid, true); }}>Send again anyway</button>
@@ -434,7 +436,7 @@
                 {#if t.error}<div class="error">{#if plain(t.error)}<p>{plain(t.error)}</p><details><summary>Show error</summary>{t.error}</details>{:else}<p>{t.error}</p>{/if}</div>{/if}
                 <span>{t.result === "done" ? "Done" : t.result === "stopped" ? "You stopped the agent" : t.result === "interrupted" ? "Stopped to read your message" : "Interrupted"}{t.ms > 1000 && t.result !== "interrupted" ? ` after ${took(t.ms)}` : ""}</span><span>·</span><span>{ago(t.ts, now)}</span>
                 {#if t.result === "done"}<button onclick={() => copy(rows.indexOf(row))} aria-label="Copy reply" title="Copy reply"><Icon name={copied === row.key ? "check" : "copy"} size={14} /></button>{/if}
-                {#if t.result === "failed" && i === shown.length - 1}<button class="again" onclick={() => styr.send(thread.id, GO_ON, [])}>Try again</button>{/if}
+                {#if t.result === "failed" && !thread.limit && i === shown.length - 1}<button class="again" onclick={() => styr.send(thread.id, GO_ON, [])}>Try again</button>{/if}
               </div>
             {/if}
           {/each}

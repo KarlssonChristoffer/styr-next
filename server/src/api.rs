@@ -47,6 +47,7 @@ pub fn router(app: App) -> Router {
         .route("/api/threads/{id}", get(read).patch(change))
         .route("/api/threads/{id}/send", post(send))
         .route("/api/threads/{id}/stop", post(stop))
+        .route("/api/threads/{id}/limit", post(limit))
         .route("/api/threads/{id}/warm", post(warm))
         .route("/api/threads/{id}/answer", post(answer))
         .route("/api/threads/{id}/v1/answer", post(answer))
@@ -409,6 +410,18 @@ async fn search(State(app): State<App>, Query(w): Query<Words>) -> Answer {
         (thread, if before > 16 { format!("…{cut}") } else { cut }.into())
     });
     Ok(Json(Value::Object(found.collect())))
+}
+
+#[derive(Deserialize)]
+struct Wait {
+    wait: bool,
+    /// The time the user saw that the limit opens.
+    at: Option<i64>,
+}
+
+async fn limit(State(app): State<App>, Path(id): Path<String>, Json(w): Json<Wait>) -> Answer {
+    app.threads.wait_for_limit(&id, w.wait, w.at).await?;
+    Ok(Json(json!({})))
 }
 
 async fn warm(State(app): State<App>, Path(id): Path<String>) -> Answer {

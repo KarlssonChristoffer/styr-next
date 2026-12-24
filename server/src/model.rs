@@ -77,6 +77,10 @@ pub struct Thread {
     /// The agent may not have read an answer given between turns before the server or connection ended.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answer_unconfirmed: bool,
+    /// The plan's usage limit stopped the last turn. An older server drops this when it saves the thread, and so also the user's
+    /// choice to go on: then nothing starts by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<crate::threads::limit::Limit>,
     pub branch: Option<String>,
     pub pr: Option<Value>,
 }

@@ -7,6 +7,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+/// A message to send again: its old number, the item and its pictures.
+pub(crate) type Resent = (Option<i64>, Item, Vec<Image>);
+
 pub struct Store {
     /// Only for `search`, which reads the whole history. Beside a write-ahead log a reader and a writer never wait for each
     /// other. It is declared first to be closed first: only a connection that can write puts the log away as it closes.
@@ -49,6 +52,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY AUTOINCREMENT, media TEXT NOT NULL, bytes BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS trusted (folder TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS tidied (what TEXT PRIMARY KEY, upto INTEGER NOT NULL) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS paid_usage (which TEXT PRIMARY KEY, until INTEGER NOT NULL, told INTEGER NOT NULL) WITHOUT ROWID;
              PRAGMA user_version = 1;",
         )?;
         // Older servers replace the whole JSON on a rename or a read receipt. They leave other columns alone.
@@ -445,17 +449,72 @@ impl Store {
     pub fn take_message(&self, thread: &str, item: &mut Item, pictures: &[Image]) -> Result<bool> {
         let mut db = self.db();
         let all = db.transaction()?;
-        let new = self.insert_message(&all, thread, item, pictures)?;
+        let new = self.take_once(&all, thread, item, pictures)?;
+        all.commit()?;
+        Ok(new)
+    }
+
+    fn take_once(&self, db: &Connection, thread: &str, item: &mut Item, pictures: &[Image]) -> Result<bool> {
+        let new = self.insert_message(db, thread, item, pictures)?;
         if !new {
             let Body::User { uuid, text, .. } = &item.body else { anyhow::bail!("Message not found.") };
             anyhow::ensure!(
-                Self::receipt(&all, uuid)?.as_deref() == Some(thread),
+                Self::receipt(db, uuid)?.as_deref() == Some(thread),
                 "This message ID belongs to another thread. Nothing was sent."
             );
-            Self::check_retry(&all, thread, uuid, text, pictures, false)?;
+            Self::check_retry(db, thread, uuid, text, pictures, false)?;
         }
-        all.commit()?;
         Ok(new)
+    }
+
+    /// Like `take_message`, together with the thread that has it in line.
+    pub(crate) fn hold_message(&self, thread: &mut Thread, item: &mut Item, pictures: &[Image]) -> Result<bool> {
+        let mut db = self.db();
+        let all = db.transaction()?;
+        if !self.take_once(&all, &thread.id, item, pictures)? {
+            return Ok(false);
+        }
+        thread.unsent = Self::count_unsent(&all, &thread.id)?;
+        Self::update_thread(&all, thread)?;
+        all.commit()?;
+        Ok(true)
+    }
+
+    /// Saves that a thread goes on: a note, the message that says so, and after it those that were held, moved last with the same
+    /// IDs. All of it or nothing. Gives the messages to send, each with its old number if it had one. A held message that is gone or
+    /// has lost a picture is left as it is.
+    pub(crate) fn carry_on(&self, thread: &mut Thread, note: &mut Item, mut first: Item, held: &[String]) -> Result<Vec<Resent>> {
+        let mut db = self.db();
+        let all = db.transaction()?;
+        self.insert_item(&all, &thread.id, note)?;
+        anyhow::ensure!(self.insert_message(&all, &thread.id, &mut first, &[])?, "This message ID is used already.");
+        let mut messages = vec![(None, first, vec![])];
+        for uuid in held {
+            let query = "SELECT id, data FROM items WHERE thread = ?1 AND json_valid(data) AND data ->> 'kind' = 'user'
+                         AND data ->> 'uuid' = ?2 AND data ->> 'status' = 'failed'";
+            let found = all.query_row(query, params![thread.id, uuid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)));
+            let Some((old, data)) = found.optional()? else { continue };
+            let mut item: Item = serde_json::from_str(&data)?;
+            let Body::User { images, status, .. } = &mut item.body else { continue };
+            *status = "sending".into();
+            let pictures: Option<Vec<Image>> =
+                images.iter().map(|id| Self::picture(&all, *id).transpose()).collect::<Option<Result<_>>>().transpose()?;
+            let Some(pictures) = pictures else { continue };
+            item.ts = note.ts;
+            all.execute("DELETE FROM items WHERE id = ?1", [old])?;
+            self.insert_item(&all, &thread.id, &mut item)?;
+            messages.push((Some(old), item, pictures));
+        }
+        thread.unsent = Self::count_unsent(&all, &thread.id)?;
+        Self::update_thread(&all, thread)?;
+        all.commit()?;
+        Ok(messages)
+    }
+
+    fn picture(db: &Connection, id: i64) -> Result<Option<Image>> {
+        let found =
+            db.query_row("SELECT media, bytes FROM images WHERE id = ?1", [id], |r| Ok(Image { media: r.get(0)?, bytes: r.get(1)? }));
+        Ok(found.optional()?)
     }
 
     fn check_retry(db: &Connection, thread: &str, uuid: &str, text: &str, pictures: &[Image], first: bool) -> Result<()> {
@@ -564,6 +623,25 @@ impl Store {
         let mut q = db.prepare_cached("SELECT folder FROM trusted")?;
         let rows = q.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Which limits Claude Code has said that paid extra usage goes past, until when, and whether it told that time.
+    pub(crate) fn paid_usage(&self) -> Result<HashMap<String, (i64, bool)>> {
+        let db = self.db();
+        let mut q = db.prepare("SELECT which, until, told FROM paid_usage")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn save_paid_usage(&self, which: &str, until: Option<(i64, bool)>) -> Result<()> {
+        let db = self.db();
+        match until {
+            Some((until, told)) => {
+                db.execute("INSERT OR REPLACE INTO paid_usage (which, until, told) VALUES (?1, ?2, ?3)", params![which, until, told])?
+            }
+            None => db.execute("DELETE FROM paid_usage WHERE which = ?1", [which])?,
+        };
+        Ok(())
     }
 
     pub fn add_image(&self, media: &str, bytes: &[u8]) -> Result<i64> {

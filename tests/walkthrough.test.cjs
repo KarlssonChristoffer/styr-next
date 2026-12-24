@@ -22,7 +22,7 @@ const child = require("node:child_process").spawn(${JSON.stringify(fake)}, proce
 process.stdin.pipe(child.stdin);
 child.on("exit", code => process.exit(code ?? 1));
 const options = [{ label: "Yes" }, { label: "No" }];
-const questions = ["Publish it today?", "Delete the old page?", "Tell everyone?"].map(question => ({ question, options }));
+const questions = ["Publish it today?", "Delete the old page?", "Tell everyone?"].map(question => ({ question, options, multiSelect: process.env.FAKE_MULTI === "1" }));
 require("node:readline").createInterface({ input: child.stdout }).on("line", line => {
   const m = JSON.parse(line);
   if (m.request?.tool_name === "AskUserQuestion") m.request.input = { questions };
@@ -117,6 +117,29 @@ const cases = {
     }
     assert.deepEqual(Object.values(t.decisions()[0].answer.answers), ["No", "No", "No"]);
   },
+  "Enter takes the highlighted one of several options after a click on another": async t => {
+    await asks(t, "fråga");
+    const options = t.page.locator(".ask .options button");
+    const ticked = () => options.evaluateAll(all => all.map(o => o.ariaPressed));
+    await t.page.keyboard.press("2");
+    await options.first().click();
+    assert.match(await t.page.locator(".ask .options .marked").innerText(), /No/);
+    await t.page.keyboard.press("Enter");
+    assert.deepEqual(await ticked(), ["true", "true"]);
+    await t.page.keyboard.press("Space");
+    assert.deepEqual(await ticked(), ["true", "false"], "Space does the same");
+    // A press that ends beside the option gives it focus without a click.
+    const box = await options.first().boundingBox();
+    await t.page.mouse.move(box.x + 60, box.y + 10);
+    await t.page.mouse.down();
+    await t.page.mouse.move(box.x + 60, 5);
+    await t.page.mouse.up();
+    await t.page.keyboard.press("Enter");
+    assert.deepEqual(await ticked(), ["true", "false"], "the first press only shows which option has focus");
+    assert.match(await t.page.locator(".ask .options .marked").innerText(), /Yes/);
+    await t.page.keyboard.press("Enter");
+    assert.deepEqual(await ticked(), ["false", "false"]);
+  },
   "an answer in the user's own words survives a reload before the last question": async t => {
     await asks(t, "fråga");
     const asked = await heading(t.page);
@@ -162,6 +185,27 @@ const cases = {
     assert.deepEqual(Object.values(t.decisions()[0].answer.answers), ["Yes", "Yes", OWN]);
     await sleep(300);
     assert.equal(await t.box.inputValue(), "");
+  },
+  "a second window can send after the first one answers several questions": async t => {
+    await asks(t, "fråga");
+    const option = page => page.locator(".ask .options button").first().click();
+    await option(t.page);
+    await sleep(500);
+    const other = await t.page.context().newPage();
+    await other.goto(t.url);
+    other.setDefaultTimeout(8000);
+    await other.locator("nav button.thread").first().click();
+    await other.locator(".ask").waitFor();
+    for (let n = 0; n < 2; n++) {
+      await option(t.page);
+      await sleep(500);
+    }
+    await until("the turn ends", () => t.thread().state === "idle");
+    await sleep(300);
+    assert.equal(await other.locator(".recovery").count(), 0, "no draft changed");
+    await other.locator("main .composer textarea").fill("hej");
+    await other.locator("main .composer textarea").press("Enter");
+    await other.locator("main .row.mine", { hasText: "hej" }).waitFor();
   },
   // A permission already ignores a held key.
   "a held Enter answers one question, not those after it": async t => {
@@ -250,7 +294,7 @@ async function run(browser, name) {
   fs.mkdirSync(cwd);
   fs.writeFileSync(agent, several, { mode: 0o700 });
   const child = spawn(styrd, [], { stdio: "ignore", env: { ...process.env, HOME: home, STYR_HOME: home, STYR_PORT: "0",
-    STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: /own words|held|several/.test(name) ? agent : fake, FAKE_PACE: "1" } });
+    STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: /own words|held|several/.test(name) ? agent : fake, FAKE_PACE: "1", FAKE_MULTI: /several options/.test(name) ? "1" : "0" } });
   const exited = new Promise(resolve => { child.once("exit", resolve); child.once("error", resolve); });
   let context, db, api, failed;
   try {
@@ -265,11 +309,12 @@ async function run(browser, name) {
     const page = await context.newPage();
     page.setDefaultTimeout(8000);
     await page.addInitScript(folder => { localStorage.folder = folder; }, cwd);
-    await page.goto(`${windowOrigin}/#port=${port}&token=${token}`);
+    const url = `${windowOrigin}/#port=${port}&token=${token}`;
+    await page.goto(url);
     const box = page.locator("main .composer textarea");
     await page.getByRole("button", { name: "Choose folder" }).waitFor();
     await sleep(300);
-    await cases[name]({ page, box, thread: () => rows("threads")[0], decisions: () => rows("items").filter(i => i.kind === "ask") });
+    await cases[name]({ page, box, url, thread: () => rows("threads")[0], decisions: () => rows("items").filter(i => i.kind === "ask") });
   } catch (e) { failed = `${name}: ${e.message.split("\n")[0]}`; }
   finally {
     db?.close();

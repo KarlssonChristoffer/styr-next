@@ -1,3 +1,4 @@
+import { brief } from "./limit";
 import type { Activity, AskItem, Item, Json, Thread, ToolItem } from "./types";
 
 /** What a tool does, in words: when only asked for, while it runs, when it is done, and with what. */
@@ -351,12 +352,13 @@ export function unmarked(text: string): string {
 /** Where a thread belongs in the list. */
 export function shelf(t: Thread): "you" | "working" | "rest" | "done" {
   if (t.archived) return "done";
+  if (t.limit?.wait && t.state !== "needs_you") return "working";
   if (t.state === "needs_you" || t.state === "failed" || (t.state === "idle" && (t.unread || t.question || t.unsent))) return "you";
   return t.state === "working" ? "working" : "rest";
 }
 
 /** The amber light in the list: the thread asks something of the user, not only to be read. */
-export const asksUser = (t: Thread): boolean => !t.archived && (t.state === "needs_you" || (t.state === "failed" && !t.error) || (t.state === "idle" && !!(t.unsent || t.question)));
+export const asksUser = (t: Thread): boolean => shelf(t) === "you" && (t.state === "needs_you" || (t.state === "failed" && !t.error) || (t.state === "idle" && !!(t.unsent || t.question)));
 
 /** Those that cannot go on without an answer first, then what broke, then what is only to be read. */
 export function byNeed(a: Thread, b: Thread): number {
@@ -369,6 +371,7 @@ export const TESTS: Record<string, string> = { running: "Tests running", passed:
 
 export function status(t: Thread): string {
   if (t.state === "needs_you") return wants(t);
+  if (t.limit && t.state !== "working") return brief(t.limit);
   // A turn that fails always has an error. Only a restart leaves the thread failed without one.
   if (t.state === "failed") return t.error ? cause(t.error) : "Interrupted by a restart";
   if (t.state === "working") {
@@ -397,7 +400,7 @@ export function wants(t: Thread): string {
 export function plain(raw: string): string {
   const has = (r: RegExp) => r.test(raw);
   if (has(/\b529\b|overloaded/i)) return "Claude is overloaded. Your message is saved. Try again shortly.";
-  if (has(/usage limit|limit reached|hit your .*limit|\b429\b|rate.?limit/i)) return "You reached your Claude usage limit.";
+  if (has(/usage limit|limit reached|(hit|reached) your .*limit|\b429\b|rate.?limit/i)) return "You reached your Claude usage limit.";
   if (has(/\b401\b|authenticat|log ?in|oauth|api key/i)) return "Claude Code is not signed in. Run claude in a terminal, sign in and try again.";
   if (has(/prompt is too long|context.*(limit|window)/i)) return "This conversation is too long. Type /compact to shorten it or start a new thread.";
   if (has(/ENOTFOUND|ECONN|ETIMEDOUT|network|connection|fetch failed/i)) return "Cannot reach Anthropic. Check your connection and try again.";
@@ -420,17 +423,6 @@ function cause(raw: string): string {
 
 /** Sent by "Try again". Identical text can also be typed by the user. */
 export const GO_ON = "Continue where you left off.";
-
-/** A line about Claude's limits, only when one is close or reached. */
-export function limit(l: Json, now = Date.now()): string {
-  if (!l?.resetsAt || l.resetsAt * 1000 < now || (l.status === "allowed" && !(l.utilization >= 0.75))) return "";
-  const which = l.rateLimitType === "five_hour" ? "5-hour" : "weekly";
-  const at = new Date(l.resetsAt * 1000);
-  const clock = at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-  const back = at.getTime() - now < 86_400_000 ? `at ${clock}` : at.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "short" }).replace(/\.$/, "");
-  if (l.status === "rejected") return `You reached your ${which} Claude limit. Resets ${back}.`;
-  return `${Math.round((l.utilization ?? 0) * 100)}% of your ${which} Claude limit used. Resets ${back}.`;
-}
 
 export function took(ms: number): string {
   const s = Math.max(1, Math.round(ms / 1000));
