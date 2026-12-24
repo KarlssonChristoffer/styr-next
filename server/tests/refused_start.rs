@@ -255,6 +255,28 @@ async fn an_emptied_key_is_replaced_and_told_until_the_folder_goes() -> Result<(
     Ok(())
 }
 
+/// The work that was cut off is only put right by a start that goes through, and the key only counts as replaced by one.
+#[tokio::test]
+async fn a_new_key_that_cannot_be_saved_stops_the_start_before_the_threads_change() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    used(home, &["one"]).await?;
+    Connection::open(home.join("styr.db"))?.execute_batch("UPDATE threads SET data = json_set(data, '$.state', 'working')")?;
+    std::fs::remove_file(home.join("token"))?;
+    for blocked in ["token.new", "key-replaced"] {
+        std::fs::create_dir(home.join(blocked))?;
+        let (note, _) = refused(home).await?;
+        assert!(note.contains("could not"), "{note}");
+        std::fs::remove_dir(home.join(blocked))?;
+        for made in ["token", "token.new", "key-replaced"] {
+            assert!(!home.join(made).exists(), "{made} is left after {blocked}");
+        }
+        let state: String = Connection::open(home.join("styr.db"))?.query_row("SELECT data ->> 'state' FROM threads", [], |r| r.get(0))?;
+        assert_eq!(state, "working", "{blocked}");
+    }
+    Ok(())
+}
+
 /// A key that is there but cannot be read now is the user's own, and is not written over.
 #[tokio::test]
 async fn a_key_that_cannot_be_read_stops_the_start() -> Result<()> {

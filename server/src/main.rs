@@ -27,24 +27,54 @@ fn token(dir: &Path) -> Result<Option<String>> {
     Ok((key.len() >= 64 && key.bytes().all(|b| b.is_ascii_graphic())).then_some(key))
 }
 
-/// Makes a key, readable only by this user. It takes its place whole, so a crash or a full disk never leaves half of one.
-fn new_token(dir: &Path) -> Result<String> {
-    let (file, new) = (dir.join("token"), dir.join("token.new"));
-    let key = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-    let write = || {
-        let mut open = std::fs::OpenOptions::new();
-        open.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-        let mut to = open.open(&new)?;
-        std::io::Write::write_all(&mut to, key.as_bytes())?;
-        to.sync_all()?;
-        // Windows moves no file that is open.
-        drop(to);
-        std::fs::rename(&new, &file)
-    };
-    write().with_context(|| format!("Styr could not save its key {}.", file.display()))?;
-    Ok(key)
+/// A key that is on disk but not in its place yet. Whoever stops the start before that leaves nothing of it.
+struct NewKey {
+    key: String,
+    /// `key-replaced`, when it was made for this key.
+    told: Option<PathBuf>,
+    new: PathBuf,
+}
+
+impl NewKey {
+    /// Makes a key, readable only by this user, and with `lost` the note that an earlier one is gone.
+    fn make(dir: &Path, lost: bool) -> Result<Self> {
+        let note = dir.join("key-replaced");
+        let key = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let mut made = Self { key, told: None, new: dir.join("token.new") };
+        let write = || {
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+            let mut to = open.open(&made.new)?;
+            std::io::Write::write_all(&mut to, made.key.as_bytes())?;
+            to.sync_all()
+        };
+        write().with_context(|| format!("Styr could not save its key {}.", made.new.display()))?;
+        // Before the key is in its place. A crash in between must not make the change a silent one.
+        if lost && !note.is_file() {
+            std::fs::write(&note, "").with_context(|| format!("Styr could not write {}.", note.display()))?;
+            made.told = Some(note);
+        }
+        Ok(made)
+    }
+
+    /// It takes its place whole, so a crash or a full disk never leaves half of one.
+    fn put(mut self, dir: &Path) -> Result<String> {
+        let file = dir.join("token");
+        std::fs::rename(&self.new, &file).with_context(|| format!("Styr could not save its key {}.", file.display()))?;
+        self.told = None;
+        Ok(std::mem::take(&mut self.key))
+    }
+}
+
+impl Drop for NewKey {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.new).ok();
+        if let Some(note) = &self.told {
+            std::fs::remove_file(note).ok();
+        }
+    }
 }
 
 /// Everything started from here ends with this program, also when it crashes.
@@ -152,23 +182,31 @@ async fn serve(dir: &Path, ours: &mut bool) -> Result<()> {
     }
     let kept = token(dir)?;
     let database = dir.join("styr.db");
-    let threads =
-        Threads::new(Store::open(&database)?).with_context(|| format!("Styr could not read its database {}.", database.display()))?;
-    // Last of what can stop the start, so a key is only made for a database that opens.
-    let replaced = dir.join("key-replaced");
-    let token = match kept {
-        Some(key) => key,
-        None => {
-            if !threads.list().await.is_empty() {
-                // Before the key itself. A crash in between must not make the change a silent one.
-                std::fs::write(&replaced, "").with_context(|| format!("Styr could not write {}.", replaced.display()))?;
-            }
-            new_token(dir)?
-        }
+    let store = Store::open(&database)?;
+    let unread = || format!("Styr could not read its database {}.", database.display());
+    // The key is made for a database that opens, but before the threads are put right: that is kept even if a later step fails.
+    let new = if kept.is_none() {
+        let (threads, damaged) = store.all_threads().with_context(unread)?;
+        Some(NewKey::make(dir, !(threads.is_empty() && damaged.is_empty()))?)
+    } else {
+        None
+    };
+    let threads = Threads::new(store).with_context(unread)?;
+    let token = match (kept, new) {
+        (Some(key), _) => key,
+        (None, Some(new)) => new.put(dir)?,
+        (None, None) => anyhow::bail!("Styr has no key."),
     };
     let quit = Arc::new(tokio::sync::Notify::new());
     let dev = std::env::var("STYR_DEV_ORIGIN").ok().map(Arc::from);
-    let app = api::App { threads: threads.clone(), token: token.into(), new_key: replaced.exists(), port, dev, quit: quit.clone() };
+    let app = api::App {
+        threads: threads.clone(),
+        token: token.into(),
+        new_key: dir.join("key-replaced").exists(),
+        port,
+        dev,
+        quit: quit.clone(),
+    };
     std::fs::write(dir.join("port"), port.to_string()).context("Styr could not write down its port.")?;
     std::fs::remove_file(dir.join("error.txt")).ok();
     let server = axum::serve(listener, api::router(app));
