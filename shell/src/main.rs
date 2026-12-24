@@ -13,6 +13,9 @@ fn home() -> PathBuf {
     std::env::var_os("STYR_HOME").map(PathBuf::from).unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".styr"))
 }
 
+/// How long one question may take, however the other end answers.
+const ASK_WAIT: Duration = Duration::from_millis(1500);
+
 /// One small question to the server, and all it answered.
 fn ask(port: u16, method: &str, path: &str, token: &str) -> Option<String> {
     let mut to = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)).ok()?;
@@ -22,14 +25,23 @@ fn ask(port: u16, method: &str, path: &str, token: &str) -> Option<String> {
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     )
     .ok()?;
-    let mut said = String::new();
-    to.read_to_string(&mut said).ok()?;
-    Some(said)
+    // The read timeout only limits the wait for the next bytes, so an answer that never ends needs a limit of its own.
+    let began = Instant::now();
+    let (mut said, mut some) = (Vec::new(), [0; 4096]);
+    loop {
+        match to.read(&mut some).ok()? {
+            0 => return String::from_utf8(said).ok(),
+            n => said.extend_from_slice(&some[..n]),
+        }
+        if began.elapsed() >= ASK_WAIT {
+            return None;
+        }
+    }
 }
 
 /// The port the server wrote down, when it runs and answers there. None can also mean that it was just replaced: look again.
 fn running(dir: &Path) -> Option<u16> {
-    find(dir, &ask)
+    find(dir, &ask_briefly)
 }
 
 fn find(dir: &Path, ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>) -> Option<u16> {
@@ -150,12 +162,12 @@ fn ask_to_stop(dir: &Path, record: PortRecord, ask: &dyn Fn(u16, &str, &str, &st
     ask(to, "POST", "/api/quit", token.trim()).filter(|said| said.starts_with("HTTP/1.1 200 ")).map(|_| ())
 }
 
-/// `ask`, given up on after a while also when the other end keeps talking. The program ends soon after, and the thread with it.
+/// `ask`, given up on after a while also when the other end keeps talking. The thread ends by itself soon after.
 fn ask_briefly(port: u16, method: &str, path: &str, token: &str) -> Option<String> {
     let (tell, told) = std::sync::mpsc::channel();
     let (method, path, token) = (method.to_string(), path.to_string(), token.to_string());
     std::thread::spawn(move || tell.send(ask(port, &method, &path, &token)));
-    told.recv_timeout(Duration::from_millis(1500)).ok()?
+    told.recv_timeout(ASK_WAIT).ok()?
 }
 
 /// Where the window was when it closed, so it opens there again.
@@ -709,6 +721,28 @@ mod quit_tests {
         // The next look finds whoever is there then.
         server.hold();
         assert_eq!(look(&server, &|| {}), Some(1));
+    }
+
+    /// It answers often enough that no single read times out, and never finishes.
+    #[test]
+    #[ignore = "listens on loopback"]
+    fn a_program_that_never_finishes_its_answer_cannot_hold_the_window_up() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let server = Server::new("slow", Some(listener.local_addr().unwrap().port()));
+        // Ends by itself, so the test fails instead of hanging.
+        let slow = std::thread::spawn(move || {
+            let (mut to, _) = listener.accept().unwrap();
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_secs(6) && to.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            began.elapsed()
+        });
+        let began = Instant::now();
+        assert_eq!(running(&server.dir), None);
+        assert!(began.elapsed() < Duration::from_secs(3), "the window waited {:?}", began.elapsed());
+        let open = slow.join().unwrap();
+        assert!(open < Duration::from_secs(4), "the question was left open for {open:?}");
     }
 
     /// Two real servers after each other on one loopback port. The second is up before the first request returns, so no
