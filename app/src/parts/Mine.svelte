@@ -1,0 +1,34 @@
+<!-- What the user wrote, and how far it has come until the agent has read it. -->
+<script lang="ts">
+  import type { Snippet } from "svelte";
+  import Picture from "./Picture.svelte";
+
+  let { text, images = [], sources = [], receipt }: { text: string; images?: number[]; sources?: string[]; receipt?: Snippet } = $props();
+  let long = $state(false);
+  const cut = $derived(text.length > 1500 || text.split("\n").length > 18);
+</script>
+
+<div class="mine">
+  <div class="box">
+    {#if images.length || sources.length}
+      <div class="images">
+        {#each sources as src, i (i)}<Picture {src} />{/each}
+        {#each images as id (id)}<Picture {id} />{/each}
+      </div>
+    {/if}
+    {#if text}<p class={{ cut: cut && !long }}>{text}</p>{/if}
+    {#if cut}<button onclick={() => (long = !long)}>{long ? "Visa mindre" : "Visa allt"}</button>{/if}
+  </div>
+  {#if receipt}<div class="receipt">{@render receipt()}</div>{/if}
+</div>
+
+<style>
+  .mine { display: flex; flex-direction: column; align-items: flex-end; }
+  .box { max-width: 88%; padding: 10px 16px; border-radius: var(--r-l); background: var(--raised); }
+  p { font-size: 15px; line-height: 24px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .cut { max-height: 288px; overflow: hidden; mask-image: linear-gradient(#000 75%, transparent); }
+  .box > button { margin-top: 8px; color: var(--muted); font-size: 13px; }
+  .box > button:hover { color: var(--text); }
+  .images { display: flex; flex-wrap: wrap; gap: 8px; padding: 6px 0; }
+  .receipt { display: flex; gap: 12px; margin-top: 4px; min-height: 20px; font-size: 12px; color: var(--muted); }
+</style>

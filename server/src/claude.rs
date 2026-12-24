@@ -1,0 +1,213 @@
+//! Starts Claude Code and speaks its `stream-json` with it. Everything Styr knows about that format is here and in
+//! `threads::Live::on_line`.
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+/// Modes the window may ask for. The one that skips every question is left out on purpose.
+pub const MODES: [&str; 4] = ["default", "acceptEdits", "plan", "auto"];
+
+/// Set by a Claude Code this server was started from; they would make ours believe it runs inside that one.
+const NOT_OURS: [&str; 5] =
+    ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION"];
+
+pub struct Start<'a> {
+    pub cwd: &'a str,
+    pub model: Option<&'a str>,
+    pub mode: Option<&'a str>,
+    pub resume: Option<&'a str>,
+}
+
+pub enum Out {
+    Line(Value),
+    /// It ended, with its exit code and the last it wrote about errors.
+    Gone(Option<i32>, String),
+}
+
+/// A running Claude Code. Dropping it closes its input, which ends it.
+pub struct Proc {
+    pub pid: Option<u32>,
+    input: mpsc::UnboundedSender<Value>,
+}
+
+impl Proc {
+    pub fn send(&self, message: Value) {
+        // A closed channel means it just ended; `Out::Gone` is on its way and says so.
+        self.input.send(message).ok();
+    }
+
+    /// Ends it and everything it started.
+    pub fn kill(&self) {
+        let Some(pid) = self.pid else { return };
+        #[cfg(windows)]
+        let mut cmd = std::process::Command::new("taskkill");
+        #[cfg(windows)]
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        #[cfg(not(windows))]
+        let mut cmd = std::process::Command::new("kill");
+        #[cfg(not(windows))]
+        cmd.args(["-KILL", "--", &format!("-{pid}")]);
+        quiet(&mut cmd).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok();
+    }
+}
+
+/// No console window for programs started in the background.
+pub fn quiet(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+/// Where Claude Code is: `STYR_CLAUDE`, else on PATH, else where its installer puts it.
+pub fn find() -> Option<PathBuf> {
+    if let Some(set) = std::env::var_os("STYR_CLAUDE") {
+        return Some(set.into());
+    }
+    let name = if cfg!(windows) { "claude.exe" } else { "claude" };
+    let on_path = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|f| f.is_file()));
+    on_path.or_else(|| std::env::home_dir().map(|h| h.join(".local").join("bin").join(name)).filter(|f| f.is_file()))
+}
+
+/// Starts it. What it says goes to `out`, one line at a time.
+pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static, ()> + Send + 'static) -> Result<Proc> {
+    let mut args = vec![
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--replay-user-messages",
+        "--permission-prompt-tool",
+        "stdio",
+    ];
+    for (flag, value) in [("--model", s.model), ("--permission-mode", s.mode), ("--resume", s.resume)] {
+        if let Some(value) = value {
+            args.extend([flag, value]);
+        }
+    }
+    let remote = crate::ssh::parse(s.cwd)?;
+    let mut cmd = match remote {
+        Some(target) => target.command("claude", &args),
+        None => {
+            let program = find().context("Claude Code finns inte på datorn. Installera det och logga in, och försök igen.")?;
+            let mut local = std::process::Command::new(program);
+            local.args(args).current_dir(s.cwd);
+            local
+        }
+    };
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for name in NOT_OURS {
+        cmd.env_remove(name);
+    }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    quiet(&mut cmd);
+    let via_ssh = remote.is_some();
+    let failure =
+        if via_ssh { "SSH gick inte att starta. Kontrollera att OpenSSH finns på datorn." } else { "Claude Code gick inte att starta" };
+    let mut child = Command::from(cmd).spawn().context(failure)?;
+    let pid = child.id();
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let stdout = child.stdout.take().context("no stdout")?;
+    let stderr = child.stderr.take().context("no stderr")?;
+
+    let (input, mut queue) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        while let Some(message) = queue.recv().await {
+            if stdin.write_all(format!("{message}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let errors = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut last = std::collections::VecDeque::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if last.len() == 12 {
+                last.pop_front();
+            }
+            last.push_back(line);
+        }
+        last.into_iter().collect::<Vec<_>>().join("\n")
+    });
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            // Anything that is not JSON is a stray print from a hook or a plugin.
+            if let Ok(value) = serde_json::from_str(&line) {
+                out(Out::Line(value)).await;
+            }
+        }
+        let code = child.wait().await.ok().and_then(|s| s.code());
+        // Something it left running can hold the error pipe open.
+        let said = tokio::time::timeout(std::time::Duration::from_secs(1), errors).await;
+        let said = said.ok().and_then(Result::ok).unwrap_or_default();
+        let reason = if via_ssh { crate::ssh::reason(code, said) } else { said };
+        out(Out::Gone(code, reason)).await;
+    });
+    let proc = Proc { pid, input };
+    proc.send(control("init", json!({ "subtype": "initialize" })));
+    Ok(proc)
+}
+
+pub fn control(id: &str, request: Value) -> Value {
+    json!({ "type": "control_request", "request_id": id, "request": request })
+}
+
+pub fn user(uuid: &str, content: Vec<Value>) -> Value {
+    json!({ "type": "user", "uuid": uuid, "message": { "role": "user", "content": content } })
+}
+
+pub fn answer(request: &str, response: Value) -> Value {
+    json!({ "type": "control_response", "response": { "subtype": "success", "request_id": request, "response": response } })
+}
+
+pub fn refuse(request: &str, why: &str) -> Value {
+    json!({ "type": "control_response", "response": { "subtype": "error", "request_id": request, "error": why } })
+}
+
+/// The rules Claude Code itself suggests for "do not ask again", kept to this conversation: nothing is written to the
+/// user's settings, and none may switch questions off altogether.
+pub fn for_this_thread(suggestions: &Value) -> Vec<Value> {
+    let Some(list) = suggestions.as_array() else { return vec![] };
+    list.iter()
+        .filter(|s| match s["type"].as_str() {
+            Some("addRules") => s["behavior"] == "allow",
+            Some("addDirectories") => true,
+            Some("setMode") => s["mode"] == "acceptEdits",
+            _ => false,
+        })
+        .map(|s| {
+            let mut s = s.clone();
+            s["destination"] = "session".into();
+            s
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggested_rules_stay_in_the_thread() {
+        let asked = json!([
+            { "type": "addRules", "behavior": "allow", "rules": [{ "toolName": "Bash", "ruleContent": "npm test" }], "destination": "localSettings" },
+            { "type": "setMode", "mode": "bypassPermissions", "destination": "session" },
+            { "type": "setMode", "mode": "acceptEdits", "destination": "userSettings" },
+            { "type": "removeRules", "behavior": "deny", "rules": [], "destination": "userSettings" }
+        ]);
+        let kept = for_this_thread(&asked);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|k| k["destination"] == "session"));
+    }
+}

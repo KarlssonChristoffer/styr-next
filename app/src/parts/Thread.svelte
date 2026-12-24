@@ -1,0 +1,98 @@
+<!-- One thread: its name, what has been said, and the message box with whatever the agent waits for above it. -->
+<script lang="ts">
+  import { openUrl } from "../lib/native";
+  import { styr, type Picture } from "../lib/styr.svelte";
+  import type { AskItem, Thread } from "../lib/types";
+  import { base } from "../lib/words";
+  import Ask from "./Ask.svelte";
+  import Choices from "./Choices.svelte";
+  import Composer from "./Composer.svelte";
+  import Icon from "./Icon.svelte";
+  import Now from "./Now.svelte";
+  import Transcript from "./Transcript.svelte";
+
+  let { thread }: { thread: Thread } = $props();
+  let transcript: Transcript;
+  let composer: Composer;
+  let card = $state<Ask>();
+  let naming = $state(false);
+
+  const asks = $derived((styr.talks[thread.id]?.items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.status === "open"));
+  const ask = $derived(asks[0]);
+  const working = $derived(thread.state === "working" || (thread.state === "needs_you" && !ask));
+  const placeholder = $derived(
+    ask ? (ask.what === "question" ? "Eller svara med egna ord" : ask.what === "plan" ? "Eller skriv vad som ska ändras i planen" : "Eller skriv vad agenten ska göra i stället") : working ? "Styr agenten medan den arbetar" : "Skriv till agenten",
+  );
+
+  $effect(() => composer.focus());
+
+  function send(text: string, images: Picture[]) {
+    if (ask && card && !images.length) card.words(text);
+    else {
+      styr.send(thread.id, text, images);
+      transcript.toEnd();
+    }
+  }
+  function rename(e: Event) {
+    naming = false;
+    composer.focus();
+    const title = (e.target as HTMLInputElement).value.trim();
+    if (title && title !== thread.title) void styr.change(thread.id, { title });
+  }
+  function nameKey(e: KeyboardEvent) {
+    if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      (e.target as HTMLInputElement).value = thread.title;
+      naming = false;
+    }
+  }
+  const ready = (el: HTMLInputElement) => el.select();
+</script>
+
+<svelte:window onkeydown={(e) => e.key === "Escape" && !e.defaultPrevented && thread.state !== "idle" && thread.state !== "failed" && styr.stop(thread.id)} />
+
+<header>
+  <div class="names">
+    {#if naming}<input class="title" value={thread.title} aria-label="Trådens namn" {@attach ready} onblur={rename} onkeydown={nameKey} />
+    {:else}<button class="title" onclick={() => (naming = true)} title="Byt namn"><h1>{thread.title}</h1></button>{/if}
+    <p>
+      <span title={thread.cwd}>{base(thread.cwd)}</span>
+      {#if thread.branch}<span class="branch"><Icon name="branch" size={12} />{thread.branch}</span>{/if}
+      {#if thread.pr}<button onclick={() => openUrl(thread.pr!.url)} title={thread.pr.title}>Pull request {thread.pr.number ?? thread.pr.url.split("/").pop()}{thread.pr.state === "MERGED" ? ", inlagd" : thread.pr.state === "CLOSED" ? ", stängd" : thread.pr.isDraft ? ", utkast" : ""}</button>{/if}
+    </p>
+  </div>
+  {#if thread.archived}
+    <button class="btn quiet" onclick={() => styr.change(thread.id, { archived: false })}>Avslutad<span class="back">Ta tillbaka</span></button>
+  {:else}
+    <button class="btn quiet" disabled={thread.state === "working"} onclick={() => styr.finish(thread.id)} title={thread.state === "working" ? "Stoppa agenten först, så går tråden att avsluta" : "Lägg undan tråden. Den finns kvar under Avslutade."}><Icon name="check" />Avsluta</button>
+  {/if}
+</header>
+
+<div class="talk"><Transcript {thread} bind:this={transcript} /></div>
+
+<div class="foot">
+  {#if working}<Now {thread} />{/if}
+  <Composer name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
+    {#snippet top()}{#if ask}{#key ask.id}<Ask {ask} thread={thread.id} more={asks.length - 1} type={(t) => composer.type(t)} onanswer={() => composer?.focus()} bind:this={card} />{/key}{/if}{/snippet}
+    {#snippet choices()}
+      <Choices model={thread.model} mode={thread.mode} modelNow={thread.model_now} modeNow={thread.mode_now} onmodel={(model) => styr.change(thread.id, { model })} onmode={(mode) => styr.change(thread.id, { mode })} />
+    {/snippet}
+  </Composer>
+</div>
+
+<style>
+  header { display: flex; align-items: center; gap: 16px; padding: 12px 16px 12px 24px; border-bottom: 1px solid var(--line); }
+  .names { flex: 1; min-width: 0; }
+  .title { display: block; max-width: 100%; height: 24px; margin-left: -6px; padding: 0 6px; border-radius: var(--r-s); }
+  button.title:hover { background: var(--hover); }
+  input.title { width: 100%; background: var(--raised); border: 0; font-weight: 500; font-size: 15px; }
+  h1 { font-size: 15px; line-height: 24px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header p { display: flex; gap: 16px; font-size: 12px; line-height: 16px; color: var(--muted); white-space: nowrap; overflow: hidden; }
+  header p button { color: var(--accent); }
+  header p button:hover { text-decoration: underline; }
+  .branch { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
+  .back { color: var(--accent); }
+  .talk { position: relative; flex: 1; min-height: 0; }
+  .foot { width: 100%; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 0 24px 20px; }
+</style>

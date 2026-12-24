@@ -1,0 +1,64 @@
+<!-- The agent's text. Drawn block by block, so only the last one changes while it writes. -->
+<script lang="ts">
+  import { blocks, html } from "../lib/markdown";
+  import { openUrl } from "../lib/native";
+
+  let { text, done = true }: { text: string; done?: boolean } = $props();
+  const parts = $derived(blocks(text));
+
+  async function click(e: MouseEvent) {
+    const el = e.target as HTMLElement;
+    const link = el.closest("a");
+    if (link) {
+      e.preventDefault();
+      void openUrl(link.href);
+    }
+    const pre = el.closest("pre");
+    // The copy button is the block's top right corner, drawn in CSS.
+    if (pre && el === pre) {
+      const r = pre.getBoundingClientRect();
+      if (e.clientY - r.top > 40 || r.right - e.clientX > 88) return;
+      await navigator.clipboard.writeText(pre.querySelector("code")?.textContent ?? "");
+      pre.dataset.copied = "";
+      setTimeout(() => delete pre.dataset.copied, 1400);
+    }
+  }
+</script>
+
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+<div class={["reply", { writing: !done }]} onclick={click}>
+  {#each parts as part, i (i)}
+    <!-- eslint-disable-next-line svelte/no-at-html-tags -- html() has made it safe -->
+    <div class="block">{@html html(part, done || i < parts.length - 1)}</div>
+  {/each}
+</div>
+
+<style>
+  .reply { font-size: 15px; line-height: 24px; color: var(--text); overflow-wrap: anywhere; }
+  .block + .block { margin-top: 12px; }
+  .reply :global(:is(h1, h2, h3, h4)) { font-size: 16px; line-height: 24px; font-weight: 600; margin: 20px 0 0; }
+  .block:first-child :global(:is(h1, h2, h3, h4)) { margin-top: 0; }
+  .reply :global(p + p), .reply :global(li > p + *) { margin-top: 8px; }
+  .reply :global(:is(ul, ol)) { padding-left: 24px; }
+  .reply :global(li + li) { margin-top: 4px; }
+  .reply :global(li::marker) { color: var(--muted); }
+  .reply :global(a) { color: var(--accent); text-underline-offset: 3px; text-decoration-color: rgb(165 171 238 / 40%); }
+  .reply :global(strong) { font-weight: 600; }
+  .reply :global(:not(pre) > code) { padding: 2px 5px; border-radius: 4px; background: var(--raised); }
+  .reply :global(pre) { position: relative; margin: 0; padding: 12px 16px; border-radius: var(--r-m); background: var(--side); font-size: 13px; line-height: 20px; overflow-x: auto; }
+  .reply :global(pre::after) { content: "Kopiera"; position: absolute; top: 8px; right: 8px; padding: 2px 8px; border-radius: var(--r-s); background: var(--raised); color: var(--muted); font: 500 12px/20px var(--font); opacity: 0; cursor: pointer; transition: opacity 120ms; }
+  .reply :global(pre:hover::after) { opacity: 1; }
+  .reply :global(pre[data-copied]::after) { content: "Kopierat"; color: var(--green); }
+  .reply :global(blockquote) { margin: 0; padding-left: 16px; border-left: 2px solid var(--line-strong); color: var(--text-2); }
+  .reply :global(hr) { border: 0; border-top: 1px solid var(--line); }
+  .reply :global(table) { border-collapse: collapse; font-size: 14px; display: block; overflow-x: auto; }
+  .reply :global(:is(th, td)) { padding: 6px 16px 6px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+  .reply :global(th) { font-weight: 500; color: var(--muted); }
+  .writing .block:last-child :global(> :last-child:not(pre, table, ul, ol))::after { content: ""; display: inline-block; width: 7px; height: 15px; margin-left: 3px; vertical-align: -2px; border-radius: 1px; background: var(--accent); }
+  .reply :global(.hljs-comment), .reply :global(.hljs-quote) { color: var(--muted); }
+  .reply :global(:is(.hljs-keyword, .hljs-selector-tag, .hljs-built_in, .hljs-type)) { color: #b7a7e8; }
+  .reply :global(:is(.hljs-string, .hljs-attr, .hljs-addition)) { color: #a9c79a; }
+  .reply :global(:is(.hljs-number, .hljs-literal, .hljs-symbol)) { color: #dfb57c; }
+  .reply :global(:is(.hljs-title, .hljs-name, .hljs-section)) { color: #9dbbe8; }
+  .reply :global(.hljs-deletion) { color: var(--red); }
+</style>

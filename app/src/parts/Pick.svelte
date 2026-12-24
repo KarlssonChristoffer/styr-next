@@ -1,0 +1,106 @@
+<!-- A small menu that opens from a button: the choice of folder, model and way of working. -->
+<script lang="ts" generics="T extends string | null">
+  import type { Snippet } from "svelte";
+  import Icon from "./Icon.svelte";
+
+  interface Option {
+    value: T;
+    name: string;
+    about?: string;
+  }
+  let { value, options, label, onpick, button, up = false, search = false, more = [] }: {
+    value: T;
+    options: Option[];
+    label: string;
+    onpick: (value: T) => void;
+    button: Snippet;
+    up?: boolean;
+    search?: boolean;
+    more?: { name: string; run: () => void }[];
+  } = $props();
+
+  let open = $state(false);
+  let at = $state(0);
+  let query = $state("");
+  let root: HTMLElement;
+  let trigger: HTMLButtonElement;
+  const shown = $derived(options.filter((o) => `${o.name} ${o.about ?? ""}`.toLowerCase().includes(query.toLowerCase())));
+
+  function show() {
+    open = !open;
+    query = "";
+    at = Math.max(0, options.findIndex((o) => o.value === value));
+  }
+  function pick(o: Option | undefined) {
+    if (!o) return;
+    open = false;
+    onpick(o.value);
+    trigger.focus();
+  }
+  function key(e: KeyboardEvent) {
+    if (!open || (e.key === "Enter" && e.target instanceof HTMLButtonElement && e.target.classList.contains("more"))) return;
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      open = false;
+      trigger.focus();
+    } else if (e.key === "ArrowDown") at = Math.min(at + 1, shown.length - 1);
+    else if (e.key === "ArrowUp") at = Math.max(at - 1, 0);
+    else if (e.key === "Enter") pick(shown[at]);
+    else return;
+    e.preventDefault();
+  }
+  const focus = (el: HTMLElement) => el.focus();
+  const into = (el: HTMLElement) => el.scrollIntoView({ block: "nearest" });
+</script>
+
+<svelte:window onpointerdown={(e) => open && !root.contains(e.target as Node) && (open = false)} />
+
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="pick" bind:this={root} onkeydown={key}>
+  <button class="trigger" bind:this={trigger} onclick={show} aria-label={label} aria-haspopup="listbox" aria-expanded={open} title={label}>
+    {@render button()}
+  </button>
+  {#if open}
+    <div class={["menu", { up }]}>
+      {#if search}
+        <input bind:value={query} oninput={() => (at = 0)} placeholder="Sök" aria-label="Sök" {@attach focus} />
+      {/if}
+      <div class="options" role="listbox" aria-label={label}>
+        {#each shown as o, i (o.value)}
+          <button role="option" aria-selected={o.value === value} class={{ at: i === at }} onfocus={() => (at = i)} onpointermove={() => (at = i)} onclick={() => pick(o)} {@attach i === at && into}>
+            <span class="name">{o.name}</span>
+            {#if o.about}<span class="about" title={o.about}>{o.about}</span>{/if}
+            {#if o.value === value}<span class="chosen"><Icon name="check" size={14} /></span>{/if}
+          </button>
+        {:else}
+          <p>Inget träffar</p>
+        {/each}
+      </div>
+      {#each more as action}
+        <button class="more" onclick={() => ((open = false), action.run())}>{action.name}</button>
+      {/each}
+    </div>
+  {/if}
+</div>
+
+<style>
+  .pick { position: relative; }
+  .trigger { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 8px; border-radius: var(--r-m); color: var(--muted); max-width: 100%; }
+  .trigger:hover, .trigger[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+  .menu {
+    position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; width: 320px; padding: 4px;
+    background: var(--raised); border: 1px solid var(--line-strong); border-radius: var(--r-l); box-shadow: 0 12px 32px rgb(0 0 0 / 40%);
+  }
+  .menu.up { top: auto; bottom: calc(100% + 4px); }
+  .options { max-height: 320px; overflow-y: auto; }
+  .options:has(+ .more) { max-height: min(320px, 26vh); }
+  input { width: 100%; height: 36px; padding: 0 12px; background: none; border: 0; border-bottom: 1px solid var(--line); margin-bottom: 4px; }
+  .options button, .more { display: grid; grid-template-columns: 1fr 16px; width: 100%; padding: 8px 12px; border-radius: var(--r-m); }
+  .options button.at, .more:hover { background: var(--hover); }
+  .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .about { grid-row: 2; color: var(--muted); font-size: 12px; line-height: 16px; }
+  .menu:has(input) .about { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chosen { grid-column: 2; grid-row: 1; align-self: center; color: var(--accent); }
+  .more { border-top: 1px solid var(--line); border-radius: 0 0 var(--r-m) var(--r-m); margin-top: 4px; color: var(--text-2); }
+  p { padding: 8px 12px; color: var(--muted); }
+</style>

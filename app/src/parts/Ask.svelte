@@ -1,0 +1,171 @@
+<!-- The agent waits for the user: a question, a plan, or leave to do something. Sits above the message box, so it is
+     never scrolled away. Writing in the box below answers it in the user's own words. -->
+<script lang="ts">
+  import { changes } from "../lib/diff";
+  import { styr } from "../lib/styr.svelte";
+  import type { AskItem } from "../lib/types";
+  import { base, rule } from "../lib/words";
+  import Icon from "./Icon.svelte";
+  import Mark from "./Mark.svelte";
+  import Reply from "./Reply.svelte";
+
+  let { ask, thread, more, type, onanswer }: {
+    ask: AskItem;
+    thread: string;
+    more: number;
+    /** Puts text in the message box, for digits that turned out to be the start of a sentence. */
+    type: (text: string) => void;
+    onanswer: () => void;
+  } = $props();
+
+  interface Question {
+    question: string;
+    header?: string;
+    multiSelect?: boolean;
+    options: { label: string; description?: string }[];
+  }
+  const questions = $derived<Question[]>(ask.what === "question" ? (ask.input.questions ?? []) : []);
+  let given = $state<Record<string, string>>({});
+  let picked = $state<string[]>([]);
+  let sending = $state(false);
+  /** The option a digit or an arrow points at. Enter takes it. */
+  let mark = $state(-1);
+  let typed = "";
+  const at = $derived(questions.findIndex((q) => !(q.question in given)));
+  const q = $derived(questions[Math.max(0, at)]);
+
+  const covers = $derived(rule(ask.rules));
+  const command = $derived(ask.input.command as string | undefined);
+  const file = $derived((ask.input.file_path ?? ask.input.notebook_path) as string | undefined);
+  const lines = $derived(changes(ask.tool, ask.input));
+  const title = $derived(
+    ask.what === "plan" ? "Så här vill agenten göra" : command ? "Får agenten köra det här?" : lines ? `Får agenten ändra ${base(file ?? "")}?` : ask.tool === "WebFetch" ? "Får agenten läsa den här webbsidan?" : `Får agenten använda ${ask.tool}?`,
+  );
+
+  async function answer(choice: string, message?: string, answers?: Record<string, string>) {
+    sending = true;
+    await styr.answer(thread, { request: ask.request, choice, message, answers });
+    sending = false;
+    onanswer();
+  }
+  function reply(text: string) {
+    given[q.question] = text;
+    picked = [];
+    mark = -1;
+    typed = "";
+    if (questions.every((x) => x.question in given)) void answer("allow", undefined, $state.snapshot(given));
+  }
+  /** What the user wrote in the message box, taken as the answer. */
+  export function words(text: string) {
+    if (ask.what === "question") reply(text);
+    else void answer("deny", text);
+  }
+  function key(e: KeyboardEvent) {
+    const el = e.target as HTMLElement;
+    if (e.ctrlKey || e.altKey || e.metaKey || sending || ((el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) && el.value)) return;
+    if (ask.what !== "question" || !q) return;
+    const n = q.options.length;
+    if (q.options[Number(e.key) - 1]) {
+      mark = Number(e.key) - 1;
+      typed += e.key;
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      mark = mark < 0 ? (e.key === "ArrowDown" ? 0 : n - 1) : (mark + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
+      typed = "";
+    } else if (e.key === "Enter" && !(el instanceof HTMLButtonElement)) {
+      if (mark >= 0) choose(q.options[mark].label);
+      else if (picked.length) reply(picked.join(", "));
+      else return;
+      typed = "";
+      if (q.multiSelect) mark = -1;
+    } else {
+      // "2 av dem borde vara blå": the digit was the start of an answer in the user's own words.
+      if (typed && e.key.length === 1) type(typed);
+      if (e.key.length === 1 || e.key === "Backspace") {
+        mark = -1;
+        typed = "";
+      }
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+  }
+  function choose(label: string) {
+    if (!q.multiSelect) return reply(label);
+    picked = picked.includes(label) ? picked.filter((p) => p !== label) : [...picked, label];
+  }
+</script>
+
+<!-- Before the message box gets the key: Enter there would mean send. -->
+<svelte:window onkeydowncapture={key} />
+
+<section class="ask" aria-label="Agenten väntar på dig">
+  {#if ask.what === "question" && q}
+    <header>
+      <Mark state="you" />
+      <h2>{q.question}</h2>
+      {#if questions.length > 1}<span>{Math.max(0, at) + 1} av {questions.length}</span>{/if}
+    </header>
+    <div class="options">
+      {#each q.options as o, i (o.label)}
+        <button onclick={() => choose(o.label)} disabled={sending} class={{ marked: mark === i }} aria-pressed={q.multiSelect ? picked.includes(o.label) : undefined}>
+          <kbd>{#if picked.includes(o.label)}<Icon name="check" size={12} />{:else}{i + 1}{/if}</kbd>
+          <span><b>{o.label}</b>{#if o.description}<small>{o.description}</small>{/if}</span>
+          {#if mark === i}<em>Enter väljer</em>{/if}
+        </button>
+      {/each}
+    </div>
+    {#if q.multiSelect}<footer><button class="btn main" disabled={!picked.length || sending} onclick={() => reply(picked.join(", "))}>Svara</button></footer>{/if}
+  {:else}
+    <header>
+      <Mark state="you" />
+      <h2>{title}</h2>
+      {#if more}<span>{more} till väntar</span>{/if}
+    </header>
+    <div class="what">
+      {#if ask.what === "plan"}
+        <Reply text={ask.input.plan ?? ""} />
+      {:else if command}
+        <pre>{command}</pre>
+        {#if ask.input.description}<p>{ask.input.description}</p>{/if}
+      {:else if lines}
+        <p>{file}</p>
+        <pre class="diff">{#each lines as l, i (i)}<span class={l.sign === "+" ? "plus" : l.sign === "-" ? "minus" : ""}>{l.sign} {l.text}{"\n"}</span>{/each}</pre>
+      {:else}
+        <pre>{Object.entries(ask.input).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v, null, 2)}`).join("\n")}</pre>
+      {/if}
+      {#if ask.reason}<p>{ask.reason}</p>{/if}
+    </div>
+    <footer>
+      <button class="btn main" disabled={sending} onclick={() => answer("allow")}>{ask.what === "plan" ? "Kör planen" : "Tillåt"}</button>
+      {#if ask.what === "permission" && ask.rules.length}
+        <button class="btn" disabled={sending} onclick={() => answer("allow_thread")} title="Gäller bara den här tråden: {covers}">Tillåt i hela tråden</button>
+      {/if}
+      <button class="btn quiet" disabled={sending} onclick={() => answer("deny")}>{ask.what === "plan" ? "Inte så" : "Neka"}</button>
+      {#if ask.what === "permission" && covers}<span class="covers">Hela tråden: <code>{covers}</code></span>{/if}
+    </footer>
+  {/if}
+</section>
+
+<style>
+  .ask { border-bottom: 1px solid var(--line); }
+  header { display: flex; align-items: flex-start; gap: 12px; padding: 16px 16px 12px; }
+  header :global(.mark) { margin-top: 4px; }
+  h2 { flex: 1; font-size: 15px; line-height: 20px; font-weight: 500; }
+  header span { color: var(--muted); font-size: 12px; }
+  .options { display: grid; gap: 4px; padding: 0 8px 12px; }
+  .options button { display: flex; gap: 12px; padding: 8px; border-radius: var(--r-m); }
+  .options button:hover:not(:disabled), .options button[aria-pressed="true"] { background: var(--hover); }
+  .options .marked { background: var(--hover); box-shadow: inset 0 0 0 1px var(--accent); }
+  em { margin-left: auto; font-style: normal; font-size: 12px; color: var(--muted); }
+  kbd { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 4px; background: var(--raised); color: var(--text-2); font-size: 12px; flex: none; }
+  b { display: block; font-weight: 500; }
+  small { display: block; margin-top: 2px; font-size: 13px; line-height: 18px; color: var(--muted); }
+  .what { max-height: min(44vh, 480px); overflow-y: auto; margin: 0 16px; padding-left: 25px; }
+  .what p { margin: 8px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  pre { margin: 0; padding: 12px; border-radius: var(--r-m); background: var(--side); font-size: 13px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; }
+  .plus, .minus { display: block; margin: 0 -12px; padding: 0 12px; }
+  .plus { background: var(--green-bg); color: var(--green); }
+  .minus { background: var(--red-bg); color: var(--red); }
+  footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 16px 41px; }
+  .covers { margin-left: auto; min-width: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+</style>
