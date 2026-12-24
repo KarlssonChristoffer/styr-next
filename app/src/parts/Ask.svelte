@@ -33,6 +33,8 @@
   }
   const questions = $derived<Question[]>(ask.what === "question" ? (ask.input.questions ?? []) : []);
   let given = $state<Record<string, string>>(untrack(resume));
+  /** The questions among them answered in the user's own words. The saved answers can by now be another window's. */
+  let inWords = untrack(() => answersTo(thread, ask.request)?.own ?? []);
   /** A click meant for the card before this one must not answer it. */
   let born = performance.now();
   let picked = $state<string[]>([]);
@@ -115,10 +117,11 @@
     const next = { ...$state.snapshot(given), [to]: text };
     const whole = questions.every((x) => x.question in next);
     const { request } = ask;
-    const said = { request, given: next, own: [...(answersTo(thread, request)?.own ?? []).filter((x) => x !== to), ...(own ? [to] : [])] };
+    const said = { request, given: next, own: [...inWords.filter((x) => x !== to && x in next), ...(own ? [to] : [])] };
     if (own && !claimAnswer(thread, said)) return false;
     if (!own && !whole) void keepAnswer(thread, said);
     given = next;
+    inWords = said.own;
     picked = [];
     mark = -1;
     typed = "";
@@ -220,6 +223,14 @@
         return;
       }
     }
+    // The mouse gives an option focus without the highlight. Show which one a key acts on before it does.
+    if (el.closest(".options") && (e.key === "Enter" || e.key === " ") && (mark < 0 || el !== markedButton())) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (mark < 0) mark = [...panel.querySelectorAll(".options button")].indexOf(el);
+      focusMarked();
+      return;
+    }
     const n = q ? q.options.length : acts.length;
     if (Number(e.key) >= 1 && Number(e.key) <= n) {
       mark = Number(e.key) - 1;
@@ -235,7 +246,8 @@
       typed = "";
       if (q?.multiSelect) mark = -1;
     } else {
-      if (!q && onButton) return;
+      // Space ticks the option in focus. It does not begin a message.
+      if (onButton && (!q || e.key === " ")) return;
       // "2 of them should be blue": the digit was the start of an answer in the user's own words.
       if (typed && e.key.length === 1) type(typed);
       if (e.key.length === 1 || e.key === "Backspace") {
@@ -246,14 +258,24 @@
     }
     // Enter and Space activate the focused button, so move focus with the highlight.
     if (mark >= 0) {
-      const chosen = mark;
+      if (onButton) focusMarked();
       const button = markedButton();
-      if (onButton) button?.focus();
-      mark = chosen;
       if (button) reveal(button);
     }
     e.preventDefault();
     e.stopPropagation();
+  }
+  /** Losing focus takes the highlight from a button, so give it back. */
+  function focusMarked() {
+    const chosen = mark;
+    markedButton()?.focus();
+    mark = chosen;
+  }
+  /** A click beside the highlighted option leaves the highlight, and Enter must go on acting on that one. */
+  function click(i: number) {
+    typed = ""; // The digit was a choice, not the start of a message.
+    void choose(q.options[i].label);
+    if (mark >= 0 && mark !== i) focusMarked();
   }
   function choose(label: string) {
     if (!q.multiSelect) return reply(label);
@@ -272,7 +294,7 @@
     </header>
     <div class="options">
       {#each q.options as o, i (o.label)}
-        <button onclick={() => choose(o.label)} disabled={sending}
+        <button onclick={() => click(i)} disabled={sending}
           onfocus={(e) => e.currentTarget.matches(":focus-visible") && (mark = i)} onblur={() => (mark = -1)} class={{ marked: mark === i }} aria-pressed={q.multiSelect ? picked.includes(o.label) : undefined}>
           <kbd>{#if picked.includes(o.label)}<Icon name="check" size={12} />{:else}{i + 1}{/if}</kbd>
           <span><b>{o.label}</b>{#if o.description}<small>{o.description}</small>{/if}</span>
@@ -280,7 +302,7 @@
         </button>
       {/each}
     </div>
-    {#if q.multiSelect}<footer><button class="btn main" disabled={!picked.length || sending} onclick={() => reply(picked.join(", "))}>Reply</button></footer>{/if}
+    {#if q.multiSelect}<footer><button class="btn main" disabled={!picked.length || sending} onfocus={() => (mark = -1)} onclick={() => reply(picked.join(", "))}>Reply</button></footer>{/if}
   {:else}
     <header>
       <h2>{title}</h2>
