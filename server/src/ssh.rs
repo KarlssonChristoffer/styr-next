@@ -182,6 +182,24 @@ mod tests {
         }
     }
 
+    /// Whoever has seen one launch, or this file, can write a fixed word and end with its code after the work is done.
+    #[test]
+    fn words_known_beforehand_prove_nothing() {
+        for (code, word) in [(124, "styr-ssh-missing-claude"), (125, "styr-ssh-missing-folder")] {
+            assert!(!never_started(Some(code), word, false), "{word} with {code}");
+        }
+    }
+
+    #[test]
+    fn every_launch_has_words_of_its_own() -> Result<()> {
+        let script = || -> Result<String> {
+            let ssh = parse("ssh://dev-box/tmp/x")?.expect("remote").command("claude", &[])?;
+            Ok(ssh.get_args().last().expect("script").to_string_lossy().into())
+        };
+        assert_ne!(script()?, script()?);
+        Ok(())
+    }
+
     #[test]
     fn quotes_each_word() {
         assert_eq!(quote("a'b $HOME"), "'a'\\''b $HOME'");
