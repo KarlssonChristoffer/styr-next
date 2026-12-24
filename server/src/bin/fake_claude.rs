@@ -196,9 +196,12 @@ impl Fake {
         let mut told = Value::Null;
         for step in steps.split(", ") {
             match step.split_once(' ').unwrap_or((step, "")) {
-                ("ask", command) => say(
-                    json!({"type":"control_request","request_id":"shared","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":command,"input":{"command":command}}}),
-                ),
+                (kind @ ("ask" | "also" | "another"), command) => {
+                    let request = if kind == "ask" { "shared" } else { kind };
+                    say(json!({"type":"control_request","request_id":request,"request":{
+                        "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":command,"input":{"command":command}
+                    }}));
+                }
                 ("tool", command) => say(json!({"type":"assistant","message":{"content":[
                     {"type":"tool_use","id":command,"name":"Bash","input":{"command":command}}
                 ]}})),
