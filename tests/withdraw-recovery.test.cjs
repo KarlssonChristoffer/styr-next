@@ -6,6 +6,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { setTimeout: sleep } = require("node:timers/promises");
 
+const windowOrigin = "http://127.0.0.1:1430";
 const bin = path.resolve(process.env.CARGO_TARGET_DIR || "target", "debug");
 const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe" : ""));
 const b = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
@@ -20,8 +21,8 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   await post(thread + "/send", "B", [{ media: "image/gif", data: b }]);
   await page.route("**/*", route => {
     const url = new URL(route.request().url());
-    if (url.origin !== origin) return route.abort();
-    if (url.pathname.startsWith("/api/")) return route.continue();
+    if (url.origin === origin && url.pathname.startsWith("/api/")) return route.continue();
+    if (url.origin !== windowOrigin) return route.abort();
     return route.fulfill({ path: path.join("app/dist", url.pathname === "/" ? "index.html" : url.pathname) });
   });
   await page.addInitScript(({ id, scenario }) => {
@@ -38,7 +39,7 @@ async function probe(browser, scenario, origin, token, api, cwd) {
       return response;
     };
   }, { id, scenario });
-  await page.goto(origin + "/#port=" + new URL(origin).port + "&token=" + token);
+  await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
   const box = page.locator("main .composer textarea");
   const pictures = page.locator("main .composer img");
   const take = page.getByRole("button", { name: "Ta tillbaka", exact: true });
@@ -67,6 +68,7 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   const expected = rejected ? "C" : "B\nC";
   for (let i = 0; i < 3; i++) {
     if (i || scenario === "reload") await page.reload();
+    console.log("checking draft", i, "server user count", (await api(thread)).items.filter(x=>x.kind==="user").length);
     await page.waitForFunction(text => document.querySelector("main .composer textarea")?.value === text, expected);
     assert.deepEqual(await pictures.evaluateAll(all => all.map(img => img.src.split(",")[1])), rejected ? [c] : [b, c]);
     const users = (await api(thread)).items.filter(i => i.kind === "user");
@@ -81,7 +83,7 @@ async function run() {
   const cwd = path.join(home, "project");
   fs.mkdirSync(cwd);
   const child = spawn(exe("styrd"), [], { stdio: "ignore", windowsHide: true,
-    env: { ...process.env, STYR_HOME: home, STYR_PORT: "0", STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: "25" } });
+    env: { ...process.env, STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: "25" } });
   const exited = new Promise(resolve => child.once("exit", resolve));
   let api;
   try {
