@@ -11,7 +11,7 @@ test("Windows packaging works from this checkout", () => {
   }
   assert.match(workflow, /path: target\/release\/bundle\/nsis\/\*\.exe/);
   assert.match(workflow, /if-no-files-found: error/);
-  assert.match(workflow, /installer:\s+needs: \[window, server\]/);
+  assert.match(workflow, /installer:\s+needs: \[window, server, macos\]/);
   assert.doesNotMatch(workflow.match(/\n  server:[\s\S]*?(?=\n  \w)/)[0], /macos/);
 });
 

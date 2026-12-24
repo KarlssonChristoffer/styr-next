@@ -1,7 +1,7 @@
 name: styr
 on:
   push:
-    branches: [main]
+    branches: [main, codex/styr-english-38a0]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -45,7 +45,7 @@ jobs:
       - run: cargo test --locked -p styrd
 
   installer:
-    needs: [window, server]
+    needs: [window, server, macos]
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -55,11 +55,13 @@ jobs:
         with: { node-version: 24, cache: npm, cache-dependency-path: app/package-lock.json }
       - run: npm ci --prefix app
       - run: bash build.sh
-      - run: cargo test --release --locked -p styr
+      - run: cargo test --release --locked -p styr --features tauri/custom-protocol
       - run: |
           set -o pipefail
-          cargo test --release --locked -p styr --bin styr startup_test::simultaneous_starts -- --ignored --exact --format pretty | tee target/startup.log
-          grep -F 'test result: ok. 1 passed;' target/startup.log
+          for probe in startup_test::simultaneous_starts quit_tests::two_real_servers_in_a_row_on_one_port_are_both_stopped; do
+            cargo test --release --locked -p styr --features tauri/custom-protocol --bin styr "$probe" -- --ignored --exact --format pretty | tee target/probe.log
+            grep -F 'test result: ok. 1 passed;' target/probe.log
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: styr-windows

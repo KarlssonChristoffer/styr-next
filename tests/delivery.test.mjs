@@ -15,14 +15,16 @@ test("the installer job tests the Windows shell between the build and the upload
   const [settings, ...steps] = job.split(/^      - /m);
   const at = step => steps.findIndex(s => s.trimEnd() === step);
   const build = at("run: bash build.sh");
-  const shellTest = at("run: cargo test --release --locked -p styr");
+  const shellTest = at("run: cargo test --release --locked -p styr --features tauri/custom-protocol");
   const startup = at(`run: |
           set -o pipefail
-          cargo test --release --locked -p styr --bin styr startup_test::simultaneous_starts -- --ignored --exact --format pretty | tee target/startup.log
-          grep -F 'test result: ok. 1 passed;' target/startup.log`);
+          for probe in startup_test::simultaneous_starts quit_tests::two_real_servers_in_a_row_on_one_port_are_both_stopped; do
+            cargo test --release --locked -p styr --features tauri/custom-protocol --bin styr "$probe" -- --ignored --exact --format pretty | tee target/probe.log
+            grep -F 'test result: ok. 1 passed;' target/probe.log
+          done`);
   const upload = steps.findIndex(s => s.startsWith("uses: actions/upload-artifact@"));
   assert.ok(build >= 0 && shellTest === build + 1, "Test the shell right after the build");
-  assert.equal(startup, shellTest + 1, "Run the ignored startup test and require one pass");
+  assert.equal(startup, shellTest + 1, "Require exactly one pass for each private server probe");
   assert.equal(upload, startup + 1, "Upload only after the startup test");
   // A failed step stops the job only while nothing tells it to carry on.
   assert.doesNotMatch(settings + steps.slice(build).join(""), /^\s*(if|continue-on-error):/m);
@@ -34,4 +36,9 @@ test("the startup probe copies the target-specific server used by the installer"
   const probe = readFileSync("shell/src/startup_test.rs", "utf8");
   assert.ok(probe.includes('concat!("bin/styrd-", env!("TAURI_ENV_TARGET_TRIPLE"), ".exe")'), "Use the packaged sidecar");
   assert.doesNotMatch(probe, /bin\.join\("styrd\.exe"\)/);
+});
+
+test("pushes to the integration branch run CI without a manual dispatch", () => {
+  const workflow = readFileSync(".github/workflows/styr.yml", "utf8").replaceAll("\r\n", "\n");
+  assert.match(workflow, /^  push:\n    branches: \[main, codex\/styr-english-38a0\]$/m);
 });
