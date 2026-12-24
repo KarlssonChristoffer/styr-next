@@ -1,0 +1,159 @@
+// Run from the repo root after building and preparing the static preview.
+// Requires full Chromium with unpacked extension support. A fresh headless
+// profile loads only this test worker, which invokes the browser's own
+// tabs.duplicate. No script copies or seeds session storage or history.
+const { chromium } = require("playwright-core");
+const { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync } = require("node:fs");
+const path = require("node:path");
+const assert = require("node:assert/strict");
+const origin = "http://127.0.0.1:1430";
+const root = path.resolve("app/dist");
+const scope = require("node:crypto").createHash("sha256").update("demo").digest("hex");
+const bytes = Buffer.concat([Buffer.from("R0lGODlhAQABAIAAAAD/AP///ywAAAAAAQABAAACAUwAOw==", "base64"),
+  require("node:crypto").randomBytes(5 * 1024 * 1024 - 64)]);
+const box = p => p.locator("main .composer textarea");
+const picture = p => p.locator(".recovery img");
+async function show(page) {
+  await page.goto(origin);
+  await box(page).waitFor();
+}
+async function save(page, text) {
+  await box(page).fill(text);
+  await page.waitForFunction(t => Object.keys(localStorage).some(k => k.endsWith(":chat") && JSON.parse(localStorage[k]).text === t), text);
+}
+async function verify(page) {
+  await box(page).waitFor();
+  assert.equal(await page.locator(".recovery pre").innerText(), "local");
+  assert.equal(await picture(page).count(), 1, "Missing picture");
+  assert(await picture(page).evaluate((el, expected) => el.src.split(",")[1] === expected, bytes.toString("base64")), "Changed bytes");
+  assert(await page.locator("main button.send").isDisabled());
+}
+async function dismiss(page) {
+  await page.getByRole("button", { name: "Dismiss local copy" }).click();
+  await page.waitForFunction(() => !Object.keys(sessionStorage).some(k => k.endsWith(":copy:chat")));
+}
+async function counts(page, seed = false) {
+  return page.evaluate(({ scope, seed }) => new Promise((resolve, reject) => {
+    const open = indexedDB.open("styr-pictures:" + scope);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction("pictures", "readwrite");
+      const store = tx.objectStore("pictures");
+      if (seed) store.put("unused", "control");
+      const ids = store.getAllKeys();
+      tx.oncomplete = () => {
+        db.close();
+        resolve({ count: ids.result.length, control: ids.result.includes("control"),
+          pins: Object.keys(localStorage).filter(k => k.includes(":picture-pin:")).length });
+      };
+      tx.onabort = () => reject(tx.error);
+    };
+    open.onerror = () => reject(open.error);
+  }), { scope, seed });
+}
+async function run(order, dir) {
+  const ext = path.join(dir, "worker");
+  mkdirSync(ext);
+  writeFileSync(path.join(ext, "manifest.json"), JSON.stringify({ manifest_version: 3, name: "Test tab duplication",
+    version: "1.0", background: { service_worker: "worker.js" } }));
+  writeFileSync(path.join(ext, "worker.js"), "chrome.runtime.onInstalled.addListener(() => {});");
+  const ctx = await chromium.launchPersistentContext(path.join(dir, "profile"), {
+    executablePath: process.env.CHROMIUM_EXE || chromium.executablePath(), headless: true,
+    args: ["--headless=new", "--disable-extensions-except=" + ext, "--load-extension=" + ext]
+  });
+  ctx.setDefaultTimeout(10000);
+  try {
+    const worker = ctx.serviceWorkers()[0] || await ctx.waitForEvent("serviceworker");
+    await ctx.route("**/*", route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      if (["/prior", "/away"].includes(url.pathname)) return route.fulfill({ contentType: "text/html", body: "<p>Paused</p>" });
+      const file = path.resolve(root, "." + (url.pathname === "/" ? "/index.html" : url.pathname));
+      return file.startsWith(root + path.sep) && existsSync(file) ? route.fulfill({ path: file }) : route.abort();
+    });
+    const [original] = ctx.pages();
+    const writer = await ctx.newPage();
+    await original.goto(origin + "/prior");
+    await original.addInitScript(() => window.addEventListener("storage", e => e.stopImmediatePropagation(), true));
+    await show(original);
+    await save(original, "initial");
+    await show(writer);
+    await save(writer, "shared");
+    await box(original).fill("local");
+    await original.locator(".composer input[type=file]").setInputFiles({ name: "test.gif", mimeType: "image/gif", buffer: bytes });
+    await original.waitForFunction(() => Object.keys(sessionStorage).some(k => k.endsWith(":copy:chat") && JSON.parse(sessionStorage[k]).images.length));
+    await original.reload();
+    await verify(original);
+    await writer.close();
+    if (order === "fresh") {
+      for (let i = 0; i < 4; i++) {
+        await original.goto(origin + "/away");
+        await show(original);
+        await verify(original);
+      }
+      await dismiss(original);
+      await original.reload();
+      await box(original).waitFor();
+      assert.deepEqual(await counts(original), {count: 0, control: false, pins: 0});
+      console.log("four navigations cleaned");
+      return;
+    }
+    await original.goto(origin + "/away");
+    const opened = ctx.waitForEvent("page");
+    assert(await worker.evaluate(async () => {
+      const [source] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const duplicate = await chrome.tabs.duplicate(source.id);
+      return duplicate.id !== source.id;
+    }));
+    const clone = await opened;
+    await clone.waitForURL(origin + "/away");
+    const length = await original.evaluate(() => history.length);
+    assert(length >= 3);
+    assert.equal(await clone.evaluate(() => history.length), length);
+    const [first, last] = order === "original-only" ? [original, clone] : [clone, original];
+    async function back(page) {
+      await page.goBack();
+      await verify(page);
+      await page.reload();
+      await verify(page);
+    }
+    const both = order === "original-first" || order === "clone-first";
+    if (order === "original-first") await back(last);
+    await back(first);
+    if (order === "clone-first") await back(last);
+    if (order === "reset") {
+      await Promise.all([first.waitForEvent("load"), first.locator("#reset").click()]);
+      await box(first).waitFor();
+      await first.reload();
+      await box(first).waitFor();
+      assert.equal(await box(first).inputValue(), "");
+      assert.equal(await first.locator(".recovery").count(), 0);
+      assert(!await first.evaluate(scope => Object.keys(sessionStorage).some(k => k.startsWith("thread-draft:" + scope + ":")), scope));
+    } else await dismiss(first);
+    await first.close();
+    if (both) await last.goto(origin + "/away");
+    assert((await counts(last, true)).control);
+    const collector = await ctx.newPage();
+    await show(collector);
+    assert(!(await counts(collector)).control, "Cleanup did not run");
+    await collector.close();
+    await back(last);
+    await dismiss(last);
+    await last.reload();
+    await box(last).waitFor();
+    assert.deepEqual(await counts(last), { count: 0, control: false, pins: 0 });
+    console.log(ctx.browser().version(), order, length, "history entries, exact bytes and cleanup passed");
+  } finally { await ctx.close(); }
+}
+
+(async () => {
+  for (const order of ["fresh", "clone-only", "original-only", "original-first", "clone-first", "reset"]) {
+    const dir = mkdtempSync(path.join(require("node:os").tmpdir(), "hub-styr-duplicate-"));
+    try { await run(order, dir); }
+    catch (error) {
+      console.error(order, error.name, error.stack.split("\n").filter(line => line.includes("duplicate-picture.cjs:")).join("\n"));
+      process.exitCode = 1;
+    } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+  }
+})();
+
