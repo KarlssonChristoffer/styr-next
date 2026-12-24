@@ -11,9 +11,43 @@ SCRIPT = Path(__file__).resolve().with_name("switch.sh")
 OLD, NEW = "11111111", "22222222"
 
 
+# Temporary paths that must survive, by scenario. The script reports them and never removes any.
+LEFT = {
+    "file": {".next": "keep"},
+    "link": {".next": f"ui-{NEW}"},
+    "early-foreign": {".next": f"ui-{NEW}"},
+    "link-TERM": {".next": f"ui-{NEW}"},
+    "replaced-link": {".next": "ui-33333333"},
+    "first-mv": {".next": f"ui-{NEW}"},
+    "second-mv": {".restore": f"ui-{OLD}"},
+    "restore-link": {".restore": f"ui-{OLD}"},
+    **{f"ln-{signal}": {".next": f"ui-{NEW}"} for signal in ("HUP", "INT", "TERM")},
+}
+
+
 class SwitchTest(unittest.TestCase):
+    shell = ("/bin/sh",)
+
+    def run_switch(self, target, env, output):
+        command = [*self.shell, SCRIPT, target]
+        options = {"env": env, "timeout": 10, "text": True}
+        if output is None:
+            return subprocess.run(command, capture_output=True, **options)
+        if output == "closed":
+            wrapper = ["/bin/sh", "-c", 'exec "$@" >&- 2>&-', "sh"]
+            return subprocess.run(wrapper + command, **options)
+        if output == "full":
+            with open("/dev/full", "w") as sink:
+                return subprocess.run(command, stdout=sink, stderr=sink, **options)
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            return subprocess.run(command, stdout=writer, stderr=writer, **options)
+        finally:
+            os.close(writer)
+
     def exercise(self, scenario, expected_status, versions, languages=("sv", "sv"),
-                 verifiers=None, target=NEW, previous=f"ui-{OLD}", error=None):
+                 verifiers=None, target=NEW, previous=f"ui-{OLD}", error=None, output=None):
         """Verifiers name the UI language they accept. Languages are those of the old and new release."""
         if verifiers is None:
             verifiers = {"verify.cjs": "sv"}
@@ -40,24 +74,24 @@ class SwitchTest(unittest.TestCase):
             commands.mkdir()
             for name in ("readlink", "grep"):
                 (commands / name).symlink_to(shutil.which(name))
-            real = {f"REAL_{name.upper()}": shutil.which(name) or "" for name in ("rm", "ln", "mv")}
+            real = {f"REAL_{name.upper()}": shutil.which(name) for name in ("ln", "mv")}
             for name, body in {
-                "rm": 'case "$SCENARIO" in rm-denied|cleanup-denied) exit 77 ;; esac; exec "$REAL_RM" "$@"',
+                "rm": 'echo "$*" >> removed; exit 77',
                 "ln": """
-case "$SCENARIO" in
-    file|link)
-        if test ! -f collision; then
-            echo "$3" > collision
-            if test "$SCENARIO" = file; then echo keep > "$3"; else "$REAL_LN" -s "$2" "$3"; fi
-        fi ;;
+case "$SCENARIO/$3" in
+    file/.next-*) echo keep > "$3" ;;
+    link/.next-*|link-TERM/.next-*|restore-link/.restore-*) "$REAL_LN" -s "$2" "$3" ;;
 esac
-exec "$REAL_LN" "$@"
+result=0
+"$REAL_LN" "$@" || result=$?
+if test "$SCENARIO" = early-foreign; then "$REAL_LN" -sTf ui-33333333 current; fi
+case "$SCENARIO/$3" in ln-*/.next-*|link-TERM/.next-*) kill -s "${SCENARIO#*-}" "$PPID" ;; esac
+exit "$result"
 """,
                 "mv": """
-case "$SCENARIO" in
-    cleanup-denied) exit 77 ;;
-    replaced-link) "$REAL_LN" -sTf ui-33333333 "$2"; exit 77 ;;
-    second-mv) if test -f events; then exit 77; fi ;;
+case "$SCENARIO/$2" in
+    first-mv/.next-*|second-mv/.restore-*) exit 77 ;;
+    replaced-link/.next-*) "$REAL_LN" -sTf ui-33333333 "$2"; exit 77 ;;
 esac
 exec "$REAL_MV" "$@"
 """,
@@ -78,7 +112,10 @@ test "$served" = "$expected" || exit 1
 case "$2/$SCENARIO" in
     22222222/HUP|22222222/INT|22222222/TERM) kill -s "$SCENARIO" "$PPID" ;;
     22222222/foreign-current) "$REAL_LN" -sTf ui-33333333 current; exit 1 ;;
-    22222222/rm-denied|22222222/second-mv|22222222/fail|*/both-fail) exit 1 ;;
+    22222222/second-mv|22222222/restore-link|22222222/rollback-foreign|22222222/rollback-TERM|22222222/fail|*/both-fail) exit 1 ;;
+    11111111/rollback-TERM) kill -s TERM "$PPID" ;;
+    22222222/late-foreign|11111111/rollback-foreign) "$REAL_LN" -sTf ui-33333333 current ;;
+    22222222/reverted) "$REAL_LN" -sTf ui-11111111 current ;;
     22222222/silent) exit 0 ;;
     22222222/wrong) set -- "$1" deadbeef ;;
 esac
@@ -93,12 +130,10 @@ if test "$2/$SCENARIO" = 22222222/late-failure; then exit 1; fi
                 command.write_text("#!/bin/sh\n" + body + "\n")
                 command.chmod(0o700)
 
-            result = subprocess.run(
-                ["/bin/sh", SCRIPT, target],
-                env={**real, "HOME": home, "PATH": str(commands), "SCENARIO": scenario,
-                     "PREVIEW_TEST_PORT": "19999"},
-                capture_output=True, text=True, timeout=10,
-            )
+            result = self.run_switch(target, {
+                **real, "HOME": home, "PATH": str(commands), "SCENARIO": scenario, "PREVIEW_TEST_PORT": "19999",
+            }, output)
+            self.assertFalse((root / "removed").exists(), "The script may never remove a path")
             if error:
                 self.assertEqual(result.returncode, expected_status, result.stderr)
                 self.assertIn(error, result.stderr)
@@ -107,32 +142,26 @@ if test "$2/$SCENARIO" = 22222222/late-failure; then exit 1; fi
                 return
             chosen = {version: f"verify-{version}.cjs" if f"verify-{version}.cjs" in verifiers else "verify.cjs"
                       for version in versions}
-            if scenario in ("file", "link"):
-                collision = root / (root / "collision").read_text().strip()
-                if scenario == "file":
-                    self.assertEqual(collision.read_text(), "keep\n")
-                else:
-                    self.assertEqual(os.readlink(collision), f"ui-{NEW}")
-            elif scenario == "replaced-link":
-                self.assertEqual([os.readlink(p) for p in root.glob(".next-*")], ["ui-33333333"])
-            elif scenario == "second-mv" and "Could not remove" in result.stderr:
-                self.assertEqual([os.readlink(p) for p in root.glob(".restore-*")], [previous])
-            elif scenario == "cleanup-denied":
-                self.assertIn("Could not remove", result.stderr)
-                self.assertEqual([os.readlink(p) for p in root.glob(".next-*")], [f"ui-{NEW}"])
-            else:
-                self.assertFalse(list(root.glob(".next-*")) + list(root.glob(".restore-*")))
-            expected = "ui-33333333" if scenario == "foreign-current" else f"ui-{versions[-1]}"
+            left = {path.name.split("-")[0]: os.readlink(path) if path.is_symlink() else path.read_text().strip()
+                    for path in (*root.glob(".next-*"), *root.glob(".restore-*"))}
+            self.assertEqual(left, LEFT.get(scenario, {}))
+            expected = "ui-33333333" if "foreign" in scenario else f"ui-{versions[-1]}"
             self.assertEqual(os.readlink(current), expected, result.stderr)
-            self.assertEqual((root / "events").read_text().splitlines(), [
+            events = root / "events"
+            self.assertEqual(events.read_text().splitlines() if events.exists() else [], [
                 line for version in versions for line in (
                     f"restart ui-{version}", "health http://127.0.0.1:18741/", f"{chosen[version]} {version} 18741",
                 ) if not (scenario == "timeout" and version == NEW and line.startswith("verify"))
             ])
             self.assertEqual(result.returncode, expected_status, result.stderr)
+            if output:
+                return  # Nobody can read the messages. Status, links and events above must still be right.
+            self.assertEqual(result.stderr.count("Left temporary path"), len(left), result.stderr)
+            for name in left:
+                self.assertIn(f"Left temporary path {name}-", result.stderr)
             if scenario == "late-failure":
                 self.assertIn(f"webkit {NEW} OK", result.stdout)
-            if scenario in ("both-fail", "second-mv", "foreign-current"):
+            if expected_status == 2:
                 self.assertIn("Rollback failed", result.stderr)
                 self.assertNotIn("Restored and verified", result.stderr)
             elif expected_status:
@@ -146,6 +175,9 @@ if test "$2/$SCENARIO" = 22222222/late-failure; then exit 1; fi
             with self.subTest(signal=name):
                 self.exercise(name, code, [NEW, OLD])
 
+    def test_signal_does_not_interrupt_recovery(self):
+        self.exercise("rollback-TERM", 1, [NEW, OLD])
+
     def test_health_timeout_restores_without_checking_broken_page(self):
         self.exercise("timeout", 1, [NEW, OLD])
 
@@ -155,22 +187,39 @@ if test "$2/$SCENARIO" = 22222222/late-failure; then exit 1; fi
     def test_failed_rollback_is_reported(self):
         self.exercise("both-fail", 2, [NEW, OLD])
 
-    def test_denied_cleanup_does_not_prevent_recovery(self):
-        with self.subTest(stage="verification"):
-            self.exercise("rm-denied", 1, [NEW, OLD])
-        with self.subTest(stage="move"):
-            self.exercise("cleanup-denied", 1, [OLD])
-
-    def test_failed_rollback_move_reports_failure(self):
+    def test_failed_move_is_recovered_or_reported(self):
+        self.exercise("first-mv", 1, [OLD])
         self.exercise("second-mv", 2, [NEW])
 
     def test_unowned_paths_are_preserved(self):
-        for kind in ("file", "link", "replaced-link", "foreign-current"):
-            with self.subTest(kind=kind):
-                if kind == "foreign-current":
-                    self.exercise(kind, 2, [NEW])
-                else:
-                    self.exercise(kind, 1, [OLD])
+        for scenario, status, versions in (
+            ("file", 1, [OLD]), ("link", 1, [OLD]), ("link-TERM", 143, [OLD]),
+            ("replaced-link", 1, [OLD]), ("restore-link", 2, [NEW]),
+        ):
+            with self.subTest(scenario=scenario):
+                self.exercise(scenario, status, versions)
+
+    def test_signal_while_creating_link_reports_what_is_left(self):
+        for name, code in (("HUP", 129), ("INT", 130), ("TERM", 143)):
+            with self.subTest(signal=name):
+                self.exercise(f"ln-{name}", code, [OLD])
+
+    def test_changed_current_is_never_reported_as_verified(self):
+        for scenario, status, versions in (
+            ("early-foreign", 2, []), ("foreign-current", 2, [NEW]), ("late-foreign", 2, [NEW]),
+            ("rollback-foreign", 2, [NEW, OLD]), ("reverted", 1, [NEW, OLD]),
+        ):
+            with self.subTest(scenario=scenario):
+                self.exercise(scenario, status, versions)
+
+    def test_lost_output_changes_neither_recovery_nor_status(self):
+        for output in ("pipe", "full", "closed"):
+            for scenario, status, versions in (
+                ("ok", 0, [NEW]), ("fail", 1, [NEW, OLD]), ("partial", 1, [NEW, OLD]), ("HUP", 129, [NEW, OLD]),
+                ("first-mv", 1, [OLD]), ("second-mv", 2, [NEW]), ("both-fail", 2, [NEW, OLD]),
+            ):
+                with self.subTest(output=output, scenario=scenario):
+                    self.exercise(scenario, status, versions, output=output)
 
     def test_english_promotion_uses_its_own_verifier(self):
         self.exercise("ok", 0, [NEW], ("sv", "en"), {"verify.cjs": "sv", f"verify-{NEW}.cjs": "en"})
@@ -202,7 +251,7 @@ if test "$2/$SCENARIO" = 22222222/late-failure; then exit 1; fi
         self.exercise("ok", 1, [], previous=f"ui-{OLD}\n", error="current must point to ui-")
 
     def test_invalid_new_release_is_rejected(self):
-        for target in ("2222222", "222222222", "2222222g", "ABCDEF12", "../22222", f"{NEW}\n{NEW}", "-2222222"):
+        for target in ("", "2222222", "222222222", "2222222g", "ABCDEF12", "../22222", f"{NEW}\n{NEW}", "-2222222"):
             with self.subTest(target=target):
                 self.exercise("ok", 1, [], target=target, error="Expected eight lowercase hex characters")
 
@@ -210,6 +259,12 @@ if test "$2/$SCENARIO" = 22222222/late-failure; then exit 1; fi
         for previous in ("old", "ui-1111111", "ui-1111111g", "ui-ABCDEF12", f"elsewhere/ui-{OLD}", f"ui-{OLD}\nx"):
             with self.subTest(previous=previous):
                 self.exercise("ok", 1, [], previous=previous, error="current must point to ui-")
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash is not installed")
+class BashSwitchTest(SwitchTest):
+    """Repeat everything where sh is bash. /bin/sh is dash on Debian and Ubuntu."""
+    shell = (shutil.which("bash"), "--posix")
 
 
 if __name__ == "__main__":

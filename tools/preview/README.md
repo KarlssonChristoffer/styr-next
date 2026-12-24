@@ -42,16 +42,23 @@ The small-screen toggle is for the preview only. This does not certify the deskt
 
 ## Rollback
 
-A failed restart, health check or browser check triggers a switch back, restart and browser verification of
-the previous UI. HUP, INT and TERM do the same, possibly after the current command finishes. A failed
-promotion exits 1 after successful recovery, or 129, 130 or 143 for HUP, INT or TERM. Look for
-"Restored and verified" with the previous version. "Rollback failed" and exit 2 mean the previous
-version could not be confirmed.
+A failed restart, health check or browser check, or a changed `current` link, triggers a switch back, restart
+and browser verification of the previous UI. HUP, INT and TERM do the same, possibly after the current command
+finishes. Losing the output, such as a closed pipe or terminal, does not stop recovery or change the exit status:
 
-Recovery uses a separate temporary link before attempting cleanup. A cleanup warning does not change
-the recovery result. Inspect any leftover `.next-*` or `.restore-*` link before removing it. The script
-leaves conflicting names and unexpected `current` targets alone. Keep the directory private and run
-only one switch at a time.
+| Exit | Meaning |
+| --- | --- |
+| 0 | The new version is verified and `current` still points to it. |
+| 1 | The promotion failed and the previous version was restored and verified, or the switch was refused before it changed anything. |
+| 129, 130, 143 | HUP, INT or TERM interrupted the promotion. The previous version was restored and verified. |
+| 2 | "Rollback failed". The previous version could not be confirmed. |
+
+Recovery uses a separate temporary link. The script never removes a temporary path, because a matching name and
+target do not prove who created it. After a failed move or an interruption, "Left temporary path" names any
+`.next-*` or `.restore-*` path that remains. If the output was lost, look for them. Inspect each before removing
+it by hand. The script leaves conflicting names and unexpected `current` targets alone. Keep the directory
+private and run only one switch at a time. Nothing prevents another process from changing `current` between
+the last check and the move, or after the script exits.
 
 After an unconfirmed rollback, power loss or SIGKILL, check the current symlink and the version actually
 served. If needed, point current back to the recorded directory in the private preview folder, restart only
@@ -60,4 +67,4 @@ Use verify.cjs instead only if that version has no verifier of its own.
 Confirm the version label before reporting recovery. The script does not revert changes to the service or tools.
 
 Run python3 tools/preview/switch.test.py on Linux. It uses a temporary HOME and substitutes the service manager,
-HTTP client and browser command. No listener or installed preview is used.
+HTTP client and browser command. No listener or installed preview is used. It runs every test with sh and again with bash.
