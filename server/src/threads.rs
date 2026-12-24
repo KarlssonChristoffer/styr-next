@@ -47,8 +47,6 @@ pub struct Live {
     last: i64,
     /// Messages the agent never read, to be shown after the turn that left them.
     left: Vec<Item>,
-    /// Messages the user takes back while they wait.
-    withdrawn: HashSet<String>,
     /// Since when it waits for the user, and how long it did before in this turn.
     asked_at: Option<i64>,
     waited: i64,
@@ -84,7 +82,6 @@ impl Live {
             first: 0,
             last: 0,
             left: vec![],
-            withdrawn: HashSet::new(),
             asked_at: None,
             waited: 0,
             said: String::new(),
@@ -258,13 +255,6 @@ impl Threads {
         self.say_in(live, json!({ "t": "drop", "id": item.id }));
         self.announce(live, &moved);
         moved
-    }
-
-    fn remove(&self, live: &mut Live, id: i64) {
-        saved(self.store.delete_item(id));
-        // A cancelled message can still be waiting to move below the turn when the user takes it back.
-        live.left.retain(|item| item.id != id);
-        self.say_in(live, json!({ "t": "drop", "id": id }));
     }
 
     /// Changes an open item, saves it and shows it. It stays open only while `keep`.
@@ -512,30 +502,27 @@ impl Threads {
         let thread = self.get(id)?;
         let mut live = thread.lock().await;
         if live.sent.contains_key(uuid) {
-            // It goes when the engine says it let go of it. If it was read in the meantime, it stays.
-            live.withdrawn.insert(uuid.into());
+            // The engine reports cancellation first. Only the waiting request may delete
+            // the failed message, so a failed DELETE can be returned to the caller.
             cancel(&live, uuid);
             for _ in 0..60 {
                 drop(live);
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 live = thread.lock().await;
-                if !live.withdrawn.contains(uuid) {
+                if !live.sent.contains_key(uuid) {
                     break;
                 }
             }
-            if live.withdrawn.remove(uuid) {
+            if live.sent.contains_key(uuid) {
                 bail!("Agenten svarar inte just nu. Försök igen.");
             }
-            let same = |i: &Item| matches!(&i.body, Body::User { uuid: u, .. } if u == uuid);
-            match self.store.items(id)?.into_iter().find(same).map(|i| i.body) {
-                None => return Ok(()),
-                Some(Body::User { status, .. }) if status == "read" => bail!("Agenten har redan läst meddelandet"),
-                _ => {}
-            }
         }
-        let (item, _) = self.unread(&live.thread.id, uuid)?;
-        self.remove(&mut live, item);
-        live.thread.unsent = self.store.unsent(id)?;
+        let (item, _) = self.unread(id, uuid)?;
+        let remaining = self.store.unsent(id)?.saturating_sub(1);
+        self.store.delete_item(item).context("Meddelandet gick inte att ta tillbaka")?;
+        live.left.retain(|pending| pending.id != item);
+        self.say_in(&mut live, json!({ "t": "drop", "id": item }));
+        live.thread.unsent = remaining;
         self.changed(&mut live);
         Ok(())
     }
@@ -885,12 +872,8 @@ impl Threads {
             }
             Some("completed" | "cancelled") => {
                 live.sent.remove(uuid);
-                let taken_back = live.withdrawn.remove(uuid);
                 if read {
                     live.open.remove(&item);
-                } else if taken_back {
-                    live.open.remove(&item);
-                    self.remove(live, item);
                 } else if let Some(mut unread) = live.open.remove(&item) {
                     set_status(&mut unread.body, "failed");
                     self.put(live, &unread);
@@ -1163,7 +1146,6 @@ impl Threads {
         }
         if !engine {
             live.sent.clear();
-            live.withdrawn.clear();
         }
         live.thread.error = error.as_deref().map(|e| clip_str(e, 300));
         self.add(live, Body::Turn { ms, result: result.into(), error });
@@ -1587,6 +1569,49 @@ mod tests {
         while let Ok(m) = heard.try_recv() {
             let event: Value = serde_json::from_str(&m)?;
             assert_ne!(event["item"]["uuid"], uuid);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_withdrawal_keeps_the_message_and_never_announces_removal() -> Result<()> {
+        for already_cancelled in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (hub, handle, uuid) = with_waiting(&path).await?;
+            let id = handle.lock().await.thread.id.clone();
+            let cancel = async {
+                let mut live = handle.lock().await;
+                hub.on_line(&mut live, &json!({"type":"command_lifecycle", "command_uuid":uuid, "state":"cancelled"}));
+            };
+            let db = rusqlite::Connection::open(&path)?;
+            db.execute_batch("CREATE TRIGGER reject BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT,'full'); END;")?;
+            let mut events = hub.listen();
+            let result = if already_cancelled {
+                cancel.await;
+                hub.withdraw(&id, &uuid).await
+            } else {
+                tokio::join!(biased; hub.withdraw(&id, &uuid), cancel).0
+            };
+            assert!(result.is_err(), "a rejected DELETE cannot return success");
+            while let Ok(event) = events.try_recv() {
+                assert_ne!(serde_json::from_str::<Value>(&event)?["t"], "drop");
+            }
+            assert_eq!(hub.list().await[0].unsent, 1);
+            assert_eq!(kept(&path, &id)?, ["1 keep me failed [7]"]);
+            db.execute_batch("DROP TRIGGER reject")?;
+            hub.end_turn(&mut *handle.lock().await, "stopped", None);
+            drop(handle);
+            drop(hub);
+
+            let restarted = Threads::new(Store::open(&path)?)?;
+            assert_eq!(restarted.list().await[0].unsent, 1);
+            let rows = kept(&path, &id)?;
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].ends_with("keep me failed [7]"));
+            restarted.withdraw(&id, &uuid).await?;
+            assert!(kept(&path, &id)?.is_empty());
+            assert_eq!(restarted.list().await[0].unsent, 0);
         }
         Ok(())
     }

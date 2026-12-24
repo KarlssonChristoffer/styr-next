@@ -78,7 +78,8 @@ impl Store {
     }
 
     pub fn delete_item(&self, id: i64) -> Result<()> {
-        self.db().prepare_cached("DELETE FROM items WHERE id = ?1")?.execute([id])?;
+        let removed = self.db().prepare_cached("DELETE FROM items WHERE id = ?1")?.execute([id])?;
+        anyhow::ensure!(removed == 1, "Meddelandet togs inte bort");
         Ok(())
     }
 
