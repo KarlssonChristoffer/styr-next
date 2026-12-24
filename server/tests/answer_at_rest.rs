@@ -441,6 +441,58 @@ async fn a_later_receipt_clears_the_fallback_marker() -> Result<()> {
     marker_refused_while_the_answer_is_settled(Refusal::Always, true).await
 }
 
+/// A later message proves that the agent has the answer. SQLite refuses every thread save that would clear the marker until that turn
+/// is over, and then works again before an orderly quit. The proof is still in memory, so no warning may follow.
+async fn marker_clear_refused_until_after_the_turn(reject: Option<&str>) -> Result<()> {
+    let (mut styr, answered) = answered_at_rest("allow", false).await?;
+    let sql = rusqlite::Connection::open(styr.dir.path().join("home").join("styr.db"))?;
+    sql.execute_batch("CREATE TABLE refused(n INTEGER)")?;
+    if let Some(reject) = reject {
+        sql.execute_batch(&format!(
+            "CREATE TRIGGER reject_clear BEFORE UPDATE ON threads WHEN OLD.answer_unconfirmed = 1 AND NEW.answer_unconfirmed = 0
+             BEGIN INSERT INTO refused VALUES (1); SELECT RAISE({reject}); END;"
+        ))?;
+    }
+    std::fs::write(styr.at("go"), "")?;
+    styr.send("vidare").await?;
+    let before = styr.until("the later message", |v| v.state == "idle" && v.of("turn").len() == 2).await?;
+    assert_eq!((styr.read("allow")?, styr.read("vidare")?), (1, 1));
+    assert!(before.of("user").iter().all(|u| u["status"] == "read"));
+    assert_eq!((before.asks(), before.doubts()), (answered.asks(), 0));
+    let refused: i64 = sql.query_row("SELECT count(*) FROM refused", [], |row| row.get(0))?;
+    let marked: bool = sql.query_row("SELECT answer_unconfirmed FROM threads", [], |row| row.get(0))?;
+    assert_eq!((refused > 0, marked), (reject.is_some(), reject.is_some()));
+    // The disk takes everything again while the server still runs.
+    sql.execute_batch("DROP TRIGGER IF EXISTS reject_clear")?;
+    drop(sql);
+    styr.restart(false).await?;
+    let back = styr.view().await?;
+    // A second restart adds nothing, and a new message never repeats the answer.
+    styr.goes_on(false, 1).await?;
+    ensure!(
+        back == before,
+        "{reject:?}: the agent had read a later message, but after the restart: {}, {} warnings",
+        back.state,
+        back.doubts()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_marker_cleared_without_trouble_gives_no_warning() -> Result<()> {
+    marker_clear_refused_until_after_the_turn(None).await
+}
+
+#[tokio::test]
+async fn a_refused_marker_clear_is_saved_before_an_orderly_quit() -> Result<()> {
+    marker_clear_refused_until_after_the_turn(Some("FAIL, 'clear refused'")).await
+}
+
+#[tokio::test]
+async fn a_skipped_marker_clear_is_saved_before_an_orderly_quit() -> Result<()> {
+    marker_clear_refused_until_after_the_turn(Some("IGNORE")).await
+}
+
 #[tokio::test]
 async fn an_unread_answer_survives_server_loss_as_unconfirmed() -> Result<()> {
     tokio::try_join!(server_ends_before_the_answer_is_read("allow", true), server_ends_before_the_answer_is_read("deny", true),)?;
@@ -493,6 +545,54 @@ async fn an_answer_only_the_agent_knows_it_read_is_told_too() -> Result<()> {
 #[tokio::test]
 async fn an_answer_is_told_when_a_signal_ends_the_agent_at_rest() -> Result<()> {
     tokio::try_join!(told_after_a_crash("allow", false, End::Signal, true), told_after_a_crash("deny", false, End::Signal, false))?;
+    Ok(())
+}
+
+/// SQLite refuses the end of an agent that never read the answer. Saving the thread later must not lose the warning or repeat it.
+async fn told_once_when_the_crash_is_not_saved(items: bool, recovers: bool, killed: bool) -> Result<()> {
+    let (mut styr, answered) = answered_at_rest("allow", false).await?;
+    let sql = rusqlite::Connection::open(styr.dir.path().join("home").join("styr.db"))?;
+    let refuse = |name, what| format!("CREATE TRIGGER {name} BEFORE {what} BEGIN SELECT RAISE(FAIL, 'refused'); END;");
+    sql.execute_batch(&refuse("refuse_thread", "UPDATE ON threads"))?;
+    if items {
+        sql.execute_batch(&refuse("refuse_item", "INSERT ON items"))?;
+    }
+    styr.end_agent(End::Code(3))?;
+    styr.until("the crash", |v| v.state == "failed").await?;
+    let release = "DROP TRIGGER refuse_thread; DROP TRIGGER IF EXISTS refuse_item;";
+    if recovers {
+        sql.execute_batch(release)?;
+        // Any later change saves the thread, also one that has nothing to do with the answer.
+        if killed {
+            assert_eq!(styr.view().await?.doubts(), 0, "the warning was never refused");
+            let to = format!("{}/threads/{}", styr.base, styr.id);
+            styr.http.patch(to).bearer_auth(&styr.key).json(&json!({ "title": "renamed" })).send().await?.error_for_status()?;
+            assert_eq!(styr.view().await?.doubts(), 1, "the warning was not saved with the thread");
+        }
+        styr.restart(killed).await?;
+    } else {
+        // Refused to the end. The next server must be able to write.
+        styr.post("/quit", json!({})).await?;
+        tokio::time::timeout(Duration::from_secs(20), styr.child.wait()).await??;
+        sql.execute_batch(release)?;
+        (styr.child, styr.base, styr.key) = launch(&styr.dir).await?;
+    }
+    drop(sql);
+    let back = styr.view().await?;
+    assert_eq!((back.asks(), &back.state), (answered.asks(), &json!("failed")));
+    assert_eq!(back.doubts(), 1, "items refused: {items}, recovers: {recovers}, killed: {killed}");
+    assert_eq!(styr.read("allow")?, 0);
+    styr.goes_on(false, 1).await
+}
+
+#[tokio::test]
+async fn a_crash_that_could_not_be_saved_still_warns_exactly_once() -> Result<()> {
+    tokio::try_join!(
+        told_once_when_the_crash_is_not_saved(false, true, false),
+        told_once_when_the_crash_is_not_saved(true, true, false),
+        told_once_when_the_crash_is_not_saved(true, true, true),
+        told_once_when_the_crash_is_not_saved(true, false, false),
+    )?;
     Ok(())
 }
 
