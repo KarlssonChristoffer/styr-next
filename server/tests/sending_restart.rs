@@ -187,7 +187,7 @@ fn on_disk(sql: &rusqlite::Connection) -> Result<(Vec<String>, Vec<String>)> {
 }
 
 /// Recovery itself is cut off twice: between the messages and the list of the resting threads, then between two threads that
-/// were working. Each cut leaves what a server that died there would, and the next start must finish the rest once.
+/// were working. A start that is refused leaves everything as it was, and the next one must finish all of it once.
 #[tokio::test]
 async fn recovery_cut_off_between_threads_is_finished_once() -> Result<()> {
     use styrd::model::Image;
@@ -217,7 +217,7 @@ async fn recovery_cut_off_between_threads_is_finished_once() -> Result<()> {
     )?;
     let error = Threads::new(Store::open(&db)?).err().expect("the list was cut off");
     assert!(format!("{error:#}").contains("first cut"));
-    assert_eq!(on_disk(&sql)?, (before, kept.clone()), "messages were recovered without their thread");
+    assert_eq!(on_disk(&sql)?, (before.clone(), kept.clone()), "messages were recovered without their thread");
 
     sql.execute_batch(
         "DROP TRIGGER cut;
@@ -226,9 +226,7 @@ async fn recovery_cut_off_between_threads_is_finished_once() -> Result<()> {
     )?;
     let error = Threads::new(Store::open(&db)?).err().expect("the second thread was cut off");
     assert!(format!("{error:#}").contains("second cut"));
-    let half = "SELECT count(*) FROM threads t JOIN items i ON i.thread = t.id AND i.data ->> 'kind' = 'user'
-                WHERE t.data ->> 'state' = 'working' AND t.data ->> 'archived' AND i.data ->> 'status' = 'queued'";
-    assert_eq!(sql.query_row(half, [], |r| r.get::<_, i64>(0))?, 1, "one thread is whole and the other untouched");
+    assert_eq!(on_disk(&sql)?, (before, kept.clone()), "one thread was recovered by a start that was refused");
     sql.execute_batch("DROP TRIGGER cut")?;
 
     let mut first = None;

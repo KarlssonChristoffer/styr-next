@@ -133,7 +133,11 @@ describe("new back to old", { concurrency: 3 }, () => {
       server = await running(t, NEW, place);
       const last = await shown(server);
       // Only the count of messages to look at is made right again: old versions do not know the uncertain ones.
-      const left = changes(latest, last).filter(c => !/: unsent was \d+, is \d+$/.test(c));
+      const left = changes(latest, last)
+        .filter(c => !/: unsent was \d+, is \d+$/.test(c) && !/: user .* status was "failed", is "uncertain"$/.test(c));
+      // And those are exactly the ones that were uncertain before the old version had them.
+      const unsure = all => Object.values(all).flatMap(({ items }) => items.filter(i => i.status === "uncertain").map(i => i.id)).sort();
+      assert.deepEqual(unsure(last), unsure(before));
       // This version follows the branch from now on.
       assert.deepEqual(left.filter(c => !/: branch was null/.test(c)), []);
       for (const { thread, items } of Object.values(last)) {
@@ -197,6 +201,46 @@ describe("an upgrade that goes wrong", { concurrency: 4 }, () => {
       }
     });
   }
+
+  /** Starts the new server and ends it `ms` later. Gives the files it left, with their sizes. */
+  const cutAfter = async (place, ms) => {
+    const { styrd, fake } = await build(NEW);
+    const child = spawn(styrd, [], { stdio: "ignore", env: { PATH: process.env.PATH, HOME: place.user, STYR_HOME: place.home, STYR_PORT: "0", STYR_CLAUDE: fake } });
+    const gone = new Promise(resolve => child.once("exit", resolve)), end = performance.now() + ms;
+    // A timer is too coarse for the steps of a start.
+    while (performance.now() < end) await new Promise(setImmediate);
+    child.kill("SIGKILL");
+    await gone;
+    return fs.readdirSync(place.home).map(file => `${file} ${fs.statSync(path.join(place.home, file)).size}`).join(", ");
+  };
+
+  test("cut off anywhere in the very first start, the next one opens as new", async t => {
+    const left = new Set();
+    for (let ms = 0; ms < 16; ms += 0.2) {
+      const place = scratch(t), files = await cutAfter(place, ms);
+      left.add(files);
+      const server = await running(t, NEW, place);
+      const { threads, new_key } = await server.call("GET", "state");
+      assert.deepEqual([threads, new_key], [[], false], files);
+      await server.kill();
+    }
+    assert.ok(left.size > 3, "the cuts all came at the same step: " + [...left].join(" | "));
+  });
+
+  test("cut off anywhere while a lost key is replaced, the change is still told and nothing is missing", async t => {
+    const from = scratch(t), server = await running(t, NEW, from);
+    const ids = await fill(server, from.project, { turns: 2 });
+    const before = await shown(server);
+    await server.kill();
+    fs.writeFileSync(path.join(from.home, "token"), "");
+    for (let ms = 0; ms < 16; ms += 0.5) {
+      const place = clone(t, from), files = await cutAfter(place, ms);
+      const next = await running(t, NEW, place);
+      assert.equal((await next.call("GET", "state")).new_key, true, files);
+      assert.deepEqual(changes(before, await shown(next), cutOff(ids)), [], files);
+      await next.kill();
+    }
+  });
 
   test("a second server on the same port or the same folder stops before it touches the data", async t => {
     const place = scratch(t);

@@ -2,6 +2,8 @@
 // The built windows of earlier versions and this one take turns with the same browser storage, and are left open while the
 // server changes under them. Needs what upgrade-data.test.mjs needs, and Playwright. Known faults are in upgrade-faults.test.mjs.
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { build, closeBrowser, LARGE, NEW, OLD, profile, scratch, sleep, SMALL, start, talk, until } from "./upgrade-kit.mjs";
 
@@ -65,6 +67,113 @@ test("the new window opens every draft, picture and unsent message the later 0.3
   assert.ok(!(await window.stored()).includes("Framme utan kvitto"), "a delivered message still waits");
   await window.fresh();
   assert.equal(await window.box.inputValue(), "Första meddelandet");
+});
+
+describe("what the new window cannot place by itself", { concurrency: 3 }, () => {
+  const panel = window => window.page.locator("main .recovery");
+  for (const old of ["0.2.0", "first 0.3.0"]) {
+    test(`a first message from ${old} is shown under New thread, and the user chooses`, async t => {
+      const { place, server } = await begun(t, old, ["Alfa"]);
+      const user = await profile(t);
+      let window = await user.open(old, server, place.project);
+      await window.page.route("**/api/threads", route => route.request().method() === "POST" ? new Promise(() => {}) : route.continue());
+      await window.fresh();
+      await window.box.fill("Första meddelandet");
+      await window.box.press("Enter");
+      await sleep(300);
+      // The server first: the browser can let a held request through as its page closes.
+      await server.quit();
+      await window.close();
+
+      const next = await start(t, NEW, place);
+      assert.equal((await next.call("GET", "state")).threads.length, 1);
+      window = await user.open(NEW, next, place.project);
+      await window.page.getByText("Styr found unsent text from earlier.").waitFor();
+      await window.fresh();
+      assert.equal(await window.box.inputValue(), "");
+      assert.match(await panel(window).innerText(), /Message from earlier[^]*may have been sent[^]*Första meddelandet/);
+      // Not choosing changes nothing.
+      await window.close();
+      window = await user.open(NEW, next, place.project);
+      await window.fresh();
+      await window.box.fill("Nytt");
+      await panel(window).getByRole("button", { name: "Add to message" }).click();
+      await until("it is in the box", async () => await window.box.inputValue() === "Första meddelandet\nNytt");
+      await sleep(300);
+      await window.close();
+      window = await user.open(NEW, next, place.project);
+      await window.fresh();
+      assert.deepEqual([await window.box.inputValue(), await panel(window).count()], ["Första meddelandet\nNytt", 0]);
+      assert.equal((await next.call("GET", "state")).threads.map(x => x.title).join(), "Alfa heter tråden", "it was sent by itself");
+    });
+  }
+
+  test("an old draft does not touch a newer one in the same thread", async t => {
+    const { place, server } = await begun(t, "0.2.0", ["Alfa"]);
+    const user = await profile(t);
+    const write = async (version, server, text) => {
+      const window = await user.open(version, server, place.project);
+      await window.go("Alfa");
+      await window.box.fill(text);
+      await sleep(400);
+      return window;
+    };
+    await server.quit();
+    let next = await start(t, NEW, place);
+    await (await write(NEW, next, "Nyare utkast")).close();
+    await next.quit();
+    const older = await start(t, "0.2.0", place);
+    await (await write("0.2.0", older, "Äldre utkast")).close();
+    await older.quit();
+    next = await start(t, NEW, place);
+    const window = await user.open(NEW, next, place.project);
+    await window.go("Alfa");
+    assert.equal(await window.box.inputValue(), "Nyare utkast");
+    assert.match(await panel(window).innerText(), /Äldre utkast/);
+    await panel(window).getByRole("button", { name: "Delete" }).click();
+    await panel(window).waitFor({ state: "detached" });
+    assert.equal(await window.box.inputValue(), "Nyare utkast");
+    assert.ok(!(await window.stored()).includes("Äldre utkast"));
+  });
+
+  test("large pictures under a lost key come back with their draft and their unsent message", async t => {
+    const { place, server } = await begun(t, NEW, ["Alfa", "Beta"]);
+    const user = await profile(t);
+    let window = await user.open(NEW, server, place.project);
+    await window.page.route("**/api/threads/*/send", route => route.abort());
+    for (const title of ["Alfa", "Beta"]) {
+      await window.go(title);
+      await window.box.fill("Bild i " + title);
+      await window.attach(LARGE, "image/png");
+      await until("the picture is attached", window.attached);
+      await until("the draft is saved", async () => (await window.stored()).includes("Bild i " + title));
+      await sleep(500);
+    }
+    await window.box.press("Enter");
+    await sleep(500);
+    await window.close();
+    await server.quit();
+    fs.writeFileSync(path.join(place.home, "token"), "");
+
+    const next = await start(t, NEW, place);
+    window = await user.open(NEW, next, place.project);
+    await window.page.getByText("Styr had lost its key and made a new one.").waitFor();
+    await sleep(500);
+    // Also when it is opened once more, from its new place.
+    for (let n = 0; n < 2; n++) {
+      const { box, pictures } = await window.find("Alfa");
+      assert.deepEqual([box, pictures], ["Bild i Alfa", 1]);
+      const beta = await window.find("Beta");
+      assert.deepEqual([beta.box, beta.pictures], ["", 0]);
+      assert.match(beta.thread, /Bild i Beta/);
+      await window.close();
+      window = await user.open(NEW, next, place.project);
+    }
+    await window.go("Beta");
+    await window.page.getByRole("button", { name: "Try again" }).click();
+    await until("it arrives whole", async () => (await next.items((await next.call("GET", "state")).threads.find(x => x.title.startsWith("Beta")).id))
+      .some(i => i.text === "Bild i Beta" && i.images.length === 1));
+  });
 });
 
 describe("a visit to an old version", { concurrency: 3 }, () => {

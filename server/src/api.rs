@@ -28,6 +28,8 @@ pub struct App {
     pub threads: Arc<Threads>,
     pub dictation: Arc<Dictation>,
     pub token: Arc<str>,
+    /// The key is not the first one. What the window saved under an earlier key can be this server's too.
+    pub new_key: bool,
     pub port: u16,
     /// One more address the window may have, while Styr itself is being developed (`STYR_DEV_ORIGIN`).
     pub dev: Option<Arc<str>>,
@@ -142,6 +144,7 @@ async fn state(State(app): State<App>) -> Json<Value> {
         "undo": 1,
         // Can move conversations to and from a terminal.
         "terminal": 1,
+        "new_key": app.new_key,
         "folders": folders,
         "engine": engine,
         "limit": limit,

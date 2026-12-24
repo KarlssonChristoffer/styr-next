@@ -328,6 +328,8 @@ export function changes(before, after, cut = [], older = false) {
       if (!later) { found.push(what + "is gone"); continue; }
       for (const key of Object.keys(item)) {
         if (same(item[key], later[key]) || (wasCut && settled(item, later, key))) continue;
+        // No earlier version has a word for uncertain. It offers the message again as one that failed.
+        if (older && item.kind === "user" && key === "status" && item.status === "uncertain" && later.status === "failed") continue;
         found.push(`${what}${key} was ${JSON.stringify(item[key])}, is ${JSON.stringify(later[key])}`);
       }
     }

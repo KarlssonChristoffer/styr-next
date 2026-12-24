@@ -442,7 +442,7 @@ pub struct Threads {
     doors: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Shutdown has begun, for good. Set under `lives`; see `list_live` and `still_open`.
     closing: AtomicBool,
-    /// Listed but never run or modified. Retry normal recovery on the next startup after repair.
+    /// Those with a damaged row or history. Listed but never run or modified. Retry normal recovery on the next startup after repair.
     unreadable: HashMap<String, Thread>,
     tx: broadcast::Sender<String>,
     /// How long each message is that some window has not read yet, oldest first.
@@ -476,15 +476,27 @@ impl Threads {
     pub fn new(store: Store) -> Result<Arc<Self>> {
         let mut lives = HashMap::new();
         let mut unreadable = HashMap::new();
+        // Nothing is kept from a start that is refused halfway.
+        store.begin()?;
         // Older servers saved more than this one does. If it fails, the next start tries again.
         saved(store.tidy());
-        let mut threads = store.threads()?;
+        // A full disk can end the whole transaction.
+        if store.db().is_autocommit() {
+            store.begin()?;
+        }
+        let (mut threads, damaged) = store.all_threads()?;
         let mut interrupted = store.threads_with_open_questions()?;
         interrupted.extend(threads.iter().filter(|t| matches!(t.state, State::Working | State::NeedsYou)).map(|t| t.id.clone()));
         // A later message or another open question can interrupt work while a previous answer is still in doubt.
         let mut recover = interrupted.clone();
         recover.extend(threads.iter().filter(|t| t.answer_unconfirmed).map(|t| t.id.clone()));
+        // Neither the row nor the messages of a thread that cannot be read are touched.
+        recover.extend(damaged.iter().map(|t| t.id.clone()));
         store.recover_pending(&mut threads, &recover)?;
+        for thread in damaged {
+            eprintln!("styrd: cannot read thread {}", thread.id);
+            unreadable.insert(thread.id.clone(), thread);
+        }
         for mut thread in threads {
             if recover.contains(&thread.id) {
                 thread.state = State::Failed;
@@ -528,6 +540,7 @@ impl Threads {
             }
             lives.insert(thread.id.clone(), Arc::new(Mutex::new(Live::new(thread))));
         }
+        store.settle()?;
         let hub = Arc::new(Self {
             store,
             lives: StdMutex::new(lives),
@@ -586,8 +599,8 @@ impl Threads {
     }
 
     pub fn get(&self, id: &str) -> Result<Arc<Mutex<Live>>> {
-        if self.unreadable.contains_key(id) {
-            bail!(UNREADABLE);
+        if let Some(thread) = self.unreadable.get(id) {
+            bail!("{}", thread.error.as_deref().unwrap_or(UNREADABLE));
         }
         held(&self.lives).get(id).cloned().context("Thread not found.")
     }
@@ -1188,7 +1201,11 @@ impl Threads {
         let name = copy::name(&live.thread.id);
         if let Some(found) = copy::left(&live.thread.cwd, &name, live.thread.copying, live.copy_project()?).await? {
             // From disk, since their locks may be held. One that is put away has no agent.
-            let others = self.store.threads()?;
+            let (mut others, damaged) = self.store.all_threads()?;
+            if let Some(unknown) = damaged.iter().find(|t| t.cwd.is_empty()) {
+                bail!("Nothing was started. Styr cannot read where the damaged thread \"{}\" works, and it may be here.", unknown.title);
+            }
+            others.extend(damaged);
             if others.iter().any(|t| t.id != live.thread.id && !t.archived && copy::inside(&t.cwd, &found)) {
                 bail!(
                     "Nothing was started. Another thread already works in this thread's separate copy: {}. Go on there, or archive \

@@ -32,6 +32,7 @@ impl Styr {
             threads: threads.clone(),
             dictation: styrd::dictation::Dictation::new(dir.path()),
             token: TOKEN.into(),
+            new_key: false,
             port,
             dev: None,
             quit: Default::default(),

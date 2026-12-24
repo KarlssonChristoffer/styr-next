@@ -5,16 +5,16 @@ import { checkpoint, MissingPicture, openPictures, pack, preparePictures, protec
 import type { Picture } from "./styr.svelte";
 import type { Item } from "./types";
 
-type Content = { text: string; images: Picture[] };
-type Withdrawal = Content & { uuid: string };
+export type Content = { text: string; images: Picture[] };
+export type Withdrawal = Content & { uuid: string };
 /** The last first message that was sent without a confirmation. The digest tells whether a new try is the same request. */
-type Attempt = { uuid: string; digest: string };
+export type Attempt = { uuid: string; digest: string };
 /**
  * Answers to one request that are not confirmed yet. `own` names the questions answered in the user's own words, `sent` the
  * one whose answer completed the set, `attempt` that very set, and `back` a question whose words went back to the draft after a failed send.
  */
 export type Begun = { request: string; given: Record<string, string>; own: string[]; sent?: string; attempt?: string; back?: [question: string, words: string] };
-type Saved = Content & { revision?: string; pending: Withdrawal[]; creating?: Content; attempt?: Attempt; answers?: Begun[] };
+export type Saved = Content & { revision?: string; pending: Withdrawal[]; creating?: Content; attempt?: Attempt; answers?: Begun[] };
 
 export const pictures: Record<string, Picture[]> = Object.create(null);
 export const drafts = $state<Record<string, string>>({});
@@ -42,12 +42,12 @@ export const changesTo = (id: string) => answersChanged[id] ?? 0;
 const moved = new Set<string>();
 const receivers = new Map<string, (text: string, images: Picture[]) => void>();
 
-function valid(content: Content) {
+export function valid(content: Content) {
   return typeof content?.text === "string" && Array.isArray(content.images) &&
     content.images.every(p => typeof p?.media === "string" && typeof p.data === "string");
 }
 
-function validAnswer(b: Begun) {
+export function validAnswer(b: Begun) {
   return typeof b?.request === "string" && !!b.given && Object.values(b.given).every(v => typeof v === "string") &&
     Array.isArray(b.own) && b.own.every(q => typeof b.given[q] === "string") &&
     (b.attempt === undefined || typeof b.attempt === "string") && (b.sent === undefined || typeof b.given[b.sent] === "string") &&
@@ -134,7 +134,7 @@ export function preserveConflict(id: string, leaving = false) {
   }
 }
 
-function prepend(message: Content, draft: Content): Content {
+export function prepend(message: Content, draft: Content): Content {
   return { text: [message.text, draft.text].filter(Boolean).join("\n"), images: [...message.images, ...draft.images] };
 }
 
@@ -314,7 +314,7 @@ async function resumeEdits() {
   protectCopies(true);
 }
 
-// Use a stable identifier across port changes. Unscoped legacy keys have no proven owner.
+// Use a stable identifier across port changes. Unscoped legacy keys have no proven owner here. See earlier.svelte.ts.
 export async function openDrafts(token: string) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
   const scope = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
@@ -748,6 +748,40 @@ export async function settleAnswers(id: string, items: Item[], whole = false) {
     if (!saved && lost().length) all = false;
   }
   return all;
+}
+
+/**
+ * Takes in what an earlier version, or this one under an earlier key, saved for a thread. `moved` runs right after it is
+ * saved, under the same lock, and lets go of the old copy. With `join` it goes before a draft that is there already, and
+ * without it that draft is "newer" and nothing changes.
+ */
+export async function adopt(id: string, old: Saved, join: boolean, still: () => boolean, moved: () => void): Promise<"done" | "newer" | "failed"> {
+  for (const image of [...old.images, ...old.pending.flatMap(p => p.images)]) await stagePicture(image.data);
+  let newer = false;
+  const saved = await write(id, waiting => {
+    // Another window was first.
+    if (!still()) return true;
+    const own = current(id);
+    const has = (c: Content) => !!(c.text || c.images.length);
+    // Also the same words, when the window was closed between saving them here and letting go of the old copy.
+    const add = has(old) && !sameDraft(own, old);
+    if (add && !join && (has(own) || incomplete[id] !== undefined || interrupted[id] || localCopies[id])) {
+      newer = true;
+      return false;
+    }
+    const draft = add ? prepend(old, own) : own;
+    if (id === "new" && !has(own)) attempt ??= old.attempt;
+    const answers = begun.get(id) ?? [];
+    save(id, draft, [...waiting, ...old.pending.filter(p => !waiting.some(w => w.uuid === p.uuid))],
+      [...answers, ...(old.answers ?? []).filter(b => !answers.some(a => a.request === b.request))]);
+    if (add) {
+      update(id, draft);
+      receivers.get(id)?.(draft.text, draft.images);
+    }
+    moved();
+    return true;
+  });
+  return newer ? "newer" : saved ? "done" : "failed";
 }
 
 export function receiveDraft(id: string, receive: (text: string, images: Picture[]) => void) {
