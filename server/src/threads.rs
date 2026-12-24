@@ -2516,7 +2516,48 @@ mod tests {
         Ok(())
     }
 
-    /// The result of the tool frees the ID only when it could not have come without the answer.
+    /// A tool ID a helper agent has used says nothing about a later question of the agent's own, even when the result has lost
+    /// its helper. Neither a success nor Styr's own refusal can then free the ID.
+    #[tokio::test]
+    async fn a_helpers_tool_cannot_confirm_an_answer() -> Result<()> {
+        for (choice, result) in [("allow", json!({ "content": "ran" })), ("deny", json!({ "is_error": true, "content": REFUSED }))] {
+            let dir = tempfile::tempdir()?;
+            let (hub, handle, _, _line) = with_silent_engine(&dir.path().join("test.db")).await?;
+            let mut live = handle.clone().lock_owned().await;
+            let asked = |request: &str| {
+                let asked = json!({ "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "tool", "input": {} });
+                json!({ "type": "control_request", "request_id": request, "request": asked })
+            };
+            let mut helper = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "tool", "name": "Bash", "input": {} }] } });
+            helper["parent_tool_use_id"] = "helper".into();
+            hub.on_line(&mut live, &helper);
+            if choice == "deny" {
+                let mut helper = asked("helper's");
+                helper["parent_tool_use_id"] = "helper".into();
+                hub.on_line(&mut live, &helper);
+            }
+            hub.on_line(&mut live, &asked("shared"));
+            let item = live.asks["shared"];
+            if let Some(Body::Ask { answer, .. }) = live.open.get_mut(&item).map(|i| &mut i.body) {
+                *answer = Some(json!({ "choice": choice }));
+            }
+            live.answering.insert(item, Arc::new(Answer::written()));
+            let (written, receipt) = oneshot::channel();
+            written.send(()).ok();
+            hub.clone().settle(live, "shared".into(), item, "allowed", receipt).await?;
+            let mut live = handle.lock().await;
+            let mut block = result;
+            block["type"] = "tool_result".into();
+            block["tool_use_id"] = "tool".into();
+            hub.on_line(&mut live, &json!({ "type": "user", "message": { "content": [block] } }));
+            assert!(live.replies.contains_key("shared"), "{choice}: a helper's result freed the ID");
+            hub.on_line(&mut live, &asked("shared"));
+            assert!(live.proc.is_none(), "{choice}: offered though the answer may be unread");
+        }
+        Ok(())
+    }
+
+    /// Only Styr's own words for a plain no free the ID. A tool can run, or be refused with the user's reason, without the answer.
     #[tokio::test]
     async fn only_a_result_that_fits_the_answer_frees_the_id() -> Result<()> {
         let failed = json!({ "is_error": true, "content": "gave up" });
@@ -2525,12 +2566,13 @@ mod tests {
         let reason = json!({ "is_error": true, "content": "not now" });
         // The answer, its reason, the result and whether that shows the answer was read.
         let cases = [
-            ("allow", None, &ran, true),
-            ("allow_thread", None, &ran, true),
+            ("allow", None, &ran, false),
+            ("allow_thread", None, &ran, false),
+            ("allow", None, &refused, false),
             ("allow", None, &failed, false),
             ("deny", None, &refused, true),
             ("deny", Some(" "), &refused, true),
-            ("deny", Some("not now"), &reason, true),
+            ("deny", Some("not now"), &reason, false),
             ("deny", Some("not now"), &refused, false),
             ("deny", Some("up"), &failed, false),
             ("deny", None, &failed, false),
