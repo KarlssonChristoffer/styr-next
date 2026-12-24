@@ -48,7 +48,7 @@ pub struct Answer {
     stage: Mutex<Stage>,
     /// What closed this particular reply while its receipt was pending.
     pub(crate) failure: OnceLock<&'static str>,
-    /// Set when the tool's result shows that the engine has read it, which can be heard before the receipt.
+    /// Set when the tool's result repeats a plain no and so shows that the engine has read it, which can be heard before the receipt.
     pub(crate) read: OnceLock<()>,
 }
 

@@ -34,34 +34,20 @@ const TOOL_ID_BYTES: usize = 128;
 
 /// The latest reply under one request ID, from the user or from Styr itself. Only the engine knows when it has read it.
 struct Reply {
-    /// What would show that the engine has read it. None for what Styr said by itself.
-    proof: Option<Proof>,
+    /// See `plain_no`. False for what Styr said by itself.
+    plain_no: bool,
     /// The engine cancelled something under this ID after a reply, so it may never have taken that reply as read.
     cancelled: bool,
     /// Its place among the replies to this engine.
     number: u64,
 }
 
-/// How the result of a tool shows that the engine has read the user's answer about it.
-struct Proof {
-    /// The reason a refused tool gives back. None when the answer was yes, and the tool must have succeeded.
-    no: Option<String>,
-}
-
-impl Proof {
-    fn of(ask: &Body) -> Option<Self> {
-        let Body::Ask { tool_id: Some(_), answer: Some(answer), .. } = ask else { return None };
-        let why = answer["message"].as_str().filter(|m| !m.trim().is_empty()).unwrap_or(REFUSED);
-        Some(Self { no: (answer["choice"] == "deny").then(|| why.into()) })
-    }
-
-    /// An error after a yes proves nothing: the engine may have given up without reading.
-    fn shown(&self, failed: bool, said: &str) -> bool {
-        match &self.no {
-            Some(why) => failed && said.trim() == why.trim(),
-            None => !failed,
-        }
-    }
+/// Whether the user said a plain no. Then Styr's own words go back, and only an engine that has read them can repeat them.
+/// Nothing else a tool gives back is proof: it can run, or be refused with the same reason as the user's, without the answer,
+/// and the engine may cancel the question late or never.
+fn plain_no(ask: &Body) -> bool {
+    let Body::Ask { tool_id: Some(_), answer: Some(answer), .. } = ask else { return false };
+    answer["choice"] == "deny" && answer["message"].as_str().is_none_or(|m| m.trim().is_empty())
 }
 
 /// Tools running under one engine ID. Normally one. A result names only the ID, so once a second has joined, nobody can say
@@ -174,10 +160,10 @@ impl Live {
         torn
     }
 
-    fn remember_reply(&mut self, request: &str, proof: Option<Proof>) {
+    fn remember_reply(&mut self, request: &str, plain_no: bool) {
         self.replied += 1;
         let cancelled = self.replies.get(request).is_some_and(|r| r.cancelled);
-        self.replies.insert(request.into(), Reply { proof, cancelled, number: self.replied });
+        self.replies.insert(request.into(), Reply { plain_no, cancelled, number: self.replied });
     }
 
     /// A new use revokes any previous evidence under this ID. Untracked IDs need a later message instead.
@@ -186,7 +172,7 @@ impl Live {
         id.len() <= TOOL_ID_BYTES && !id.trim().is_empty() && self.seen_tools.len() < TOOL_IDS && self.seen_tools.insert(id.into())
     }
 
-    /// Frees the ID of an answer that this result shows was read. Not after a cancellation: what the engine did then is unclear.
+    /// Frees the ID of a plain no that this result repeats. Not after a cancellation: what the engine did then is unclear.
     fn has_result(&mut self, tool: &str, failed: bool, said: &str) {
         // Even a mismatched result ends this use. A second result cannot prove anything about it.
         let Some(request) = self.tool_requests.remove(tool) else {
@@ -194,15 +180,18 @@ impl Live {
             self.first_tool_use(tool);
             return;
         };
+        if !failed || said.trim() != REFUSED {
+            return;
+        }
         if let Some(reply) = self.replies.get(&request) {
-            if !reply.cancelled && reply.proof.as_ref().is_some_and(|p| p.shown(failed, said)) {
+            if !reply.cancelled && reply.plain_no {
                 self.replies.remove(&request);
                 self.forget_finished();
             }
         } else if let Some(item) = self.asks.get(&request)
             && let Some(answer) = self.answering.get(item)
             && answer.sent()
-            && self.open.get(item).and_then(|i| Proof::of(&i.body)).is_some_and(|p| p.shown(failed, said))
+            && self.open.get(item).is_some_and(|i| plain_no(&i.body))
         {
             answer.read.set(()).ok();
         }
@@ -248,7 +237,7 @@ impl Live {
     fn reply(&mut self, request: &str, message: Value) {
         if let Some(proc) = &self.proc {
             proc.send(message);
-            self.remember_reply(request, None);
+            self.remember_reply(request, false);
         }
     }
 
@@ -1135,7 +1124,7 @@ impl Threads {
             bail!(failure);
         }
         live.asks.remove(&engine_id);
-        let proof = live.open.get(&item).and_then(|i| Proof::of(&i.body));
+        let plain_no = live.open.get(&item).is_some_and(|i| plain_no(&i.body));
         self.edit(&mut live, item, false, |b| {
             if let Body::Ask { status: s, .. } = b {
                 *s = if arrived { status } else { "gone" }.into();
@@ -1145,7 +1134,7 @@ impl Threads {
         if arrived {
             // A cancellation may already have seen Written while we waited to regain the lock.
             if live.run == run && mine.is_some_and(|a| a.read.get().is_none()) {
-                live.remember_reply(&engine_id, proof);
+                live.remember_reply(&engine_id, plain_no);
             }
             return Ok(());
         }
@@ -1656,8 +1645,8 @@ impl Threads {
         let item = live.asks.get(request).copied();
         let stage = item.and_then(|item| live.answering.get(&item)).map(|answer| answer.take_back());
         if stage == Some(Stage::Written) {
-            let proof = item.and_then(|item| live.open.get(&item)).and_then(|i| Proof::of(&i.body));
-            live.remember_reply(request, proof);
+            let plain_no = item.and_then(|item| live.open.get(&item)).is_some_and(|i| plain_no(&i.body));
+            live.remember_reply(request, plain_no);
         }
         // Also when no question is open: the reply that closed it may be unread all the same.
         if let Some(reply) = live.replies.get_mut(request) {
@@ -1686,8 +1675,8 @@ impl Threads {
     fn on_ask(self: &Arc<Self>, live: &mut Live, m: &Value) {
         let Some(request) = m["request_id"].as_str() else { return };
         // The old reply may still be unread. Do not invite a second answer or claim the tool was stopped in time.
-        // That the reply is whole in its input says nothing about that. Only the result of the tool it was about or a later
-        // message the agent has read frees the ID.
+        // That the reply is whole in its input says nothing about that, and neither does a tool that ran. Only a later message
+        // the agent has read, or Styr's own words for a plain no given back by the tool, frees the ID.
         if let Some(reply) = live.replies.get(request) {
             let why = if reply.cancelled {
                 "The agent reused a cancelled question ID. Styr requested a stop. Check what ran before continuing."
@@ -2482,7 +2471,7 @@ mod tests {
         let mut live = handle.lock().await;
         for (step, name) in ["first", "second"].into_iter().enumerate() {
             live.after_reply.insert(format!("before {name}"), step as u64);
-            live.remember_reply(name, None);
+            live.remember_reply(name, false);
             hub.on_line(&mut live, &json!({ "type": "control_cancel_request", "request_id": name }));
         }
         live.after_reply.insert("last".into(), 2);
