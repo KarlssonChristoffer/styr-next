@@ -265,8 +265,8 @@ fn name(choice: &str) -> &str {
     if choice == "allow" { "allowed" } else { "denied" }
 }
 
-/// The turn is done, the user answers what was left running, and then the agent ends. `read` says if it had read the answer.
-async fn answered_then_ended(choice: &str, read: bool, end: End) -> Result<(Styr, View)> {
+/// The turn is done, the user answers what was left running. `read` says if it had read the answer.
+async fn answered_at_rest(choice: &str, read: bool) -> Result<(Styr, View)> {
     let styr = Styr::begin("kvar busy").await?;
     let asked = styr.until("the question", |v| v.state == "needs_you" && v.of("turn").len() == 1).await?;
     if !read {
@@ -281,6 +281,41 @@ async fn answered_then_ended(choice: &str, read: bool, end: End) -> Result<(Styr
         ensure!(since.elapsed() < Duration::from_secs(20), "the agent never read the answer");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    Ok((styr, answered))
+}
+
+/// The local agent has stopped reading. End the server first, while the answer is still in the pipe.
+async fn server_ends_before_the_answer_is_read(choice: &str, killed: bool) -> Result<()> {
+    let (mut styr, answered) = answered_at_rest(choice, false).await?;
+    styr.restart(killed).await?;
+    // On Unix the blocked agent can outlive a killed server. Let it exit without reading the pipe.
+    styr.end_agent(End::Code(3))?;
+    let back = styr.view().await?;
+    styr.stays(&back).await?;
+    assert_eq!((styr.read("start")?, styr.read(choice)?), (1, 0));
+    assert_eq!(back.asks(), answered.asks());
+    styr.goes_on(false, 1).await?;
+    ensure!(
+        back.state == "failed" && back.doubts() == 1,
+        "{choice}, killed: {killed}, unread answer after restart: {}, {} warnings",
+        back.state,
+        back.doubts()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unread_answer_survives_server_quit_as_unconfirmed() -> Result<()> {
+    server_ends_before_the_answer_is_read("allow", false).await
+}
+
+#[tokio::test]
+async fn an_unread_answer_survives_server_loss_as_unconfirmed() -> Result<()> {
+    server_ends_before_the_answer_is_read("deny", true).await
+}
+
+async fn answered_then_ended(choice: &str, read: bool, end: End) -> Result<(Styr, View)> {
+    let (styr, answered) = answered_at_rest(choice, read).await?;
     styr.end_agent(end)?;
     Ok((styr, answered))
 }
