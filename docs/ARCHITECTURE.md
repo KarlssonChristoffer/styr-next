@@ -122,13 +122,17 @@ To run the same-port test locally with permission for loopback, prepare the debu
 
 ## Evidence
 
-<!-- covers: tools/test-server.sh, tools/test-server.test.sh, tests/delivery.test.mjs, .github/workflows/styr.yml -->
+<!-- covers: tools/test-server.sh, tools/test-server.test.sh, tools/test-server-windows.test.sh, tests/delivery.test.mjs, .github/workflows/styr.yml -->
 Run `bash tools/test-server.sh` from the repository root for the full server suite, as in CI.
 The idle retry test runs on the real server clock while the other tests run. Two locked Cargo runs select
 the same exact name and its complement across all targets. The script waits for both, requires one successful
 timer result and returns a failing Cargo status from either run. With arguments it passes them directly to
 `cargo test --locked -p styrd`, so target and name filters still work. For example, use
 `bash tools/test-server.sh --test copy_decisions`. The window job checks the split, failure handling and cancellation offline.
+The Windows server job runs `bash tools/test-server-windows.test.sh` in Git Bash. It sends TERM and INT to the runner
+in separate runs. Each must stop both stand-in Cargo jobs and their children, leave an unrelated job running and exit
+with 143 for TERM or 130 for INT. Before sending a signal, including during cleanup, the test checks that the target
+is still a running job of its own shell. It also checks that a finished runner is no longer selected. The test starts no server.
 On Linux the unfiltered run uses the workshop Python supervisor without a timeout. It stops both Cargo jobs
 and reaps their descendants on TERM, INT or HUP. Other Bash hosts signal the two private job groups.
 
