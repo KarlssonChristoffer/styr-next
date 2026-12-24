@@ -388,6 +388,27 @@ async fn a_restart_keeps_everything_and_goes_on_with_the_same_talk() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_after_withdrawal_reaches_the_engines_own_turn() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("hej").await;
+    styr.done(&t).await;
+    styr.send(&t, "egen tur").await;
+    let items = styr
+        .until(&t, "thinking with unread message", |t, i| t["activity"]["phase"] == "thinking" && i.iter().any(|i| i["status"] == "queued"))
+        .await;
+    let queued = items.iter().find(|i| i["status"] == "queued").unwrap();
+    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({"uuid":queued["uuid"]})).await.0, 200);
+    styr.until(&t, "tool after cancellation", |t, _| t["activity"]["tool"]["input"].is_object()).await;
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({})).await.0, 200);
+    let items = styr.until(&t, "interrupt receipt", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
+    assert_eq!(items.last().unwrap()["result"], "stopped");
+    assert_eq!(said(&items).matches("interrupt received").count(), 1);
+    assert_eq!(of(&items, "user").len(), 1);
+    assert_eq!(styr.thread(&t).await["unsent"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_between_turns_keeps_the_queue_withdrawable() {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;

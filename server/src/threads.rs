@@ -44,6 +44,8 @@ pub struct Live {
     withdrawn: HashSet<String>,
     background: HashSet<String>,
     turn: Option<i64>,
+    /// An engine turn outlives individual command completions until its result arrives.
+    engine_started: bool,
     /// The message that started the turn, and the newest item.
     first: i64,
     last: i64,
@@ -69,10 +71,10 @@ pub struct Live {
 
 impl Live {
     // A read message may still await its completion event when the turn ends.
-    fn has_pending_message(&self) -> bool {
-        self.sent.values().any(|id| {
+    fn first_pending_message(&self) -> Option<i64> {
+        self.sent.values().copied().filter(|id| {
             matches!(self.open.get(id).map(|item| &item.body), Some(Body::User { status, .. }) if status == "sending" || status == "queued")
-        })
+        }).min()
     }
 
     fn new(thread: Thread) -> Self {
@@ -89,6 +91,7 @@ impl Live {
             withdrawn: HashSet::new(),
             background: HashSet::new(),
             turn: None,
+            engine_started: false,
             first: 0,
             last: 0,
             left: vec![],
@@ -727,7 +730,7 @@ impl Threads {
     pub async fn patch(self: &Arc<Self>, id: &str, patch: &Value) -> Result<()> {
         let live = self.get(id)?;
         let mut live = live.lock().await;
-        if patch["archived"] == true && live.has_pending_message() {
+        if patch["archived"] == true && live.first_pending_message().is_some() {
             bail!("Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.");
         }
         let choice = |key: &str| patch.get(key).map(|v| v.as_str().map(String::from));
@@ -807,7 +810,7 @@ impl Threads {
                 && live.background.is_empty()
                 && live.asks.is_empty()
                 && now() - live.used > after
-                && !live.has_pending_message()
+                && live.first_pending_message().is_none()
             {
                 // Closing its input lets it end by itself.
                 live.proc = None;
@@ -900,6 +903,7 @@ impl Threads {
         match m["state"].as_str() {
             Some("queued") if !read => self.edit(live, item, true, |b| set_status(b, "queued")),
             Some("started") if !read => {
+                live.engine_started = true;
                 self.edit(live, item, true, |b| set_status(b, "read"));
                 if live.turn.is_none() {
                     live.turn = Some(now());
@@ -922,10 +926,10 @@ impl Threads {
                     self.put(live, &unread);
                     if live.turn.is_some() && live.first != item {
                         live.left.push(unread);
-                    } else if live.turn.is_some() && m["state"] == "cancelled" {
+                    } else if live.turn.is_some() && !live.engine_started && m["state"] == "cancelled" {
                         // An unread first message can be cancelled without a result. Only the
                         // provisional turn belongs to it. A queued follow-up must not stop work.
-                        if let Some(&next) = live.sent.values().min() {
+                        if let Some(next) = live.first_pending_message() {
                             live.first = next;
                         } else {
                             live.turn = None;
@@ -959,6 +963,7 @@ impl Threads {
                 }
                 // The engine can start a turn of its own, when something it left running is done.
                 live.turn.get_or_insert(now());
+                live.engine_started = true;
                 live.thread.activity = None;
                 self.doing(live, "waiting", None);
             }
@@ -1179,6 +1184,7 @@ impl Threads {
     fn end_turn(self: &Arc<Self>, live: &mut Live, result: &str, error: Option<String>) {
         self.finish_text(live);
         let waited = std::mem::take(&mut live.waited) + live.asked_at.take().map_or(0, |t| now() - t);
+        live.engine_started = false;
         let ms = live.turn.take().map_or(0, |t| (now() - t - waited).max(0));
         live.stopping = false;
         let result = if std::mem::take(&mut live.read_now) && result == "stopped" { "interrupted" } else { result };
@@ -1807,6 +1813,47 @@ mod tests {
             assert_eq!(live.thread.activity.is_none(), first);
             assert_eq!(live.thread.unsent, 0);
             assert!(kept(&path, &id)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancellation_distinguishes_a_previous_read_from_work_awaiting_result() -> Result<()> {
+        for previous in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (hub, handle, first) = with_waiting(&path).await?;
+            let id = {
+                let mut live = handle.lock().await;
+                live.first = live.sent[&first];
+                hub.doing(&mut live, "waiting", None);
+                // The other command either awaits a late completion from the last turn,
+                // or starts and completes during this turn before its result arrives.
+                let status = if previous { "read" } else { "queued" };
+                let body = Body::User { uuid: "other".into(), text: "B".into(), images: vec![], status: status.into() };
+                let other = hub.add(&mut live, body);
+                live.sent.insert("other".into(), other.id);
+                live.open.insert(other.id, other);
+                if !previous {
+                    for state in ["started", "completed"] {
+                        hub.on_line(&mut live, &json!({"type":"command_lifecycle","command_uuid":"other","state":state}));
+                    }
+                }
+                live.thread.id.clone()
+            };
+            take_back(&hub, &handle, &id, &first).await?;
+            let mut live = handle.lock().await;
+            if previous {
+                hub.on_line(&mut live, &json!({"type":"command_lifecycle","command_uuid":"other","state":"completed"}));
+            } else {
+                assert!(live.turn.is_some());
+                hub.on_line(&mut live, &json!({"type":"result","subtype":"success"}));
+            }
+            assert!(live.turn.is_none());
+            assert_eq!(live.thread.state, State::Idle);
+            let rows = hub.store.items(&id)?;
+            assert_eq!(rows.iter().filter(|i| matches!(i.body, Body::User { .. })).count(), 1);
+            assert_eq!(rows.iter().filter(|i| matches!(i.body, Body::Turn { .. })).count(), usize::from(!previous));
         }
         Ok(())
     }
