@@ -7,7 +7,7 @@ use crate::terminal::{self, Command};
 const FROM_TERMINAL: &str = "This conversation began outside Styr. What was said before is not shown here, but the agent has it.";
 const NEWER: &str = "The conversation has newer messages than Styr has followed, probably from a terminal. They are not shown here, but the \
                      agent has them.";
-const OPEN: &str = "Nothing was sent. This conversation is open in a terminal. Close it there first, then send again.";
+const OPEN: &str = "This conversation is open in a terminal. Close it there first, then send again.";
 /// Claude Code saves its last words a moment after it has told them.
 const SETTLING: i64 = 1000;
 

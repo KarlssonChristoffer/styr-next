@@ -1,10 +1,13 @@
 <!-- Start: pick a folder, write, send. -->
 <script lang="ts">
+  import { tick } from "svelte";
   import { canPickFolder, pickFolder } from "../lib/native";
   import { styr, type Picture } from "../lib/styr.svelte";
-  import { base, SEPARATE_COPY, sshFolder } from "../lib/words";
+  import type { Conversation } from "../lib/types";
+  import { ago, base, SEPARATE_COPY, sshFolder } from "../lib/words";
   import Choices from "./Choices.svelte";
   import Composer from "./Composer.svelte";
+  import Earlier from "./Earlier.svelte";
   import Icon from "./Icon.svelte";
   import Pick from "./Pick.svelte";
 
@@ -25,6 +28,9 @@
 
   $effect(() => composer.focus());
   let trusted = $state<boolean | null>(null);
+  /** The conversation from a terminal that the thread goes on with, if any, and the folder it was in. */
+  let chosen = $state<{ folder: string; of: Conversation } | null>(null);
+  const earlier = $derived(chosen?.folder === folder && trusted ? chosen.of : null);
   let git = $state(false);
   let copy = $state(localStorage.copy === "yes");
   $effect(() => {
@@ -39,6 +45,12 @@
     const chosen = folder;
     const approved = await styr.trust(chosen);
     if (folder === chosen) trusted = approved;
+    composer.focus();
+  }
+  async function carryOn(of: Conversation) {
+    chosen = { folder, of };
+    // The menu gives the focus back to its button as it closes.
+    await tick();
     composer.focus();
   }
   const recent = $derived(styr.folders.filter((f) => f !== folder).slice(0, 4));
@@ -68,11 +80,11 @@
   let readied = "";
   function ready() {
     const wanted = JSON.stringify([folder, model, mode]);
-    if (editing || sshFolder(folder) || !trusted || (git && copy) || readied === wanted) return;
+    if (editing || sshFolder(folder) || !trusted || (git && copy) || earlier || readied === wanted) return;
     readied = wanted;
     styr.prepare(folder, model, mode);
   }
-  const send = (text: string, images: Picture[]) => styr.create(folder, text, images, model, mode, git && copy);
+  const send = (text: string, images: Picture[]) => styr.create(folder, text, images, model, mode, git && copy && !earlier, earlier?.id);
 </script>
 
 <div class="new">
@@ -95,7 +107,7 @@
         <small id="ssh-hint">Enter the SSH host and full path, for example ssh://build/home/dev/project</small>
       </form>
     {/if}
-    <Composer name="new" cwd={folder} placeholder="What should the agent do?" onsend={send} ontype={ready} blocked={!folder || editing || trusted !== true} sendLabel="Start thread" bind:this={composer}>
+    <Composer name="new" cwd={folder} placeholder="What should the agent do?" onsend={send} ontype={ready} blocked={!folder || editing || trusted !== true} sendLabel={earlier ? "Continue conversation" : "Start thread"} bind:this={composer}>
       {#snippet top()}
         {#if !editing && trusted === false}
           <div class="trust">
@@ -106,11 +118,17 @@
             <button class="btn quiet" onclick={() => folders.show()}>Choose another folder</button>
             <small>Trust this folder to send a message.</small>
           </div>
+        {:else if !editing && earlier}
+          <div class="trust">
+            <h2>Continuing “{earlier.words ?? "Conversation without readable text"}”</h2>
+            <p>Last used {ago(earlier.updated)}. The agent has what was said before, but Styr does not show it here. Close the conversation in the terminal first, so that two do not work in it at once.</p>
+            <button class="btn" onclick={() => ((chosen = null), composer.focus())}>Start a new conversation instead</button>
+          </div>
         {/if}
       {/snippet}
       {#snippet choices()}
         <Choices {model} {mode} onmodel={(m) => ((model = m), (localStorage.model = m ?? ""))} onmode={(m) => ((mode = m), (localStorage.mode = m ?? ""))} />
-        {#if git}
+        {#if git && !earlier}
           <Pick up label="Workspace" value={copy ? "copy" : "here"} options={PLACES} onpick={(p) => ((copy = p === "copy"), (localStorage.copy = copy ? "yes" : ""))}>
             {#snippet button()}<span>{copy ? SEPARATE_COPY : "In this folder"}</span>{/snippet}
           </Pick>
@@ -118,6 +136,9 @@
       {/snippet}
     </Composer>
     {#if folder && !editing && trusted !== false}<p title={folder}>{folder}</p>{/if}
+    {#if !editing && trusted && !sshFolder(folder)}
+      <Earlier {folder} value={earlier?.id ?? null} onpick={carryOn} />
+    {/if}
     {#if !editing && recent.length}
       <div class="recent">
         {#each recent as f (f)}<button onclick={() => choose(f)} title={f}><Icon name="folder" size={14} />{base(f)}</button>{/each}

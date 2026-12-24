@@ -15,6 +15,7 @@ is next. Keep the former Hub implementation outside this repository.
 
 - `server/`: `styrd`, the threads. `claude.rs` starts Claude Code and speaks its `stream-json`; `threads.rs` turns that into
   items, one lock per thread; `copy.rs` finds a thread's separate copy again and `identity.rs` tells its project from another at the same path; `store.rs` is SQLite;
+  `threads/handover.rs` moves a conversation to and from a terminal, `conversations.rs` finds earlier ones and only reads;
   `api.rs` is the only way in. It outlives the window.
 - `app/`: the window, Svelte 5. `lib/styr.svelte.ts` holds the state, `lib/talk.ts` applies the server's messages,
   `lib/words.ts` has the words for what an agent does. `parts/` is what you see.

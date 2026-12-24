@@ -1,7 +1,7 @@
 import { forgetSaved, isSaved, remember, restart, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
-import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
+import type { Conversation, Engine, Item, Json, News, Thread, UserItem } from "./types";
 import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft, settleAnswers } from "./drafts.svelte";
 import { byNeed, shelf, TESTS, wants } from "./words";
 
@@ -46,6 +46,8 @@ class Styr {
   limit = $state<Json>(null);
   hasClaude = $state(true);
   decisionIds = $state(false);
+  /** Whether this server can move conversations to and from a terminal. */
+  canMove = $state(false);
   link = $state<"connecting" | "on" | "lost">("connecting");
   problem = $state<string | null>(null);
   /** The open thread. Null is the page for a new one. */
@@ -158,6 +160,7 @@ class Styr {
     this.limit = s.limit;
     this.hasClaude = s.claude;
     this.decisionIds = s.decision_ids === 1;
+    this.canMove = s.terminal === 1;
     // Kept on the screen until it is read again. No message follows on -1, so none is taken for old or added to it.
     const kept = this.current && this.talks[this.current];
     this.talks = this.current && kept ? { [this.current]: { rev: -1, items: kept.items } } : {};
@@ -450,6 +453,14 @@ class Styr {
   folder = (cwd: string): Promise<{ trusted: boolean; git: boolean } | null> => this.call("GET", `/api/trust?${new URLSearchParams({ cwd })}`).catch(() => null);
   trust = (cwd: string) => this.#ask("POST", "/api/trust", { cwd });
 
+  /** Conversations the user has had in an approved folder outside Styr, latest first. */
+  async earlier(cwd: string): Promise<{ conversations: Conversation[]; more: boolean }> {
+    const none = { conversations: [], more: false };
+    return this.canMove ? this.call("GET", `/api/conversations?${new URLSearchParams({ cwd })}`).catch(() => none) : none;
+  }
+  /** Makes Styr's agent let go of the conversation, and gives the commands that carry it on in a terminal. */
+  terminal = (id: string): Promise<{ commands: { shell: string; command: string }[] }> => this.call("POST", `/api/threads/${id}/terminal`, {});
+
   /** Starts Claude Code while the user is still writing, so the answer comes sooner. */
   warm(id: string) {
     void this.call("POST", `/api/threads/${id}/warm`, {}).catch(() => {});
@@ -460,7 +471,7 @@ class Styr {
     void this.call("POST", "/api/prepare", { cwd, model, mode }).catch(() => {});
   }
 
-  async create(cwd: string, text: string, images: Picture[], model: string | null, mode: string | null, copy = false): Promise<boolean> {
+  async create(cwd: string, text: string, images: Picture[], model: string | null, mode: string | null, copy = false, conversation: string | null = null): Promise<boolean> {
     if (this.#creating) {
       this.say("Wait for the first thread to open before starting another.");
       return false;
@@ -469,12 +480,16 @@ class Styr {
     if (this.#warned) endCreation(true);
     this.#warned = false;
     try {
-      const first = await beginCreation(text, images, [cwd, model, mode, copy]);
+      const first = await beginCreation(text, images, [cwd, model, mode, copy, ...(conversation ? [conversation] : [])]);
       if (!first) {
         this.say("Could not save your message. Check other windows and available space.");
         return false;
       }
-      const receipt = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, copy, uuid: first.uuid });
+      const message = { cwd, text, images, model, mode, copy, uuid: first.uuid };
+      // An older server would leave out a field it does not know and begin without the conversation. It does not have this address.
+      const receipt = conversation
+        ? await this.call("POST", "/api/conversations", { ...message, conversation })
+        : await this.call("POST", "/api/threads", message);
       const id = receipt?.id;
       const uncertain = "Styr could not confirm delivery. Check the thread list before sending again.";
       if (typeof id !== "string" || !id.trim()) throw new Error(uncertain);

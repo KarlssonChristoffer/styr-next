@@ -12,6 +12,8 @@ export interface Thread {
   id: string;
   title: string;
   cwd: string;
+  /** Claude Code's id of the conversation, once it has begun. */
+  session?: string | null;
   model: string | null;
   mode: string | null;
   model_now: string | null;
@@ -33,6 +35,17 @@ export interface Thread {
   branch: string | null;
   /** Only `url` until GitHub has been asked. */
   pr: { url: string; number?: number; title?: string; state?: string; isDraft?: boolean; checks?: "running" | "passed" | "failed" | null } | null;
+}
+
+/** One the user has had in a folder outside Styr. */
+export interface Conversation {
+  id: string;
+  /** What the user first wrote, cut. Null when it could not be found. */
+  words: string | null;
+  started: number | null;
+  updated: number;
+  /** The thread that already goes on with it. */
+  thread: string | null;
 }
 
 interface Base {
