@@ -4,6 +4,7 @@
 mod common;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
@@ -41,20 +42,67 @@ impl Process {
     }
 }
 
-/// Ends what is left when a check fails, so a failure here leaves nothing running either.
-struct Owned(Vec<Process>);
+// A pidfd stays bound to the same process, even after its numeric PID is reused.
+// Stable Rust does not yet expose pidfds for arbitrary descendants.
+unsafe extern "C" {
+    fn pidfd_open(pid: i32, flags: u32) -> i32;
+    fn pidfd_send_signal(fd: i32, signal: i32, info: *const std::ffi::c_void, flags: u32) -> i32;
+}
 
-impl Drop for Owned {
-    fn drop(&mut self) {
-        for left in self.0.iter().filter(|p| p.runs()) {
-            signal("KILL", left.pid).ok();
+struct Pinned {
+    process: Process,
+    fd: OwnedFd,
+}
+
+impl Pinned {
+    fn child(process: Process, parent: u32) -> Result<Self> {
+        // SAFETY: integer arguments only. Open before validating the live parent and start time.
+        let raw = unsafe { pidfd_open(process.pid.try_into()?, 0) };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error()).context("cannot pin child for safe cleanup");
         }
+        // SAFETY: the successful call returned a new descriptor owned only here.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        ensure!(process.parent == parent && Process::find(process.pid) == Some(process), "unverified child {process:?} of {parent}");
+        Ok(Self { process, fd })
+    }
+
+    fn signal(&self, number: i32) -> Result<()> {
+        // SAFETY: the descriptor stays open for this call and a null info requests the default signal data.
+        if unsafe { pidfd_send_signal(self.fd.as_raw_fd(), number, std::ptr::null(), 0) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
     }
 }
 
-fn signal(name: &str, pid: u32) -> Result<()> {
-    ensure!(Command::new("kill").args([&format!("-{name}"), "--", &pid.to_string()]).status()?.success(), "kill -{name}");
-    Ok(())
+struct Owned(Vec<Pinned>);
+
+impl Owned {
+    fn watch(server: Process, parent: u32, children: impl FnOnce(&Process) -> Result<Vec<Process>>) -> Result<Self> {
+        let mut owned = Self(vec![Pinned::child(server, parent)?]);
+        let agents = children(&server)?;
+        ensure!(!agents.is_empty(), "no fake agent under {server:?}");
+        for agent in agents {
+            let child = Pinned::child(agent, server.pid)?;
+            owned.0[0].signal(0).context("server ended while checking its children")?;
+            owned.0.push(child);
+        }
+        Ok(owned)
+    }
+
+    fn remaining(&self) -> impl Iterator<Item = Process> + '_ {
+        self.0.iter().map(|child| child.process).filter(Process::runs)
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        for child in &self.0 {
+            // Already exited is normal. Never fall back to a numeric PID.
+            child.signal(9).ok();
+        }
+    }
 }
 
 async fn until<T>(what: &str, get: impl AsyncFn() -> Option<T>) -> Result<T> {
@@ -97,11 +145,16 @@ async fn own(dir: &Path) -> Result<()> {
     std::fs::rename(dir.join("server.new"), dir.join("server"))?;
     let how = until("told how to end", async || std::fs::read_to_string(dir.join("end")).ok().filter(|h| !h.is_empty())).await?;
     assert!(how != "panic", "fails as told");
+    // Stay alive so Linux parent death cannot hide a missing kill_on_drop.
+    let child = Process::find(server.id().context("missing server")?).context("server already gone")?;
+    drop(server);
+    let stopped = until("server drop", async || (!child.runs()).then_some(()));
+    tokio::time::timeout(Duration::from_secs(3), stopped).await.context("dropping the server handle did not stop it")??;
     Ok(())
 }
 
 /// Runs `own` in a process of its own, ends it with `end`, and checks that everything it started is gone.
-async fn nothing_is_left(test: &str, end: impl FnOnce(&Path, u32) -> Result<()>, ended: impl FnOnce(ExitStatus) -> bool) -> Result<()> {
+async fn nothing_is_left(test: &str, end: impl FnOnce(&Path, &Pinned) -> Result<()>, ended: impl FnOnce(ExitStatus) -> bool) -> Result<()> {
     if let Some(dir) = std::env::var_os(OWNER) {
         return own(Path::new(&dir)).await;
     }
@@ -119,40 +172,81 @@ async fn nothing_is_left(test: &str, end: impl FnOnce(&Path, u32) -> Result<()>,
         found = until("the owner is ready", ready) => Process::find(found?).context("the server has ended")?,
         status = owner.wait() => anyhow::bail!("the owner ended too early: {}", status?),
     };
-    // Owned signals surviving processes on drop, including when a later assertion fails.
-    ensure!(server.parent == pid, "test process {pid} is not the owner of {server:?}");
-    let agents = server.children()?;
-    ensure!(!agents.is_empty(), "no fake agent under {server:?}");
-    let owned = Owned([vec![server], agents].concat());
-
-    end(dir, pid)?;
+    let owned = Owned::watch(server, pid, Process::children)?;
+    let owner_ref = Pinned::child(Process::find(pid).context("owner ended")?, std::process::id())?;
+    end(dir, &owner_ref)?;
     let status = tokio::time::timeout(Duration::from_secs(15), owner.wait()).await.context("the owner goes on")??;
     ensure!(ended(status), "ended in another way: {status}");
-    let gone = until("all have ended", async || (!owned.0.iter().any(Process::runs)).then_some(()));
+    let gone = until("all have ended", async || owned.remaining().next().is_none().then_some(()));
     let gone = tokio::time::timeout(Duration::from_secs(5), gone).await;
-    let left: Vec<_> = owned.0.iter().filter(|p| p.runs()).collect();
-    ensure!(gone.is_ok() && left.is_empty(), "still running, the server first: {left:?} of {:?}", owned.0);
+    let left: Vec<_> = owned.remaining().collect();
+    ensure!(gone.is_ok() && left.is_empty(), "still running: {left:?}");
     Ok(())
 }
 
 #[tokio::test]
 async fn nothing_is_left_by_a_test_that_is_done() -> Result<()> {
-    let end = |dir: &Path, _| Ok(std::fs::write(dir.join("end"), "done")?);
+    let end = |dir: &Path, _: &Pinned| Ok(std::fs::write(dir.join("end"), "done")?);
     nothing_is_left("nothing_is_left_by_a_test_that_is_done", end, |s| s.success()).await
 }
 
 #[tokio::test]
 async fn nothing_is_left_by_a_test_that_fails() -> Result<()> {
-    let end = |dir: &Path, _| Ok(std::fs::write(dir.join("end"), "panic")?);
+    let end = |dir: &Path, _: &Pinned| Ok(std::fs::write(dir.join("end"), "panic")?);
     nothing_is_left("nothing_is_left_by_a_test_that_fails", end, |s| s.code() == Some(101)).await
 }
 
 #[tokio::test]
 async fn nothing_is_left_by_a_test_that_is_cancelled() -> Result<()> {
-    nothing_is_left("nothing_is_left_by_a_test_that_is_cancelled", |_, pid| signal("TERM", pid), |s| s.signal() == Some(15)).await
+    nothing_is_left("nothing_is_left_by_a_test_that_is_cancelled", |_, owner| owner.signal(15), |s| s.signal() == Some(15)).await
 }
 
 #[tokio::test]
 async fn nothing_is_left_by_a_test_that_is_killed() -> Result<()> {
-    nothing_is_left("nothing_is_left_by_a_test_that_is_killed", |_, pid| signal("KILL", pid), |s| s.signal() == Some(9)).await
+    nothing_is_left("nothing_is_left_by_a_test_that_is_killed", |_, owner| owner.signal(9), |s| s.signal() == Some(9)).await
+}
+
+/// No parent-death signal or server handle can help while this child is still held by the test.
+#[tokio::test]
+async fn cleanup_is_armed_before_agent_checks() -> Result<()> {
+    for empty in [true, false] {
+        let mut child = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn()?;
+        let server = Process::find(child.id().context("pid")?).context("missing child")?;
+        let result =
+            Owned::watch(server, std::process::id(), |_| if empty { Ok(vec![]) } else { anyhow::bail!("injected enumeration failure") });
+        ensure!(result.is_err());
+        let status = tokio::time::timeout(Duration::from_secs(3), child.wait()).await??;
+        ensure!(status.signal() == Some(9));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrong_parent_or_start_cannot_arm_cleanup() -> Result<()> {
+    let mut child = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn()?;
+    let server = Process::find(child.id().context("pid")?).context("missing child")?;
+    let unexpected = |_: &Process| -> Result<Vec<Process>> { panic!("ownership must be checked first") };
+    ensure!(Owned::watch(server, server.pid, unexpected).is_err());
+    let stale = Process { began: server.began + 1, ..server };
+    ensure!(Owned::watch(stale, std::process::id(), unexpected).is_err());
+    ensure!(server.runs());
+    child.kill().await?;
+    Ok(())
+}
+
+/// Model PID reuse without racing the kernel. Even if every saved numeric field now identifies a
+/// live replacement, cleanup must only use the original (already dead) process handle.
+#[tokio::test]
+async fn stale_handle_cannot_signal_a_replacement() -> Result<()> {
+    let mut original = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn()?;
+    let first = Process::find(original.id().context("pid")?).context("missing original")?;
+    let mut pinned = Pinned::child(first, std::process::id())?;
+    original.kill().await?;
+
+    let mut other = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn()?;
+    pinned.process = Process::find(other.id().context("pid")?).context("missing replacement")?;
+    drop(Owned(vec![pinned]));
+    ensure!(tokio::time::timeout(Duration::from_millis(150), other.wait()).await.is_err(), "replacement was stopped");
+    other.kill().await?;
+    Ok(())
 }
