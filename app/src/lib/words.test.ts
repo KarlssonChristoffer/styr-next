@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
 import type { AskItem, Thread, ToolItem } from "./types";
+import * as words from "./words";
 import { inCopy, outcome, project, answered, byNeed, inside, leave, limit, plain, rule, status, shelf, sum, took, tool, when } from "./words";
 
 const ran = (name: string, input: object) => ({ kind: "tool", name, input, status: "ok" }) as unknown as ToolItem;
@@ -11,6 +12,66 @@ test("several tools become one sentence", () => {
   expect(sum([...all, tested])).toBe("Edited x.ts");
   expect(outcome([...all, tested])).toBe("12 tester gick igenom");
   expect(sum([ran("Read", { file_path: "a/x.ts" }), ran("Read", { file_path: "a/x.ts" })])).toBe("Read x.ts");
+});
+
+const use = (id: string, status: ToolItem["status"], name = "Bash", input: object = { command: "npm test" }) =>
+  ({ ...ran(name, input), tool_id: id, status, output: "", ts: 1000, ended: status === "running" ? null : 9000 }) as ToolItem;
+
+test("a group claims only what finished", () => {
+  const edit = (id: string, status: ToolItem["status"]) => use(id, status, "Edit", { file_path: "/a/" + id + ".ts" });
+  expect(sum([edit("one", "ok"), edit("two", "failed"), use("b", "stopped"), use("c", "running")])).toBe("Edited one.ts");
+  expect(sum([use("a", "ok"), use("b", "failed"), use("c", "stopped")])).toBe("Ran a command");
+  // Nothing finished, so there is nothing to claim. The counts beside it say what happened.
+  expect(sum([edit("one", "failed"), use("b", "stopped"), use("c", "running")])).toBe("3 steps");
+  // Reading is worth telling when the edit after it never happened.
+  expect(sum([use("r", "ok", "Read", { file_path: "/a/r.ts" }), edit("one", "failed")])).toBe("Read r.ts");
+});
+
+test("a group counts each unfinished step once", () => {
+  const all = [use("a", "ok"), use("b", "failed"), use("c", "failed"), use("d", "stopped"), use("e", "running"), use("f", "running"), use("g", "running")];
+  const leave = new Map([["a", "you allowed"], ["c", "you denied"], ["f", "waiting for you"], ["g", "you denied"]]);
+  expect(words.tally(all, leave)).toEqual({ allowed: 1, denied: 2, waiting: 1, failed: 1, stopped: 1, running: 1 });
+});
+
+test("a tool line says it happened only when it did", () => {
+  const verb = (status: ToolItem["status"], leave?: string, name?: string) => words.verb(use("a", status, name), leave);
+  expect(verb("ok")).toBe("Ran");
+  expect(verb("ok", "you allowed")).toBe("Ran");
+  expect(verb("running")).toBe("Running");
+  expect(verb("running", "you allowed")).toBe("Running");
+  for (const [status, leave] of [["running", "waiting for you"], ["running", "you denied"], ["failed", "you denied"], ["stopped", "you denied"], ["stopped", ""], ["stopped", "you allowed"], ["failed", ""]] as const) {
+    expect(verb(status, leave)).toBe("Run");
+    expect(verb(status, leave, "Edit")).toBe("Edit");
+    expect(verb(status, leave, "Write")).toBe("Write");
+  }
+  // The agent's own description needs no verb.
+  expect(words.verb(use("a", "stopped", "Bash", { command: "npm test", description: "Kör testerna" }))).toBe("");
+});
+
+test("an opened line without output does not call an unfinished tool done", () => {
+  expect(words.silent(use("a", "ok"))).toBe("Done. No output.");
+  expect(words.silent(use("a", "failed"))).toBe("Failed. No output.");
+  expect(words.silent(use("a", "stopped"))).toBe("Stopped before completion");
+  expect(words.silent(use("a", "stopped"), "you denied")).toBe("Not run");
+  expect(words.silent(use("a", "failed"), "you denied")).toBe("Not run");
+  expect(words.silent(use("a", "running"))).toBe("");
+});
+
+test("time that can include waiting for the user is not shown as the tool's", () => {
+  const ask = (ts: number, tool_id: string | null) => ({ ...request("permission", "gone"), ts, tool_id });
+  const tool = use("a", "stopped");
+  const time = (...others: (AskItem | ToolItem)[]) => words.lasted(tool, words.waits([tool, ...others]));
+  expect(time()).toBe("8 s");
+  expect(time(ask(1000, "a"))).toBe("");
+  // Another tool's question can hold this one up, as can one from inside a subagent.
+  expect(time(ask(5000, "b"))).toBe("");
+  expect(time(ask(5000, null))).toBe("");
+  // The question came first, and its tool was still open when this one was sent.
+  expect(time(ask(500, "b"), { ...use("b", "ok"), ts: 400, ended: 7000 })).toBe("");
+  expect(time(ask(500, "b"), { ...use("b", "ok"), ts: 400, ended: 900 })).toBe("8 s");
+  expect(time(ask(9500, "b"))).toBe("8 s");
+  expect(words.lasted({ ...tool, ended: 4000 }, [])).toBe("");
+  expect(words.lasted({ ...tool, ended: null }, [])).toBe("");
 });
 
 test("a tool nobody taught it about still gets a line", () => {
@@ -89,6 +150,14 @@ test("permission history reports only confirmed decisions", () => {
   expect(answered(request("permission", "allowed", allow))).toBe("You allowed ls");
   expect(answered(request("permission", "allowed", thread))).toBe("You allowed ls for this thread");
   expect(answered(request("permission", "gone", thread))).toContain("Allow in this thread");
+});
+
+test("a written refusal names the command when no tool row does", () => {
+  const no = request("permission", "denied", reply);
+  expect(answered(no, true)).toBe("You denied ls and replied: Nej, behåll ÅÄÖ!");
+  expect(answered({ ...no, tool: "Edit", input: { file_path: "/a/x.ts" } }, true)).toBe("You denied x.ts and replied: Nej, behåll ÅÄÖ!");
+  expect(answered({ ...no, input: {} }, true)).toBe("You denied Bash and replied: Nej, behåll ÅÄÖ!");
+  expect(answered(request("permission", "denied", deny), true)).toBe("You denied ls");
 });
 
 test("unconfirmed delivery preserves the attempted choice or the original words", () => {

@@ -41,6 +41,78 @@ const unconfirmed = ["allow", "allow_thread", "deny"].flatMap((choice, i) => {
   ];
 });
 
+// Each group is separated by a text. Only what finished may be told as done.
+const labels = (() => {
+  const all = [];
+  let ts = now - 600000;
+  const add = item => all.push({ id: all.length + 1, ts, ...item });
+  // The groups do not overlap in time, so one question cannot explain another group's missing time.
+  const say = text => (ts += 20000) && add({ kind: "text", done: true, text });
+  const tool = (tool_id, status, name, input, output = "") => add({ kind: "tool", tool_id, status, name, input, output,
+    images: [], inside: null, steps: 0, ended: status === "running" ? null : ts + 8000 });
+  const ask = (tool_id, status, answer, command = "npm test") => add({ kind: "ask", request: "r" + all.length, tool_id, status, what: "permission", tool: "Bash",
+    input: { command }, rules: [], reason: null, answer: answer && { message: null, answers: null, ...answer } });
+  const run = { command: "npm test" }, edit = { file_path: "/tmp/styr-next/app.ts", old_string: "a", new_string: "b" };
+  say("Denied command"); tool("t1", "failed", "Bash", run); ask("t1", "denied", { choice: "deny" });
+  say("Denied edit"); tool("t2", "failed", "Edit", edit); ask("t2", "denied", { choice: "deny" });
+  say("Stopped while asking"); tool("t3", "stopped", "Bash", run); ask("t3", "denied", null);
+  say("Stopped while running"); tool("t4", "stopped", "Bash", run);
+  say("Failed edit"); tool("t5", "failed", "Edit", edit, "No match");
+  say("Mixed group"); tool("t6", "ok", "Read", { file_path: "/tmp/styr-next/kept.ts" });
+  tool("t7", "failed", "Edit", edit); ask("t7", "denied", { choice: "deny" }); tool("t8", "stopped", "Bash", run);
+  say("Unfinished group"); tool("t9", "failed", "Edit", edit); ask("t9", "denied", { choice: "deny" }); tool("t10", "stopped", "Bash", run);
+  say("Refusal alone"); ask(null, "denied", { choice: "deny", message: "Nej, vänta" }, "git fetch");
+  say("Refusal with its tool"); tool("t11", "failed", "Bash", run); ask("t11", "denied", { choice: "deny", message: "Inte nu" });
+  say("Finished command"); tool("t12", "ok", "Bash", run);
+  say("Pending command"); tool("t13", "running", "Bash", run); ask("t13", "open", null);
+  return all;
+})();
+
+async function toolLabels(page) {
+  page.setDefaultTimeout(20000);
+  await page.routeWebSocket("**/ws", ws => ws.onMessage(() => ws.send(JSON.stringify({ t: "hello" }))));
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/state") return route.fulfill({ json: { threads: [threads[0]], folders: [], decision_ids: 1, claude: true } });
+    if (url.pathname === "/api/threads/review") return route.fulfill({ json: { rev: 1, items: labels } });
+    if (url.pathname.startsWith("/api/")) return route.fulfill({ json: {} });
+    if (url.origin !== "http://127.0.0.1:1430") return route.abort();
+    return route.fulfill({ path: path.join("app/dist", url.pathname === "/" ? "index.html" : url.pathname) });
+  });
+  await page.goto("http://127.0.0.1:1430/#port=1430&token=fixture");
+  await page.locator("nav .thread").first().click();
+  await page.locator(".row.answer").first().waitFor();
+  const after = text => page.locator(".row.answer").filter({ hasText: text }).locator("xpath=following-sibling::*[1]");
+  const plain = text => text.replace(/\s+/g, " ").trim();
+  const said = {};
+  for (const { text } of labels.filter(i => i.kind === "text")) {
+    const row = after(text);
+    said[text] = plain(await row.innerText());
+    const line = row.locator("button").first();
+    if (!await line.count()) continue;
+    await line.click();
+    said[text + ", opened"] = plain(await row.innerText()).slice(said[text].length).trim();
+    if (!/group/.test(text)) await line.click();
+  }
+  const size = "+1 −1";
+  assert.deepEqual(said, {
+    "Denied command": "Run npm test · you denied", "Denied command, opened": "npm test Not run",
+    "Denied edit": `Edit app.ts ${size} · you denied`, "Denied edit, opened": "app.ts - a + b",
+    "Stopped while asking": "Run npm test · stopped", "Stopped while asking, opened": "npm test Stopped before completion",
+    "Stopped while running": "Run npm test · stopped · 8 s", "Stopped while running, opened": "npm test Stopped before completion",
+    "Failed edit": `Edit app.ts ${size} · failed · 8 s`, "Failed edit, opened": "app.ts - a + b No match",
+    "Mixed group": "Read kept.ts · you denied 1 · 1 stopped",
+    "Mixed group, opened": `Read kept.ts Edit app.ts ${size} · you denied Run npm test · stopped`,
+    "Unfinished group": "2 steps · you denied 1 · 1 stopped",
+    "Unfinished group, opened": `Edit app.ts ${size} · you denied Run npm test · stopped`,
+    "Refusal alone": "You denied git fetch and replied: Nej, vänta",
+    "Refusal with its tool": "Run npm test · you denied", "Refusal with its tool, opened": "npm test Not run",
+    "Finished command": "Ran npm test · 8 s", "Finished command, opened": "npm test Done. No output.",
+    "Pending command": "Run npm test · waiting for you", "Pending command, opened": "npm test",
+  });
+  if (process.env.SHOTS) await page.screenshot({ path: process.env.SHOTS + "-labels.png" });
+}
+
 async function probe(page, name) {
   const answers = [];
   page.on("request", r => {
@@ -167,7 +239,11 @@ async function probe(page, name) {
   for (const [name, engine] of Object.entries({ firefox, chrome: chromium, webkit })) {
     if (process.argv[2] === "chrome" && name !== "chrome") continue;
     const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
-    try { await probe(await browser.newPage(), name); }
+    try {
+      await probe(await browser.newPage(), name);
+      await toolLabels(await browser.newPage());
+      console.log(name, "tool labels claim only what finished");
+    }
     finally { await browser.close(); }
   }
 })();

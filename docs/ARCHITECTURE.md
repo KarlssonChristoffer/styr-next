@@ -48,6 +48,8 @@ The optional SQLite benchmark uses synthetic data. Run `cargo test --release --l
 
 When an ask is gone, a saved answer records an attempt only. Show the choice or original reply with unconfirmed delivery and omit the decision on the tool row. Without an answer the question simply expired. A denied request without an answer still represents Stop. For a question explicitly declined through the API, show the supplied message verbatim or indicate that the user declined to answer. See app/src/lib/words.test.ts and tests/approval-style.test.cjs.
 
+A tool row uses the past tense only for a tool that finished, and the present only while it runs. Pending, denied, stopped and failed tools use the neutral form (“Run npm test · you denied”), because the engine's error alone does not tell whether anything happened. A collapsed group describes its finished steps and counts the others by state. If none finished it says how many steps there were. No question records when it was answered, so a tool row omits its time whenever a question could have been waiting during it, including one from another tool or a subagent. A written refusal names its command when no tool row does.
+
 ## Reading the window
 <!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/take-back.test.cjs -->
 
@@ -105,7 +107,7 @@ All four probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebK
 
 - `window` covers SSH selection, draft recovery, withdrawal across thread switches, layout, search and permission decisions.
 - `read-thread` checks the unread list, scroll position, navigation to the next question and live completion.
-- `approval-style` checks permission controls, keyboard focus and status placement at three widths. The decision panel reserves room for its heading and controls. Long commands scroll inside the panel. Keep outer scrolling available for oversized controls or permission explanations. See `tools/preview/decisions.test.cjs` for the two-button layout.
+- `approval-style` checks permission controls, keyboard focus and status placement at three widths. The decision panel reserves room for its heading and controls. Long commands scroll inside the panel. Keep outer scrolling available for oversized controls or permission explanations. See `tools/preview/decisions.test.cjs` for the two-button layout. It also reads the label of every unfinished kind of tool, alone and in groups, collapsed and opened.
 - `take-back` checks competing notices and two confirmed withdrawals before the corresponding WebSocket removals.
 
 Set `SHOTS` to a temporary file prefix for Chrome screenshots of the window fixtures and approval views in all three engines.

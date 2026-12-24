@@ -4,7 +4,7 @@
   import { styr } from "../lib/styr.svelte";
   import type { AskItem, Item, Thread, ToolItem, UserItem } from "../lib/types";
   import { keepsList } from "../lib/steps";
-  import { ago, GO_ON, leave as decisionLabel, plain, took } from "../lib/words";
+  import { ago, GO_ON, leave as decisionLabel, plain, took, waits } from "../lib/words";
   import Answered from "./Answered.svelte";
   import Icon from "./Icon.svelte";
   import Mine from "./Mine.svelte";
@@ -18,11 +18,12 @@
   type Row = { key: number; item: Exclude<Item, ToolItem> } | { key: number; tools: ToolItem[] };
   /** How many rows a long thread shows before asking for more. */
   let most = $state(120);
+  const ran = $derived(new Set((items ?? []).map((i) => (i.kind === "tool" ? i.tool_id : ""))));
+  const waited = $derived(waits(items ?? []));
   const rows = $derived.by(() => {
     const all: Row[] = [];
     // Messages the agent has not read yet stay last, whatever it does meanwhile.
     const waiting: Row[] = [];
-    const ran = new Set((items ?? []).map((i) => (i.kind === "tool" ? i.tool_id : "")));
     for (const item of items ?? []) {
       const last = all.at(-1);
       if (item.kind === "tool" && keepsList(item)) continue;
@@ -157,7 +158,7 @@
       {#if rows.length > shown.length}<button class="btn quiet older" onclick={older}>Show earlier messages</button>{/if}
       {#each shown as row, i (row.key)}
         {#if "tools" in row}
-          <div class="row tools"><Tools items={row.tools} {leave} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
+          <div class="row tools"><Tools items={row.tools} {leave} {waited} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
         {:else if row.item.kind === "user"}
           {const m = $derived(row.item)}
           <div class="row mine" data-key={row.key}>
@@ -179,7 +180,7 @@
             {/if}
             <Reply text={row.item.text} done={row.item.done} /></div>
         {:else if row.item.kind === "ask"}
-          <div class="row"><Answered ask={row.item} /></div>
+          <div class="row"><Answered ask={row.item} alone={!ran.has(row.item.tool_id ?? "-")} /></div>
         {:else if row.item.kind === "note"}
           <p class="row note">{row.item.text}</p>
         {:else}
