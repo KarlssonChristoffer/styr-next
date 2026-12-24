@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { forgetSaved, remember, restore } from "./outbox";
 import type { Outgoing } from "./styr.svelte";
 
-const CHECK_FIRST = "Kontrollera tråden innan du försöker igen";
+const CHECK_FIRST = "Check the thread before trying again";
 const said = (uuid: string, text = uuid): Outgoing => ({ uuid, text, images: [], error: null });
 
 /** Like a browser's: entries are own keys, and do not come back in the order they were written. */

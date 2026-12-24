@@ -5,11 +5,9 @@ export interface Said {
   now: string;
   done: string;
   what: string;
-  /** `what` when it is done, where that is said in another way. */
-  did?: string;
   /** `what` is code or a file name. */
   code?: boolean;
-  /** For summing up several: "läste 3 filer". */
+  /** For summing up several: "read 3 files". */
   group: "read" | "edit" | "run" | "search" | "web" | "agent" | "other";
 }
 
@@ -35,13 +33,7 @@ const line = (s: unknown) => String(s ?? "").trim().split("\n")[0];
 /** A command's first line, without the walk to its folder that agents begin with. */
 export const command = (c: string) => line(c.replace(/^\s*cd\s+("[^"]*"|'[^']*'|\S+)\s*(&&|;)\s*/, ""));
 
-const PAST: Record<string, string> = { Kör: "Körde", Bygg: "Byggde", Läs: "Läste", Sök: "Sökte", Skriv: "Skrev", Gör: "Gjorde", Ta: "Tog", Lägg: "Lade", Byt: "Bytte", Slå: "Slog" };
-/** "Kör testerna" → "Körde testerna". Agents say what a command is for as an order. Other words are left as they are. */
-export function past(said: string): string {
-  return said.replace(/^[A-ZÅÄÖ][a-zåäö]+(?= )/, (w) => PAST[w] ?? (/[a-zåäö]{2}a$/.test(w) ? `${w}de` : w));
-}
-
-/** The last thing a command said, when it is short enough to be its result: "12 tester gick igenom". */
+/** The last thing a command said, when it is short enough to be its result: "12 tests passed". */
 export function result(t: ToolItem): string {
   if (t.status !== "ok" || !t.output || !/^(Bash|PowerShell)$/.test(t.name)) return "";
   const last = t.output.trim().split("\n").at(-1)?.trim() ?? "";
@@ -54,48 +46,48 @@ export function tool(name: string, input: Json = {}): Said {
     case "Bash":
     case "PowerShell":
       return input?.description
-        ? { now: "", done: "", what: line(input.description), did: past(line(input.description)), group: "run" }
-        : { now: "Kör", done: "Körde", what: command(String(input?.command ?? "")), code: true, group: "run" };
+        ? { now: "", done: "", what: line(input.description), group: "run" }
+        : { now: "Running", done: "Ran", what: command(String(input?.command ?? "")), code: true, group: "run" };
     case "BashOutput":
     case "TaskOutput":
     case "Monitor":
-      return { now: "Väntar på ett kommando", done: "Läste av ett kommando", what: "", group: "run" };
+      return { now: "Waiting for a command", done: "Checked command output", what: "", group: "run" };
     case "Read":
-      return { now: "Läser", done: "Läste", what: file, code: true, group: "read" };
+      return { now: "Reading", done: "Read", what: file, code: true, group: "read" };
     case "Edit":
     case "MultiEdit":
     case "NotebookEdit":
-      return { now: "Ändrar", done: "Ändrade", what: file, code: true, group: "edit" };
+      return { now: "Editing", done: "Edited", what: file, code: true, group: "edit" };
     case "Write":
-      return { now: "Skriver", done: "Skrev", what: file, code: true, group: "edit" };
+      return { now: "Writing", done: "Wrote", what: file, code: true, group: "edit" };
     case "Grep":
-      return { now: "Söker efter", done: "Sökte efter", what: line(input?.pattern), code: true, group: "search" };
+      return { now: "Searching for", done: "Searched for", what: line(input?.pattern), code: true, group: "search" };
     case "Glob":
-      return { now: "Letar efter filer", done: "Letade efter filer", what: line(input?.pattern), code: true, group: "search" };
+      return { now: "Finding files", done: "Looked for files", what: line(input?.pattern), code: true, group: "search" };
     case "LS":
-      return { now: "Tittar i", done: "Tittade i", what: file, code: true, group: "read" };
+      return { now: "Browsing", done: "Browsed", what: file, code: true, group: "read" };
     case "WebSearch":
-      return { now: "Söker på nätet efter", done: "Sökte på nätet efter", what: line(input?.query), group: "web" };
+      return { now: "Searching the web for", done: "Searched the web for", what: line(input?.query), group: "web" };
     case "WebFetch":
-      return { now: "Läser webbsidan", done: "Läste webbsidan", what: host(input?.url), group: "web" };
+      return { now: "Reading page", done: "Read page", what: host(input?.url), group: "web" };
     case "Task":
     case "Agent":
-      return { now: "En medhjälpare arbetar med", done: "En medhjälpare arbetade med", what: line(input?.description), group: "agent" };
+      return { now: "Subagent working on", done: "Subagent worked on", what: line(input?.description), group: "agent" };
     case "Skill":
-      return { now: "Använder", done: "Använde", what: `/${line(input?.skill ?? input?.command)}`, code: true, group: "other" };
+      return { now: "Using", done: "Used", what: `/${line(input?.skill ?? input?.command)}`, code: true, group: "other" };
     case "TodoWrite":
     case "TaskCreate":
     case "TaskUpdate":
     case "TaskList":
-      return { now: "Uppdaterar sin lista", done: "Uppdaterade sin lista", what: line(input?.subject), group: "other" };
+      return { now: "Updating tasks", done: "Updated tasks", what: line(input?.subject), group: "other" };
     case "ToolSearch":
-      return { now: "Letar fram ett verktyg", done: "Letade fram ett verktyg", what: "", group: "other" };
+      return { now: "Finding a tool", done: "Looked for a tool", what: "", group: "other" };
     case "EnterWorktree":
-      return { now: "Gör en egen arbetskopia", done: "Gjorde en egen arbetskopia", what: line(input?.name), group: "other" };
+      return { now: "Creating a worktree", done: "Created a worktree", what: line(input?.name), group: "other" };
   }
   const mcp = /^mcp__(.+?)__(.+)$/.exec(name);
-  if (mcp) return { now: "Använder", done: "Använde", what: `${mcp[2].replaceAll("_", " ")} (${mcp[1].replaceAll("_", " ")})`, group: "other" };
-  return { now: "Använder", done: "Använde", what: name, group: "other" };
+  if (mcp) return { now: "Using", done: "Used", what: `${mcp[2].replaceAll("_", " ")} (${mcp[1].replaceAll("_", " ")})`, group: "other" };
+  return { now: "Using", done: "Used", what: name, group: "other" };
 }
 
 function host(url: unknown) {
@@ -110,21 +102,21 @@ function host(url: unknown) {
 export function doing(a: Activity): { text: string; what: string; code?: boolean } {
   switch (a.phase) {
     case "starting":
-      return { text: "Startar Claude Code", what: "" };
+      return { text: "Starting Claude Code", what: "" };
     case "writing":
-      return { text: "Skriver", what: "" };
+      return { text: "Writing", what: "" };
     case "tool": {
       const t = tool(a.tool?.name ?? "", a.tool?.input);
       return { text: t.now, what: t.what, code: t.code };
     }
     case "compacting":
-      return { text: "Kortar ner det långa samtalet", what: "" };
+      return { text: "Compacting conversation", what: "" };
     case "retrying":
-      return { text: "Anthropic svarar inte. Försöker igen", what: a.tool?.attempt ? `(${a.tool.attempt} av ${a.tool.of ?? "?"})` : "" };
+      return { text: "Anthropic is not responding. Retrying", what: a.tool?.attempt ? `(${a.tool.attempt} of ${a.tool.of ?? "?"})` : "" };
     case "stopping":
-      return { text: "Stoppar", what: "" };
+      return { text: "Stopping", what: "" };
     default:
-      return { text: "Tänker", what: "" };
+      return { text: "Thinking", what: "" };
   }
 }
 
@@ -136,7 +128,7 @@ export function outcome(tools: ToolItem[]): string {
   return last ? result(last) : "";
 }
 
-/** "Ändrade app.ts och körde 2 kommandon". What it looked at on the way is left out when it did something. */
+/** "Edited app.ts and ran 2 commands". What it looked at on the way is left out when it did something. */
 export function sum(all: ToolItem[]): string {
   const group = (t: ToolItem) => tool(t.name, t.input).group;
   const did = all.filter((t) => !["read", "search"].includes(group(t)));
@@ -150,63 +142,63 @@ export function sum(all: ToolItem[]): string {
   const parts: string[] = [];
   for (const [group, list] of by) {
     const f = files(list);
-    if (group === "read") parts.push(count(f.length, `läste ${f[0]}`, "läste # filer"));
-    if (group === "edit") parts.push(count(f.length, `ändrade ${f[0]}`, "ändrade # filer"));
-    if (group === "run") parts.push(count(list.length, "körde ett kommando", "körde # kommandon"));
-    if (group === "search") parts.push(count(list.length, "sökte i koden", "sökte # gånger i koden"));
-    if (group === "web") parts.push("tittade på nätet");
-    if (group === "agent") parts.push(count(list.length, "tog hjälp av en medhjälpare", "tog hjälp av # medhjälpare"));
-    if (group === "other") parts.push(count(list.length, "använde ett verktyg", "använde # verktyg"));
+    if (group === "read") parts.push(count(f.length, `read ${f[0]}`, "read # files"));
+    if (group === "edit") parts.push(count(f.length, `edited ${f[0]}`, "edited # files"));
+    if (group === "run") parts.push(count(list.length, "ran a command", "ran # commands"));
+    if (group === "search") parts.push(count(list.length, "searched the code", "searched the code # times"));
+    if (group === "web") parts.push("searched the web");
+    if (group === "agent") parts.push(count(list.length, "used a subagent", "used # subagents"));
+    if (group === "other") parts.push(count(list.length, "used a tool", "used # tools"));
   }
   // A result says more than how many commands it took.
-  if (parts.length > 1 && outcome(all)) parts.splice(0, parts.length, ...parts.filter((p) => !/^körde /.test(p)));
-  const text = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} och ${parts.at(-1)}` : (parts[0] ?? "");
+  if (parts.length > 1 && outcome(all)) parts.splice(0, parts.length, ...parts.filter((p) => !/^ran /.test(p)));
+  const text = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : (parts[0] ?? "");
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 /** What an answered question left behind, in one line. */
 export function answered(a: AskItem): string {
   const stopped = a.status === "denied" && !a.answer;
-  if (a.what === "question") return stopped ? "Du stoppade innan du svarade" : a.status === "gone" ? "Agenten väntar inte längre på svaret" : "";
+  if (a.what === "question") return stopped ? "You stopped before answering" : a.status === "gone" ? "The agent no longer needs an answer" : "";
   if (a.what === "plan") {
-    if (a.status === "allowed") return "Du godkände den";
-    if (a.status === "gone") return "Agenten väntar inte längre på svaret";
-    if (stopped) return "Du stoppade innan du svarade";
-    return a.answer?.message ? `Du ville ändra: ${a.answer.message}` : "Du sa nej till den";
+    if (a.status === "allowed") return "You approved the plan";
+    if (a.status === "gone") return "The agent no longer needs an answer";
+    if (stopped) return "You stopped before answering";
+    return a.answer?.message ? `You requested changes: ${a.answer.message}` : "You rejected the plan";
   }
-  if (stopped) return `Du stoppade innan du svarade om ${tool(a.tool, a.input).what || a.tool}`;
+  if (stopped) return `You stopped before answering about ${tool(a.tool, a.input).what || a.tool}`;
   const t = tool(a.tool, a.input);
   const what = t.what || a.tool;
-  if (a.status === "allowed") return a.answer?.choice === "allow_thread" ? `Du tillät ${what}, även framöver i tråden` : `Du tillät ${what}`;
-  if (a.status === "denied") return a.answer?.message ? `Du svarade: ${a.answer.message}` : `Du nekade ${what}`;
-  return `Agenten väntar inte längre på svar om ${what}`;
+  if (a.status === "allowed") return a.answer?.choice === "allow_thread" ? `You allowed ${what} for this thread` : `You allowed ${what}`;
+  if (a.status === "denied") return a.answer?.message ? `You replied: ${a.answer.message}` : `You denied ${what}`;
+  return `The agent no longer needs an answer about ${what}`;
 }
 
-/** What "tillåt i den här tråden" would let through, as Claude Code itself puts it. */
+/** What "allow in this thread" would let through, as Claude Code itself puts it. */
 export function rule(rules: Json[]): string {
   const parts = rules.flatMap((r) => {
     if (r.type === "addRules") return (r.rules ?? []).map((x: Json) => {
       const c = x.ruleContent && String(x.ruleContent);
-      if (!c) return `allt med ${x.toolName}`;
-      if (/^(Bash|PowerShell)$/.test(x.toolName)) return /:?\*$/.test(c) ? `alla kommandon som börjar med ${c.replace(/\s*:?\*$/, "")}` : `kommandot ${c}`;
+      if (!c) return `any use of ${x.toolName}`;
+      if (/^(Bash|PowerShell)$/.test(x.toolName)) return /:?\*$/.test(c) ? `all commands starting with ${c.replace(/\s*:?\*$/, "")}` : `the command ${c}`;
       const where = c.replace(/^\/\/(\w)\//, "$1:/");
-      if (x.toolName === "Read") return `läsa ${where}`;
-      if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(x.toolName)) return `ändra ${where}`;
-      if (x.toolName === "WebFetch") return `läsa webbsidor på ${c.replace(/^domain:/, "")}`;
-      return `${x.toolName} med ${c}`;
+      if (x.toolName === "Read") return `read ${where}`;
+      if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(x.toolName)) return `edit ${where}`;
+      if (x.toolName === "WebFetch") return `read pages on ${c.replace(/^domain:/, "")}`;
+      return `${x.toolName} with ${c}`;
     });
-    if (r.type === "addDirectories") return (r.directories ?? []).map((d: string) => `mappen ${d}`);
-    if (r.type === "setMode") return ["alla filändringar"];
+    if (r.type === "addDirectories") return (r.directories ?? []).map((d: string) => `folder ${d}`);
+    if (r.type === "setMode") return ["all file edits"];
     return [];
   });
   return parts.join(", ");
 }
 
 export const MODES: Record<string, { name: string; about: string }> = {
-  default: { name: "Fråga först", about: "Frågar innan den ändrar filer eller kör kommandon" },
-  acceptEdits: { name: "Ändra filer fritt", about: "Ändrar filer utan att fråga, men frågar om kommandon" },
-  auto: { name: "Kör själv", about: "Frågar bara när något ser riskabelt ut" },
-  plan: { name: "Planera först", about: "Läser och skriver en plan som du godkänner" },
+  default: { name: "Ask first", about: "Ask before editing files or running commands" },
+  acceptEdits: { name: "Allow edits", about: "Edit files without asking. Ask before running commands." },
+  auto: { name: "Auto", about: "Ask only when something looks risky" },
+  plan: { name: "Plan first", about: "Read files and draft a plan for your approval" },
 };
 
 /** Where a thread belongs in the list. */
@@ -223,70 +215,70 @@ export function byNeed(a: Thread, b: Thread): number {
 }
 
 /** How the tests on a pull request stand. */
-export const TESTS: Record<string, string> = { running: "Testerna körs", passed: "Testerna är gröna", failed: "Testerna misslyckades" };
+export const TESTS: Record<string, string> = { running: "Tests running", passed: "Tests passed", failed: "Tests failed" };
 
 export function status(t: Thread): string {
   if (t.state === "needs_you") return wants(t);
   if (t.state === "failed") return cause(t.error ?? "");
   if (t.state === "working") {
-    const d = t.activity ? doing(t.activity) : { text: "Arbetar", what: "" };
+    const d = t.activity ? doing(t.activity) : { text: "Working", what: "" };
     return `${d.text} ${d.what}`.trim();
   }
-  if (t.unsent) return t.unsent > 1 ? `${t.unsent} oskickade meddelanden` : "Ett oskickat meddelande";
+  if (t.unsent) return t.unsent > 1 ? `${t.unsent} unsent messages` : "One unsent message";
   if (t.question && !t.archived) return t.question;
-  if (t.unread) return "Svar att läsa";
-  return t.archived || t.pr?.state !== "OPEN" ? (t.pr?.state === "MERGED" ? "Inlagd" : "") : (TESTS[t.pr.checks ?? ""] ?? "Pull request öppen");
+  if (t.unread) return "Unread reply";
+  return t.archived || t.pr?.state !== "OPEN" ? (t.pr?.state === "MERGED" ? "Merged" : "") : (TESTS[t.pr.checks ?? ""] ?? "Open pull request");
 }
 
 /** What an agent waits for, in the list and in a notification. */
 export function wants(t: Thread): string {
   const w = t.wants;
-  if (w?.what === "question") return w.text || "En fråga till dig";
-  if (w?.what === "plan") return "Plan att godkänna";
+  if (w?.what === "question") return w.text || "Question for you";
+  if (w?.what === "plan") return "Review plan";
   if (w?.what === "permission") {
-    if (/^(Edit|MultiEdit|Write|NotebookEdit)$/.test(w.tool)) return `Ändra ${base(w.text)}?`;
-    return `${w.tool === "WebFetch" ? "Läsa " : ""}${w.text.replace(/[.?]$/, "")}?`;
+    if (/^(Edit|MultiEdit|Write|NotebookEdit)$/.test(w.tool)) return `Edit ${base(w.text)}?`;
+    return `${w.tool === "WebFetch" ? "Read " : ""}${w.text.replace(/[.?]$/, "")}?`;
   }
-  return "Väntar på ditt svar";
+  return "Waiting for your reply";
 }
 
 /** What went wrong, for someone who has not read Anthropic's error codes. */
 export function plain(raw: string): string {
   const has = (r: RegExp) => r.test(raw);
-  if (has(/\b529\b|overloaded/i)) return "Claude är överbelastat just nu. Det du skrev är kvar, så försök igen om en stund.";
-  if (has(/usage limit|limit reached|hit your .*limit|\b429\b|rate.?limit/i)) return "Gränsen i din Claude-plan är nådd för tillfället.";
-  if (has(/\b401\b|authenticat|log ?in|oauth|api key/i)) return "Claude Code är inte inloggat. Kör claude i en terminal, logga in och försök igen.";
-  if (has(/prompt is too long|context.*(limit|window)/i)) return "Samtalet har blivit för långt. Skriv /compact för att korta ner det, eller börja en ny tråd.";
-  if (has(/ENOTFOUND|ECONN|ETIMEDOUT|network|connection|fetch failed/i)) return "Ingen kontakt med Anthropic. Kolla nätet och försök igen.";
-  if (has(/API Error: 5\d\d|\b50[0-4]\b/i)) return "Något är fel hos Anthropic just nu. Försök igen om en stund.";
-  if (has(/stängdes oväntat/)) return "Claude Code stängdes mitt i arbetet. Tråden är kvar och kan fortsätta.";
+  if (has(/\b529\b|overloaded/i)) return "Claude is overloaded. Your message is saved. Try again shortly.";
+  if (has(/usage limit|limit reached|hit your .*limit|\b429\b|rate.?limit/i)) return "You reached your Claude usage limit.";
+  if (has(/\b401\b|authenticat|log ?in|oauth|api key/i)) return "Claude Code is not signed in. Run claude in a terminal, sign in and try again.";
+  if (has(/prompt is too long|context.*(limit|window)/i)) return "This conversation is too long. Type /compact to shorten it or start a new thread.";
+  if (has(/ENOTFOUND|ECONN|ETIMEDOUT|network|connection|fetch failed/i)) return "Cannot reach Anthropic. Check your connection and try again.";
+  if (has(/API Error: 5\d\d|\b50[0-4]\b/i)) return "Anthropic is having trouble. Try again shortly.";
+  if (has(/stängdes oväntat|exited unexpectedly/i)) return "Claude Code closed unexpectedly. You can resume this thread.";
   return "";
 }
 
 /** The same in a few words, for the list. */
 function cause(raw: string): string {
   const said = plain(raw);
-  if (/överbelastat/.test(said)) return "Claude är överbelastat";
-  if (/plan är nådd/.test(said)) return "Gränsen är nådd";
-  if (/inloggat/.test(said)) return "Inte inloggat";
-  if (/för långt/.test(said)) return "Samtalet är för långt";
-  if (/Ingen kontakt/.test(said)) return "Ingen kontakt med Anthropic";
-  if (/stängdes/.test(said)) return "Claude Code stängdes";
-  return "Avbröts av ett fel";
+  if (/overloaded/.test(said)) return "Claude is overloaded";
+  if (/usage limit/.test(said)) return "Usage limit reached";
+  if (/signed in/.test(said)) return "Not signed in";
+  if (/too long/.test(said)) return "Conversation too long";
+  if (/Cannot reach/.test(said)) return "Cannot reach Anthropic";
+  if (/closed/.test(said)) return "Claude Code closed";
+  return "Stopped by an error";
 }
 
-/** Sent by "Försök igen". Shown as what the user did, not as words they never wrote. */
-export const GO_ON = "Fortsätt där du var.";
+/** Sent by "Try again". Shown as what the user did, not as words they never wrote. */
+export const GO_ON = "Continue where you left off.";
 
 /** A line about Claude's limits, only when one is close or reached. */
 export function limit(l: Json, now = Date.now()): string {
   if (!l?.resetsAt || l.resetsAt * 1000 < now || (l.status === "allowed" && !(l.utilization >= 0.75))) return "";
-  const which = l.rateLimitType === "five_hour" ? "5-timmarsgräns" : "veckogräns";
+  const which = l.rateLimitType === "five_hour" ? "5-hour" : "weekly";
   const at = new Date(l.resetsAt * 1000);
-  const clock = at.toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" });
-  const back = at.getTime() - now < 86_400_000 ? `kl. ${clock}` : at.toLocaleDateString("sv-SE", { weekday: "long", day: "numeric", month: "short" }).replace(/\.$/, "");
-  if (l.status === "rejected") return `Claudes ${which} är nådd. Den öppnar igen ${back}.`;
-  return `${Math.round((l.utilization ?? 0) * 100)} % av Claudes ${which} är använd. Den börjar om ${back}.`;
+  const clock = at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  const back = at.getTime() - now < 86_400_000 ? `at ${clock}` : at.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "short" }).replace(/\.$/, "");
+  if (l.status === "rejected") return `You reached your ${which} Claude limit. Resets ${back}.`;
+  return `${Math.round((l.utilization ?? 0) * 100)}% of your ${which} Claude limit used. Resets ${back}.`;
 }
 
 export function took(ms: number): string {
@@ -296,20 +288,20 @@ export function took(ms: number): string {
   return m < 60 ? `${m} min ${s % 60} s` : `${Math.floor(m / 60)} h ${m % 60} min`;
 }
 
-/** "för 5 min sedan", "nu", "i går 16:00" */
+/** "5 min ago", "now", "Yesterday 16:00" */
 export function ago(ts: number, now = Date.now()): string {
   const w = when(ts, now);
-  return / min$/.test(w) ? `för ${w} sedan` : w;
+  return / min$/.test(w) ? `${w} ago` : w;
 }
 
 export function when(ts: number, now = Date.now()): string {
   const m = Math.floor((now - ts) / 60_000);
-  if (m < 1) return "nu";
+  if (m < 1) return "now";
   if (m < 60) return `${m} min`;
   const d = new Date(ts);
-  const time = d.toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" });
+  const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
   const midnight = new Date(now).setHours(0, 0, 0, 0);
   if (ts >= midnight) return time;
-  if (ts >= midnight - 86_400_000) return `i går ${time}`;
-  return d.toLocaleDateString("sv-SE", { day: "numeric", month: "short" }).replace(/\.$/, "");
+  if (ts >= midnight - 86_400_000) return `Yesterday ${time}`;
+  return d.toLocaleDateString("en-GB", { day: "numeric", month: "short" }).replace(/\.$/, "");
 }

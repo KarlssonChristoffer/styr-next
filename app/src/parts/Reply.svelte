@@ -49,9 +49,9 @@
   .reply :global(:not(pre) > code) { padding: 1px 4px; border-radius: 4px; background: var(--surface); }
   .reply :global(pre) { position: relative; margin: 0; padding: 12px 16px; border-radius: var(--r-m); background: var(--side); font-size: max(13px, 0.86em); line-height: 1.55; overflow-x: auto; }
   .reply :global(pre code) { font-size: inherit; }
-  .reply :global(pre::after) { content: "Kopiera"; position: absolute; top: 8px; right: 8px; padding: 2px 8px; border-radius: var(--r-s); background: var(--raised); color: var(--muted); font: 500 12px/20px var(--font); opacity: 0; cursor: pointer; transition: opacity 120ms; }
+  .reply :global(pre::after) { content: "Copy"; position: absolute; top: 8px; right: 8px; padding: 2px 8px; border-radius: var(--r-s); background: var(--raised); color: var(--muted); font: 500 12px/20px var(--font); opacity: 0; cursor: pointer; transition: opacity 120ms; }
   .reply :global(pre:hover::after) { opacity: 1; }
-  .reply :global(pre[data-copied]::after) { content: "Kopierat"; color: var(--green); }
+  .reply :global(pre[data-copied]::after) { content: "Copied"; color: var(--green); }
   .reply :global(blockquote) { margin: 0; padding-left: 16px; border-left: 2px solid var(--line-strong); color: var(--text-2); }
   .reply :global(hr) { border: 0; border-top: 1px solid var(--line); }
   .block:has(> :global(table)) { overflow-x: auto; }

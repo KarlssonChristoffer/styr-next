@@ -3,23 +3,23 @@ sessionStorage.server = JSON.stringify({port: 0, token: "demo"});
 localStorage.open = "chat";
 const now = Date.now();
 const threads = [
-  {id:"review", title:"Granska backupjobbet", state:"needs_you", wants:{what:"permission",tool:"Bash",text:"tail -n 20 backup.log"}},
-  {id:"work", title:"Prova omstart på Windows", state:"working", activity:{phase:"thinking",since:now}},
-  {id:"chat", title:"Behåll utkast vid trådbyte", state:"idle"},
-  {id:"history", title:"Långa konversationer", state:"idle"}
+  {id:"review", title:"Review backup job", state:"needs_you", wants:{what:"permission",tool:"Bash",text:"tail -n 20 backup.log"}},
+  {id:"work", title:"Test restart on Windows", state:"working", activity:{phase:"thinking",since:now}},
+  {id:"chat", title:"Drafts by thread", state:"idle"},
+  {id:"history", title:"Long conversations", state:"idle"}
 ].map((t,i)=>({...t, cwd:"/demo/styr-next", created:now-600000, updated:now-i*90000}));
 const question=text=>({kind:"user",uuid:"sample",status:"read",images:[],text});
 const reply=text=>({kind:"text",done:true,text});
 const turn={kind:"turn",result:"done",ms:14000};
 const talks={
- chat:[question("Vad händer om jag byter tråd medan jag skriver?"),
-   reply("Jag provar att växla mellan två trådar och sedan öppna fönstret igen."),
+ chat:[question("What happens if I switch threads while typing?"),
+   reply("I’ll switch between two threads and reopen the window."),
    {kind:"tool",tool_id:"read",name:"Read",input:{file_path:"drafts.ts"},status:"ok",images:[],output:""},
-   reply("**Utkastet följer med tråden.** När du kommer tillbaka ligger texten kvar i skrivrutan.\n\nProva själv genom att skriva några ord här, öppna en annan tråd och växla tillbaka."),turn],
- work:[question("Kontrollera att tråden finns kvar efter en omstart."),reply("Jag jämför meddelandena före och efter omstarten.")],
- review:[question("Kontrollera nattens säkerhetskopia."),reply("Jag vill läsa de sista 20 raderna i rapporten."),
+   reply("**Each thread keeps its own draft.** When you return, your text is still in the message box.\n\nTry it here. Type a few words, open another thread and switch back."),turn],
+ work:[question("Check that this thread survives a restart."),reply("I’ll compare the messages before and after the restart.")],
+ review:[question("Check last night’s backup."),reply("I’d like to read the last 20 lines of the report."),
    {kind:"ask",what:"permission",tool:"Bash",request:"demo",rules:[],status:"open",input:{command:"tail -n 20 backup.log"}}],
- history:[question("Hur påverkar långa trådar laddningstiden?"),reply("Vid 10 000 poster var svaret i provet 16 MB. Vid 50 000 var det 81 MB.\n\nAtt läsa en del i taget skulle ge ett mindre första svar."),turn]
+ history:[question("How do long threads affect loading time?"),reply("In the test, the response was 16 MB for 10,000 entries and 81 MB for 50,000.\n\nLoading entries in batches would reduce the initial response size."),turn]
 };
 const revisions=new Map();
 for(const [id,items] of Object.entries(talks)){
@@ -56,23 +56,23 @@ window.fetch=async (url,options={})=>{
    update(id,{t:"item",item});
    thread.state="idle";delete thread.wants;
    update(id,{t:"thread",data:thread});
-   append(id,reply("Exempelbeslut sparat i vyn. Inget kommando kördes."));
+   append(id,reply("Decision saved in this preview. No command ran."));
    append(id,turn);
    return Response.json({});
   }
   if(action==="send" && !body.images?.length){
    append(id,{...question(body.text),uuid:body.uuid});
-   append(id,reply("Det här är ett lokalt provsvar. Meddelandet skickades inte till någon agent."));
+   append(id,reply("This is a sample reply. No agent received your message."));
    append(id,turn);
    return Response.json({});
   }
  }
- return Response.json({error:"Den åtgärden finns bara i skrivbordsappen."},{status:403});
+ return Response.json({error:"This action is only available in the desktop app."},{status:403});
 };
 const toggle=document.querySelector("#switch");
 function showList(open){
  document.body.classList.toggle("show-list",open);
- toggle.textContent=open?"Samtal":"Trådar";
+ toggle.textContent=open?"Chat":"Threads";
 }
 toggle.onclick=()=>showList(!document.body.classList.contains("show-list"));
 document.addEventListener("click",e=>{if(e.target.closest("nav button.thread,nav button.new"))showList(false)},true);

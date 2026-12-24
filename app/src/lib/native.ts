@@ -16,7 +16,7 @@ export async function server(): Promise<Server> {
     sessionStorage.server = JSON.stringify({ port: Number(given.get("port")), token: given.get("token") });
     history.replaceState(null, "", location.pathname);
   }
-  if (!sessionStorage.server) throw new Error("Styr öppnas i sitt eget fönster.");
+  if (!sessionStorage.server) throw new Error("Open Styr in its own window.");
   return JSON.parse(sessionStorage.server);
 }
 
@@ -27,7 +27,7 @@ export async function openUrl(url: string) {
 }
 
 export async function pickFolder(): Promise<string | null> {
-  return isTauri() ? open({ directory: true, title: "Välj mapp" }) : null;
+  return isTauri() ? open({ directory: true, title: "Choose folder" }) : null;
 }
 export const canPickFolder = isTauri();
 

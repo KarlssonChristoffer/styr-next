@@ -16,10 +16,10 @@
 </script>
 
 {#await from then url}
-  <button onclick={() => large?.showModal()} aria-label="Visa bilden större"><img src={url} alt="" /></button>
+  <button onclick={() => large?.showModal()} aria-label="Enlarge image"><img src={url} alt="" /></button>
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-  <dialog bind:this={large} onclick={() => large?.close()} onkeydown={(e) => e.stopPropagation()} aria-label="Bild"><img src={url} alt="" /></dialog>
-{:catch}<span>Bilden gick inte att visa</span>{/await}
+  <dialog bind:this={large} onclick={() => large?.close()} onkeydown={(e) => e.stopPropagation()} aria-label="Image"><img src={url} alt="" /></dialog>
+{:catch}<span>Could not display image</span>{/await}
 
 <style>
   button { display: block; border-radius: var(--r-m); overflow: hidden; cursor: zoom-in; }

@@ -1,16 +1,16 @@
 import { expect, test } from "vitest";
 import type { Thread, ToolItem } from "./types";
-import { inCopy, outcome, past, project, answered, byNeed, inside, limit, plain, rule, status, shelf, sum, took, tool, when } from "./words";
+import { inCopy, outcome, project, answered, byNeed, inside, limit, plain, rule, status, shelf, sum, took, tool, when } from "./words";
 
 const ran = (name: string, input: object) => ({ kind: "tool", name, input, status: "ok" }) as unknown as ToolItem;
 
 test("several tools become one sentence", () => {
   const all = [ran("Read", { file_path: "C:\\a\\x.ts" }), ran("Read", { file_path: "/a/y.ts" }), ran("Edit", { file_path: "/a/x.ts" }), ran("Bash", { command: "npm test" })];
-  expect(sum(all)).toBe("Ändrade x.ts och körde ett kommando");
+  expect(sum(all)).toBe("Edited x.ts and ran a command");
   const tested = { ...ran("Bash", { command: "npm test" }), status: "ok", output: "...\n12 tester gick igenom\n" } as ToolItem;
-  expect(sum([...all, tested])).toBe("Ändrade x.ts");
+  expect(sum([...all, tested])).toBe("Edited x.ts");
   expect(outcome([...all, tested])).toBe("12 tester gick igenom");
-  expect(sum([ran("Read", { file_path: "a/x.ts" }), ran("Read", { file_path: "a/x.ts" })])).toBe("Läste x.ts");
+  expect(sum([ran("Read", { file_path: "a/x.ts" }), ran("Read", { file_path: "a/x.ts" })])).toBe("Read x.ts");
 });
 
 test("a tool nobody taught it about still gets a line", () => {
@@ -19,7 +19,7 @@ test("a tool nobody taught it about still gets a line", () => {
   expect(tool("Bash", undefined).what).toBe("");
   expect(tool("Bash", { command: 'cd "C:/a b/c" && npm test' }).what).toBe("npm test");
   expect(tool("Bash", { command: "npm test", description: "Kör testerna" }).what).toBe("Kör testerna");
-  expect(["Kör testerna", "Skicka grenen till GitHub", "Run the tests", "Skapa"].map(past)).toEqual(["Körde testerna", "Skickade grenen till GitHub", "Run the tests", "Skapa"]);
+  expect(tool("Bash", { description: "Kör testerna" })).not.toHaveProperty("did");
 });
 
 test("the list knows whose turn it is", () => {
@@ -32,11 +32,11 @@ test("the list knows whose turn it is", () => {
 });
 
 test("rules and answers are told in words", () => {
-  expect(rule([{ type: "addRules", rules: [{ toolName: "Bash", ruleContent: "git push:*" }] }])).toBe("alla kommandon som börjar med git push");
+  expect(rule([{ type: "addRules", rules: [{ toolName: "Bash", ruleContent: "git push:*" }] }])).toBe("all commands starting with git push");
   const one = (toolName: string, ruleContent: string) => rule([{ type: "addRules", rules: [{ toolName, ruleContent }] }]);
-  expect(one("Read", "//c/Users/x/**")).toBe("läsa c:/Users/x/**");
-  expect(one("WebFetch", "domain:svt.se")).toBe("läsa webbsidor på svt.se");
-  expect(answered({ what: "permission", tool: "Bash", input: { command: "ls" }, status: "denied", answer: { choice: "deny", message: "nej" } } as any)).toBe("Du svarade: nej");
+  expect(one("Read", "//c/Users/x/**")).toBe("read c:/Users/x/**");
+  expect(one("WebFetch", "domain:svt.se")).toBe("read pages on svt.se");
+  expect(answered({ what: "permission", tool: "Bash", input: { command: "ls" }, status: "denied", answer: { choice: "deny", message: "nej" } } as any)).toBe("You replied: nej");
 });
 
 test("the list says what is wanted, most urgent first", () => {
@@ -55,8 +55,11 @@ test("paths are told from the thread's folder", () => {
 });
 
 test("errors are told in plain words", () => {
-  expect(plain("API Error: 529 overloaded")).toContain("överbelastat");
-  expect(plain("Invalid API key · Please run /login")).toContain("inte inloggat");
+  expect(plain("API Error: 529 overloaded")).toContain("overloaded");
+  expect(plain("Invalid API key · Please run /login")).toContain("not signed in");
+  for (const msg of ["Claude Code exited unexpectedly: EOF", "Claude Code stängdes oväntat: EOF"]) {
+    expect(plain(msg)).toContain("closed unexpectedly");
+  }
   expect(plain("något helt okänt")).toBe("");
 });
 
@@ -65,23 +68,25 @@ test("the limit is told only when it matters", () => {
   const at = noon / 1000 + 3600;
   expect(limit(null)).toBe("");
   expect(limit({ status: "allowed", utilization: 0.4, resetsAt: at, rateLimitType: "five_hour" }, noon)).toBe("");
-  expect(limit({ status: "allowed_warning", utilization: 0.8, resetsAt: at, rateLimitType: "five_hour" }, noon)).toBe("80 % av Claudes 5-timmarsgräns är använd. Den börjar om kl. 13:00.");
-  expect(limit({ status: "rejected", resetsAt: at, rateLimitType: "seven_day" }, noon)).toBe("Claudes veckogräns är nådd. Den öppnar igen kl. 13:00.");
+  expect(limit({ status: "allowed_warning", utilization: 0.8, resetsAt: at, rateLimitType: "five_hour" }, noon)).toBe("80% of your 5-hour Claude limit used. Resets at 13:00.");
+  expect(limit({ status: "rejected", resetsAt: at, rateLimitType: "seven_day" }, noon)).toBe("You reached your weekly Claude limit. Resets at 13:00.");
 });
 
 test("times", () => {
+  expect(when(0, 0)).toBe("now");
+  expect(when(new Date(2025, 9, 7).getTime(), new Date(2025, 9, 10).getTime())).toBe("7 Oct");
   expect(took(400)).toBe("1 s");
   expect(took(61_000)).toBe("1 min 1 s");
   const noon = new Date(2026, 11, 24, 12).getTime();
   expect(when(noon - 5 * 60_000, noon)).toBe("5 min");
-  expect(when(noon - 20 * 3_600_000, noon)).toBe("i går 16:00");
+  expect(when(noon - 20 * 3_600_000, noon)).toBe("Yesterday 16:00");
 });
 
 test("a copy is told by its project, and a pull request by its tests", () => {
   const copy = "E:\\Dev\\Styr\\.claude\\worktrees\\glad-ek";
   expect([project(copy), inCopy(copy), project("/dev/styr/"), inCopy("/dev/styr")]).toEqual(["Styr", true, "styr", false]);
   const t = (pr: object, over = {}) => ({ state: "idle", unread: false, archived: false, pr, ...over }) as Thread;
-  expect(status(t({ url: "x", state: "OPEN", checks: "failed" }))).toBe("Testerna misslyckades");
-  expect(status(t({ url: "x", state: "OPEN" }))).toBe("Pull request öppen");
-  expect(status(t({ url: "x", state: "MERGED" }))).toBe("Inlagd");
+  expect(status(t({ url: "x", state: "OPEN", checks: "failed" }))).toBe("Tests failed");
+  expect(status(t({ url: "x", state: "OPEN" }))).toBe("Open pull request");
+  expect(status(t({ url: "x", state: "MERGED" }))).toBe("Merged");
 });

@@ -22,10 +22,10 @@
   const ask = $derived(asks[0]);
   /** Asks once before putting away something that is not done. */
   let sure = $state(false);
-  const loose = $derived(ask ? "Frågan får inget svar." : thread.unsent ? "Ett meddelande är inte skickat." : "");
+  const loose = $derived(ask ? "The question will go unanswered." : thread.unsent ? "One message is unsent." : "");
   const working = $derived(thread.state === "working" || (thread.state === "needs_you" && !ask));
   const placeholder = $derived(
-    ask ? (ask.what === "question" ? "Eller svara med egna ord" : ask.what === "plan" ? "Föreslå en ändring i planen" : "Ge en annan instruktion") : working ? "Styr agenten under arbetet" : "Skriv till agenten",
+    ask ? (ask.what === "question" ? "Or write your own answer" : ask.what === "plan" ? "Suggest a change" : "Give other instructions") : working ? "Guide the agent" : "Message the agent",
   );
 
   $effect(() => composer.focus());
@@ -44,7 +44,7 @@
   async function takeBack(m: UserItem) {
     const { id } = thread;
     const images = await Promise.all(m.images.map((i) => styr.pictureData(i))).catch(() => null);
-    if (!images) return styr.say("Bilderna gick inte att hämta, så meddelandet ligger kvar");
+    if (!images) return styr.say("Could not load the images. The message is still queued.");
     if (!(await styr.withdraw(id, m.uuid))) return;
     returnDraft(id, m.text, images);
   }
@@ -79,19 +79,19 @@
 
 <header>
   <div class="names">
-    {#if naming}<input class="title" value={thread.title} aria-label="Trådens namn" {@attach ready} onblur={rename} onkeydown={nameKey} />
-    {:else}<button class="title" onclick={() => (naming = true)} title="Byt namn"><h1>{thread.title}</h1></button>{/if}
+    {#if naming}<input class="title" value={thread.title} aria-label="Thread title" {@attach ready} onblur={rename} onkeydown={nameKey} />
+    {:else}<button class="title" onclick={() => (naming = true)} title="Rename"><h1>{thread.title}</h1></button>{/if}
     <p>
-      {#if canPickFolder && !sshFolder(thread.cwd)}<button class="folder" onclick={() => openFolder(thread.cwd).catch((e) => styr.say(String(e)))} title="Öppna {thread.cwd}">{project(thread.cwd)}{inCopy(thread.cwd) ? ", egen kopia" : ""}</button>{:else}<span title={thread.cwd}>{project(thread.cwd)}{inCopy(thread.cwd) ? ", egen kopia" : ""}</span>{/if}
+      {#if canPickFolder && !sshFolder(thread.cwd)}<button class="folder" onclick={() => openFolder(thread.cwd).catch((e) => styr.say(String(e)))} title="Open {thread.cwd}">{project(thread.cwd)}{inCopy(thread.cwd) ? ", egen kopia" : ""}</button>{:else}<span title={thread.cwd}>{project(thread.cwd)}{inCopy(thread.cwd) ? ", egen kopia" : ""}</span>{/if}
       {#if thread.branch}<span class="branch"><Icon name="branch" size={12} />{thread.branch}</span>{/if}
-      {#if thread.pr}<button onclick={() => openUrl(thread.pr!.url)} title={thread.pr.title}>Pull request {thread.pr.number ?? thread.pr.url.split("/").pop()}{thread.pr.state === "MERGED" ? ", inlagd" : thread.pr.state === "CLOSED" ? ", stängd" : thread.pr.isDraft ? ", utkast" : ""}</button>
+      {#if thread.pr}<button onclick={() => openUrl(thread.pr!.url)} title={thread.pr.title}>Pull request {thread.pr.number ?? thread.pr.url.split("/").pop()}{thread.pr.state === "MERGED" ? ", merged" : thread.pr.state === "CLOSED" ? ", closed" : thread.pr.isDraft ? ", draft" : ""}</button>
         {#if thread.pr.state === "OPEN" && thread.pr.checks}<span class={thread.pr.checks}>{TESTS[thread.pr.checks]}</span>{/if}{/if}
     </p>
   </div>
   {#if thread.archived}
-    <button class="btn quiet" onclick={() => styr.change(thread.id, { archived: false })}>Arkiverad<span class="back">Ta tillbaka</span></button>
+    <button class="btn quiet" onclick={() => styr.change(thread.id, { archived: false })}>Archived<span class="back">Restore</span></button>
   {:else if thread.state !== "working"}
-    <button class="btn quiet" onclick={finish} onblur={() => (sure = false)} title="Lägg undan tråden (Ctrl+E). Den finns kvar under Arkiverade.">{#if sure && loose}<span class="loose">{loose}</span>Arkivera ändå{:else}Arkivera{/if}</button>
+    <button class="btn quiet" onclick={finish} onblur={() => (sure = false)} title="Archive thread (Ctrl+E). Find it under Archived.">{#if sure && loose}<span class="loose">{loose}</span>Archive anyway{:else}Archive{/if}</button>
   {/if}
 </header>
 

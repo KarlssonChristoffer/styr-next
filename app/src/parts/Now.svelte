@@ -20,7 +20,7 @@
   });
   const a = $derived(thread.activity);
   const asks = $derived(thread.state === "needs_you");
-  const said = $derived(asks ? { text: "Väntar på ditt svar", what: "", code: false } : a ? doing(a) : { text: "Arbetar", what: "", code: false });
+  const said = $derived(asks ? { text: "Waiting for your reply", what: "", code: false } : a ? doing(a) : { text: "Working", what: "", code: false });
   const since = $derived(a ? now - a.since : 0);
 </script>
 
@@ -35,9 +35,9 @@
   {#if !asks}<Mark state="working" />{/if}
   <span class="text">{said.text} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
   {#if since > 2000}<span class="time">{took(since)}</span>{/if}
-  {#if a?.phase === "starting" && since > 15_000}<span class="time slow">Det tar längre än vanligt</span>{/if}
-  {#if left}<button class="steps" onclick={() => (open = !open)} aria-expanded={open} title={at?.text ?? "Agentens lista"}>Steg {Math.min(list.length - left + 1, list.length)} av {list.length}</button>{/if}
-  <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} aria-label="Stoppa agenten" title="Stoppa agenten (Esc)">Stoppa<span>{" "}agenten <kbd>Esc</kbd></span></button>
+  {#if a?.phase === "starting" && since > 15_000}<span class="time slow">Taking longer than usual</span>{/if}
+  {#if left}<button class="steps" onclick={() => (open = !open)} aria-expanded={open} title={at?.text ?? "Agent tasks"}>Step {Math.min(list.length - left + 1, list.length)} of {list.length}</button>{/if}
+  <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} aria-label="Stop agent" title="Stop agent (Esc)">Stop<span>{" "}agent <kbd>Esc</kbd></span></button>
 </div>
 
 <style>

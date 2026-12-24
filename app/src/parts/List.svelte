@@ -47,10 +47,10 @@
   const named = (t: Thread) => `${t.title} ${t.cwd} ${t.branch ?? ""}`.toLowerCase().includes(query.trim().toLowerCase());
   const found = $derived(styr.list.filter((t) => named(t) || lines[t.id]));
   const groups = $derived([
-    { id: "you", name: "Väntar på dig", threads: found.filter((t) => shelf(t) === "you").sort(byNeed) },
-    { id: "working", name: "Arbetar", threads: found.filter((t) => shelf(t) === "working") },
-    { id: "rest", name: "Senaste svar", threads: found.filter((t) => shelf(t) === "rest") },
-    { id: "done", name: "Arkiverade", threads: found.filter((t) => shelf(t) === "done") },
+    { id: "you", name: "Needs you", threads: found.filter((t) => shelf(t) === "you").sort(byNeed) },
+    { id: "working", name: "Working", threads: found.filter((t) => shelf(t) === "working") },
+    { id: "rest", name: "Recent replies", threads: found.filter((t) => shelf(t) === "rest") },
+    { id: "done", name: "Archived", threads: found.filter((t) => shelf(t) === "done") },
   ]);
   /** Names more than one thread has. Those also show when they began. */
   const twins = $derived.by(() => {
@@ -88,20 +88,20 @@
   const mark = (t: Thread) => (t.archived ? "done" : t.state === "needs_you" ? "you" : t.state === "failed" ? "failed" : t.state === "working" ? "working" : t.unsent || t.question ? "you" : t.unread ? "unread" : "rest");
 </script>
 
-<nav aria-label="Trådar" style:width={width ? width + "px" : undefined}>
+<nav aria-label="Threads" style:width={width ? width + "px" : undefined}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="edge" onpointerdown={drag} ondblclick={() => { width = 0; localStorage.removeItem("list"); }} title="Dra för att ändra bredden"></div>
+  <div class="edge" onpointerdown={drag} ondblclick={() => { width = 0; localStorage.removeItem("list"); }} title="Drag to resize"></div>
   <div class="bar">
     <strong><Mark state="brand" />Styr</strong>
-    <button class={["new", { here: !styr.current }]} onclick={() => styr.open(null)} title="Ny tråd (Ctrl+N)"><Icon name="plus" />Ny tråd</button>
+    <button class={["new", { here: !styr.current }]} onclick={() => styr.open(null)} title="New thread (Ctrl+N)"><Icon name="plus" />New thread</button>
   </div>
-  <label class="search" title="Sök i namn och innehåll (Ctrl+K)"><Icon name="search" /><input bind:this={field} bind:value={query} placeholder="Sök i trådar" aria-label="Sök bland trådar" onkeydown={key} /><kbd>Ctrl K</kbd></label>
+  <label class="search" title="Search titles and messages (Ctrl+K)"><Icon name="search" /><input bind:this={field} bind:value={query} placeholder="Search threads" aria-label="Search threads" onkeydown={key} /><kbd>Ctrl K</kbd></label>
   <div class="scroll">
     {#each groups as g (g.id)}
       {#if g.threads.length}
         {#if g.id === "done"}
           <button class="head" onclick={() => (done = !done)} aria-expanded={done || !!query}><span class={["turn", { open: done || !!query }]}><Icon name="chevron" size={12} /></span>{g.name} <i>{g.threads.length}</i></button>
-        {:else}<h2 class={["head", { you: g.id === "you" }]} title={g.id === "you" ? "Ctrl+J går till nästa" : undefined}>{g.name} <i>{g.threads.length}</i>{#if g.id === "you"}<kbd>Ctrl J</kbd>{/if}</h2>{/if}
+        {:else}<h2 class={["head", { you: g.id === "you" }]} title={g.id === "you" ? "Ctrl+J goes to the next thread" : undefined}>{g.name} <i>{g.threads.length}</i>{#if g.id === "you"}<kbd>Ctrl J</kbd>{/if}</h2>{/if}
         {#if g.id !== "done" || done || query}
           {#each g.threads as t (t.id)}
             <button class={["thread", { here: t.id === styr.current, waiting: t.state === "needs_you", strong: g.id === "you", at: !!query && flat[at] === t }]} {@attach (query ? flat[at] === t : follow(t)) && into} aria-current={t.id === styr.current} onclick={() => go(t)} title={[t.title, status(t), t.cwd].filter(Boolean).join("\n")}>
@@ -114,13 +114,13 @@
               <span class="details">
                 <span class="origin">
                   <span class="project">{#if host}<span>{host}</span>{label.slice(host.length)}{:else}{label}{/if}</span>
-                  {#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Utkast</span>{/if}
+                  {#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Draft</span>{/if}
                 </span>
                 <span class="meta">
                 {#if lines[t.id] && !named(t)}{lines[t.id]}
-                {:else if lost(t)}Meddelandet kom inte fram
+                {:else if lost(t)}Message not sent
                 {:else if t.state === "needs_you" && t.wants?.what === "permission" && t.wants.text && /^(Bash|PowerShell)$/.test(t.wants.tool)}
-                  Vill köra ett kommando
+                  Command needs approval
                 {:else if summary}
                   {summary}
                 {/if}
@@ -131,10 +131,10 @@
         {/if}
       {/if}
     {/each}
-    {#if query && !found.length}<p>Inga träffar</p>{/if}
+    {#if query && !found.length}<p>No matches</p>{/if}
   </div>
   {#if styr.toast}
-    <div class="toast" role="status"><span>{styr.toast.text}</span>{#if styr.toast.undo}<button onclick={() => (styr.toast?.undo?.(), (styr.toast = null))}>Ångra</button>{/if}</div>
+    <div class="toast" role="status"><span>{styr.toast.text}</span>{#if styr.toast.undo}<button onclick={() => (styr.toast?.undo?.(), (styr.toast = null))}>Undo</button>{/if}</div>
   {/if}
   {#if limit(styr.limit, now)}<p class="limit">{limit(styr.limit, now)}</p>{/if}
 </nav>

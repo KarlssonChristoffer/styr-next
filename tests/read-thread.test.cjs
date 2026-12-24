@@ -9,7 +9,7 @@ async function checkList(browser) {
   const base = { cwd: "/tmp/example", state: "idle", created: 1, updated: 1 };
   const threads = [
     { ...base, id: "answer", title: "Läs rapporten", unread: true },
-    { ...base, id: "question", title: "Välj mapp", question: "Vilken mapp?" },
+    { ...base, id: "question", title: "Choose folder", question: "Vilken mapp?" },
     ...Array.from({ length: 14 }, (_, i) => ({ ...base, id: "job" + i, title: "Jobb " + i, state: "working" })),
   ];
   let socket;
@@ -36,11 +36,11 @@ async function checkList(browser) {
   await seen;
   await page.waitForFunction(() => document.title === "(1) Styr");
   assert.equal(await waiting.innerText(), "1", "read answer is no longer waiting");
-  assert.equal(await page.locator("nav h2:has-text('Senaste svar') + button[aria-current=true]").count(), 1);
+  assert.equal(await page.locator("nav h2:has-text('Recent replies') + button[aria-current=true]").count(), 1);
   assert.equal(await page.locator("nav .scroll").evaluate(el => el.scrollTop), 0, "a read receipt must not scroll the list");
   assert.equal(await selected.locator(".title").innerText(), "Läs rapporten");
   await page.keyboard.press("Control+j");
-  await page.locator("main h1").getByText("Välj mapp").waitFor();
+  await page.locator("main h1").getByText("Choose folder").waitFor();
   assert.equal(await waiting.innerText(), "1", "a question still needs an answer");
 
   await page.locator("nav").getByText("Jobb 0", { exact: true }).click();

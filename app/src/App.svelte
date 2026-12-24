@@ -47,8 +47,8 @@
     <main>
       {#if styr.thread}
         {#key styr.thread.id}<Thread thread={styr.thread} />{/key}
-      {:else if styr.link !== "connecting"}<NewThread />{:else}<p class="wait">Hämtar dina trådar</p>{/if}
-      {#if lost}<p class="lost" role="alert">Styrs server svarar inte. Försöker igen. Det du skriver finns kvar.</p>{/if}
+      {:else if styr.link !== "connecting"}<NewThread />{:else}<p class="wait">Loading threads</p>{/if}
+      {#if lost}<p class="lost" role="alert">Styr is reconnecting. Your draft is safe.</p>{/if}
     </main>
   </div>
 {/if}

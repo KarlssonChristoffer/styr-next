@@ -28,7 +28,7 @@ export function restore(): Record<string, Outgoing[]> {
     try {
       const { thread, message, at } = JSON.parse(localStorage[key]);
       if (typeof thread !== "string" || Object.hasOwn(Object.prototype, thread) || key !== prefix + message.uuid || typeof message.text !== "string" || !Array.isArray(message.images)) continue;
-      message.error = "Kontrollera tråden innan du försöker igen";
+      message.error = "Check the thread before trying again";
       // Records from before `at` was saved are older than all that have it.
       found.push({ thread, message, at: typeof at === "number" ? at : 0 });
     } catch {
