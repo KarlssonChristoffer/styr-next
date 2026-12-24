@@ -276,6 +276,23 @@ const cases = {
       assert.equal(await t.box.inputValue(), taken ? "" : OWN);
     }
   },
+  "Change takes back one of several answers, and own words return to the box": async t => {
+    await asks(t, "fråga");
+    const chosen = {}, asked = await heading(t.page);
+    await choose(t.page, chosen, OWN);
+    await choose(t.page, chosen);
+    await t.page.getByRole("button", { name: "Change the answer to: " + asked }).click();
+    await until("the first question is back", async () => await heading(t.page) === asked);
+    assert.equal(await t.box.inputValue(), OWN);
+    await t.box.fill("");
+    await sleep(500);
+    for (let n = 0; n < 2; n++) await choose(t.page, chosen);
+    await until("the answers are sent", () => t.decisions()[0].status === "answered");
+    assert.deepEqual(t.decisions()[0].answer.answers, chosen);
+    assert.equal(chosen[asked], "Yes");
+    await sleep(300);
+    assert.equal(await t.box.inputValue(), "");
+  },
   "one of several windows says that its question was answered in another": async t => {
     await asks(t, "fråga");
     const other = await second(t);
