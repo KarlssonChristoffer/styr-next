@@ -54,6 +54,7 @@ trap '' TERM
 kill -TERM 0
 wait
 [ ! -e "$link/cut" ] || cat "$link/cut" >&2
+[ ! -e "$link/exit-code" ] || exit "$(cat "$link/exit-code")"
 exit 255
 "#;
 
@@ -1028,5 +1029,67 @@ async fn never_sent(ends: Ends) -> Result<()> {
 #[tokio::test]
 async fn a_message_that_was_provably_never_sent_can_be_sent_again_at_once() -> Result<()> {
     tokio::try_join!(never_sent(Ends::NoFolder), never_sent(Ends::NoAgent), never_sent(Ends::NoSsh))?;
+    Ok(())
+}
+
+/// Model a remote wrapper returning the same diagnostic and exit code as the preflight shell.
+/// The fake agent actually finished. Only stderr and the exit code reach the local client.
+async fn completed_with_start_error(code: u8, marker: &str, prior_uncertainty: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, "hej").await?;
+    let completed = |v: &Value| v["type"] == "result" && v["is_error"] == false;
+    if prior_uncertainty {
+        let first = lab.accept(1, 0).await?;
+        first.agent_said("the original result", completed).await?;
+        first.cut()?;
+        let old = styr.lost(&lab).await?.uuid("hej")?;
+        styr.needs_a_yes(&old).await?;
+        styr.tell("again", json!({ "uuid": old, "confirm_uncertain": true })).await?;
+    }
+    let n = if prior_uncertainty { 2 } else { 1 };
+    let link = lab.accept(n, 0).await?;
+    link.agent_said("completed work before the diagnostic", completed).await?;
+    assert_eq!(link.messages(), ["hej"]);
+    std::fs::write(link.dir.join("exit-code"), code.to_string())?;
+    link.cut_saying(marker)?;
+    let lost = styr.until("the diagnostic", |v| v.thread["state"] == "failed" && v.of("turn").len() == n).await?;
+    let uuid = lost.uuid("hej")?;
+    let styr = styr.restart(&lab, false).await?;
+    assert_eq!(styr.view().await?.items, lost.items);
+
+    // Check delivery before status so the failure proves that the same work ran again.
+    let retry = styr.tell("again", json!({ "uuid": uuid })).await;
+    let Err(error) = retry else {
+        let repeated = lab.accept(n + 1, usize::MAX).await?;
+        repeated.agent_said("the duplicate result", completed).await?;
+        assert_eq!(repeated.messages(), ["hej"]);
+        anyhow::bail!("ordinary retry repeated completed work after restart (code {code}, prior uncertainty: {prior_uncertainty})");
+    };
+    let why = error.to_string();
+    ensure!(why.contains("400") && why.contains("Delivery uncertain"), "{why}");
+    assert_eq!(lost.messages(), [("hej", "uncertain")]);
+    assert_eq!(styr.view().await?.items, lost.items);
+    styr.waits_for_the_user(&lab).await?;
+    assert_eq!(lab.links(), n);
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_work_with_a_missing_agent_marker_still_needs_confirmation() -> Result<()> {
+    completed_with_start_error(124, "styr-ssh-missing-claude\n", false).await
+}
+
+#[tokio::test]
+async fn completed_work_with_a_missing_folder_marker_still_needs_confirmation() -> Result<()> {
+    completed_with_start_error(125, "styr-ssh-missing-folder\n", false).await
+}
+
+#[tokio::test]
+async fn completed_work_with_a_start_error_preserves_prior_uncertainty() -> Result<()> {
+    tokio::try_join!(
+        completed_with_start_error(124, "styr-ssh-missing-claude\n", true),
+        completed_with_start_error(125, "styr-ssh-missing-folder\n", true),
+    )?;
     Ok(())
 }
