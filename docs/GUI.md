@@ -12,6 +12,7 @@ Nothing is built or installed, and your own Styr and its threads are not touched
 3. Open the address you get. It only works on that computer, and until the thread stops it.
 4. Say what you think, look again, and go on until you are happy.
 5. Say **I’m happy with it**. Then paste [the second text](#text-for-the-thread-that-checks-it) in another new thread.
+   That one can also run in the cloud, where the browser it needs is already there.
 
 At the top of the page you choose an example: a question, a permission, an error, many threads and so on. ‹ and › step through them.
 You can also choose how wide the window is, and dark or light once Styr has light colours. You can click and write as usual. A pretend agent
@@ -60,8 +61,8 @@ also in the narrow window.
 Say no if anything fails, if a test checks less than before, if something outside app/src has changed, or if a permission is less clear than
 it was. Never change a test to make it pass.
 
-End with yes or no, what you saw, the exact commit you checked, the exit code and where the pictures are. Give me their address so I can
-compare them.
+End with yes or no, what you saw, the exact commit you checked, the exit code and where the pictures are. Send me the ones that
+changed, before and after, so I can compare them.
 
 The branch, and the commit it started from:
 ```

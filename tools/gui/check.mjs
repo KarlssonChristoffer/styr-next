@@ -157,8 +157,8 @@ export default async function check(args) {
 
     const older = copyWindow(path.join(home, "older"), before);
     const looks = hasLight(app) || hasLight(older) ? ["dark", "light"] : ["dark"];
-    // The window shows where its projects are, so the two paths must look alike in the pictures.
-    const shoot = (when, from, wanted) => photograph({ browser, app: from, home: path.join(home, when === "before" ? "1" : "2"), programs, wanted, folder: path.join(out, when), looks });
+    // The window shows where its projects are, so the two paths are equally wide in the pictures.
+    const shoot = (when, from, wanted) => photograph({ browser, app: from, home: path.join(home, when === "before" ? "b" : "d"), programs, wanted, folder: path.join(out, when), looks });
     console.log("\nThe built window with a real server and the pretend agent:");
     const window = await shipped({ app, outDir: path.join(home, "dist"), wanted: 15_300 });
     const act = behaviour({ browser, programs, home: path.join(home, "behaviour"), origin: window.origin, pictures: path.join(out, "failed"), say: line => stopped || console.log(line) });
