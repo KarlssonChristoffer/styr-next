@@ -1,9 +1,12 @@
+import { checkpoint, openPictures, pack, stagePicture, unpack } from "./pictureStore";
 import type { Picture } from "./styr.svelte";
 import type { Item } from "./types";
 
 type Content = { text: string; images: Picture[] };
 type Withdrawal = Content & { uuid: string };
-type Saved = Content & { revision?: string; pending: Withdrawal[]; creating?: Content };
+/** The last first message that was sent without a confirmation. The digest tells whether a new try is the same request. */
+type Attempt = { uuid: string; digest: string };
+type Saved = Content & { revision?: string; pending: Withdrawal[]; creating?: Content; attempt?: Attempt };
 
 export const pictures: Record<string, Picture[]> = Object.create(null);
 export const drafts = $state<Record<string, string>>({});
@@ -11,7 +14,10 @@ export let recoveredFirst = false;
 
 let prefix = "";
 let creating: Content | undefined;
+let attempt: Attempt | undefined;
 const unsaved = new Set<string>();
+// A successful write can still lose a race with a different browser process.
+const edited = new Set<string>();
 const stored = new Map<string, { raw: string; revision: string }>();
 const pending = new Map<string, Withdrawal[]>();
 const receivers = new Map<string, (text: string, images: Picture[]) => void>();
@@ -29,6 +35,45 @@ function update(id: string, { text, images }: Content) {
   if (text) drafts[id] = text;
   else delete drafts[id];
   pictures[id] = images;
+}
+
+// A conflict copy stays in this tab, outside the sendable draft and the outbox.
+export const localCopies = $state<Record<string, Content>>({});
+const copyKey = (id: string) => prefix + "copy:" + id;
+
+export function dismissCopy(id: string) {
+  try {
+    sessionStorage.removeItem(copyKey(id));
+    delete localCopies[id];
+  } catch {
+    // Leave the copy visible if the browser refuses to remove it.
+  }
+}
+
+function sameDraft(a: Content, b: Content) {
+  return a.text === b.text && a.images.length === b.images.length &&
+    a.images.every((p, i) => p.data === b.images[i].data && p.media === b.images[i].media);
+}
+
+export function preserveConflict(id: string, leaving = false) {
+  const first = leaving && id === "new" && creating;
+  const draft = first ? prepend(first, current(id)) : current(id);
+  const base = stored.get(id);
+  // A stale but unedited display may already have been sent in another window.
+  if (!draft.text && !draft.images.length) return true;
+  try {
+    if (!first && base && sameDraft(draft, unpack(base.raw))) {
+      const shared = localStorage.getItem(prefix + id);
+      if (!edited.has(id) || !shared) return true;
+      const { text, images } = JSON.parse(shared);
+      if (pack(draft) === pack({ text, images })) return true;
+    }
+    if (localCopies[id]) return false;
+    sessionStorage.setItem(copyKey(id), checkpoint(draft));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function prepend(message: Content, draft: Content): Content {
@@ -72,14 +117,20 @@ export function dismissIncomplete(id: string) {
 // A reload can cancel a queued Web Lock. Keep the last edit in this tab only,
 // without touching the shared record or granting ourselves the lock.
 export function checkpointDrafts() {
-  for (const id of unsaved) {
+  const candidates = new Set([...unsaved, ...edited]);
+  if (creating) candidates.add("new");
+  for (const id of candidates) {
     try {
       const key = prefix + id;
       const base = stored.get(id);
-      if (localStorage.getItem(key) !== (base?.raw ?? null)) continue;
+      if (localStorage.getItem(key) !== (base?.raw ?? null)) {
+        preserveConflict(id, true);
+        continue;
+      }
+      if (!unsaved.has(id)) continue;
       const draft = id === "new" && creating ? prepend(creating, current(id)) : current(id);
       // Keep references to unchanged images, never a copy of the previous draft.
-      const prior: Saved | undefined = base && JSON.parse(base.raw);
+      const prior: Saved | undefined = base && unpack(base.raw);
       const saved = prior?.images ?? [];
       const images = draft.images.map(image => {
         const index = saved.findIndex(p => p.media === image.media && p.data === image.data);
@@ -90,7 +141,7 @@ export function checkpointDrafts() {
         images.length === saved.length && images.every((image, i) => image === i)) continue;
       const revision = base?.revision ?? null;
       try {
-        sessionStorage.setItem(key, JSON.stringify({ revision, text: draft.text, images }));
+        sessionStorage.setItem(key, checkpoint({ revision, text: draft.text, images }));
       } catch {
         if (images.length) sessionStorage.setItem(key, JSON.stringify({ revision, text: draft.text, incomplete: true }));
       }
@@ -145,7 +196,12 @@ function resumeEdits() {
     try {
       const raw = sessionStorage.getItem(key);
       if (!raw || !id || Object.hasOwn(Object.prototype, id)) continue;
-      const { revision, text, images, incomplete: partial } = JSON.parse(raw);
+      if (id.startsWith("copy:")) {
+        const copy = unpack(raw);
+        if (valid(copy) && !Object.hasOwn(Object.prototype, id.slice(5))) localCopies[id.slice(5)] = copy;
+        continue;
+      }
+      const { revision, text, images, incomplete: partial } = unpack(raw);
       if (partial && typeof text === "string") {
         incomplete[id] = text;
         continue;
@@ -153,7 +209,7 @@ function resumeEdits() {
       sessionStorage.removeItem(key);
       const base = stored.get(id);
       if (revision !== (base?.revision ?? null)) continue;
-      const saved: Picture[] = base ? JSON.parse(base.raw).images : [];
+      const saved: Picture[] = base ? unpack(base.raw).images : [];
       const draft = { text, images: images.map((p: Picture | number) => typeof p === "number" ? saved[p] : p) };
       // A later edit supersedes an earlier clear. Issue just one locked save.
       if (valid(draft)) {
@@ -174,6 +230,7 @@ function resumeEdits() {
 export async function openDrafts(token: string) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
   const scope = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+  await openPictures(scope);
   prefix = "thread-draft:" + scope + ":";
   for (const key of Object.keys(localStorage)) {
     if (!key.startsWith(prefix)) continue;
@@ -182,7 +239,7 @@ export async function openDrafts(token: string) {
     try {
       const raw = localStorage.getItem(key);
       if (!raw) continue;
-      const data: Saved = JSON.parse(raw);
+      const data: Saved = unpack(raw);
       if (!valid(data) || !Array.isArray(data.pending) || !data.pending.every(p => valid(p) && typeof p.uuid === "string")) continue;
       if (data.creating && (id !== "new" || !valid(data.creating))) continue;
       // Older records lack a revision. Identify them without rewriting another window's draft.
@@ -190,6 +247,7 @@ export async function openDrafts(token: string) {
         Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw)))).join(".");
       stored.set(id, { raw, revision });
       if (data.creating) recoveredFirst = true;
+      if (id === "new" && typeof data.attempt?.uuid === "string" && typeof data.attempt.digest === "string") attempt = data.attempt;
       update(id, data.creating ? prepend(data.creating, data) : data);
       if (data.pending.length) pending.set(id, data.pending);
     } catch {
@@ -200,15 +258,29 @@ export async function openDrafts(token: string) {
   return scope;
 }
 
+// A storage event can arrive after Enter. Check the same snapshot at send time as at save time.
+export function draftChanged(id: string) {
+  if (!prefix) return false;
+  try {
+    return localStorage.getItem(prefix + id) !== (stored.get(id)?.raw ?? null);
+  } catch {
+    return true;
+  }
+}
+
 // Serialize competing windows and compare the entire last observed record under the lock.
 // Never let an old composer overwrite a newer draft, a pending withdrawal or its recovery.
-async function write(id: string, change: (waiting: Withdrawal[]) => boolean) {
+async function write(id: string, change: (waiting: Withdrawal[]) => boolean, publishing = false) {
   if (!prefix) return false;
   const key = prefix + id;
   const commit = () => {
     try {
-      if (localStorage.getItem(key) !== (stored.get(id)?.raw ?? null)) return false;
-      return change(pending.get(id) ?? []);
+      if (draftChanged(id)) return false;
+      const saved = change(pending.get(id) ?? []);
+      // Firefox may publish localStorage to other processes only at the end of this task.
+      // Keep the lock across that boundary when handing off a draft for delivery.
+      if (saved && publishing) return new Promise<boolean>(resolve => setTimeout(() => resolve(true), 0));
+      return saved;
     } catch {
       // Firefox also reports exceptions escaping a lock callback as window errors.
       return false;
@@ -226,16 +298,17 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
   const first = id === "new" ? creating : undefined;
   if (content.text || content.images.length || waiting.length || first) {
     const previous = stored.get(id);
-    const data = { ...content, pending: waiting, creating: first };
-    if (!previous || JSON.stringify({ ...data, revision: previous.revision }) !== previous.raw) {
+    const data = { ...content, pending: waiting, creating: first, attempt: id === "new" ? attempt : undefined };
+    if (!previous || pack({ ...data, revision: previous.revision }) !== previous.raw) {
       const revision = crypto.randomUUID();
-      const raw = JSON.stringify({ ...data, revision });
+      const raw = pack({ ...data, revision });
       localStorage.setItem(prefix + id, raw);
       stored.set(id, { raw, revision });
     }
   } else {
     localStorage.removeItem(prefix + id);
     stored.delete(id);
+    edited.delete(id);
   }
   unsaved.delete(id);
   if (!Object.hasOwn(incomplete, id)) markEdit(id, "styrImages", false);
@@ -244,37 +317,108 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
   return true;
 }
 
+// A revision is already a random UUID persisted before dispatch. Two processes may still
+// see that same snapshot after a lock handoff. Never lend its ID to an unsaved edit.
+function savedId(id: string, draft: Content) {
+  const entry = stored.get(id);
+  if (!entry || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(entry.revision)) return;
+  const base: Saved = unpack(entry.raw);
+  if (!base.creating && sameDraft({ ...base, text: base.text.trim() }, draft)) return entry.revision;
+}
+
+// Consume one shared revision under the same lock as edits. Never wait for HTTP here.
+export async function claimDraft(id: string, expected: Content, ready: () => boolean, dispatch: (uuid: string) => boolean) {
+  // Also cover older inline drafts and pictures restored after take-back.
+  for (const image of expected.images) await stagePicture(image.data);
+  return write(id, waiting => {
+    if (!ready() || !sameDraft(current(id), expected)) return false;
+    const uuid = savedId(id, { ...expected, text: expected.text.trim() }) ?? crypto.randomUUID();
+    // A full outbox must leave the shared record and the composer untouched.
+    if (!dispatch(uuid)) return false;
+    const empty = { text: "", images: [] };
+    save(id, empty, waiting);
+    update(id, empty);
+    return true;
+  }, true);
+}
+
 export function keep(id: string, text: string, images: Picture[] = []) {
+  if (!sameDraft(current(id), { text, images })) edited.add(id);
   const previous = pictures[id] ?? [];
   if (images.some((image, i) => image.data !== previous[i]?.data || image.media !== previous[i]?.media)) markEdit(id, "styrImages");
   update(id, { text, images });
+  // An emptied draft is done with. The same words written again are a new message.
+  if (id === "new" && !creating && !text && !images.length) attempt = undefined;
   unsaved.add(id);
   if (!text && !images.length && stored.has(id) && !(id === "new" && creating)) markEdit(id, "styrCleared");
-  return write(id, waiting => save(id, current(id), waiting));
+  return write(id, waiting => save(id, current(id), waiting), id === "new" && !!creating);
 }
 
-export function beginCreation(text: string, images: Picture[]) {
+// Only a digest, so the message is not stored twice. The UUID in it keeps equal messages from having equal digests.
+async function digestOf(uuid: string, { text, images }: Content, settings: unknown[]) {
+  const request = JSON.stringify([uuid, text, images.map(p => [p.media, p.data]), settings]);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(request));
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Saves the first message before it is sent and gives its UUID, or null when it could not be saved. The very same request
+ * as the last unconfirmed one keeps that UUID, so the server can give back the thread it already made.
+ */
+export async function beginCreation(text: string, images: Picture[], settings: unknown[]) {
+  // At once. What is written while the digest is made is the next draft.
   creating = { text, images };
-  return keep("new", "");
+  update("new", { text: "", images: [] });
+  const before = attempt;
+  const revision = savedId("new", creating);
+  const known = !!before && before.digest === await digestOf(before.uuid, creating, settings);
+  // New threads also have a destination, model and permission mode. Bind the attempt
+  // to those settings so simultaneous starts in different folders cannot share an ID.
+  let uuid: string = crypto.randomUUID();
+  if (known) uuid = before.uuid;
+  else if (revision) {
+    const hex = await digestOf(revision, { text, images }, settings);
+    uuid = [hex.slice(0, 8), hex.slice(8, 12), "8" + hex.slice(13, 16), "a" + hex.slice(17, 20), hex.slice(20, 32)].join("-");
+  }
+  attempt = known ? before : { uuid, digest: await digestOf(uuid, { text, images }, settings) };
+  const draft = current("new");
+  if (await keep("new", draft.text, draft.images)) return { uuid, known };
+  // Not sent, so the one before it is still the last.
+  attempt = before;
+  return null;
 }
 
-export function endCreation() {
+/** With `settled` the UUID is used up, and the next first message gets a new one. */
+export function endCreation(settled = false) {
   creating = undefined;
+  if (settled) attempt = undefined;
 }
 
 // Read the latest text and pictures inside the destination lock. A keystroke can arrive
 // between the server's acknowledgement and this lock being granted.
 export async function transferNewDraft(id: string) {
-  const saved = await write(id, waiting => {
+  const moved = await write(id, waiting => {
     const draft = current("new");
+    if (!draft.text && !draft.images.length) return true;
+    // A retry can reopen an existing thread. Never combine unrelated unsent messages.
+    const destination = current(id);
+    if (destination.text || destination.images.length || incomplete[id] !== undefined) return false;
     save(id, draft, waiting);
     update(id, draft);
     return true;
   });
-  return saved && await keep("new", "");
+  // Even when the destination is full or changed, retire the confirmed first message.
+  const next = current("new");
+  if (moved || (!next.text && !next.images.length)) {
+    if (await keep("new", "")) return "done";
+    if (!next.text && !next.images.length && draftChanged("new")) return "done";
+    return "unsaved";
+  }
+  return await keep("new", next.text, next.images) ? "separate" : "unsaved";
 }
 
-export function prepareWithdrawal(id: string, entry: Withdrawal) {
+export async function prepareWithdrawal(id: string, entry: Withdrawal) {
+  for (const image of entry.images) await stagePicture(image.data);
   return write(id, waiting => save(id, current(id), [...waiting.filter(w => w.uuid !== entry.uuid), entry]));
 }
 

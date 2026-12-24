@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, ready};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -44,15 +44,33 @@ pub enum Stage {
 }
 
 /// An answer on its way to the engine. The thread and the writer share it, and its lock decides which of them was first.
-pub struct Answer(Mutex<Stage>);
+pub struct Answer {
+    stage: Mutex<Stage>,
+    /// What closed this particular reply while its receipt was pending.
+    pub(crate) failure: OnceLock<&'static str>,
+    /// Set when the tool's result shows that the engine has read it, which can be heard before the receipt.
+    pub(crate) read: OnceLock<()>,
+}
 
 impl Answer {
     pub(crate) fn waiting() -> Self {
-        Self(Mutex::new(Stage::Waiting))
+        Self { stage: Mutex::new(Stage::Waiting), failure: OnceLock::new(), read: OnceLock::new() }
     }
 
     fn stage(&self) -> std::sync::MutexGuard<'_, Stage> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.stage.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn written() -> Self {
+        let answer = Self::waiting();
+        *answer.stage() = Stage::Written;
+        answer
+    }
+
+    /// Whether the engine may have any of it.
+    pub(crate) fn sent(&self) -> bool {
+        matches!(*self.stage(), Stage::Begun | Stage::Written)
     }
 
     /// From now on no more of it is written, unless all of it already was. Says how far it had come. After `Begun` the
@@ -94,6 +112,19 @@ impl Proc {
         let answer = Arc::new(Answer::waiting());
         self.input.send(Outgoing { message, answer: Some((answer.clone(), written)) }).ok();
         (answer, receipt)
+    }
+
+    /// An engine that never reads: what is sent to it stays in line until the other half is dropped, as when it has ended.
+    #[cfg(test)]
+    pub(crate) fn never_reads() -> (Self, impl Send) {
+        let (input, line) = mpsc::unbounded_channel();
+        let proc = Self {
+            pid: None,
+            input,
+            #[cfg(windows)]
+            copy_job: None,
+        };
+        (proc, line)
     }
 
     /// Ends it and everything it started.

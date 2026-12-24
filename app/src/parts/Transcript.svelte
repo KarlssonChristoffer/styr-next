@@ -4,7 +4,7 @@
   import { styr } from "../lib/styr.svelte";
   import type { Item, Thread, ToolItem, UserItem } from "../lib/types";
   import { keepsList } from "../lib/steps";
-  import { ago, GO_ON, plain, took } from "../lib/words";
+  import { ago, decisions, GO_ON, plain, took, waits } from "../lib/words";
   import Answered from "./Answered.svelte";
   import Icon from "./Icon.svelte";
   import Mine from "./Mine.svelte";
@@ -18,6 +18,8 @@
   type Row = { key: number; item: Exclude<Item, ToolItem> } | { key: number; tools: ToolItem[] };
   /** How many rows a long thread shows before asking for more. */
   let most = $state(120);
+  const decided = $derived(decisions(items ?? []));
+  const waited = $derived(waits(items ?? []));
   // Whole updates replace the item. Keep the same keyed row for every untouched item
   // so Svelte skips its contents. Streaming text mutates in place and stays reactive.
   type Single = Exclude<Item, ToolItem>;
@@ -36,34 +38,23 @@
     const all: Row[] = [];
     // Messages the agent has not read yet stay last, whatever it does meanwhile.
     const waiting: Row[] = [];
-    const leave = new Map<string, string>();
-    const ran = new Set([""]);
-    for (const item of items ?? []) {
-      if (item.kind === "tool") ran.add(item.tool_id);
-    }
     for (const item of items ?? []) {
       const last = all.at(-1);
       if (item.kind === "tool" && keepsList(item)) continue;
       if (item.kind === "tool") {
         if (last && "tools" in last) last.tools.push(item);
         else all.push({ key: item.id, tools: [item] });
-        continue;
+      } else if (item.kind === "ask" && (item.status === "open" || (item.what === "permission" && !item.answer?.message && item.status !== "gone" && decided.told.has(item.id)))) continue;
+      else {
+        const row = single(item);
+        if (row.blank) continue;
+        if (item.kind === "user" && item.status === "queued") waiting.push(row);
+        else all.push(row);
       }
-      if (item.kind === "ask") {
-        if (item.what === "permission") {
-          leave.set(item.tool_id ?? "", item.status === "open" ? "waiting for you" : item.answer?.choice === "allow_thread" ? "you allowed in this thread" : item.status === "allowed" ? "you allowed" : item.answer ? "you denied" : "");
-          if (!item.answer?.message && item.status !== "gone" && ran.has(item.tool_id ?? "-")) continue;
-        }
-        if (item.status === "open") continue;
-      }
-      const row = single(item);
-      if (row.blank) continue;
-      if (item.kind === "user" && item.status === "queued") waiting.push(row);
-      else all.push(row);
     }
-    return { rows: all.concat(waiting), leave, waiting: waiting.length };
+    return { rows: all.concat(waiting), waiting: waiting.length };
   });
-  const { rows, leave, waiting } = $derived(history);
+  const { rows, waiting } = $derived(history);
   const shown = $derived(rows.slice(-most));
 
   let view: HTMLDivElement;
@@ -170,7 +161,11 @@
     copied = rows[row].key;
     setTimeout(() => (copied = 0), 1400);
   }
-  const receipts = { sending: "Sending", queued: "Waiting", failed: "Unread by agent" } as Record<string, string>;
+  let reviewing = $state<UserItem | null>(null);
+  const receipts = {
+    sending: "Sending", queued: "Waiting", failed: "Unread by agent",
+    uncertain: "Delivery uncertain. The agent may already have read this message. Check the work before sending again.",
+  } as Record<string, string>;
 </script>
 
 <svelte:window onfocus={() => (focused = true)} onblur={() => (focused = false)} />
@@ -183,7 +178,7 @@
       {#if rows.length > shown.length}<button class="btn quiet older" onclick={older}>Show earlier messages</button>{/if}
       {#each shown as row, i (row.key)}
         {#if "tools" in row}
-          <div class="row tools"><Tools items={row.tools} {leave} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
+          <div class="row tools"><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
         {:else if row.item.kind === "user"}
           {const m = $derived(row.item)}
           <div class="row mine" data-key={row.key}>
@@ -192,7 +187,13 @@
                 {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
                 {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
                 {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
-                {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>Take back</button>{/if}{/snippet}</Mine>
+                {#if m.status === "uncertain" && reviewing === m}
+                  <button onclick={() => reviewing = null}>Cancel retry</button>
+                  <button onclick={() => { reviewing = null; void styr.again(thread.id, m.uuid, true); }}>Send again anyway</button>
+                {:else}
+                  {#if m.status === "uncertain"}<button onclick={() => reviewing = m}>Review retry</button>{/if}
+                  {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>{m.status === "uncertain" ? "Move to draft" : "Take back"}</button>{/if}
+                {/if}{/snippet}</Mine>
             {:else}<Mine text={m.text} images={m.images} />{/if}
           </div>
         {:else if row.item.kind === "text"}
@@ -205,7 +206,7 @@
             {/if}
             <Reply text={row.item.text} done={row.item.done} /></div>
         {:else if row.item.kind === "ask"}
-          <div class="row"><Answered ask={row.item} /></div>
+          <div class="row"><Answered ask={row.item} alone={!decided.told.has(row.item.id)} /></div>
         {:else if row.item.kind === "note"}
           <p class="row note">{row.item.text}</p>
         {:else}
@@ -223,7 +224,7 @@
           <Mine text={o.text} sources={o.images.map((p) => `data:${p.media};base64,${p.data}`)}>
             {#snippet receipt()}
               {#if o.error}
-                <span class="bad">Not sent: {o.error}</span>
+                <span class="bad">Delivery unconfirmed. {o.error}</span>
                 <button onclick={() => styr.deliver(thread.id, o.uuid)}>Try again</button>
                 <button onclick={() => styr.forget(thread.id, o.uuid)}>Remove</button>
               {:else}<span>Sending</span>{/if}

@@ -5,6 +5,7 @@ pub mod claude;
 pub mod copy;
 #[cfg(windows)]
 mod copy_job;
+mod identity;
 pub mod model;
 mod ssh;
 pub mod store;

@@ -37,8 +37,8 @@ async fn restarted(db: &Path, id: &str, uuid: &str) -> Result<serde_json::Value>
         })
         .collect();
     assert!(!threads.has_engine(id).await, "a restart must not send anything by itself");
-    // Only a failed message can be sent again or taken back, and `unsent` is what puts a resting thread under Min tur.
-    assert_eq!(mine, [(uuid, "keep me", "failed")], "unsent={}, state={:?}", thread.unsent, thread.state);
+    // An unknown delivery needs review, also when the thread is idle.
+    assert_eq!(mine, [(uuid, "keep me", "uncertain")], "unsent={}, state={:?}", thread.unsent, thread.state);
     assert_eq!(thread.unsent, 1);
     assert_ne!(thread.state, State::Working);
     Ok(serde_json::to_value(items)?)
@@ -87,7 +87,7 @@ async fn restart_keeps_the_picture_and_counts_only_unconfirmed_messages() -> Res
         for (item, expected) in items.iter().zip(&ids) {
             assert_eq!(item.id, *expected);
             let Body::User { text, images, status, .. } = &item.body else { anyhow::bail!("missing message") };
-            assert_eq!(status, if text == "read" { "read" } else { "failed" });
+            assert_eq!(status, if matches!(text.as_str(), "read" | "failed") { text.as_str() } else { "uncertain" });
             assert_eq!(images.len(), 1);
             assert_eq!(threads.store.image(images[0])?, Some(("image/png".into(), text.as_bytes().to_vec())));
         }
@@ -121,7 +121,7 @@ async fn malformed_history_does_not_block_recovery_of_valid_messages() -> Result
         assert_eq!(list.len(), 2);
         assert!(list.iter().all(|t| t.unsent == 1));
         let (_, items) = threads.read(&healthy).await?;
-        assert!(matches!(&items[..], [Item { body: Body::User { status, .. }, .. }] if status == "failed"));
+        assert!(matches!(&items[..], [Item { body: Body::User { status, .. }, .. }] if status == "uncertain"));
         assert!(threads.read(&broken).await.is_err(), "do not silently discard damaged history");
     }
     Ok(())
@@ -157,7 +157,9 @@ async fn recovered_messages_can_be_withdrawn_or_sent_again() -> Result<()> {
     threads.withdraw(&id, &take).await?;
     assert_eq!(threads.list().await[0].unsent, 1);
     assert!(!threads.has_engine(&id).await);
-    threads.again(&id, &retry).await?;
+    assert!(threads.again(&id, &retry).await.is_err());
+    assert!(!threads.has_engine(&id).await);
+    threads.retry(&id, &retry, true).await?;
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         while threads.list().await[0].state == State::Working {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;

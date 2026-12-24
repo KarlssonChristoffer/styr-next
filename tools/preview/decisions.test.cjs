@@ -4,6 +4,52 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const origin = "http://127.0.0.1:1430";
 
+async function longCommand(page) {
+  const command = "tail -n 20 /" + "very-long-backup-directory/".repeat(22) + "LAST.log";
+  await page.goto(origin);
+  // Change this tab's example only, before the window reads the thread.
+  await page.evaluate(text => { talks.review.at(-1).input.command = text; }, command);
+  await page.locator("button.thread").filter({ hasText: "Review backup job" }).first().click();
+  const pre = page.locator(".ask pre");
+  await pre.waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  assert.equal(await pre.textContent(), command);
+  const failures = [];
+  for (const [width, height] of [[1366,820],[1366,450],[390,844],[390,420],[430,932],[430,470],[320,568],[320,300]]) {
+    await page.setViewportSize({ width, height });
+    const ok = await pre.evaluate(async el => {
+      const area = el.closest(".what");
+      const buttons = [...document.querySelectorAll(".ask footer button")];
+      function visible(node) {
+        const r = node.getBoundingClientRect();
+        return [r.top + 2, r.bottom - 2].every(y => node.contains(document.elementFromPoint(r.left + r.width / 2, y)));
+      }
+      function readable(index) {
+        const range = document.createRange();
+        range.setStart(el.firstChild, index);
+        range.setEnd(el.firstChild, index + 1);
+        const r = range.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+      }
+      area.scrollTop = 0;
+      const first = readable(0);
+      area.scrollTop = area.scrollHeight;
+      if (!first || !readable(el.textContent.length - 1) || area.scrollWidth > area.clientWidth + 1 ||
+          buttons.length !== 2 || !buttons.every(visible) || !visible(document.querySelector(".composer textarea"))) return false;
+      // A hint appearing on focus must not move the button out from under a press.
+      const button = buttons[0];
+      const r = button.getBoundingClientRect();
+      button.focus({ preventScroll: true });
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      const stable = button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+      button.blur();
+      return stable;
+    });
+    if (!ok) failures.push([width, height]);
+  }
+  assert.deepEqual(failures, [], "Keep both buttons visible while reading the whole command at " + JSON.stringify(failures));
+}
+
 async function decisions(page) {
   const unexpected = [];
   page.setDefaultTimeout(5000);
@@ -51,6 +97,7 @@ async function decisions(page) {
     assert.equal((await ask()).status, status);
     stale = current.request;
   }
+  await longCommand(page);
   assert.deepEqual(unexpected, []);
 }
 
