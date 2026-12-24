@@ -210,12 +210,9 @@ async fn typing_after_each_restart_makes_no_more_copies() -> Result<()> {
     let dir = dir.path();
     let id = interrupted(dir, "held").await?;
     for _ in 0..2 {
-        std::fs::remove_file(project(dir).join("stuck")).ok();
-        let styr = Styr::start(dir, "held").await?;
+        let styr = Styr::start(dir, "").await?;
         styr.post(&format!("/api/threads/{id}/warm"), json!({})).await?;
-        if copies(dir)?.len() > 1 || styr.thread().await?["copy"] == true {
-            stuck(dir).await?;
-        }
+        assert_eq!(styr.thread().await?["copy"], true, "typing does not go into a copy either");
         assert_eq!(styr.message(&id).await?.1, "failed", "typing sends nothing");
         styr.quit().await?;
     }
@@ -298,15 +295,54 @@ async fn a_copy_another_thread_works_in_is_left_to_it() -> Result<()> {
     styr.quit().await
 }
 
+/// The window can close, or lose its connection, while the server waits for the old agent.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_message_survives_a_window_that_leaves_while_it_is_sent() -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let mut styr = Styr::start(dir, "outlive").await?;
+    let id = styr.begin(dir).await?;
+    stuck(dir).await?;
+    styr.process.kill().await?;
+
+    let styr = Styr::start(dir, "").await?;
+    let (uuid, _) = styr.message(&id).await?;
+    // Typing meanwhile holds nothing up.
+    let since = std::time::Instant::now();
+    for _ in 0..5 {
+        styr.post(&format!("/api/threads/{id}/warm"), json!({})).await?;
+    }
+    styr.thread().await?;
+    assert!(since.elapsed() < Duration::from_secs(3), "typing took {:?}", since.elapsed());
+    let again = styr.http.post(format!("http://127.0.0.1:{}/api/threads/{id}/again", styr.port)).bearer_auth(&styr.token);
+    let left = again.json(&json!({ "uuid": uuid })).timeout(Duration::from_millis(700)).send().await;
+    ensure!(left.is_err_and(|e| e.is_timeout()), "it was answered before the window left");
+    let kept = async || {
+        let sent_again = styr.message(&id).await.ok()?;
+        (sent_again.0 != uuid && sent_again.1 == "failed" && styr.thread().await.ok()?["unsent"] == 1).then_some(())
+    };
+    until("the message to come back", kept).await?;
+    std::fs::write(project(dir).join("go"), "")?;
+    styr.again(&id).await?;
+    styr.done(&id).await?;
+    styr.quit().await
+}
+
 #[tokio::test]
 async fn a_half_made_copy_is_left_as_it_is() -> Result<()> {
     let dir = new_project()?;
     let dir = dir.path();
     let id = interrupted(dir, "partial").await?;
     let styr = Styr::start(dir, "").await?;
-    for _ in 0..2 {
-        styr.refused(&id, "not finished").await?;
-    }
+    styr.refused(&id, "not finished").await?;
+    // Git holds this lock while it puts the files in place.
+    let record = project(dir).join(".git/worktrees").join(name(&id));
+    std::fs::copy(project(dir).join(".git/index"), record.join("index"))?;
+    std::fs::write(record.join("index.lock"), "")?;
+    styr.refused(&id, "not finished").await?;
+    let error = styr.thread().await?["error"].to_string();
+    assert!(error.contains("Do not work in it"), "an agent there would take the missing files for deleted: {error}");
     let copies = copies(dir)?;
     assert_eq!(copies.len(), 1);
     assert_eq!(std::fs::read_dir(&copies[0])?.count(), 1, "only its .git, as it was left");

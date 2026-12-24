@@ -1,7 +1,7 @@
 //! Keeps a thread to one separate copy of its folder. The agent makes the copy as it starts, but tells where it is only when it
 //! reads the first message. A start that was cut off in between is found again here, or nothing is started at all.
 use crate::threads::run;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -30,23 +30,29 @@ pub fn name(thread: &str) -> String {
 /// The copy an earlier start left, or None when it never came to that and one can be made. An error means that neither is
 /// certain. Only looks, and never changes anything.
 pub async fn left(project: &str, name: &str, copying: Option<Copying>) -> Result<Option<PathBuf>> {
-    let place = Path::new(project).join(".claude").join("worktrees").join(name);
-    if let Some(Copying::Started(pid)) = copying {
-        ended(pid).await.with_context(|| format!("Nothing was started. The separate copy would be in {}", place.display()))?;
-    }
-    look(project, &place, name, copying).await.map_err(|why| {
+    let copies = Path::new(project).join(".claude").join("worktrees");
+    let place = copies.join(name);
+    let found = match copying {
+        Some(Copying::Started(pid)) => match ended(pid).await {
+            Ok(()) => look(project, &place, name, true).await,
+            Err(why) => Err(why),
+        },
+        Some(Copying::Planned) => look(project, &place, name, false).await,
+        Some(Copying::Starting) => Err(anyhow::anyhow!("Styr cannot be sure that the agent from the interrupted start has ended.")),
+        None => Err(anyhow::anyhow!("Styr cannot be sure which separate copy an older version of it started for this thread.")),
+    };
+    // The older version let the agent choose the name.
+    let place = if copying.is_none() { &copies } else { &place };
+    found.map_err(|why| {
         anyhow::anyhow!(
-            "Nothing was started. {why:#} Nothing was changed or removed. Look for earlier work in {}. If no agent is \
-             working there, you can go on in a new thread, in that folder or in the project.",
+            "Nothing was started or removed. {why:#} Look for earlier work in {}. To start over, use a new thread in the project.",
             place.display()
         )
     })
 }
 
-async fn look(project: &str, place: &Path, name: &str, copying: Option<Copying>) -> Result<Option<PathBuf>> {
-    if matches!(copying, Some(Copying::Starting) | None) {
-        bail!("Styr cannot be sure what an earlier start of this thread left behind, or that its agent has ended.");
-    }
+/// `started` is whether an agent ever was, and has ended.
+async fn look(project: &str, place: &Path, name: &str, started: bool) -> Result<Option<PathBuf>> {
     const UNSURE: &str = "Styr cannot be sure that what is there is this thread's own separate copy.";
     let record = Path::new(project).join(".git").join("worktrees").join(name);
     let branch = format!("refs/heads/worktree-{name}");
@@ -55,7 +61,7 @@ async fn look(project: &str, place: &Path, name: &str, copying: Option<Copying>)
         return Ok(None);
     }
     // Whatever was there before the first start is somebody else's.
-    ensure!(matches!(copying, Some(Copying::Started(_))), UNSURE);
+    ensure!(started, UNSURE);
     // A link could lead anywhere.
     ensure!(std::fs::symlink_metadata(place).is_ok_and(|m| m.is_dir()), UNSURE);
     ensure!(points_to(place, &record).unwrap_or(false), UNSURE);
@@ -69,7 +75,7 @@ async fn look(project: &str, place: &Path, name: &str, copying: Option<Copying>)
     ensure!(ours.lines().any(|l| l.strip_prefix("branch ") == Some(&branch)), UNSURE);
     // Git writes the index when every file is in place, and holds a lock until then.
     let whole = there(&record.join("index"))? && !there(&record.join("index.lock"))? && !ours.lines().any(|l| l == "locked initializing");
-    ensure!(whole, "The separate copy was not finished when its start was interrupted.");
+    ensure!(whole, "The separate copy was not finished. Do not work in it, since missing files would count as deleted.");
     Ok(Some(place.into()))
 }
 

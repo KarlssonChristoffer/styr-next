@@ -536,6 +536,10 @@ impl Threads {
             return Ok(());
         }
         self.still_open()?;
+        if live.thread.copy {
+            // Its start was cut off. Finding the copy again can take a while, and only a message is worth that.
+            return Ok(());
+        }
         self.ensure(&mut live).await
     }
 
