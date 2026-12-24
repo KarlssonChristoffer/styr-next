@@ -42,6 +42,7 @@
   let typed = "";
   const at = $derived(questions.findIndex((q) => !(q.question in given)));
   const q = $derived(questions[Math.max(0, at)]);
+  const command = $derived(/^(Bash|PowerShell)$/.test(ask.tool) ? String(ask.input.command ?? "") : "");
   /** The buttons under a permission or a plan, in the order their digits have. */
   const acts = $derived(
     ask.what === "question"
@@ -49,12 +50,11 @@
       : [
           { name: ask.what === "plan" ? "Kör planen" : "Tillåt en gång", run: () => answer("allow") },
           ...(ask.what === "permission" && ask.rules.length ? [{ name: "Tillåt i hela tråden", run: () => answer("allow_thread") }] : []),
-          { name: ask.what === "plan" ? "Inte så" : "Neka", run: () => answer("deny") },
+          { name: ask.what === "plan" ? "Inte så" : command ? "Neka kommandot" : "Neka", run: () => answer("deny") },
         ],
   );
 
   const covers = $derived(rule(ask.rules));
-  const command = $derived(/^(Bash|PowerShell)$/.test(ask.tool) ? String(ask.input.command ?? "") : "");
   const written = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
   /** Whatever else a command was asked to run with. Never left out: it can be the part that matters. */
   const extra = $derived(command ? Object.entries(ask.input).filter(([k]) => !/^(command|description|timeout)$/.test(k)) : []);
@@ -195,7 +195,7 @@
 </section>
 
 <style>
-  .ask { background: rgb(243 188 112 / 5%); border-radius: var(--r-l) var(--r-l) 0 0; border-bottom: 1px solid var(--line-strong); }
+  .ask { background: rgb(243 188 112 / 5%);  }
   header { display: flex; align-items: flex-start; gap: 12px; padding: 16px 16px 12px; }
   h2 { flex: 1; color: var(--amber); font-size: 16px; line-height: 20px; font-weight: 500; }
   header span { color: var(--muted); font-size: 12px; }

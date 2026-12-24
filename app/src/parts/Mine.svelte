@@ -30,8 +30,8 @@
   .box > button { margin-top: 8px; color: var(--muted); font-size: 13px; }
   .box > button:hover { color: var(--text); }
   .images { display: flex; flex-wrap: wrap; gap: 8px; padding: 6px 0; }
-  .receipt :global(button:last-child) { margin-left: 8px; color: var(--muted); }
-  .receipt { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 12px; margin-top: 4px; min-height: 20px; font-size: 13px; color: var(--muted); }
+  .receipt :global(span) { width: 100%; text-align: right; }
+  .receipt { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 4px; min-height: 20px; font-size: 13px; color: var(--muted); }
   @media (max-height: 640px) {
     .box { padding: 8px 12px; max-width: 100%; }
     p { font-size: 14px; line-height: 20px; }

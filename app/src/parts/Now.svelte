@@ -20,7 +20,7 @@
   });
   const a = $derived(thread.activity);
   const asks = $derived(thread.state === "needs_you");
-  const said = $derived(asks ? { text: "Behöver ditt beslut", what: "", code: false } : a ? doing(a) : { text: "Arbetar", what: "", code: false });
+  const said = $derived(asks ? { text: "Svara med egna ord eller välj ovan", what: "", code: false } : a ? doing(a) : { text: "Arbetar", what: "", code: false });
   const since = $derived(a ? now - a.since : 0);
 </script>
 
@@ -50,7 +50,7 @@
   li span { display: grid; place-items: center; width: 13px; height: 20px; flex: none; }
   li i { width: 5px; height: 5px; border-radius: 50%; border: 1px solid currentColor; }
   .in_progress { color: var(--text); }
-  .stop { margin-left: auto; }
+  .stop { margin-left: auto; margin-right: -8px; }
   .steps + .stop { margin-left: 0; }
   .steps { margin-left: auto; font-variant-numeric: tabular-nums; }
   button { flex: none; height: 32px; padding: 0 12px; border-radius: var(--r-m); color: var(--muted); font-weight: 500; }

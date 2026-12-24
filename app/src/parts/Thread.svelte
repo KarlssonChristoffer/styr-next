@@ -89,18 +89,25 @@
     </p>
   </div>
   {#if thread.archived}
-    <button class="btn quiet" onclick={() => styr.change(thread.id, { archived: false })}>Avslutad<span class="back">Ta tillbaka</span></button>
+    <button class="btn quiet" onclick={() => styr.change(thread.id, { archived: false })}>Arkiverad<span class="back">Ta tillbaka</span></button>
   {:else if thread.state !== "working"}
-    <button class="btn quiet" onclick={finish} onblur={() => (sure = false)} title="Lägg undan tråden (Ctrl+E). Den finns kvar under Avslutade.">{#if sure && loose}<span class="loose">{loose}</span>Avsluta ändå{:else}Arkivera tråd{/if}</button>
+    <button class="btn quiet" onclick={finish} onblur={() => (sure = false)} title="Lägg undan tråden (Ctrl+E). Den finns kvar under Arkiverade.">{#if sure && loose}<span class="loose">{loose}</span>Arkivera ändå{:else}Arkivera tråd{/if}</button>
   {/if}
 </header>
 
-<div class={["talk", { live: working || ask }]}><Transcript {thread} ontakeback={takeBack} bind:this={transcript} /></div>
+<div class="talk"><Transcript {thread} ontakeback={takeBack} bind:this={transcript} /></div>
+{#if ask}
+  <div class="decision">
+    {#key ask.id}
+      <Ask {ask} thread={thread.id} cwd={thread.cwd} more={asks.length - 1}
+        type={(t) => composer.type(t)} onanswer={() => composer?.focus()} bind:this={card} />
+    {/key}
+  </div>
+{/if}
 
 <div class="foot">
   {#if working || ask}<Now {thread} />{/if}
   <Composer name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
-    {#snippet top()}{#if ask}{#key ask.id}<Ask {ask} thread={thread.id} cwd={thread.cwd} more={asks.length - 1} type={(t) => composer.type(t)} onanswer={() => composer?.focus()} bind:this={card} />{/key}{/if}{/snippet}
     {#snippet choices()}
       <Choices model={thread.model} mode={thread.mode} modelNow={thread.model_now} modeNow={thread.mode_now} onmodel={(model) => styr.change(thread.id, { model })} onmode={(mode) => styr.change(thread.id, { mode })} />
     {/snippet}
@@ -114,7 +121,7 @@
   button.title:hover { background: var(--hover); }
   input.title { width: 100%; background: var(--raised); border: 0; font-weight: 500; font-size: 15px; }
   h1 { font-size: 22px; line-height: 24px; letter-spacing: -0.4px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  header .btn { font-size: 13px; }
+  header .btn { font-size: 13px; margin-right: -12px; }
   header p { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; line-height: 16px; color: var(--muted); white-space: nowrap; overflow: hidden; }
   header p button { color: var(--accent); }
   header p button:hover { text-decoration: underline; }
@@ -124,11 +131,11 @@
   .failed { color: var(--red); }
   .loose { color: var(--amber); }
   .back { color: var(--accent); }
-  .talk { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
-  .talk :global(.view) { flex: 1; }
-  .talk.live :global(.inner) { min-height: 100%; justify-content: flex-end; }
-  .foot :global(.composer:has(.ask)) { border-color: var(--amber); }
-  .foot { flex: none; width: 100%; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 0 24px 20px; }
+  .talk { position: relative; display: flex; flex-direction: column; min-height: 0; }
+  .decision { flex: none; width: min(var(--column), 100% - 48px); margin: 0 auto; max-height: 44vh; overflow-y: auto; }
+  .decision :global(.ask) { border-radius: var(--r-l); border: 1px solid var(--amber); }
+  @media (max-height: 640px) { .decision { width: calc(100% - 32px); } }
+  .foot { flex: none; width: 100%; max-width: calc(var(--column) + 48px); margin: auto auto 0; padding: 0 24px 20px; }
   @media (max-height: 640px) {
     header { width: calc(100% - 32px); padding: 8px 0; }
     header p { margin-top: 0; }

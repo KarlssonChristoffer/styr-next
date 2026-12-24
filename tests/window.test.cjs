@@ -19,7 +19,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  const now = Date.now();
  const active = {state:"working",created:now,updated:now,activity:{phase:"thinking",since:now}};
  const review = {...active,id:"review",title:"Granska backupjobbet",cwd:"ssh://studio/projects/drift",state:"needs_you",
-   activity:null,wants:{what:"permission",tool:"Bash",text:"Köra kommandot"},updated:now-70000};
+   activity:null,wants:{what:"permission",tool:"Bash",text:"tail -n 20 backup.log"},updated:now-70000};
  const chat = {...active,id:"chat",title:"Återställ utkast vid trådbyte",cwd:"/tmp/styr-next",branch:"morning",
    state:"idle",activity:null,updated:now-90000,pr:{url:"https://example.org/pull/2",number:2,isDraft:true,state:"OPEN",checks:"passed"}};
  const threads = [review,{...active,id:"rules",title:"Kontrollera namngivning",cwd:"ssh://studio/projects/verktyg"},
@@ -115,6 +115,8 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await page.keyboard.press("Control+j");
  await page.locator("main .ask").waitFor();
  await capture("ask");
+ const firstLine = await page.locator("main .row.mine").boundingBox();
+ assert(Math.abs(start.y-firstLine.y)<24,"Same starting point in idle and waiting threads");
  assert.equal((await page.locator("button.send").boundingBox()).y,sendY,"Stable send position across threads");
  const explanation = await page.locator("main .answer").last().boundingBox();
  const decision = await page.locator("main .ask").boundingBox();
