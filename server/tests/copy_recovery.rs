@@ -419,6 +419,9 @@ fn link(at: &Path, to: &Path) -> Result<()> {
     std::os::unix::fs::symlink(to, at)?;
     #[cfg(windows)]
     {
+        // mklink treats a forward slash as the start of a switch.
+        let at: PathBuf = at.components().collect();
+        let to: PathBuf = to.components().collect();
         let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(to).output()?;
         ensure!(made.status.success(), "mklink: {}", String::from_utf8_lossy(&made.stderr));
     }

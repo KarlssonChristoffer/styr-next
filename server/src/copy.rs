@@ -38,7 +38,7 @@ pub fn stays_inside(folder: &str, making: bool) -> Result<()> {
         holds_copies(folder)?;
     }
     // A copy can be a project with copies of its own, so every one on the way counts.
-    for copies in folder.ancestors().skip(1).filter(|a| a.ends_with(".claude/worktrees")) {
+    for copies in folder.ancestors().skip(1).filter(|a| copy_root(a)) {
         let Some(project) = copies.parent().and_then(Path::parent) else { continue };
         let real = holds_copies(project)?;
         // One that is gone is told about when its trust is checked.
@@ -47,6 +47,17 @@ pub fn stays_inside(folder: &str, making: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Recognize the two fixed names even when a Windows agent reports different capitalization.
+fn copy_root(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        path.file_name().is_some_and(|s| s.eq_ignore_ascii_case("worktrees"))
+            && path.parent().and_then(Path::file_name).is_some_and(|s| s.eq_ignore_ascii_case(".claude"))
+    }
+    #[cfg(not(windows))]
+    path.ends_with(".claude/worktrees")
 }
 
 /// The real folder of a project whose copies would lie inside it. What is not there yet is made there.
