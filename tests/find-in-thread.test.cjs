@@ -617,7 +617,8 @@ async function check(engine, names) {
     browser = await engines[engine].launch(engine === "chrome" ? { channel: "chrome" } : {});
     console.log(engine, browser.version());
     const failed = [], left = names.filter(name => name !== timed);
-    await Promise.all(Array.from({ length: 3 }, async () => { while (left.length) failed.push(await run(browser, engine, server, left.shift())); }));
+    // Firefox gives only one window the focus, and the others no focus events or clicks from the keyboard.
+    await Promise.all(Array.from({ length: engine === "firefox" ? 1 : 3 }, async () => { while (left.length) failed.push(await run(browser, engine, server, left.shift())); }));
     // Alone, so that nothing else is in what it measures.
     if (names.includes(timed)) failed.push(await run(browser, engine, server, timed));
     assert.equal(failed.filter(Boolean).length, 0, `${engine}: ${failed.filter(Boolean).length} failed`);

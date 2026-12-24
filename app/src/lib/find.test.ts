@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { around, Finder, fold, places, prose, type Row } from "./find";
+import { around, Finder, fold, long, places, prose, type Row } from "./find";
 import type { Item } from "./types";
 
 const base = { ts: 0, uuid: "u", images: [], status: "read" };
@@ -101,6 +101,13 @@ test("the line around a match is short enough to be read out", () => {
   const long = around("x".repeat(500) + " match " + "y".repeat(500), 501);
   expect(long).toContain("match");
   expect(long.length).toBeLessThan(130);
+});
+
+test("a letter stored as two characters is the same letter", () => {
+  const two = fold("Blått".normalize("NFD") + " och blått");
+  expect(places(two, "blått")).toEqual([0, 11]);
+  expect(places(two, "blått".normalize("NFD"))).toEqual([0, 11]);
+  expect([long(two, 0, "blått"), long(two, 11, "blått")]).toEqual([6, 5]);
 });
 
 // Found in review. Each one fails until it is fixed.

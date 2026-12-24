@@ -262,7 +262,8 @@
     untrack(() => {
       const id = thread.id;
       if (styr.seek || followRequested) return;
-      const mine = styr.fresh === id && [...inner!.querySelectorAll<HTMLElement>(".row.mine")].at(-1);
+      // A search may have left the thread at an old part, without the new reply. It stays unread there.
+      const mine = styr.fresh === id && !until && [...inner!.querySelectorAll<HTMLElement>(".row.mine")].at(-1);
       if (mine) view.scrollTop = mine.offsetTop - view.offsetTop - 24;
       else if (place) {
         const anchor = inner!.querySelector<HTMLElement>(`[data-key="${place.key}"]`);
@@ -280,7 +281,7 @@
   let focused = $state(document.hasFocus());
   // Read means that its end has been on the screen, not that it was opened.
   $effect(() => {
-    if (inner && end && focused && thread.unread) untrack(() => styr.seen());
+    if (inner && end && !until && focused && thread.unread) untrack(() => styr.seen());
   });
   $effect(() => {
     const words = styr.seek;
@@ -347,6 +348,7 @@
   export function still() {
     scrolled();
     const from = end ? undefined : reading();
+    const chosen = held, part = fraction;
     const page = view.closest("main"), down = page?.scrollTop ?? 0;
     /** The box takes its height from the top of the text. What can be read stays on its line. */
     const steady = async (change: () => void) => {
@@ -357,6 +359,8 @@
     };
     void steady(() => { quiet = true; end = false; });
     return async (back: boolean) => {
+      // The box gives focus back to the button. That is not a new choice either.
+      held = chosen;
       if (!back) {
         await steady(() => (quiet = false));
         if (view) scrolled();
@@ -365,11 +369,14 @@
       quiet = false;
       if (page) void tick().then(() => (page.scrollTop = down));
       if (!from) return toEnd();
+      end = false; // Jump to bottom may have been used meanwhile.
       until = from.until;
       most = Math.max(from.most, (until ?? rows.length) - rows.findIndex((r) => r.key === from.first));
       await tick();
       const row = inner?.querySelector(`.row[data-key="${from.key}"]`);
       if (row) align(view.scrollTop + row.getBoundingClientRect().top - view.getBoundingClientRect().top - from.offset);
+      // `align` goes to whole pixels. The place itself can be between two.
+      if (Math.abs(view.scrollTop - from.top) < 1) [view.scrollTop, top, fraction] = [from.top, from.top, part];
     };
   }
   /** The first row in sight and where it is, or nothing when none is drawn. */

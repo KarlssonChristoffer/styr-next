@@ -223,6 +223,7 @@ export function finding(thread: () => Thread, page: () => Page, focusComposer: (
   function close(back: boolean) {
     if (back) found.id = 0;
     open = false;
+    closed = performance.now();
     turn++;
     [here, told, counting] = [undefined, "", false];
     void release?.(back);
@@ -250,18 +251,28 @@ export function finding(thread: () => Thread, page: () => Page, focusComposer: (
     } else return;
     e.preventDefault();
   }
-  /** The Escape that closed the box may still be held. It must not go on to stop the agent. */
-  let closing = false;
-  function escape(e: KeyboardEvent) {
-    if (!e.repeat) closing = false;
-    if (e.key !== "Escape" || styr.listing || e.isComposing) return;
+  // The key that closed the box may still be held, or come twice. It must not go on to stop the agent, as in App.svelte.
+  let closed = -Infinity;
+  let holding = false;
+  function guard(e: KeyboardEvent) {
+    if (!e.repeat) holding = false;
+    if (styr.listing || e.isComposing) return;
+    const acts = e.key === "Enter" || e.key === "Escape";
+    if (!open && ((holding && (acts || e.key === " ")) || (acts && e.timeStamp - closed < 400))) {
+      e.preventDefault();
+      return e.stopImmediatePropagation();
+    }
+    if (e.key !== "Escape") {
+      holding = open;
+      return;
+    }
     // In the message box and in a question Escape has its own meaning.
     const el = e.target as Element, box = field?.closest("dialog");
-    if (!closing && !(open && (el === document.body || (box?.contains(el) || (el.closest(".talk") && !el.closest("dialog")))))) return;
+    if (!(open && (el === document.body || (box?.contains(el) || (el.closest(".talk") && !el.closest("dialog")))))) return;
     e.preventDefault();
     e.stopImmediatePropagation();
-    if (!closing) close(true);
-    closing = true;
+    close(true);
+    holding = true;
   }
 
   return {
@@ -275,6 +286,6 @@ export function finding(thread: () => Thread, page: () => Page, focusComposer: (
     get count() { return !words ? "" : counting ? "Searching" : matches; },
     get counting() { return counting; },
     get told() { return told; },
-    step, close, enter, keys, escape,
+    step, close, enter, keys, guard,
   };
 }

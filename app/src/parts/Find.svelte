@@ -8,7 +8,7 @@
   const find = finding(() => thread, () => transcript(), () => focusComposer());
 </script>
 
-<svelte:window onkeydowncapture={find.escape} onkeydown={find.keys} />
+<svelte:window onkeydowncapture={find.guard} onkeydown={find.keys} />
 
 {#if find.open}
   <!-- A click on a button leaves the keyboard in the field, so that Enter goes on. -->

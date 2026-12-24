@@ -1,5 +1,5 @@
 /** Words on the page, as ranges to highlight. No element is changed. Only what is inside `data-find` counts, as in find.ts. */
-import { fold, places } from "./find";
+import { fold, long, places } from "./find";
 
 const BLOCK = "p, li, pre, td, th, h1, h2, h3, h4, h5, h6, div, blockquote, summary, [data-find]";
 
@@ -10,12 +10,14 @@ export function marks(root: Element, words: string): Range[] {
   let line: Text[] = [];
   function end() {
     let [i, before] = [0, 0];
-    for (const at of places(fold(line.map((n) => n.data).join("")), words)) {
+    const text = fold(line.map((n) => n.data).join(""));
+    for (const at of places(text, words)) {
+      const to = at + long(text, at, words);
       const range = new Range();
       while (before + line[i].length <= at) before += line[i++].length;
       range.setStart(line[i], at - before);
-      while (before + line[i].length < at + words.length) before += line[i++].length;
-      range.setEnd(line[i], at + words.length - before);
+      while (before + line[i].length < to) before += line[i++].length;
+      range.setEnd(line[i], to - before);
       hits.push(range);
     }
     line = [];
