@@ -1218,6 +1218,157 @@ async fn an_engine_started_ahead_is_used_once_and_never_seen_before() {
     assert_eq!(styr.get("/api/state").await["threads"].as_array().unwrap().len(), 2, "nothing saved for one never used");
 }
 
+/// How the agent of a thread came up, from what a window is told: "waiting" when it was started ahead, else "starting".
+async fn came_up(news: &mut tokio::sync::broadcast::Receiver<String>, thread: &str) -> String {
+    let phase = async {
+        loop {
+            let m: Value = serde_json::from_str(&news.recv().await.unwrap()).unwrap();
+            if m["thread"] == thread
+                && let Some(phase) = m["data"]["activity"]["phase"].as_str()
+            {
+                return phase.to_string();
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), phase).await.expect("the agent never got it")
+}
+
+/// What the windows were told about threads since last time.
+fn announced(news: &mut tokio::sync::broadcast::Receiver<String>) -> Vec<Value> {
+    std::iter::from_fn(|| news.try_recv().ok()).map(|m| serde_json::from_str(&m).unwrap()).filter(|m: &Value| m["t"] != "engine").collect()
+}
+
+/// Windows keeps a folder in place until the agent that stood in it is gone.
+async fn rename(from: &std::path::Path, to: &std::path::Path) {
+    for _ in 0..200 {
+        if std::fs::rename(from, to).is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the folder never moved");
+}
+
+async fn first_message_again_after_the_folder_moved(copy: bool) {
+    let dir = TempDir::new().unwrap();
+    let mut styr = Styr::start(&dir).await;
+    let (project, other) = (styr.dir.join("project"), styr.dir.join("other"));
+    if copy {
+        std::fs::create_dir(&project).unwrap();
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--no-gpg-sign", "--quiet", "--allow-empty", "-m", "one"];
+        for args in [&["init", "--quiet"][..], &commit] {
+            assert!(std::process::Command::new("git").args(args).current_dir(&project).status().unwrap().success());
+        }
+    } else {
+        std::fs::create_dir_all(project.join(".git/refs/heads/main")).unwrap();
+    }
+    std::fs::create_dir(&other).unwrap();
+    let new = json!({ "cwd": project, "text": "hej", "uuid": id(), "copy": copy });
+    let (status, made) = styr.post("/api/threads", new.clone()).await;
+    assert_eq!(status, 200, "{made}");
+    let t = made["id"].as_str().unwrap().to_string();
+    styr.done(&t).await;
+    if copy {
+        // Looked up beside the thread after the turn. It would change the thread and hold the folder further down.
+        styr.until(&t, "the branch", |t, _| t["branch"].is_string()).await;
+    }
+    styr.threads.stop_idle(-1).await;
+    rename(&project, &styr.dir.join("moved")).await;
+
+    for restarted in [false, true] {
+        if restarted {
+            styr.server.abort();
+            styr = Styr::start(&dir).await;
+        }
+        assert_eq!(styr.post("/api/prepare", json!({ "cwd": other })).await.0, 200);
+        let before = (styr.get("/api/state").await["threads"].clone(), styr.items(&t).await);
+        let mut news = styr.threads.listen();
+        let stranger = styr.http.post(format!("{}/api/threads", styr.base)).json(&new).send().await.unwrap();
+        assert_eq!(stranger.status().as_u16(), 401, "a known message is no key");
+        let again = styr.post("/api/threads", new.clone()).await;
+        assert_eq!(again, (200, json!({ "id": t })), "restarted: {restarted}");
+        assert_eq!((styr.get("/api/state").await["threads"].clone(), styr.items(&t).await), before);
+        assert_eq!(announced(&mut news), Vec::<Value>::new());
+        assert!(!styr.threads.has_engine(&t).await, "the agent was started again");
+
+        // The one started ahead is still there for the next thread.
+        let (_, next) = styr.post("/api/threads", json!({ "cwd": other, "text": "hej", "uuid": id() })).await;
+        let next = next["id"].as_str().unwrap();
+        assert_eq!(came_up(&mut news, next).await, "waiting", "the retry used up the agent started ahead");
+        styr.done(next).await;
+
+        // The same words as a new message are new work, and that folder is gone.
+        let mut fresh = new.clone();
+        fresh["uuid"] = id().into();
+        let count = styr.threads.list().await.len();
+        assert_eq!(styr.post("/api/threads", fresh).await.0, 400);
+        assert_eq!(styr.threads.list().await.len(), count);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_message_again_finds_its_thread_after_the_folder_moved() {
+    first_message_again_after_the_folder_moved(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_message_again_finds_its_copy_after_the_folder_moved() {
+    first_message_again_after_the_folder_moved(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_message_again_leaves_the_agent_started_ahead_in_the_same_folder() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let new = json!({ "cwd": styr.dir, "text": "hej", "uuid": id() });
+    let (_, made) = styr.post("/api/threads", new.clone()).await;
+    let t = made["id"].as_str().unwrap();
+    styr.done(t).await;
+    assert_eq!(styr.post("/api/prepare", json!({ "cwd": styr.dir })).await.0, 200);
+    let answers = futures::future::join_all((0..8).map(|_| styr.post("/api/threads", new.clone()))).await;
+    assert!(answers.iter().all(|a| *a == (200, json!({ "id": t }))), "{answers:?}");
+    let mut news = styr.threads.listen();
+    let next = styr.begin("hej igen").await;
+    assert_eq!(came_up(&mut news, &next).await, "waiting", "the retry used up the agent started ahead");
+}
+
+/// Whichever of them makes the thread gets the agent started ahead. The others never take it from the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_first_message_at_once_uses_the_agent_started_ahead() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    for round in 1..=20 {
+        assert_eq!(styr.post("/api/prepare", json!({ "cwd": styr.dir })).await.0, 200);
+        let mut news = styr.threads.listen();
+        let new = json!({ "cwd": styr.dir, "text": "hej", "uuid": id() });
+        let answers = futures::future::join_all((0..8).map(|_| styr.post("/api/threads", new.clone()))).await;
+        let t = answers[0].1["id"].as_str().unwrap();
+        assert!(answers.iter().all(|a| *a == (200, json!({ "id": t }))), "{answers:?}");
+        assert_eq!(styr.threads.list().await.len(), round);
+        assert_eq!(came_up(&mut news, t).await, "waiting", "round {round}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_message_again_finds_its_thread_while_the_server_closes() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let mut new = json!({ "cwd": styr.dir, "text": "hej", "uuid": id() });
+    let (_, made) = styr.post("/api/threads", new.clone()).await;
+    let t = made["id"].as_str().unwrap();
+    styr.done(t).await;
+    styr.threads.shut_down().await;
+    let items = styr.items(t).await;
+    assert_eq!(styr.post("/api/threads", new.clone()).await, (200, json!({ "id": t })));
+    assert_eq!(styr.items(t).await, items);
+    assert!(!styr.threads.has_engine(t).await, "an agent started after shutdown");
+    new["uuid"] = id().into();
+    let (status, refused) = styr.post("/api/threads", new).await;
+    assert_eq!(status, 400);
+    assert!(refused["error"].as_str().unwrap().contains("Styr is closing"), "{refused}");
+    assert_eq!(styr.threads.list().await.len(), 1);
+}
+
 /// The promise the window builds on: what it read plus the numbered messages after it is what the server has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reading_and_listening_add_up_to_the_same_thread() {
