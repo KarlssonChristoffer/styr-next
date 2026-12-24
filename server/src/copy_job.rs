@@ -4,12 +4,16 @@ use anyhow::{Context, Result, ensure};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 use win32job::Job;
 
-pub(crate) struct CopyJob(Job);
+pub(crate) struct CopyJob {
+    job: Job,
+    ended: watch::Receiver<bool>,
+}
 
 impl CopyJob {
-    pub fn spawn(cmd: &mut Command) -> Result<(Child, Self)> {
+    pub fn spawn(cmd: &mut Command, ended: watch::Receiver<bool>) -> Result<(Child, Self)> {
         const CREATE_SUSPENDED: u32 = 4;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let job = Job::create()?;
@@ -23,16 +27,24 @@ impl CopyJob {
             tokio::spawn(async move { child.wait().await.ok() });
             return Err(e.context("Styr could not track the agent making the separate copy."));
         }
-        Ok((child, Self(job)))
+        Ok((child, Self { job, ended }))
     }
 
     pub fn active(&self) -> Result<bool> {
-        Ok(self.0.query_basic_and_io_accounting_info()?.active_processes != 0)
+        Ok(self.job.query_basic_and_io_accounting_info()?.active_processes != 0)
+    }
+
+    /// After init, background tools may outlive the agent. Only the agent needs to finish before we resume.
+    pub async fn wait_for_agent(&self) -> Result<()> {
+        let mut ended = self.ended.clone();
+        let message = "The previous agent may still be running. Wait until it has ended and send again.";
+        tokio::time::timeout(crate::copy::ENDING, ended.wait_for(|done| *done)).await.context(message)?.context(message)?;
+        Ok(())
     }
 
     pub fn stop(&self) {
         // SAFETY: this live, private job contains only our agent and its descendants. Never target a recycled PID.
-        unsafe { TerminateJobObject(self.0.handle() as RawHandle, 1) };
+        unsafe { TerminateJobObject(self.job.handle() as RawHandle, 1) };
     }
 }
 

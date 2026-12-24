@@ -1280,6 +1280,12 @@ async fn follow_up_in_copy_after_stop_and_read_now() {
     follow_up_in_copy("stop").await;
 }
 
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_up_in_copy_waits_for_the_agent_with_a_deadline() {
+    follow_up_in_copy("held").await;
+}
+
 async fn follow_up_in_copy(retire: &str) {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
@@ -1317,6 +1323,10 @@ async fn follow_up_in_copy(retire: &str) {
         styr.until(&t, "queued", |_, i| i.iter().any(|u| u["text"] == "igen" && u["status"] == "queued")).await;
         assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await.0, 200);
     } else {
+        let hold = PathBuf::from(&copy).join("hold-agent");
+        if retire == "held" {
+            std::fs::write(&hold, "").unwrap();
+        }
         if retire == "renew" {
             styr.patch(&t, json!({ "mode": "plan" })).await;
             styr.patch(&t, json!({ "mode": null })).await;
@@ -1324,7 +1334,20 @@ async fn follow_up_in_copy(retire: &str) {
             styr.threads.stop_idle(-1).await;
         }
         assert!(!styr.threads.has_engine(&t).await);
-        tokio::time::timeout(Duration::from_secs(5), styr.send(&t, "igen")).await.unwrap();
+        let start = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(6), styr.send(&t, "igen")).await.unwrap();
+        if retire == "held" {
+            assert!(start.elapsed() >= Duration::from_secs(3));
+            assert_eq!(styr.thread(&t).await["state"], "failed");
+            let items = styr.items(&t).await;
+            let uuid = message_uuid(&items, "igen", "failed");
+            assert!(!said(&items).contains("Du skrev: igen"));
+            std::fs::remove_file(hold).unwrap();
+            let ended = PathBuf::from(&copy).join("agent-ended");
+            styr.until(&t, "agent ended", |_, _| ended.exists()).await;
+            assert_eq!(message_uuid(&styr.items(&t).await, "igen", "failed"), uuid);
+            assert_eq!(styr.post(&format!("/api/threads/{t}/again"), json!({ "uuid": uuid })).await.0, 200);
+        }
     }
     let items =
         styr.until(&t, "follow-up", |t, i| t["state"] == "failed" || (t["state"] == "idle" && said(i).ends_with("Du skrev: igen"))).await;

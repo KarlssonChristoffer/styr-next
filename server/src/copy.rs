@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How long the next start waits for the agent before it to be gone.
-const ENDING: Duration = Duration::from_secs(3);
+pub(crate) const ENDING: Duration = Duration::from_secs(3);
 
 /// How far a thread has come with its copy, saved before each step. A thread without it is from a version that did not say.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]

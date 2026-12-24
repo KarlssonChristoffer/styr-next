@@ -560,12 +560,16 @@ impl Threads {
         }
         #[cfg(windows)]
         if let Some(job) = &live.copy_job {
-            if job.active().context("Styr could not verify that the separate copy is free.")? {
+            if !job.active().context("Styr could not verify that the separate copy is free.")? {
+                live.copy_job = None;
+            } else if live.thread.copy {
                 bail!(
                     "The previous agent or its worker may still be running in the separate copy. Wait until it has ended and send again."
                 );
+            } else {
+                // Keep the job open for its workers, but do not wait for them in a confirmed copy.
+                job.wait_for_agent().await?;
             }
-            live.copy_job = None;
         }
         let copy = self.plan_copy(live).await?;
         let t = &live.thread;

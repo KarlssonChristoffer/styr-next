@@ -183,12 +183,13 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     quiet(&mut cmd);
+    let (ending, mut ended) = watch::channel(false);
     let via_ssh = remote.is_some();
     let failure =
         if via_ssh { "SSH could not start. Check that OpenSSH is installed on this computer." } else { "Claude Code could not start." };
     #[cfg(windows)]
     let (mut child, copy_job) = if s.copy.is_some() && !via_ssh {
-        let (child, job) = crate::copy_job::CopyJob::spawn(&mut Command::from(cmd)).context(failure)?;
+        let (child, job) = crate::copy_job::CopyJob::spawn(&mut Command::from(cmd), ended.clone()).context(failure)?;
         (child, Some(Arc::new(job)))
     } else {
         (Command::from(cmd).spawn().context(failure)?, None)
@@ -201,11 +202,10 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
     let stderr = child.stderr.take().context("no stderr")?;
 
     // Something it left running can hold its pipes open, so they do not tell when it ends.
-    let (ending, mut ended) = watch::channel(false);
     let exit = tokio::spawn(async move {
-        let code = child.wait().await.ok().and_then(|s| s.code());
-        ending.send_replace(true);
-        code
+        let status = child.wait().await;
+        ending.send_replace(status.is_ok());
+        status.ok().and_then(|s| s.code())
     });
     let (input, queue) = mpsc::unbounded_channel();
     tokio::spawn(async move {

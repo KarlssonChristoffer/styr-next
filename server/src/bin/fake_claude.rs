@@ -442,8 +442,13 @@ fn main() {
                     #[cfg(windows)]
                     if me.slow_exit {
                         // A copy agent finishing its own cleanup after stdin closes.
+                        let dir = std::path::Path::new(&me.cwd);
+                        let since = std::time::Instant::now();
                         std::thread::sleep(Duration::from_millis(350));
-                        std::fs::write(std::path::Path::new(&me.cwd).join("agent-ended"), "").unwrap();
+                        while dir.join("hold-agent").exists() && since.elapsed() < Duration::from_secs(30) {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        std::fs::write(dir.join("agent-ended"), "").unwrap();
                     }
                     return;
                 }
