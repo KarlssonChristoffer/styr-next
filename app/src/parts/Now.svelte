@@ -37,11 +37,11 @@
   {#if since > 2000}<span class="time">{took(since)}</span>{/if}
   {#if a?.phase === "starting" && since > 15_000}<span class="time">Det tar längre än vanligt</span>{/if}
   {#if left}<button class="steps" onclick={() => (open = !open)} aria-expanded={open} title={at?.text ?? "Agentens lista"}>Steg {Math.min(list.length - left + 1, list.length)} av {list.length}</button>{/if}
-  <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} title="Stoppa agenten (Esc)">Stoppa <kbd>Esc</kbd></button>
+  <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} title="Stoppa agenten (Esc)">Stoppa agenten <kbd>Esc</kbd></button>
 </div>
 
 <style>
-  .now { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 4px 0 16px; color: var(--text-2); font-size: 13px; }
+  .now { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0; color: var(--text-2); font-size: 13px; }
   .text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .code { font-family: var(--mono); font-size: 12px; }
   .time { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -50,10 +50,15 @@
   li span { display: grid; place-items: center; width: 13px; height: 20px; flex: none; }
   li i { width: 5px; height: 5px; border-radius: 50%; border: 1px solid currentColor; }
   .in_progress { color: var(--text); }
-  .stop { margin-left: auto; }
+  .stop { margin-left: auto; margin-right: -8px; }
   .steps + .stop { margin-left: 0; }
   .steps { margin-left: auto; font-variant-numeric: tabular-nums; }
   button { flex: none; height: 32px; padding: 0 12px; border-radius: var(--r-m); color: var(--muted); font-weight: 500; }
   button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
   kbd { margin-left: 4px; font-size: 11px; opacity: 0.7; }
+  @media (max-height: 640px) {
+    .now { height: 32px; padding: 0; gap: 8px; }
+    button { padding: 0 4px; }
+    .stop { margin-right: -4px; }
+  }
 </style>

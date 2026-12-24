@@ -1,27 +1,27 @@
-/* The look, kept from the old Styr: warm dark surfaces, Geist, one lavender accent. Colour otherwise only means state. */
+/* Graphite surfaces, Geist, one lavender accent. Colour otherwise only means state. */
 :root {
-  --bg: #1a1918;
-  --side: #151413;
-  --surface: #211f1e;
-  --raised: #282523;
-  --hover: #2d2a28;
-  --line: rgb(236 232 226 / 8%);
-  --line-strong: rgb(236 232 226 / 16%);
-  --text: #ece8e2;
-  --text-2: #c9c4bc;
-  --muted: #9a948c;
-  --accent: #a5abee;
-  --accent-bg: rgb(165 171 238 / 15%);
-  --green: #84c29a;
+  --bg: #191919;
+  --side: #202020;
+  --surface: #2c2c2c;
+  --raised: #363636;
+  --hover: #303030;
+  --line: rgb(238 238 238 / 8%);
+  --line-strong: rgb(238 238 238 / 16%);
+  --text: #f2f1ef;
+  --text-2: #d6d5d3;
+  --muted: #a6a5a3;
+  --accent: #77baff;
+  --accent-bg: rgb(119 186 255 / 15%);
+  --green: #99d891;
   --green-bg: rgb(132 194 154 / 11%);
-  --amber: #ddaa5e;
+  --amber: #f3bc70;
   --amber-bg: rgb(221 170 94 / 13%);
   --red: #e5806f;
   --red-bg: rgb(229 128 111 / 12%);
   --r-s: 6px;
   --r-m: 8px;
   --r-l: 12px;
-  --column: 760px;
+  --column: clamp(780px, 65vw, 1080px);
   --font: "Geist Variable", system-ui, sans-serif;
   --mono: "Geist Mono Variable", ui-monospace, Consolas, monospace;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -45,9 +45,13 @@ p, h1, h2, h3, ul, ol { margin: 0; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 textarea:focus-visible, input:focus-visible { outline: none; }
 ::highlight(hit) { background: rgb(221 170 94 / 45%); }
-::selection { background: rgb(165 171 238 / 32%); }
-* { scrollbar-width: thin; scrollbar-color: rgb(236 232 226 / 18%) transparent; }
+::selection { background: rgb(119 186 255 / 32%); }
+* { scrollbar-width: thin; scrollbar-color: rgb(238 238 238 / 18%) transparent; }
 code, pre, kbd { font-family: var(--mono); font-size: 0.92em; }
+
+@media (min-width: 1540px) {
+  body { font-size: 16px; line-height: 24px; }
+}
 
 /* The three buttons there are. */
 .btn {
@@ -63,8 +67,8 @@ code, pre, kbd { font-family: var(--mono); font-size: 0.92em; }
   white-space: nowrap;
   transition: background 120ms;
 }
-.btn:hover:not(:disabled) { background: #35312e; }
-.btn.main { background: var(--text); color: #1a1918; }
+.btn:hover:not(:disabled) { background: #343746; }
+.btn.main { background: var(--text); color: #191919; }
 .btn.main:hover:not(:disabled) { background: #fff; }
 .btn.quiet { background: none; color: var(--muted); }
 .btn.quiet:hover:not(:disabled) { background: var(--hover); color: var(--text); }

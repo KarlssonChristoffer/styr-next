@@ -34,15 +34,15 @@
 </div>
 
 <style>
-  .reply { font-size: 15px; line-height: 24px; color: var(--text); overflow-wrap: anywhere; }
+  .reply { font-size: clamp(16px, 1.15vw, 20px); line-height: 1.6; color: inherit; overflow-wrap: anywhere; }
   .block + .block { margin-top: 12px; }
-  .reply :global(:is(h1, h2, h3, h4)) { font-size: 16px; line-height: 24px; font-weight: 600; margin: 20px 0 0; }
+  .reply :global(:is(h1, h2, h3, h4)) { font-size: 1.1em; line-height: 1.5; font-weight: 600; margin: 1.4em 0 0; }
   .block:first-child :global(:is(h1, h2, h3, h4)) { margin-top: 0; }
-  .reply :global(p + p), .reply :global(li > p + *) { margin-top: 8px; }
+  .reply :global(p + p), .reply :global(li > p + *) { margin-top: 12px; }
   .reply :global(:is(ul, ol)) { padding-left: 24px; }
   .reply :global(li + li) { margin-top: 4px; }
   .reply :global(li::marker) { color: var(--muted); }
-  .reply :global(a) { color: var(--accent); text-underline-offset: 3px; text-decoration-color: rgb(165 171 238 / 40%); }
+  .reply :global(a) { color: var(--accent); text-underline-offset: 3px; text-decoration-color: rgb(119 186 255 / 40%); }
   .reply :global(strong) { font-weight: 600; }
   .reply :global(:not(pre) > code) { padding: 2px 5px; border-radius: 4px; background: var(--raised); }
   .reply :global(pre) { position: relative; margin: 0; padding: 12px 16px; border-radius: var(--r-m); background: var(--side); font-size: 13px; line-height: 20px; overflow-x: auto; }
@@ -51,9 +51,10 @@
   .reply :global(pre[data-copied]::after) { content: "Kopierat"; color: var(--green); }
   .reply :global(blockquote) { margin: 0; padding-left: 16px; border-left: 2px solid var(--line-strong); color: var(--text-2); }
   .reply :global(hr) { border: 0; border-top: 1px solid var(--line); }
-  .reply :global(table) { border-collapse: collapse; font-size: 14px; display: block; overflow-x: auto; }
-  .reply :global(:is(th, td)) { padding: 6px 16px 6px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
-  .reply :global(th) { font-weight: 500; color: var(--muted); }
+  .block:has(> :global(table)) { overflow-x: auto; }
+  .reply :global(table) { border-collapse: collapse; font-size: 0.94em; width: 100%; }
+  .reply :global(:is(th, td)) { padding: 10px 20px 10px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+  .reply :global(th) { font-weight: 600; border-bottom-color: var(--line-strong); }
   .writing .block:last-child :global(> :last-child:not(pre, table, ul, ol))::after { content: ""; display: inline-block; width: 7px; height: 15px; margin-left: 3px; vertical-align: -2px; border-radius: 1px; background: var(--accent); }
   .reply :global(.hljs-comment), .reply :global(.hljs-quote) { color: var(--muted); }
   .reply :global(:is(.hljs-keyword, .hljs-selector-tag, .hljs-built_in, .hljs-type)) { color: #b7a7e8; }
@@ -61,4 +62,7 @@
   .reply :global(:is(.hljs-number, .hljs-literal, .hljs-symbol)) { color: #dfb57c; }
   .reply :global(:is(.hljs-title, .hljs-name, .hljs-section)) { color: #9dbbe8; }
   .reply :global(.hljs-deletion) { color: var(--red); }
+  @media (max-height: 640px) {
+    .reply { font-size: 14px; line-height: 20px; }
+  }
 </style>

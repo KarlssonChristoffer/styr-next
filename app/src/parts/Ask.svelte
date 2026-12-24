@@ -11,13 +11,14 @@
   import { drafts } from "../lib/drafts.svelte";
   import { styr } from "../lib/styr.svelte";
   import type { AskItem } from "../lib/types";
-  import { base, rule } from "../lib/words";
+  import { base, project, rule } from "../lib/words";
   import Icon from "./Icon.svelte";
   import Reply from "./Reply.svelte";
 
-  let { ask, thread, more, type, onanswer }: {
+  let { ask, thread, cwd, more, type, onanswer }: {
     ask: AskItem;
     thread: string;
+    cwd: string;
     more: number;
     /** Puts text in the message box, for digits that turned out to be the start of a sentence. */
     type: (text: string) => void;
@@ -41,19 +42,19 @@
   let typed = "";
   const at = $derived(questions.findIndex((q) => !(q.question in given)));
   const q = $derived(questions[Math.max(0, at)]);
+  const command = $derived(/^(Bash|PowerShell)$/.test(ask.tool) ? String(ask.input.command ?? "") : "");
   /** The buttons under a permission or a plan, in the order their digits have. */
   const acts = $derived(
     ask.what === "question"
       ? []
       : [
-          { name: ask.what === "plan" ? "Kör planen" : "Tillåt", run: () => answer("allow") },
+          { name: ask.what === "plan" ? "Kör planen" : "Tillåt en gång", run: () => answer("allow") },
           ...(ask.what === "permission" && ask.rules.length ? [{ name: "Tillåt i hela tråden", run: () => answer("allow_thread") }] : []),
-          { name: ask.what === "plan" ? "Inte så" : "Neka", run: () => answer("deny") },
+          { name: ask.what === "plan" ? "Inte så" : command ? "Neka kommandot" : "Neka", run: () => answer("deny") },
         ],
   );
 
   const covers = $derived(rule(ask.rules));
-  const command = $derived(/^(Bash|PowerShell)$/.test(ask.tool) ? String(ask.input.command ?? "") : "");
   const written = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
   /** Whatever else a command was asked to run with. Never left out: it can be the part that matters. */
   const extra = $derived(command ? Object.entries(ask.input).filter(([k]) => !/^(command|description|timeout)$/.test(k)) : []);
@@ -165,6 +166,7 @@
   {:else}
     <header>
       <h2>{title}</h2>
+      <span class="place" title={cwd}>{project(cwd)}</span>
       {#if more}<span>{more} till väntar</span>{/if}
     </header>
     <div class="what">
@@ -184,7 +186,7 @@
     </div>
     <footer>
       {#each acts as a, i (a.name)}
-        <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1, marked: mark === i }]} disabled={sending} onclick={a.run}>{a.name}<kbd>{i + 1}</kbd></button>
+        <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1, marked: mark === i }]} disabled={sending} onclick={a.run}>{a.name}{#if !typing}<kbd>{i + 1}</kbd>{/if}</button>
       {/each}
       {#if typing}<span class="hint">Enter skickar ditt svar i stället</span>{:else if mark >= 0}<span class="hint">Enter väljer</span>{/if}
       {#if ask.what === "permission" && covers}<p class="covers">Hela tråden betyder: {covers}</p>{/if}
@@ -193,10 +195,12 @@
 </section>
 
 <style>
-  .ask { border-bottom: 1px solid var(--line); }
+  .ask { background: rgb(243 188 112 / 5%); }
   header { display: flex; align-items: flex-start; gap: 12px; padding: 16px 16px 12px; }
-  h2 { flex: 1; font-size: 15px; line-height: 20px; font-weight: 500; }
+  h2 { flex: 1; color: var(--amber); font-size: 16px; line-height: 20px; font-weight: 500; }
   header span { color: var(--muted); font-size: 12px; }
+  .place { max-width: 46%; overflow-wrap: anywhere; color: var(--text-2); }
+  footer .quiet { border: 1px solid var(--line-strong); color: var(--text); }
   .options { display: grid; gap: 4px; padding: 0 8px 12px; }
   .options button { display: flex; gap: 12px; padding: 8px; border-radius: var(--r-m); }
   .options button:hover:not(:disabled), .options button[aria-pressed="true"] { background: var(--hover); }
@@ -208,14 +212,20 @@
   .what { max-height: min(44vh, 480px); overflow-y: auto; margin: 0 16px; }
   .what .why { overflow-wrap: anywhere; margin: 0 0 8px; font-size: 15px; color: var(--text); }
   .what p:not(.why) { margin: 8px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-  pre { margin: 0; padding: 12px; border-radius: var(--r-m); background: var(--side); font-size: 13px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; }
+  pre { margin: 0; padding: 12px; border-radius: var(--r-m); background: var(--bg); font-size: 14px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; }
   .plus, .minus { display: block; margin: 0 -12px; padding: 0 12px; }
   .plus { background: var(--green-bg); color: var(--green); }
   .minus { background: var(--red-bg); color: var(--red); }
   footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 16px; }
-  footer kbd { width: auto; height: auto; background: none; color: inherit; opacity: 0.55; font-size: 11px; }
+  footer kbd { border: 1px solid currentColor; background: none; color: inherit; opacity: 0.8; font-size: 11px; }
   .btn.marked { box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--accent); }
   .extra { margin-top: 4px; color: var(--amber); }
   .hint { margin-left: auto; font-size: 12px; color: var(--muted); }
   .covers { width: 100%; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  @media (max-height: 640px) {
+    header, footer { padding: 8px 12px; }
+    .what { margin: 0 12px; max-height: 22vh; }
+    pre { padding-block: 4px; }
+    h2 { font-size: 14px; }
+  }
 </style>

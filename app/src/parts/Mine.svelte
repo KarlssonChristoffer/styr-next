@@ -24,11 +24,16 @@
 
 <style>
   .mine { display: flex; flex-direction: column; align-items: flex-end; }
-  .box { max-width: 88%; padding: 10px 16px; border-radius: var(--r-l); background: var(--raised); }
-  p { font-size: 15px; line-height: 24px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .box { max-width: 88%; padding: 10px 16px; border-radius: 18px; background: var(--raised); padding-block: 14px; }
+  p { font-size: clamp(15px, 1.05vw, 18px); line-height: 24px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .cut { max-height: 288px; overflow: hidden; mask-image: linear-gradient(#000 75%, transparent); }
   .box > button { margin-top: 8px; color: var(--muted); font-size: 13px; }
   .box > button:hover { color: var(--text); }
   .images { display: flex; flex-wrap: wrap; gap: 8px; padding: 6px 0; }
-  .receipt { display: flex; gap: 12px; margin-top: 4px; min-height: 20px; font-size: 13px; color: var(--muted); }
+  .receipt :global(span) { width: 100%; text-align: right; }
+  .receipt { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 4px; min-height: 20px; font-size: 13px; color: var(--muted); }
+  @media (max-height: 640px) {
+    .box { padding: 8px 12px; max-width: 100%; }
+    p { font-size: 14px; line-height: 20px; }
+  }
 </style>

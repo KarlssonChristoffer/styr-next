@@ -8,6 +8,7 @@
   import Answered from "./Answered.svelte";
   import Icon from "./Icon.svelte";
   import Mine from "./Mine.svelte";
+  import Mark from "./Mark.svelte";
   import Reply from "./Reply.svelte";
   import Tools from "./Tools.svelte";
 
@@ -166,14 +167,21 @@
           <div class="row mine" data-key={row.key}>
             {#if receipts[m.status]}
               <Mine text={m.text} images={m.images}>{#snippet receipt()}
-                {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} meddelanden läses` : "Läses"} så fort agenten är klar med steget</span>{/if}
-                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Läs nu</button>{/if}
+                {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} meddelanden läses` : "I kö. Agenten läser det"} efter pågående steg</span>{/if}
+                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Avbryt steget och skicka</button>{/if}
                 {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Skicka nu</button>{/if}
                 {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>Ta bort</button>{/if}{/snippet}</Mine>
             {:else}<Mine text={m.text} images={m.images} />{/if}
           </div>
         {:else if row.item.kind === "text"}
-          <div class="row" data-key={row.key}><Reply text={row.item.text} done={row.item.done} /></div>
+          <div class="row answer" data-key={row.key}>
+            {const next = $derived(shown[i + 1])}
+            {#if next && "item" in next && next.item.kind === "turn" && next.item.result === "done"}
+              <div class="result"><Icon name="check" />Resultat</div>
+            {:else}
+              <div class="author"><Mark state="rest" />Agenten</div>
+            {/if}
+            <Reply text={row.item.text} done={row.item.done} /></div>
         {:else if row.item.kind === "ask"}
           <div class="row"><Answered ask={row.item} /></div>
         {:else if row.item.kind === "note"}
@@ -182,7 +190,7 @@
           {const t = $derived(row.item)}
           <div class="row turn">
             {#if t.error}<div class="error">{#if plain(t.error)}<p>{plain(t.error)}</p><details><summary>Visa felet</summary>{t.error}</details>{:else}<p>{t.error}</p>{/if}</div>{/if}
-            <span>{t.result === "done" ? "Klar" : t.result === "stopped" ? "Du stoppade" : t.result === "interrupted" ? "Avbröt för att läsa ditt meddelande" : "Avbröts"}{t.ms > 1000 && t.result !== "interrupted" ? ` efter ${took(t.ms)}` : ""}</span><span>· {ago(t.ts, now)}</span>
+            <span>{t.result === "done" ? "Klar" : t.result === "stopped" ? "Du stoppade" : t.result === "interrupted" ? "Avbröt för att läsa ditt meddelande" : "Avbröts"}{t.ms > 1000 && t.result !== "interrupted" ? ` efter ${took(t.ms)}` : ""}</span><span>·</span><span>{ago(t.ts, now)}</span>
             {#if t.result === "done"}<button onclick={() => copy(rows.indexOf(row))} aria-label="Kopiera svaret" title="Kopiera svaret"><Icon name={copied === row.key ? "check" : "copy"} size={14} /></button>{/if}
             {#if t.result === "failed" && i === shown.length - 1}<button class="again" onclick={() => styr.send(thread.id, GO_ON, [])}>Försök igen</button>{/if}
           </div>
@@ -207,18 +215,24 @@
 {#if !end}<button class="to-end" onclick={() => toEnd(true)} aria-label="Till slutet" title="Till slutet (Ctrl+End)"><Icon name="down" />{thread.state === "working" ? "Skriver mer" : thread.unread ? "Klart, till slutet" : "Till slutet"}</button>{/if}
 
 <style>
-  .view { height: 100%; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable both-edges; }
-  /* A short thread rests on the message box, where the eyes are. */
-  .inner { display: flex; flex-direction: column; justify-content: flex-end; min-height: 100%; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 24px 24px 32px; }
+  .view { min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: auto; }
+  .inner { display: flex; flex-direction: column; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 24px 24px 20px; }
   .loading { padding: 32px; text-align: center; color: var(--muted); animation: late 0.4s 0.3s both; }
   @keyframes late { from { opacity: 0; } }
   .older { display: flex; margin: 0 auto 16px; }
-  .row { margin-top: 16px; }
+  .row { margin-top: 20px; }
+  .author { display: none; }
+  .mine + .answer .author, .answer:first-child .author { display: flex; gap: 8px; align-items: center; font-size: 13px; font-weight: 550; color: var(--text-2); margin-bottom: 8px; }
   .row:first-child { margin-top: 0; }
   .tools { margin-top: 8px; }
-  .tools + .row { margin-top: 12px; }
+  .tools + .row { margin-top: 20px; }
+  .answer:has(+ .tools) { color: var(--text-2); }
+  .result { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; color: var(--text-2); font-size: 14px; font-weight: 550; }
+  .result :global(svg) { color: var(--green); }
+  .result:first-child { font-size: 1.05em; }
+  .mine + .answer .result { display: none; }
   .mine { margin-top: 32px; }
-  .mine button { color: var(--text-2); font-weight: 500; }
+  .mine button { color: var(--text-2); font-weight: 500; background: var(--surface); padding: 4px 8px; border-radius: var(--r-s); }
   .mine button:hover { color: var(--text); }
   .bad { color: var(--red); }
   .note { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
@@ -232,4 +246,9 @@
   summary:hover { color: var(--text); }
   .to-end { position: absolute; left: 50%; bottom: 12px; translate: -50%; display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px 0 8px; border-radius: 16px; font-size: 13px; background: var(--raised); border: 1px solid var(--line-strong); color: var(--text-2); }
   .to-end:hover { background: var(--hover); color: var(--text); }
+  @media (max-height: 640px) {
+    .inner { padding: 12px 16px; }
+    .row { margin-top: 8px; }
+    .answer .author { margin-bottom: 0; }
+  }
 </style>
