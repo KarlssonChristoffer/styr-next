@@ -31,6 +31,17 @@ enum WrittenReply {
     Cancelled,
 }
 
+/// Tools running under one engine ID. Normally one. A result names only the ID, so once a second has joined, nobody can say
+/// whose any of the results is.
+#[derive(Default)]
+struct ToolUse {
+    /// The rows shown for them. A question or a plan has a card instead.
+    rows: Vec<i64>,
+    /// Results still to come.
+    waiting: usize,
+    shared: bool,
+}
+
 /// One thread while the server runs.
 pub struct Live {
     pub thread: Thread,
@@ -43,8 +54,8 @@ pub struct Live {
     open: HashMap<i64, Item>,
     /// The text now being written, and when it was last saved.
     writing: Option<(i64, i64)>,
-    /// Items by the engine's tool id.
-    tools: HashMap<String, i64>,
+    /// By the engine's tool ID. Rows have an ID of their own, since the engine can use one again.
+    tools: HashMap<String, ToolUse>,
     /// Open item IDs by engine request ID. Only Styr decision IDs go to windows.
     asks: HashMap<String, i64>,
     /// Those of them with an answer on its way to the engine.
@@ -145,6 +156,13 @@ impl Live {
         }
     }
 }
+
+/// The output of every tool that shared an ID. The window hides output under 200 characters from a stopped tool.
+const SHARED_TOOL: &str = "The agent used the same ID for more than one running tool, so Styr cannot tell which result belongs to \
+                           which command. This one may have finished, failed, been refused or never run. Check what it did before \
+                           relying on it.";
+const SHARED_TOOL_NOTE: &str = "The agent used the same ID for more than one running tool. Styr shows them as stopped, because it \
+                                cannot tell which result belongs to which command. Check what ran before continuing.";
 
 const UNREADABLE: &str = "Styr cannot read the thread history. The thread is still here. Restore its history before continuing.";
 
@@ -1225,26 +1243,43 @@ impl Threads {
             match block["type"].as_str() {
                 Some("tool_use") => {
                     let (Some(tool_id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) else { continue };
+                    let mut row = None;
                     // Questions and plans show as a card of their own.
-                    if matches!(name, "AskUserQuestion" | "ExitPlanMode") || live.tools.contains_key(tool_id) {
-                        continue;
+                    if !matches!(name, "AskUserQuestion" | "ExitPlanMode") {
+                        let input = clip(&block["input"], LONG_TEXT);
+                        let body = Body::Tool {
+                            tool_id: uuid::Uuid::new_v4().to_string(),
+                            name: name.into(),
+                            input: input.clone(),
+                            output: String::new(),
+                            status: "running".into(),
+                            ended: None,
+                            inside: None,
+                            steps: 0,
+                            images: vec![],
+                        };
+                        let item = self.add(live, body);
+                        row = Some(item.id);
+                        live.open.insert(item.id, item);
+                        self.doing(live, "tool", Some(json!({ "name": name, "input": clip(&input, 300) })));
                     }
-                    let input = clip(&block["input"], LONG_TEXT);
-                    let body = Body::Tool {
-                        tool_id: tool_id.into(),
-                        name: name.into(),
-                        input: input.clone(),
-                        output: String::new(),
-                        status: "running".into(),
-                        ended: None,
-                        inside: None,
-                        steps: 0,
-                        images: vec![],
-                    };
-                    let item = self.add(live, body);
-                    live.tools.insert(tool_id.into(), item.id);
-                    live.open.insert(item.id, item);
-                    self.doing(live, "tool", Some(json!({ "name": name, "input": clip(&input, 300) })));
+                    let used = live.tools.entry(tool_id.into()).or_default();
+                    used.waiting += 1;
+                    used.rows.extend(row);
+                    if used.waiting > 1 {
+                        let known = std::mem::replace(&mut used.shared, true);
+                        // Saved on the rows at once, so it also holds after a stop or a restart.
+                        for row in used.rows.clone() {
+                            self.edit(live, row, true, |b| {
+                                if let Body::Tool { output, .. } = b {
+                                    *output = SHARED_TOOL.into();
+                                }
+                            });
+                        }
+                        if !known {
+                            self.add(live, Body::Note { text: SHARED_TOOL_NOTE.into() });
+                        }
+                    }
                 }
                 // Text that never streamed: an error Claude Code writes itself.
                 Some("text") if message["model"] == "<synthetic>" => {
@@ -1258,7 +1293,23 @@ impl Threads {
 
     fn on_results(&self, live: &mut Live, content: &Value) {
         for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
-            let Some(item) = block["tool_use_id"].as_str().and_then(|id| live.tools.remove(id)) else { continue };
+            let Some(id) = block["tool_use_id"].as_str() else { continue };
+            let Some(used) = live.tools.get_mut(id) else { continue };
+            used.waiting -= 1;
+            if used.waiting > 0 {
+                continue;
+            }
+            let Some(used) = live.tools.remove(id) else { continue };
+            if used.shared {
+                // All have ended, but how each of them did is not known.
+                for row in used.rows {
+                    self.edit(live, row, false, |b| {
+                        close(b, "gone");
+                    });
+                }
+                continue;
+            }
+            let Some(&item) = used.rows.first() else { continue };
             let said = match &block["content"] {
                 Value::String(s) => s.clone(),
                 Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
@@ -1303,7 +1354,7 @@ impl Threads {
         if m["type"] == "control_request" {
             return self.on_ask(live, m);
         }
-        let Some(&item) = live.tools.get(tool) else { return };
+        let Some(&item) = live.tools.get(tool).filter(|u| !u.shared).and_then(|u| u.rows.first()) else { return };
         for block in m["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
             let now_doing = json!({ "name": block["name"], "input": clip(&block["input"], 300) });
             self.edit(live, item, true, |b| {
@@ -1381,9 +1432,18 @@ impl Threads {
             "ExitPlanMode" => "plan",
             _ => "permission",
         };
+        // The window puts the decision on the row with this ID, so it names the one it is about or none.
+        let tool_id = q["tool_use_id"].as_str().and_then(|id| match live.tools.get(id) {
+            Some(used) if used.shared => None,
+            Some(ToolUse { rows, .. }) if !rows.is_empty() => {
+                let Body::Tool { tool_id, .. } = &live.open.get(&rows[0])?.body else { return None };
+                Some(tool_id.clone())
+            }
+            _ => Some(id.to_string()),
+        });
         let body = Body::Ask {
             request: uuid::Uuid::new_v4().to_string(),
-            tool_id: q["tool_use_id"].as_str().map(String::from),
+            tool_id,
             what: what.into(),
             tool,
             // Whole, not clipped: this is what goes back to the engine when the answer is yes.
