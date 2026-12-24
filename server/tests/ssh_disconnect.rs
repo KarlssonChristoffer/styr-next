@@ -1434,6 +1434,7 @@ async fn stop_an_approval_in_silence(cut: bool, read: bool) -> Result<()> {
     link.client_ended().await?;
     let ended = styr.until("the end", |v| v.of("turn").len() == 1).await?;
     assert_eq!(ended.asks(), [(request.clone(), "denied")]);
+    assert!(ended.of("note").is_empty(), "no answer was given");
     assert_eq!((ended.messages(), &ended.thread["unsent"]), (vec![("lov", "read"), ("nästa", "uncertain")], &json!(1)));
     styr.waits_for_the_user(&lab).await?;
     styr.needs_a_yes(&ended.uuid("nästa")?).await?;
@@ -1530,4 +1531,41 @@ async fn ssh_stop_between_turns_keeps_the_unread_no_in_doubt() -> Result<()> {
 #[tokio::test]
 async fn ssh_stop_between_turns_does_not_warn_for_a_partial_answer_alone() -> Result<()> {
     between_turns_over_ssh(None).await
+}
+
+/// A later message was written but never read. Stop must account for the earlier decision even if ssh exits first.
+async fn stop_after_ssh_answer(choice: &str, cut: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    let (link, answered, request) = answered_between_turns(&lab, &styr, choice).await?;
+    styr.send("nästa").await?;
+    link.styr_wrote("the follow-up", |v| v["message"]["content"][0]["text"] == "nästa").await?;
+    styr.tell("stop", json!({})).await?;
+    link.styr_wrote("the stop", |v| v["request"]["subtype"] == "interrupt").await?;
+    if cut {
+        link.cut()?;
+    }
+    link.client_ended().await?;
+    let stopped = styr.until("the stop", |v| v.of("turn").len() == 2).await?;
+    assert_eq!(stopped.of("turn")[1]["result"], "stopped");
+    assert_eq!(stopped.asks(), answered.asks());
+    assert_eq!(stopped.messages(), [("kvar", "read"), ("nästa", "uncertain")]);
+    let notes = stopped.of("note");
+    assert_eq!(notes.len(), 1);
+    let text = notes[0]["text"].as_str().context("missing warning")?;
+    assert!(text.contains("SSH") && text.contains("cannot tell") && text.contains("will not send it again"), "{text}");
+    let styr = styr.restart(&lab, false).await?;
+    assert_eq!(styr.view().await?.items, stopped.items);
+    let styr = styr.restart(&lab, true).await?;
+    assert_eq!(styr.view().await?.items, stopped.items);
+    styr.needs_a_yes(&stopped.uuid("nästa")?).await?;
+    goes_on_without_the_answer(&lab, &styr, &request).await?;
+    assert!(link.decisions().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ssh_stop_during_a_follow_up_warns_once_about_the_earlier_answer() -> Result<()> {
+    tokio::try_join!(stop_after_ssh_answer("allow", false), stop_after_ssh_answer("deny", true))?;
+    Ok(())
 }
