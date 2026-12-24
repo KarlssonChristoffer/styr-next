@@ -172,13 +172,22 @@ impl Styr {
         }
     }
 
-    async fn retry(&self, id: &str, text: &str) -> Result<()> {
-        let failed = |items: &[Value]| {
-            let mut all = of(items, "user").into_iter().filter(|u| u["status"] == "failed" && u["text"] == text);
-            all.next()?["uuid"].as_str().map(String::from)
+    async fn retry(&self, id: &str, text: &str, restarted: bool) -> Result<()> {
+        let find = |items: &[Value]| {
+            let item = of(items, "user").into_iter().find(|u| u["text"] == text)?;
+            matches!(item["status"].as_str(), Some("failed" | "uncertain")).then(|| item.clone())
         };
-        let uuid = self.see(id, "the unread message", failed).await?;
-        self.post(&format!("/api/threads/{id}/again"), json!({ "uuid": uuid })).await?;
+        let item = self.see(id, "the unread message", find).await?;
+        let expected = if restarted { "uncertain" } else { "failed" };
+        ensure!(item["status"] == expected, "unexpected delivery status for {text}: {}", item["status"]);
+        let path = format!("/api/threads/{id}/again");
+        let uuid = item["uuid"].as_str().context("message UUID")?;
+        if restarted {
+            let err = self.post(&path, json!({ "uuid": uuid })).await.expect_err("retry needs confirmation");
+            ensure!(err.to_string().contains("400 Bad Request") && err.to_string().contains("Delivery uncertain"), "{err}");
+            ensure!(find(&self.items(id).await?) == Some(item.clone()), "a refused retry replaced the message");
+        }
+        self.post(&path, json!({ "uuid": uuid, "confirm_uncertain": restarted })).await?;
         Ok(())
     }
 
@@ -204,7 +213,7 @@ async fn replaced(recover_by_restart: bool, left: Left, end: End) -> Result<()> 
     }
     let copy = copies(dir)?.remove(0);
     std::fs::write(copy.join("work.txt"), "mine")?;
-    styr.retry(&id, first).await?;
+    styr.retry(&id, first, recover_by_restart).await?;
     let old = styr.see(&id, "the old question", open).await?;
     in_only_copy(&styr, dir).await?;
     ensure!(styr.thread().await?["copying"].is_null());
@@ -240,7 +249,7 @@ async fn replaced(recover_by_restart: bool, left: Left, end: End) -> Result<()> 
         End::Died => std::fs::write(copy.join("die"), "")?,
     }
     if end != End::StopToRead {
-        styr.retry(&id, "reuse request").await?;
+        styr.retry(&id, "reuse request", end == End::Restart).await?;
     }
     if let Some(half) = half {
         ensure!(!half.await?, "an answer that never got through was told as given");
