@@ -50,6 +50,67 @@ async function longCommand(page) {
   assert.deepEqual(failures, [], "Keep both buttons visible while reading the whole command at " + JSON.stringify(failures));
 }
 
+async function longRule(page) {
+  const rule = "test-" + "x".repeat(591) + "-end";
+  const command = "echo " + "command/".repeat(75);
+  await page.setViewportSize({ width: 1366, height: 820 });
+  await page.goto(origin);
+  await page.evaluate(({ command, rule }) => {
+    const ask = talks.review.at(-1);
+    ask.input.command = command;
+    ask.rules = [{ type: "addRules", rules: [{ toolName: "Bash", ruleContent: rule }] }];
+  }, { command, rule });
+  await page.locator("button.thread").filter({ hasText: "Review backup job" }).first().click();
+  const area = page.locator(".ask .what");
+  const box = page.locator(".composer textarea");
+  const buttons = page.locator(".ask footer button");
+  await buttons.nth(2).waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  const failures = [];
+  for (const [width, height] of [[1366,820],[390,844],[430,932],[320,568],[390,420],[430,470],[320,300]]) {
+    await page.setViewportSize({ width, height });
+    const label = width + "x" + height;
+    const space = await area.evaluate(el => el.clientHeight);
+    if (space < (height >= 800 ? 100 : 48)) failures.push([label, "command height", space]);
+    await area.focus();
+    await page.keyboard.press("Home");
+    await page.keyboard.press("ArrowDown");
+    if (!await area.evaluate(el => el.scrollTop > 0) || await page.locator(".ask .marked").count()) failures.push([label, "arrow"]);
+    await page.keyboard.press("End");
+    const readable = await area.evaluate((el, rule) => {
+      const last = el.querySelector(".covers")?.lastChild;
+      if (!last?.textContent.endsWith(rule)) return false;
+      const r = document.createRange();
+      r.setStart(last, last.length - 1);
+      r.setEnd(last, last.length);
+      const rect = r.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(rect.x + 2, rect.y + 5)) && el.scrollWidth <= el.clientWidth + 1;
+    }, rule);
+    if (!readable) failures.push([label, "rule end"]);
+    await page.keyboard.press("Home");
+    await box.focus();
+    for (const digit of ["1", "2", "3"]) {
+      await page.keyboard.press(digit);
+      const visible = await buttons.nth(Number(digit) - 1).evaluate(el => {
+        const r = el.getBoundingClientRect();
+        return el.classList.contains("marked") && [r.top + 2, r.bottom - 2].every(y =>
+          el.contains(document.elementFromPoint(r.left + r.width / 2, y)));
+      });
+      if (!visible) failures.push([label, "hidden", digit]);
+    }
+    await page.keyboard.press("Escape");
+  }
+  await page.waitForTimeout(450);
+  await page.keyboard.press("3");
+  await page.locator(".decision").evaluate(el => el.scrollTop = 0);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => talks.review.find(i => i.kind === "ask").status), "open", "Reveal the hidden choice first");
+  await page.keyboard.press("Enter");
+  await page.getByText("No command ran.", { exact: false }).first().waitFor();
+  assert.equal(await page.evaluate(() => talks.review.find(i => i.kind === "ask").status), "denied");
+  assert.deepEqual(failures, [], "Long permission rule " + JSON.stringify(failures));
+}
+
 async function decisions(page) {
   const unexpected = [];
   page.setDefaultTimeout(5000);
@@ -98,6 +159,7 @@ async function decisions(page) {
     stale = current.request;
   }
   await longCommand(page);
+  await longRule(page);
   assert.deepEqual(unexpected, []);
 }
 
