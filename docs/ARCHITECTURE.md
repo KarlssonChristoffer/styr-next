@@ -55,7 +55,8 @@ All four probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebK
 - `approval-style` checks permission controls, keyboard focus and status placement at three widths.
 - `take-back` checks competing notices and two confirmed withdrawals before the corresponding WebSocket removals.
 
-Set `SHOTS` to a temporary file prefix for Chrome screenshots of the window fixtures. Remove the archive and temporary
+Set `SHOTS` to a temporary file prefix for Chrome screenshots of the window fixtures and approval views in all three engines.
+Remove the archive and temporary
 copies after checking the results. These probes cannot certify native behavior, connectivity or authentication.
 
 ## Folder approval and agent checks
