@@ -48,6 +48,8 @@ class Styr {
   decisionIds = $state(false);
   link = $state<"connecting" | "on" | "lost">("connecting");
   problem = $state<string | null>(null);
+  /** Why the program cannot find the server right now, in its own words. */
+  away = $state<string | null>(null);
   /** The open thread. Null is the page for a new one. */
   current = $state<string | null>(null);
   talks = $state<Record<string, Talk>>({});
@@ -71,7 +73,11 @@ class Styr {
   thread = $derived(this.current ? this.threads[this.current] : undefined);
   list = $derived(Object.values(this.threads).sort((a, b) => b.updated - a.updated));
 
-  #server = { port: 0, token: "" };
+  /** Where the key may go. Null from the moment the line breaks until the program has found the server again. */
+  #server: native.Server | null = { port: 0, token: "" };
+  /** The key this window's drafts belong to. */
+  #token = "";
+  #finding: Promise<native.Server> | null = null;
   #creating = false;
   /** The user was just told that the first message may be in its old thread. The next send is a new message. */
   #warned = false;
@@ -90,8 +96,9 @@ class Styr {
 
   async start() {
     try {
-      this.#server = await native.server();
-      const scope = await openDrafts(this.#server.token);
+      this.#server = await this.#find();
+      this.#token = this.#server.token;
+      const scope = await openDrafts(this.#token);
       this.outbox = restore(scope);
       // Not waited for: another window can hold a draft. Until it is cleared, `send` recognizes the message.
       for (const [id, out] of Object.entries(this.outbox)) for (const o of out) void retireSent(id, o.uuid, o);
@@ -99,17 +106,23 @@ class Styr {
       this.problem = e instanceof Error ? e.message : String(e);
       return;
     }
-    this.#connect(200);
+    this.#connect(this.#server, 200);
     if (recoveredFirst) this.say("Draft restored. Check whether the thread already exists before sending again.");
   }
 
   // ---- The line to the server ----
 
-  #connect(retry: number) {
-    const ws = new WebSocket(`ws://127.0.0.1:${this.#server.port}/ws`);
+  /** Asks the program for the server. It only names one it has just checked. Whoever asks meanwhile shares the answer. */
+  #find(): Promise<native.Server> {
+    return (this.#finding ??= native.server().finally(() => (this.#finding = null)));
+  }
+
+  #connect(server: native.Server, retry: number) {
+    this.#server = server;
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
     let heard = Date.now();
     const alive = setInterval(() => Date.now() - heard > 50_000 && ws.close(), 10_000);
-    ws.onopen = () => ws.send(this.#server.token);
+    ws.onopen = () => ws.send(server.token);
     ws.onmessage = (e) => {
       heard = Date.now();
       const news: News = JSON.parse(e.data);
@@ -120,21 +133,35 @@ class Styr {
     };
     ws.onclose = () => {
       clearInterval(alive);
+      // Anyone can have the port by now.
+      this.#server = null;
       this.link = "lost";
       this.#ready = false;
       this.#queue = [];
       this.#renew();
-      setTimeout(async () => {
-        // The server may have been started again, with another port.
-        const next = await native.server().catch(() => this.#server);
-        if (next.token !== this.#server.token) {
-          this.problem = "The server changed. Reopen Styr to load its drafts.";
-          return;
-        }
-        this.#server = next;
-        this.#connect(Math.min(retry * 2, 4000));
-      }, retry);
+      this.#reconnect(retry);
     };
+  }
+
+  /** The server may have been started again, with another port. Never falls back to the old one: it waits and asks again. */
+  #reconnect(retry: number) {
+    setTimeout(async () => {
+      const next = Math.min(retry * 2, 4000);
+      let server: native.Server;
+      try {
+        server = await this.#find();
+      } catch (e) {
+        this.away = e instanceof Error ? e.message : String(e);
+        this.#reconnect(next);
+        return;
+      }
+      this.away = null;
+      if (server.token !== this.#token) {
+        this.problem = "The server changed. Reopen Styr to load its drafts.";
+        return;
+      }
+      this.#connect(server, next);
+    }, retry);
   }
 
   /** Leaves every unanswered read and undrawn text behind. The server may have started over with lower revisions. */
@@ -170,10 +197,17 @@ class Styr {
     this.#opened = true;
   }
 
+  /** The only place a request gets the key. While the line is broken each one waits for the program to find the server. */
+  async #fetch(path: string, init: RequestInit = {}): Promise<Response> {
+    const server = this.#server ?? (await this.#find());
+    if (server.token !== this.#token) throw new Error(AWAY);
+    return fetch(`http://127.0.0.1:${server.port}${path}`, { ...init, headers: { authorization: `Bearer ${server.token}`, ...init.headers } });
+  }
+
   async call(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
-    const r = await fetch(`http://127.0.0.1:${this.#server.port}${path}`, {
+    const r = await this.#fetch(path, {
       method,
-      headers: { authorization: `Bearer ${this.#server.token}`, ...(body ? { "content-type": "application/json" } : {}) },
+      headers: body ? { "content-type": "application/json" } : {},
       body: body ? JSON.stringify(body) : undefined,
       signal,
     }).catch(() => {
@@ -210,7 +244,7 @@ class Styr {
   }
 
   async #picture(id: number): Promise<Blob> {
-    const r = await fetch(`http://127.0.0.1:${this.#server.port}/api/images/${id}`, { headers: { authorization: `Bearer ${this.#server.token}` } });
+    const r = await this.#fetch(`/api/images/${id}`);
     if (!r.ok) throw new Error("Could not load image");
     return r.blob();
   }
