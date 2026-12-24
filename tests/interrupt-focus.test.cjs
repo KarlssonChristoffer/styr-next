@@ -1,5 +1,6 @@
 // "Interrupt and send" is one command for every waiting message. Another message joining the queue must not take
 // keyboard focus from it: Enter or Space has to work on the control that was focused, without focusing it again.
+// Focus must not follow into another turn, thread or decision, or be taken from where the user went.
 // Runs the built window in Chrome against a private loopback styrd and fake_claude, with scratch data only.
 // Needs `cargo build -p styrd`, the built app and playwright-core on NODE_PATH. APP_DIST picks another built window.
 const { chromium } = require("playwright-core");
@@ -25,90 +26,238 @@ async function until(what, get, ok) {
   throw Error(`Timed out: ${what}`);
 }
 
-const cases = [
-  { name: "one queued message, Enter", key: "Enter" },
-  { name: "B queued from another client, Enter", key: "Enter", second: "client" },
-  { name: "B queued from another client, Space", key: "Space", second: "client" },
-  { name: "B sent here and acknowledged late, Enter", key: "Enter", second: "window" },
-  { name: "Take back on A after B is queued, Enter", key: "Enter", second: "client", control: "Take back" },
-];
+const pages = { width: 1000, height: 700 };
+const long = "Beta\n" + "More to read\n".repeat(40);
 
-async function run(browser, { origin, token, api }, cwd, { name, key, second, control = command }) {
+/** One thread in its own folder, with Alpha queued and `control` on it reached as a keyboard user does. */
+async function start(browser, server, home, { first = "långsamt", alpha = "Alpha", control = command, viewport = pages, before } = {}) {
+  const { origin, token, api } = server;
+  const cwd = fs.mkdtempSync(path.join(home, "project-"));
+  await api("trust", { cwd });
+  const { id } = await api("threads", { cwd, text: first, images: [], uuid: crypto.randomUUID() });
+  const context = await browser.newContext({ viewport });
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  const t = { page, context, api, cwd, id, acts: [], release: undefined };
+  t.items = async () => (await api("threads/" + id)).items;
+  t.users = async () => (await t.items()).filter(i => i.kind === "user");
+  t.find = async text => (await t.users()).find(i => i.text === text);
+  // Another client of the same server.
+  t.queue = async text => {
+    await api(`threads/${id}/send`, { text, images: [], uuid: crypto.randomUUID() });
+    await until(`${text.slice(0, 9)} queued`, () => t.find(text), i => i?.status === "queued");
+    await t.shows(text);
+  };
+  t.withdraw = async text => {
+    await api(`threads/${id}/withdraw`, { uuid: (await t.find(text)).uuid });
+    await t.row(text).waitFor({ state: "detached" });
+    await t.settle();
+  };
+  t.row = text => page.locator("main .view .row.mine").filter({ hasText: text.trim().split("\n")[0] });
+  t.button = () => page.getByRole("button", { name: command });
+  // The button is on the last queued row, and a repair that runs after the update has finished.
+  t.shows = async text => { await t.row(text).getByRole("button", { name: command }).waitFor(); await t.settle(); };
+  t.settle = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  t.focus = () => page.evaluate(() => {
+    const el = document.activeElement;
+    return el.matches("button") ? el.innerText.trim() : el.tagName;
+  });
+  t.tabTo = async name => {
+    for (let i = 0; i < 40 && await t.focus() !== name; i++) await page.keyboard.press("Shift+Tab");
+    assert.equal(await t.focus(), name, "the control can be reached with Tab");
+  };
+  // Every action a key could cause, whoever it was meant for.
+  t.quiet = async (key = "Enter") => { const n = t.acts.length; await page.keyboard.press(key); await sleep(300); return t.acts.slice(n); };
+  t.visible = () => t.button().evaluate(el => {
+    const a = el.getBoundingClientRect(), b = el.closest(".view").getBoundingClientRect();
+    return a.top >= b.top && a.bottom <= b.bottom;
+  });
+  page.on("request", r => {
+    const what = new URL(r.url()).pathname.match(/\/(stop|withdraw|answer|again)$/)?.[1];
+    if (what && r.method() === "POST") t.acts.push([what, r.postDataJSON()]);
+  });
+  await page.route("**/send", async route => {
+    if (route.request().postDataJSON()?.text.startsWith("Beta")) await new Promise(done => { t.release = done; });
+    await route.continue();
+  });
+  await page.addInitScript(id => { localStorage.open = id; }, id);
+  await page.goto(`${windowOrigin}/#port=${new URL(origin).port}&token=${token}`);
+  t.box = page.locator("main .composer textarea");
+  t.write = async text => { await t.box.fill(text); await t.box.press("Enter"); };
+  await t.write(alpha);
+  await t.shows(alpha);
+  if (before) await before(t);
+  await t.tabTo(control);
+  return t;
+}
+const stop = ["stop", { read: true }];
+/** Every message is read after exactly one stop, in order. */
+async function readAll(t, check, texts) {
+  await until("the key is acted on", () => t.acts.length, n => n > 0).catch(() => {});
+  check("requests", t.acts, [stop]);
+  if (!t.acts.length) return;
+  await until("everything is read", t.users, all => texts.every(x => all.some(i => i.text.trim() === x.trim() && i.status === "read")));
+  check("reading order", (await t.users()).slice(1).map(i => i.text.trim()), texts.map(x => x.trim()));
+  check("requests afterwards", t.acts.length, 1);
+}
+const sending = text => async t => { await t.write(text); await until("Beta on its way", () => t.release, Boolean); };
+
+const cases = {
+  "one queued message, Enter": [{}, async (t, check) => {
+    await t.page.keyboard.press("Enter");
+    await readAll(t, check, ["Alpha"]);
+  }],
+  ...Object.fromEntries(["Enter", "Space"].map(key => [`B queued from another client, ${key}`, [{}, async (t, check) => {
+    await t.queue("Beta");
+    check("queue-wide controls", await t.button().count(), 1);
+    check("focus", await t.focus(), command);
+    await t.page.keyboard.press(key);
+    await readAll(t, check, ["Alpha", "Beta"]);
+  }]])),
+  "B sent here and acknowledged late, Enter": [{ before: sending("Beta") }, async (t, check) => {
+    t.release();
+    await t.shows("Beta");
+    check("focus", await t.focus(), command);
+    await t.page.keyboard.press("Enter");
+    await readAll(t, check, ["Alpha", "Beta"]);
+  }],
+  "a held Enter interrupts once": [{}, async (t, check) => {
+    await t.queue("Beta");
+    for (let i = 0; i < 4; i++) await t.page.keyboard.down("Enter");
+    await t.page.keyboard.up("Enter");
+    await readAll(t, check, ["Alpha", "Beta"]);
+  }],
+  "a long B sent here leaves the button in sight": [{ viewport: { width: 700, height: 480 }, before: sending(long) }, async (t, check) => {
+    check("A's button in sight", await t.visible(), true);
+    t.release();
+    await t.shows(long);
+    check("focus", await t.focus(), command);
+    check("B's button in sight", await t.visible(), true);
+    await t.page.keyboard.press("Enter");
+    await readAll(t, check, ["Alpha", long]);
+  }],
+  "a long B from another client leaves the button in sight": [{ viewport: { width: 700, height: 480 } }, async (t, check) => {
+    await t.queue(long);
+    check("focus", await t.focus(), command);
+    check("B's button in sight", await t.visible(), true);
+  }],
+  "a reader who scrolled away stays there": [{ alpha: "Alpha\n" + "Before\n".repeat(60), viewport: { width: 700, height: 480 } }, async (t, check) => {
+    await t.page.locator("main .view").evaluate(el => { el.scrollTop = 0; });
+    await t.settle();
+    await t.queue("Beta");
+    check("scroll position", await t.page.locator("main .view").evaluate(el => el.scrollTop), 0);
+    check("focus", await t.focus(), command);
+  }],
+  "A withdrawn by another client leaves B's button focused": [{}, async (t, check) => {
+    await t.queue("Beta");
+    await t.withdraw("Alpha");
+    check("focus", await t.focus(), command);
+    await t.page.keyboard.press("Enter");
+    await readAll(t, check, ["Beta"]);
+  }],
+  "B withdrawn by another client does not move focus back": [{}, async (t, check) => {
+    await t.queue("Beta");
+    await t.tabTo(command);
+    await t.withdraw("Beta");
+    check("focus", await t.focus(), "BODY");
+    check("requests after Enter", await t.quiet(), []);
+    check("Alpha", (await t.find("Alpha")).status, "queued");
+  }],
+  "an emptied queue does not pass focus to the next message": [{}, async (t, check) => {
+    await t.withdraw("Alpha");
+    check("controls", await t.button().count(), 0);
+    check("requests after Enter", await t.quiet(), []);
+    await t.queue("Beta");
+    check("focus", await t.focus(), "BODY");
+    check("requests after Enter again", await t.quiet(), []);
+    check("Beta", (await t.find("Beta")).status, "queued");
+  }],
+  // Alpha keeps the next turn busy while Beta still waits.
+  "a changed turn does not keep focus": [{ alpha: "långsamt Alpha" }, async (t, check) => {
+    await t.queue("Beta");
+    await t.page.keyboard.press("Enter");
+    await until("the next turn", () => t.find("långsamt Alpha"), i => i?.status === "read");
+    await t.page.getByText("Stopped to read your message").waitFor();
+    await t.shows("Beta");
+    check("focus", await t.focus(), "BODY");
+    await t.queue("Gamma");
+    check("focus after another message", await t.focus(), "BODY");
+    check("requests after Enter", await t.quiet(), []);
+    check("requests", t.acts, [stop]);
+  }],
+  "a stop on its way is not repeated on B": [{ first: "döv" }, async (t, check) => {
+    await t.page.keyboard.press("Enter");
+    await t.page.getByRole("button", { name: "Stop agent" }).and(t.page.locator(":disabled")).waitFor();
+    await t.queue("Beta");
+    check("focus", await t.focus(), "BODY");
+    check("requests after Enter", await t.quiet(), []);
+    check("requests", t.acts, [stop]);
+  }],
+  "a new decision is neither focused nor answered": [{ first: "shared tool: +echo hi;@decide;?echo hi" }, async (t, check) => {
+    fs.writeFileSync(path.join(t.cwd, "decide"), "");
+    const ask = async () => (await t.items()).find(i => i.kind === "ask");
+    await until("the decision", ask, i => i?.status === "open");
+    await t.page.getByRole("button", { name: /^Deny/ }).waitFor();
+    await t.queue("Beta");
+    check("focus", await t.focus(), "BODY");
+    check("requests after Enter", await t.quiet(), []);
+    check("requests after Space", await t.quiet("Space"), []);
+    check("decision", (await ask()).status, "open");
+  }],
+  "focus moved to the composer stays there": [{}, async (t, check) => {
+    await t.box.focus();
+    await t.queue("Beta");
+    check("focus", await t.focus(), "TEXTAREA");
+    check("requests", t.acts, []);
+  }],
+  "a click on the page gives focus up": [{}, async (t, check) => {
+    await t.row("Alpha").locator("p").click();
+    await t.queue("Beta");
+    check("focus", await t.focus(), "BODY");
+    check("requests after Enter", await t.quiet(), []);
+  }],
+  "another thread does not get focus": [{}, async (t, check) => {
+    await t.api("threads", { cwd: t.cwd, text: "Elsewhere", images: [], uuid: crypto.randomUUID() });
+    await t.page.locator("button.thread").filter({ hasText: "Elsewhere" }).click();
+    await t.page.locator("main h1").filter({ hasText: "Elsewhere" }).waitFor();
+    const before = await t.focus();
+    await t.api(`threads/${t.id}/send`, { text: "Beta", images: [], uuid: crypto.randomUUID() });
+    await until("Beta queued", () => t.find("Beta"), i => i?.status === "queued");
+    await t.settle();
+    check("focus", await t.focus(), before);
+    check("controls", await t.button().count(), 0);
+    check("requests after Enter", await t.quiet(), []);
+  }],
+  "Take back on A after B is queued": [{ control: "Take back" }, async (t, check) => {
+    await t.queue("Beta");
+    check("focus", await t.focus(), "Take back");
+    await t.page.keyboard.press("Enter");
+    await until("Alpha is taken back", () => t.find("Alpha"), i => i === undefined);
+    check("only Alpha is taken back", t.acts.map(([what]) => what), ["withdraw"]);
+    check("Beta", (await t.find("Beta")).status, "queued");
+  }],
+};
+
+async function run(browser, server, home, name) {
   const failed = [];
   const check = (what, got, want) => {
     try { assert.deepEqual(got, want); }
     catch { failed.push(`${name}: ${what}: ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`); }
   };
-  const context = await browser.newContext();
+  const [setup, test] = cases[name];
+  let t;
   try {
-    const page = await context.newPage();
-    page.setDefaultTimeout(8000);
-    const { id } = await api("threads", { cwd, text: "långsamt", images: [], uuid: crypto.randomUUID() });
-    const users = async () => (await api("threads/" + id)).items.filter(i => i.kind === "user");
-    const status = async text => (await users()).find(i => i.text === text)?.status;
-    const acts = [];
-    let release;
-    page.on("request", r => {
-      const what = new URL(r.url()).pathname.match(/\/(stop|withdraw)$/)?.[1];
-      if (what && r.method() === "POST") acts.push([what, r.postDataJSON()]);
-    });
-    await page.route("**/send", async route => {
-      if (route.request().postDataJSON()?.text === "Beta") await new Promise(done => { release = done; });
-      await route.continue();
-    });
-    await page.addInitScript(id => { localStorage.open = id; }, id);
-    await page.goto(`${windowOrigin}/#port=${new URL(origin).port}&token=${token}`);
-    const box = page.locator("main .composer textarea");
-    await box.fill("Alpha");
-    await box.press("Enter");
-    const row = text => page.locator("main .view .row.mine").filter({ hasText: text });
-    await row("Alpha").getByRole("button", { name: command }).waitFor();
-    if (second === "window") {
-      await box.fill("Beta");
-      await box.press("Enter");
-      await until("Beta on its way", () => release, Boolean);
-    }
-    const focus = () => page.evaluate(() => {
-      const el = document.activeElement;
-      return el.matches("button") ? el.innerText.trim() : el.tagName;
-    });
-    // Reach the control as a keyboard user does.
-    for (let i = 0; i < 40 && await focus() !== control; i++) await page.keyboard.press("Shift+Tab");
-    assert.equal(await focus(), control, `${name}: the control can be reached with Tab`);
-
-    if (second === "client") await api(`threads/${id}/send`, { text: "Beta", images: [], uuid: crypto.randomUUID() });
-    if (second === "window") release();
-    if (second) await page.getByText("2 messages queued", { exact: false }).waitFor();
-    // Let a repair that runs after the update finish.
-    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
-    check("queue-wide controls", await page.getByRole("button", { name: command }).count(), 1);
-    check("focus before the key", await focus(), control);
-
-    // Press on whatever has focus now. Never focus the replacement here.
-    await page.keyboard.press(key);
-    if (control === "Take back") {
-      await until("Alpha is taken back", () => status("Alpha"), s => s === undefined);
-      check("only Alpha is taken back", acts.map(([what]) => what), ["withdraw"]);
-      check("Beta still waits", await status("Beta"), "queued");
-      return failed;
-    }
-    const sent = second ? ["Alpha", "Beta"] : ["Alpha"];
-    await until("the key is acted on", () => acts.length, n => n > 0).catch(() => {});
-    check("requests", acts, [["stop", { read: true }]]);
-    if (acts.length) {
-      await until("everything is read", users, all => sent.every(t => all.some(i => i.text === t && i.status === "read")));
-      check("reading order", (await users()).slice(1).map(i => i.text), sent);
-      check("requests afterwards", acts.length, 1);
-    }
-    return failed;
-  } finally { await context.close(); }
+    t = await start(browser, server, home, setup);
+    await test(t, check);
+  } catch (e) { failed.push(`${name}: ${e.message}`); }
+  finally { await t?.context.close(); }
+  console.log(failed.length ? "FAIL" : "ok  ", name);
+  return failed;
 }
 
 (async () => {
   assert.ok(fs.existsSync(path.join(dist, "index.html")), "Build the app first.");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "styr-interrupt-focus-"));
-  const cwd = path.join(home, "project");
-  fs.mkdirSync(cwd);
   const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
   const windowServer = require("node:http").createServer((req, res) => {
     const name = new URL(req.url, "http://127.0.0.1").pathname;
@@ -134,15 +283,13 @@ async function run(browser, { origin, token, api }, cwd, { name, key, second, co
       assert.equal(r.status, 200, url.replace(/[0-9a-f-]{20,}/g, "id"));
       return r.json();
     };
-    await api("trust", { cwd });
     browser = await chromium.launch({ channel: "chrome" });
     console.log("Chrome", browser.version());
-    const results = await Promise.allSettled(cases.map(c => run(browser, { origin, token, api }, cwd, c)));
-    const failed = results.flatMap((r, i) => {
-      const errors = r.status === "fulfilled" ? r.value : [`${cases[i].name}: ${r.reason.message}`];
-      console.log(errors.length ? "FAIL" : "ok  ", cases[i].name);
-      return errors;
-    });
+    const left = Object.keys(cases), failed = [];
+    // A few at a time, so that a slow machine does not decide the result.
+    await Promise.all(Array.from({ length: 4 }, async () => {
+      while (left.length) failed.push(...await run(browser, { origin, token, api }, home, left.shift()));
+    }));
     assert.equal(failed.length, 0, "\n" + failed.join("\n"));
   } finally {
     await browser?.close();

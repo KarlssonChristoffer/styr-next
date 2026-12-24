@@ -41,7 +41,10 @@
     const pending: Row[] = [];
     let waiting = 0;
     let lastQueued: Row | undefined;
+    // The last finished turn tells whether the agent is still in the same one.
+    let turn = 0;
     for (const item of items ?? []) {
+      if (item.kind === "turn") turn = item.id;
       const last = all.at(-1);
       if (item.kind === "tool" && keepsList(item)) continue;
       if (item.kind === "tool") {
@@ -60,9 +63,9 @@
         } else all.push(row);
       }
     }
-    return { rows: all.concat(pending), waiting, lastQueued, pendingCount: pending.length };
+    return { rows: all.concat(pending), waiting, lastQueued, turn, pendingCount: pending.length };
   });
-  const { rows, waiting, lastQueued, pendingCount } = $derived(history);
+  const { rows, waiting, lastQueued, turn, pendingCount } = $derived(history);
   const shown = $derived(rows.slice(-most));
 
   // Group by persistent item ID, not visible position. Revealing an answered
@@ -101,6 +104,29 @@
       most = count - Math.max(0, previousCount - most);
     }
     previousCount = count;
+  });
+  // Interrupt and send covers the whole queue, but sits on its last message. When a later message
+  // joins, keyboard focus follows the button, in the turn where the user focused it and nowhere else.
+  let interrupt = $state<HTMLButtonElement>();
+  let held = { key: 0, turn: 0 };
+  $effect.pre(() => {
+    const next = lastQueued;
+    untrack(() => {
+      const old = interrupt;
+      const from = held;
+      if (!next || !old || old !== document.activeElement || next.key <= from.key) return;
+      const box = old.getBoundingClientRect(), edge = view.getBoundingClientRect();
+      const seen = box.bottom > edge.top && box.top < edge.bottom;
+      void tick().then(() => {
+        const waits = rows.some((r) => r.key === from.key && "item" in r && r.item.kind === "user" && r.item.status === "queued");
+        // A decision, a stop on its way or a new turn gives the same key another meaning.
+        if (!waits || turn !== from.turn || thread.state !== "working" || thread.activity?.phase === "stopping") return;
+        if (old.isConnected || document.activeElement !== document.body) return;
+        interrupt?.focus({ preventScroll: true });
+        // Keep it in sight, unless the reader had already scrolled away from it.
+        if (seen) interrupt?.scrollIntoView({ block: "nearest" });
+      });
+    });
   });
   let top = 0;
   // Some engines round scrollTop to whole pixels. Carry the remaining
@@ -305,7 +331,7 @@
                 {#if receipts[m.status]}
                   <Mine text={m.text} images={m.images}>{#snippet receipt()}
                     {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === lastQueued}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
-                    {#if m.status === "queued" && row === lastQueued}<button onclick={() => styr.stop(thread.id, true)} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
+                    {#if m.status === "queued" && row === lastQueued}<button class="interrupt" bind:this={interrupt} onfocus={() => (held = { key: row.key, turn })} onkeydown={(e) => e.repeat && e.key === "Enter" && e.preventDefault()} onclick={() => styr.stop(thread.id, true)} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
                     {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
                     {#if m.status === "uncertain" && reviewing === m}
                       <button onclick={() => reviewing = null}>Cancel retry</button>
@@ -389,6 +415,7 @@
   .mine { margin-top: 32px; }
   .mine button { color: var(--text-2); font-weight: 500; background: var(--surface); padding: 4px 8px; border-radius: var(--r-s); }
   .mine button:hover { color: var(--text); }
+  .mine .interrupt { scroll-margin: 8px; }
   .bad { color: var(--red); }
   .note { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
   .turn { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 24px; margin-top: 12px; font-size: 13px; color: var(--muted); }
