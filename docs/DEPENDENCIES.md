@@ -3,12 +3,41 @@
 <!-- covers: Cargo.toml, Cargo.lock, server/Cargo.toml, shell/Cargo.toml, server/src/, server/tests/, shell/src/, shell/build.rs, app/package.json, app/package-lock.json, app/src/, app/vite.config.ts, app/tsconfig.json, build.sh -->
 
 <a name="beroenden-i-styr-på-windows"></a>
+
+## Current totals after moving futures to the tests
+
+**The programs now have 190 ordinary external Rust package versions on Windows x64, down from 194.** Another 89 are added only for
+building and 10 only for testing. The total is still 289, because the tests keep using `futures`. The npm side is unchanged at 71
+package versions for Windows x64.
+
+The table compares [9951ba0e](https://github.com/KarlssonChristoffer/styr-next/tree/9951ba0e4f624af75b95a5a63e576c34b5550033) (before)
+with [aac14d72](https://github.com/KarlssonChristoffer/styr-next/tree/aac14d725315080838b4852c63f7c903be94870e) (after), both from
+24 December 2026.
+
+| External Rust packages, Windows x64 | Before | After |
+|---|---:|---:|
+| Ordinary | 194 | 190 |
+| Added for building | 90 | 89 |
+| Added for testing | 5 | 10 |
+| **Total** | **289** | **289** |
+| Server alone, ordinary | 95 | 91 |
+| Server alone, ordinary and procedural macros | 107 | 102 |
+| External entries in Cargo.lock | 485 | 485 |
+
+The server's code only used the type `BoxFuture`. `server/src/claude.rs` now writes it with the standard library's Pin, Box, Future and Send.
+Five packages moved from the programs to the tests: `futures`, `futures-channel`, `futures-executor`, `futures-io` and the procedural macro
+`futures-macro`. Axum still brings in `futures-core`, `futures-sink`, `futures-task` and `futures-util`. The shell's own tree is unchanged.
+
+The count was made on Linux, where the build row comes out as 87 before and 86 after. `vswhom`, `vswhom-sys` and `winreg` are added when the
+build runs on Windows and are included in the table. The locked server tests and Clippy passed on Linux. This change has not been built or
+tested on Windows, and its effect on file size and build time was not measured.
+
 <a name="uppdatering-av-win32job-till-210"></a>
 
-## Current totals after the win32job 2.1.0 update
+## Earlier result: win32job 2.1.0, 1a13e8fa
 
-**Styr now has 289 external Rust package versions on Windows x64, down from 298.** Of these, 194 are ordinary dependencies of the
-programs, 90 are added only for building and 5 only for testing. The npm side is unchanged at 71 package versions for Windows x64.
+**At 1a13e8fa, Styr had 289 external Rust package versions on Windows x64, down from 298.** Of these, 194 were ordinary dependencies of the
+programs, 90 were added only for building and 5 only for testing. The npm side was unchanged at 71 package versions for Windows x64.
 
 The table compares [20beb636](https://github.com/KarlssonChristoffer/styr-next/tree/20beb6362d9b736246678039cf061f2e7ae9bbf2) (before)
 with [1a13e8fa](https://github.com/KarlssonChristoffer/styr-next/tree/1a13e8fad8ef4d835b4fb3e692390d4407b978eb) (after), both from
@@ -39,9 +68,9 @@ The installer delivers Styr's window and server. Users do not install the build 
 
 | Group | Role | Part of the installed product? |
 |---|---|---|
-| 194 ordinary Rust packages | Compiled as dependencies of the server and the window's native shell | Yes, for the code the linker keeps |
-| 90 Rust packages added for building, including procedural macros | Run or used while the programs are compiled | Not as separate packages, though they can generate code or resources that are |
-| 5 Rust packages added for testing | Used only by the server tests | No |
+| 190 ordinary Rust packages | Compiled as dependencies of the server and the window's native shell | Yes, for the code the linker keeps |
+| 89 Rust packages added for building, including procedural macros | Run or used while the programs are compiled | Not as separate packages, though they can generate code or resources that are |
+| 10 Rust packages added for testing | Used only by the server tests | No |
 | 71 npm packages | Build and check the window | Only what Vite puts in the finished window |
 
 **The npm labels do not show what is shipped.** Svelte is declared as a development tool, but its code runs in the window.
@@ -164,7 +193,9 @@ built and listed here, not run.
 
 <a name="2-minska-serverns-användning-av-futures"></a>
 
-### 2. Reduce the server's use of futures
+### 2. Reduce the server's use of futures (done)
+
+See [the current totals](#current-totals-after-moving-futures-to-the-tests). The text below describes 09c2ad22.
 
 The only direct use in the product code is the return type `BoxFuture` in
 [`server/src/claude.rs:81`](https://github.com/KarlssonChristoffer/styr-next/blob/09c2ad22c706939c0001123ae805112ece4fd8e1/server/src/claude.rs#L81).
@@ -173,7 +204,7 @@ It can be expressed with the standard library's Pin, Box, Future and Send. If so
 futures subpackages. This reduces the product's direct dependencies but may not shrink the lockfile.
 
 **Approve only when** the ordinary server graph has neither futures nor futures-executor, the engine can still stream text and be stopped, and the
-thread tests pass. The type change has not been made here.
+thread tests pass. The type change was not made in that review.
 
 <a name="3-begränsa-funktioner-bara-där-det-ger-något"></a>
 
@@ -200,7 +231,7 @@ cargo tree --locked --target x86_64-pc-windows-msvc --workspace --prefix none -e
 
 Count unique pairs of the first two words on each package line after removing the workspace's own packages. The differences between the sets
 give the packages added for building and testing. Compare the last set with the external entries in Cargo.lock. On a host other than Windows,
-the build set lacks the three packages named in [the current totals](#current-totals-after-the-win32job-210-update).
+the build set lacks the three packages named in [the current totals](#current-totals-after-moving-futures-to-the-tests).
 
 For npm, read `packages` in `app/package-lock.json`, skip the root, select entries that allow win32 and x64 according to os and cpu, split by dev,
 and count unique package names after the last node_modules/ together with their version. Compatible optional entries are included. This is an
