@@ -7,6 +7,7 @@ external font services or changes to the desktop build. Example answers are simu
 Drafts can persist locally. Use only example input. Reset clears drafts and outgoing records scoped to the sample server, including pending edits in this tab and their recovery markers in the current history entry. It leaves unrelated history, other servers and records with no server identity alone.
 
 After preparing app/dist, run `node tools/preview/reset.test.cjs` from the repository root with the existing Playwright installation on NODE_PATH. This uses fresh browser contexts and local files without a listener.
+Run `node tools/preview/decisions.test.cjs` the same way. It tries Allow once and Deny command and checks that missing, stale and repeated decisions cannot change the sample. Both the older preview route and v1/answer require the current question ID.
 The small-screen toggle is for the preview only. This does not certify the desktop app.
 
 ## Promote one UI build

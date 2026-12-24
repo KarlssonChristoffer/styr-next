@@ -19,7 +19,7 @@ const talks={
    reply("**Each thread keeps its own draft.** When you return, your text is still in the message box.\n\nTry it here. Type a few words, open another thread and switch back."),turn],
  work:[question("Check that this thread survives a restart."),reply("I’ll compare the messages before and after the restart.")],
  review:[question("Check last night’s backup."),reply("I’d like to read the last 20 lines of the report."),
-   {kind:"ask",what:"permission",tool:"Bash",request:"demo",rules:[],status:"open",input:{command:"tail -n 20 backup.log"}}],
+   {kind:"ask",what:"permission",tool:"Bash",request:crypto.randomUUID(),rules:[],status:"open",input:{command:"tail -n 20 backup.log"}}],
  history:[question("How do long threads affect loading time?"),reply("In the test, the response was 16 MB for 10,000 entries and 81 MB for 50,000.\n\nLoading entries in batches would reduce the initial response size."),turn]
 };
 const revisions=new Map();
@@ -45,14 +45,21 @@ function append(id,item){
 }
 window.fetch=async (url,options={})=>{
  const path=new URL(url).pathname;
- if(path==="/api/state")return Response.json({folders:[],threads,claude:true,limit:null});
- const [,id,action]=path.match(/^\/api\/threads\/(\w+)(?:\/(\w+))?$/)||[];
+ if(path==="/api/state")return Response.json({folders:[],threads,claude:true,limit:null,decision_ids:1});
+ const [,id,action]=path.match(/^\/api\/threads\/(\w+)(?:\/(send|answer|v1\/answer))?$/)||[];
  const thread=threads.find(t=>t.id===id);
  if(thread && !action && options.method==="GET")return Response.json({items:talks[id],rev:revisions.get(id)});
  if(thread && options.method==="POST"){
   const body=JSON.parse(options.body);
-  if(action==="answer" && thread.state==="needs_you"){
+  // Both preview clients send the question ID, including on the older route.
+  if((action==="v1/answer" || action==="answer") && thread.state==="needs_you"){
    const item=talks[id].at(-1);
+   if(item.kind!=="ask" || item.status!=="open" || body.request!==item.request){
+    return Response.json({error:"This question is no longer open."},{status:409});
+   }
+   if(body.choice!=="allow" && body.choice!=="deny"){
+    return Response.json({error:"Choose Allow once or Deny command."},{status:400});
+   }
    item.status=body.choice==="deny"?"denied":"allowed";
    update(id,{t:"item",item});
    thread.state="idle";delete thread.wants;
