@@ -33,7 +33,7 @@ fn running(dir: &Path) -> Option<u16> {
     if std::fs::File::options().write(true).open(dir.join("lock")).ok()?.try_lock().is_ok() {
         return None;
     }
-    let port = recorded_port(dir)?;
+    let (port, _) = port_record(dir)?;
     healthy(&ask(port, "GET", "/health", "")?).then_some(port)
 }
 
@@ -84,11 +84,11 @@ fn stop_server(dir: &Path, wait: Duration, ask: &dyn Fn(u16, &str, &str, &str) -
                 return Err(format!("The Styr server is still using {}. Try again in a moment.", dir.display()));
             }
             if !starting
-                && let Some(port) = recorded_port(dir)
-                && acknowledged != Some(port)
-                && ask_to_stop(dir, port, ask).is_some()
+                && let Some(record) = port_record(dir)
+                && acknowledged != Some(record)
+                && ask_to_stop(dir, record, ask).is_some()
             {
-                acknowledged = Some(port);
+                acknowledged = Some(record);
             }
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -109,15 +109,24 @@ fn unheld(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn recorded_port(dir: &Path) -> Option<u16> {
-    std::fs::read_to_string(dir.join("port")).ok()?.trim().parse().ok()
+/// The port and when it was written. Each server writes it once, after taking its lock, so a new time means a new server
+/// even on the same port. Without a time only the port tells them apart.
+type PortRecord = (u16, Option<std::time::SystemTime>);
+
+fn port_record(dir: &Path) -> Option<PortRecord> {
+    let mut file = std::fs::File::open(dir.join("port")).ok()?;
+    let written = file.metadata().and_then(|m| m.modified()).ok();
+    let mut port = String::new();
+    file.read_to_string(&mut port).ok()?;
+    Some((port.trim().parse().ok()?, written))
 }
 
-/// Recheck both locks and the port after the unauthenticated health check, before sending the key.
-fn ask_to_stop(dir: &Path, to: u16, ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>) -> Option<()> {
+/// Recheck both locks and the port record after the unauthenticated health check, before sending the key.
+fn ask_to_stop(dir: &Path, record: PortRecord, ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>) -> Option<()> {
+    let (to, _) = record;
     ask(to, "GET", "/health", "").filter(|reply| healthy(reply))?;
     let token = std::fs::read_to_string(dir.join("token")).ok().filter(|t| !t.trim().is_empty())?;
-    if !unheld(&dir.join("startup.lock")).ok()? || unheld(&dir.join("lock")).ok()? || recorded_port(dir)? != to {
+    if !unheld(&dir.join("startup.lock")).ok()? || unheld(&dir.join("lock")).ok()? || port_record(dir)? != record {
         return None;
     }
     ask(to, "POST", "/api/quit", token.trim()).filter(|said| said.starts_with("HTTP/1.1 200 ")).map(|_| ())

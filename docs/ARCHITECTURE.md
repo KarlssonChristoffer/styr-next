@@ -62,9 +62,9 @@ The workspace uses neutral graphite surfaces, restrained separators and small st
 
 `styr --quit` returns 0 after observing both `startup.lock` and the server's `lock` free for half a second. The launcher can hold the first before the server owns the second. Defer stop requests during launch. A missing port never proves shutdown. An unreadable lock or a lock still held after 15 seconds means failure. Closing the window first can take up to 5 more seconds.
 
-Remember the port that acknowledged a stop. A changed port can indicate a replacement even if polling missed the lock handover. An observed release of the server lock also permits a fresh request on the same port, including during another launch. Without either signal, do not repeat an acknowledged request. Fail if the lock stays held.
+Remember the port that acknowledged a stop and when the `port` file was written. Each server writes that file once, after taking its lock, so a changed port or write time indicates a replacement even if polling missed the lock handover. An observed release of the server lock also permits a fresh request on the same port, including during another launch. Without any of these signals, do not repeat an acknowledged request. Fail if the lock stays held. A file system that gives both writes the same time hides a missed handover on the same port, so the command fails instead of asking twice.
 
-Each request requires a fresh unauthenticated `/health` response with HTTP 200 and a nonempty `styr` version string in JSON. Recheck both locks and the port before sending the key. These checks do not authenticate the process. A program imitating Styr on an old port could receive the key. A Styr server with another data folder rejects it and keeps running.
+Each request requires a fresh unauthenticated `/health` response with HTTP 200 and a nonempty `styr` version string in JSON. Recheck both locks, the port and its write time before sending the key. These checks do not authenticate the process. A program imitating Styr on an old port could receive the key. A Styr server with another data folder rejects it and keeps running.
 
 `--quit` cannot see a server that has not taken the lock within that half second, or version 0.2.0, which has no lock. The installer covers both cases by checking the program file.
 
@@ -74,7 +74,7 @@ The hook runs the installed `styr.exe --quit` and stops on any answer other than
 
 A person can choose to try again. Silent (`/S`) and passive (`/P`) runs abort without a question. The hook uses `WriteErrorToConsole` and `$PassiveMode` from Tauri's template, so check it when upgrading the Tauri CLI. A renamed macro fails the build. WebView2 may already have been installed when the hook stops. `tests/package.test.mjs` checks the source of the hook, not its behavior on Windows.
 
-Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The ordinary tests use private data folders without listening on ports. The same job then runs only the ignored two-process startup test above on loopback. A failure or zero matching tests stops the upload.
+Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The ordinary tests use private data folders without listening on ports. After `cargo build -p styrd`, run `cargo test -p styr --bin styr two_real_servers -- --ignored` to replace one real server with another on the same loopback port. CI does not run that test. The same job then runs only the ignored two-process startup test above on loopback. A failure or zero matching tests stops the upload.
 
 ## Evidence
 
