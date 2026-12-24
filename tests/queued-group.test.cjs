@@ -83,7 +83,7 @@ for (const [name, engine] of Object.entries(engines)) {
    const dispatched = page.waitForResponse("**/stop", {timeout:1000}).catch(()=>null);
    await page.keyboard.press("Enter");
    await dispatched;
-   check("Enter sends exactly one interrupt with read", stops, [{read:true}]);
+   check("Enter sends exactly one interrupt with read", stops, [{read:true,decisions:[]}]);
    await page.close();
   }
   // Revealing an earlier answer inserts a row before an already expanded message.

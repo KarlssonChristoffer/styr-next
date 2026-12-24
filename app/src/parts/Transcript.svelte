@@ -41,7 +41,13 @@
     const pending: Row[] = [];
     let waiting = 0;
     let lastQueued: Row | undefined;
+    // The last finished turn tells whether the agent is still in the same one.
+    let turn = 0;
+    // Every decision that waits. Interrupting would deny them all.
+    const asks: number[] = [];
     for (const item of items ?? []) {
+      if (item.kind === "turn") turn = item.id;
+      if (item.kind === "ask" && item.status === "open") asks.push(item.id);
       const last = all.at(-1);
       if (item.kind === "tool" && keepsList(item)) continue;
       if (item.kind === "tool") {
@@ -60,9 +66,10 @@
         } else all.push(row);
       }
     }
-    return { rows: all.concat(pending), waiting, lastQueued, pendingCount: pending.length };
+    return { rows: all.concat(pending), waiting, lastQueued, turn, asks, pendingCount: pending.length };
   });
-  const { rows, waiting, lastQueued, pendingCount } = $derived(history);
+  const { rows, waiting, lastQueued, turn, asks, pendingCount } = $derived(history);
+  const asked = $derived(asks.join());
   const shown = $derived(rows.slice(-most));
 
   // Keep each unconfirmed message in its own group through sending, queueing
@@ -113,6 +120,64 @@
     }
     previousCount = count;
   });
+  // Interrupt and send covers the whole queue, but sits on its last message. When a later message
+  // joins, keyboard focus follows the button, in the turn where the user focused it and nowhere else.
+  let interrupt = $state<HTMLButtonElement>();
+  /** The interrupt button that last had focus, and what waited then. Kept until the user moves on, even if the button goes. */
+  let held: { el: HTMLElement; key: number; turn: number; asked: string; followed?: boolean; released?: boolean } | undefined;
+  const hold = (el: HTMLElement, followed = false) => (held = { el, key: lastQueued?.key ?? 0, turn, asked, followed });
+  $effect.pre(() => {
+    const next = lastQueued;
+    untrack(() => {
+      const from = held;
+      if (!next || !from || from.el !== document.activeElement || next.key <= from.key) return;
+      const box = from.el.getBoundingClientRect(), edge = view.getBoundingClientRect();
+      const seen = box.bottom > edge.top && box.top < edge.bottom;
+      void tick().then(() => {
+        const waits = rows.some((r) => r.key === from.key && "item" in r && r.item.kind === "user" && r.item.status === "queued");
+        // A decision, a stop on its way or a new turn gives the same key another meaning.
+        if (!waits || asked || turn !== from.turn || thread.state !== "working" || thread.activity?.phase === "stopping") return;
+        if (!interrupt || held !== from || from.el.isConnected || document.activeElement !== document.body) return;
+        hold(interrupt, true);
+        interrupt.focus({ preventScroll: true });
+        // Keep it in sight, unless the reader had already scrolled away from it.
+        if (seen) interrupt.scrollIntoView({ block: "nearest" });
+      });
+    });
+  });
+  // The user never chose the button that focus followed to, so a decision lets go of it.
+  $effect.pre(() => {
+    const now = asked; // Read first, so that every change runs this.
+    if (!held?.followed || now === held.asked || held.el !== document.activeElement) return;
+    held.released = true;
+    held.el.blur();
+  });
+  function focusMoved(e: FocusEvent) {
+    // Coming back to the window gives the same button focus again. That is not a new choice.
+    if (held && e.target === held.el && !held.released) return;
+    if (e.target === interrupt && interrupt) hold(interrupt);
+    else held = undefined;
+  }
+  /** With the button gone or let go, Space was still meant for it and must not start a message. */
+  function spare(e: KeyboardEvent) {
+    if (e.key !== " " || e.ctrlKey || e.altKey || e.metaKey || !held || document.activeElement !== document.body) return;
+    e.preventDefault();
+    e.stopPropagation();
+  }
+  /** What waited when the mouse or finger went down on the button. */
+  let pressed: string | undefined;
+  function interruptNow(e: MouseEvent) {
+    // A press that began before the decisions changed was meant for those before. Another client can answer one and
+    // reveal the next. `detail` is 0 without a pointer.
+    const seen = e.detail === 0 ? held?.asked : pressed;
+    pressed = undefined;
+    if (seen !== undefined && asked !== seen) {
+      if (held) hold(held.el);
+      return styr.say(asks.length ? "The agent now waits for your decision. Press again to interrupt and deny it." : "The agent no longer waits for your decision. Press again to interrupt it.");
+    }
+    // The server checks the same, since a change may still be on its way here.
+    void styr.stop(thread.id, true, asks);
+  }
   let top = 0;
   // Some engines round scrollTop to whole pixels. Carry the remaining
   // fraction through image loads and visits until the reader moves.
@@ -300,7 +365,8 @@
   } as Record<string, string>;
 </script>
 
-<svelte:window onfocus={() => (focused = true)} onblur={() => (focused = false)} />
+<svelte:window onfocus={() => (focused = true)} onblur={() => (focused = false)} onfocusin={focusMoved} onkeydowncapture={spare}
+  onclick={() => held && held.el !== document.activeElement && (held = undefined)} />
 
 <div class="view" bind:this={view} onscroll={scrolled}>
   {#if !items}
@@ -320,7 +386,7 @@
                 {#if receipts[m.status]}
                   <Mine text={m.text} images={m.images}>{#snippet receipt()}
                     {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === lastQueued}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
-                    {#if m.status === "queued" && row === lastQueued}<button onclick={() => styr.stop(thread.id, true)} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
+                    {#if m.status === "queued" && row === lastQueued}<button class="interrupt" bind:this={interrupt} onkeydown={(e) => e.repeat && e.key === "Enter" && e.preventDefault()} onpointerdown={() => (pressed = asked)} onclick={interruptNow} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
                     {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
                     {#if m.status === "uncertain" && reviewing === m}
                       <button onclick={() => reviewing = null}>Cancel retry</button>
@@ -404,6 +470,7 @@
   .mine { margin-top: 32px; }
   .mine button { color: var(--text-2); font-weight: 500; background: var(--surface); padding: 4px 8px; border-radius: var(--r-s); }
   .mine button:hover { color: var(--text); }
+  .mine .interrupt { scroll-margin: 8px; }
   .bad { color: var(--red); }
   .note { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
   .turn { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 24px; margin-top: 12px; font-size: 13px; color: var(--muted); }
