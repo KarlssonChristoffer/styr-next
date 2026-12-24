@@ -81,6 +81,8 @@ The window and sample preview use English even with a Swedish browser locale. Da
 
 The header uses the folder picker’s “Separate copy” label for worktrees, whether the folder name is clickable or plain text. Show all and Show less expand and collapse long messages without changing their text.
 
+Transcript.svelte stacks rows in normal block flow so a growing reply does not trigger flex sizing for every message. The earlier messages button has its own padded container to keep its spacing separate from the first row's margin. Scrolling keeps the expanded rows in the document for selection and search.
+
 Transcript.svelte reuses single rows by item identity and checks completed text for blanks only when it changes. Whole-item replacements get fresh rows. Tool groups, permissions and queue order still follow the full history. Reply.svelte derives its `text` and `done` props before using them, so only a reply whose text or state changed is parsed and sanitized again.
 
 Take back restores a queued or failed message to the composer after a successful withdrawal. Remove discards a local outbox entry. Only the original queue warning for this thread clears when the last waiting message is withdrawn.
@@ -167,7 +169,7 @@ All five probes intercept HTTP and WebSocket traffic. Real-server withdrawal rec
 - `read-thread` checks the unread list, scroll position, navigation to the next question and live completion.
 - `approval-style` checks permission controls, keyboard focus and status placement at three widths. The decision panel reserves room for its heading and controls. Commands and permission rules scroll together. Focus the details to scroll with arrows, Page Up/Down or Home/End. On short screens the panel scrolls to the selected action. If it disappears again, the first confirmation key reveals it. Release Enter or Space and press again to decide. Key repeats and Ctrl, Alt or Meta shortcuts on the buttons cannot confirm a permission. See `tools/preview/decisions.test.cjs` for two and three actions. It also reads the label of every unfinished kind of tool, alone and in groups, collapsed and opened.
 - `take-back` checks competing notices and two confirmed withdrawals before the corresponding WebSocket removals.
-- `reply-redraw` counts blank checks on old replies and HTML parses to check that an update redraws the changed reply and leaves the others alone.
+- `reply-redraw` counts blank checks on old replies and HTML parses to check that an update redraws the changed reply and leaves the others alone. It also checks keyboard expansion, reading position and search highlighting.
 
 Set `SHOTS` to a temporary file prefix for Chrome screenshots of the window fixtures and approval views in all three engines.
 These probes cannot certify native behavior, connectivity or authentication.

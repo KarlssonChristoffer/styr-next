@@ -175,7 +175,7 @@
     {#if !styr.historyIssue[thread.id]}<p class="loading">Loading thread</p>{/if}
   {:else}
     <div class="inner" bind:this={inner}>
-      {#if rows.length > shown.length}<button class="btn quiet older" onclick={older}>Show earlier messages</button>{/if}
+      {#if rows.length > shown.length}<div class="older"><button class="btn quiet" onclick={older}>Show earlier messages</button></div>{/if}
       {#each shown as row, i (row.key)}
         {#if "tools" in row}
           <div class="row tools"><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
@@ -244,10 +244,10 @@
 
 <style>
   .view { min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: auto; }
-  .inner { display: flex; flex-direction: column; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 24px 24px 20px; }
+  .inner { max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 24px 24px 20px; }
   .loading { padding: 32px; text-align: center; color: var(--muted); animation: late 0.4s 0.3s both; }
   @keyframes late { from { opacity: 0; } }
-  .older { display: flex; margin: 0 auto 16px; }
+  .older { display: flex; justify-content: center; padding-bottom: 16px; }
   .row { margin-top: 20px; }
   .author { display: none; }
   .mine + .answer .author, .answer:first-child .author { display: block; font-size: 13px; font-weight: 500; color: var(--muted); margin-bottom: 4px; }
