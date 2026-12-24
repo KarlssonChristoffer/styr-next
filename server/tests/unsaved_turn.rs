@@ -1,4 +1,5 @@
 //! The end of a turn that could not be saved is never shown, and the messages waiting behind it are kept. Fake agent.
+mod common;
 use anyhow::{Context, Result, ensure};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -31,7 +32,7 @@ impl Server {
         let home = dir.join("home");
         // Left by the server before this one.
         std::fs::remove_file(home.join("port")).ok();
-        let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_styrd"))
+        let child = common::styrd()
             .env("STYR_HOME", &home)
             .env("HOME", dir)
             .env("USERPROFILE", dir)
@@ -39,7 +40,6 @@ impl Server {
             .env("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude"))
             .env_remove("FAKE_PACE")
             .env_remove("STYR_DEV_ORIGIN")
-            .kill_on_drop(true)
             .spawn()?;
         let port = tokio::time::timeout(Duration::from_secs(30), async {
             loop {

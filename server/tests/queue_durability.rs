@@ -3,6 +3,7 @@
 //! with a fake agent, on a loopback port and a data folder of its own.
 //!
 //! Unit tests in threads.rs cover a refused insert inside one process. Here the server is real and is really started again.
+mod common;
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
@@ -174,7 +175,7 @@ impl Styr {
         // The one before this may have been killed and left its port behind.
         std::fs::remove_file(home.join("port")).ok();
         let log = std::fs::File::options().create(true).append(true).open(dir.join("log"))?;
-        let process = tokio::process::Command::new(env!("CARGO_BIN_EXE_styrd"))
+        let process = common::styrd()
             .env("STYR_HOME", &home)
             .env("HOME", dir)
             .env("USERPROFILE", dir)
@@ -185,7 +186,6 @@ impl Styr {
             .env_remove("FAKE_COPY")
             .env_remove("STYR_DEV_ORIGIN")
             .stderr(log)
-            .kill_on_drop(true)
             .spawn()?;
         let port = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -630,20 +630,45 @@ async fn read_but_not_saved_as_read(recovery: Recovery) -> Result<()> {
         styr.quit().await?;
         ensure!(disk_reads()? == 0, "the final attempt must fail too");
         Fault::end(dir)?;
-        for _ in 0..2 {
-            let restarted = Styr::start(dir).await?;
+        let mut expected = items;
+        for row in &mut expected {
+            if row["uuid"] == one.uuid || row["uuid"] == two.uuid {
+                row["status"] = "uncertain".into();
+            }
+        }
+        let again = format!("/api/threads/{t}/again");
+        let mut restarted = Styr::start(dir).await?;
+        for opening in 1..=2 {
+            if opening == 2 {
+                restarted = restarted.quit_and_start().await?;
+            }
+            ensure!(restarted.items(&t).await? == expected, "history changed on opening {opening}");
             for message in [&one, &two] {
-                let shown = restarted.items(&t).await?;
-                let row = shown.iter().find(|i| i["uuid"] == message.uuid.as_str()).context("missing message")?;
-                ensure!(row["status"] == "uncertain", "unconfirmed delivery was shown as {}", row["status"]);
-                let retry = restarted.post(&format!("/api/threads/{t}/again"), json!({"uuid":message.uuid})).await;
+                let retry = restarted.post(&again, json!({"uuid":message.uuid})).await;
                 ensure!(retry.expect_err("ordinary retry must be refused").to_string().contains("Delivery uncertain"));
-                ensure!(heard_by_agent(&shown, &message.text) == 1, "work was repeated");
+                ensure!(restarted.items(&t).await? == expected, "refused retry changed history on opening {opening}");
             }
             ensure!(restarted.thread().await?["unsent"] == 2);
             ensure!((rows(dir, "sent")?, rows(dir, "images")?) == (3, 2));
-            restarted.quit().await?;
         }
+
+        // Both were heard before shutdown. Only the confirmed message may be heard a second time.
+        restarted.post(&again, json!({"uuid":two.uuid, "confirm_uncertain":true})).await?;
+        let done = restarted.until_done(&t, 3).await?;
+        ensure!(heard_by_agent(&done, &one.text) == 1, "unconfirmed message was repeated");
+        ensure!(heard_by_agent(&done, &two.text) == 2, "expected one additional delivery");
+        let original = expected.iter().find(|i| i["uuid"] == one.uuid).context("first message")?;
+        let next = done.iter().rfind(|i| i["kind"] == "user").context("replacement")?;
+        let uuid = next["uuid"].as_str().context("replacement UUID")?.to_owned();
+        ensure!(uuid != two.uuid, "retry reused the original receipt");
+        let replacement = Wrote { uuid, ..two };
+        let kept = [
+            (&one, original["id"].as_i64().context("original id")?, "uncertain"),
+            (&replacement, next["id"].as_i64().context("replacement id")?, "read"),
+        ];
+        restarted.holds(&t, 1, &kept).await?;
+        restarted.quit().await?;
+        ensure!((rows(dir, "sent")?, rows(dir, "images")?) == (4, 2));
         return Ok(());
     }
     let others = if matches!(recovery, Recovery::NextTurn) { 2 } else { 1 };
