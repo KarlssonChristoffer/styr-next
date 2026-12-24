@@ -248,6 +248,49 @@ fn the_deaf_agent_ignores_even_an_immediate_stop() {
     assert!(!events.iter().any(|e| e["type"] == "result" || (e["command_uuid"] == "B" && e["state"] == "started")));
 }
 
+/// At pace 0 every timed wait is over at once, as for a test that gets no processor time until long afterwards. The slow
+/// tool must still run until the test has seen it, sent its message and said `go`.
+#[test]
+fn the_slow_tool_runs_until_the_test_lets_it_go() {
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+
+    let dir = TempDir::new().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fake_claude"))
+        .current_dir(dir.path())
+        .env("FAKE_PACE", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut read_to = |last: &dyn Fn(&Value) -> bool| {
+        let mut events: Vec<Value> = vec![];
+        while !events.last().is_some_and(last) {
+            events.push(serde_json::from_str(&lines.next().expect("the agent ended").unwrap()).unwrap());
+        }
+        events
+    };
+    let block = |e: &Value, kind: &str| e["message"]["content"][0]["type"] == kind;
+    let mut send =
+        |text| writeln!(input, "{}", json!({"type":"user","uuid":text,"message":{"content":[{"type":"text","text":text}]}})).unwrap();
+    send("långsamt");
+    read_to(&|e| block(e, "tool_use"));
+    for text in ["A", "B"] {
+        send(text);
+        let events = read_to(&|e| e["command_uuid"] == text && e["state"] == "queued");
+        assert!(!events.iter().any(|e| block(e, "tool_result")), "the tool ended before the test let it go");
+    }
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    let events = read_to(&|e| e["type"] == "result");
+    let at = |ok: &dyn Fn(&Value) -> bool| events.iter().position(ok).expect("an event");
+    let read = |text: &'static str| at(&move |e| e["command_uuid"] == text && e["state"] == "started");
+    assert!(at(&|e| block(e, "tool_result")) < read("A") && read("A") < read("B"), "waiting messages are read when the tool is done");
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
 /// Fails with what it waited for, instead of hanging.
 async fn within<T>(seconds: u64, what: &str, wait: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(seconds), wait).await.unwrap_or_else(|_| panic!("never within {seconds} s: {what}"))
