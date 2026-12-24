@@ -115,3 +115,34 @@ test("words that cannot be given back yet stay saved", async () => {
   expect(await after.d.settleAnswers("a", ask("denied"))).toBe(true);
   expect(after.box.text).toBe("my words\nanother window");
 });
+
+test("words that could not be sent or saved come back once when the question closes", async () => {
+  const { d, box, say } = await open();
+  await say("one", "first");
+  await say("two", "second", { one: "first" }, ["one"]);
+  full = true;
+  // As the card and the message box do when the send fails.
+  if (!await d.returnAnswer("a", "r", "two")) await d.returnDraft("a", "second", []);
+  expect(box.text).toBe("second");
+  expect(d.isUnsaved("a")).toBe(true);
+  expect(await d.settleAnswers("a", ask("denied"))).toBe(false);
+  full = false;
+  expect(await d.settleAnswers("a", ask("denied"))).toBe(true);
+  expect(box.text).toBe("first\nsecond");
+  expect((await open()).box.text).toBe("first\nsecond");
+});
+
+test("words that could not be saved come back once after a reload", async () => {
+  const { d, say } = await open();
+  await say("one", "my words");
+  const local = localStorage as unknown as { setItem: (name: string, value: string) => void };
+  const setItem = local.setItem;
+  local.setItem = () => { throw new Error("QuotaExceededError"); };
+  if (!await d.returnAnswer("a", "r", "one")) await d.returnDraft("a", "my words", []);
+  d.checkpointDrafts();
+  local.setItem = setItem;
+  const after = await open();
+  await after.d.settleAnswers("a", ask("denied"));
+  expect(after.d.drafts.a).toBe("my words");
+  expect(after.d.answersTo("a", "r")).toBeUndefined();
+});

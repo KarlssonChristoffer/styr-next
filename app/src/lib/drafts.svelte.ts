@@ -187,7 +187,10 @@ export function checkpointDrafts() {
       }
       const revision = base?.revision ?? null;
       try {
-        checkpoint(key, { revision, text: draft.text, images });
+        // The words of an answer can be in this draft while the shared record still has them as an answer.
+        const answers = begun.get(id) ?? [];
+        const moved = JSON.stringify(answers) !== JSON.stringify(prior?.answers ?? []);
+        checkpoint(key, { revision, text: draft.text, images, ...(moved ? { answers } : {}) });
       } catch {
         if (images.length) checkpoint(key, { revision, text: draft.text, incomplete: true });
       }
@@ -247,7 +250,7 @@ async function resumeEdits() {
     try {
       const raw = sessionStorage.getItem(key);
       if (!raw) continue;
-      const { revision, text, images, incomplete: partial } = unpack(raw, true);
+      const { revision, text, images, incomplete: partial, answers } = unpack(raw, true);
       if (typeof text !== "string") continue;
       if (partial) {
         if (copy) localCopies[id] = { text, missing: true, images: [] };
@@ -282,6 +285,7 @@ async function resumeEdits() {
       markEdit(id, "styrImages", false);
       edits.delete(id);
       resumed.set(id, raw);
+      if (Array.isArray(answers) && answers.every(validAnswer)) begun.set(id, answers);
       void keep(id, text, available);
     } catch {
       // Ignore damaged data without discarding the original record.
@@ -598,17 +602,30 @@ function giveBack(id: string, words: string[], waiting: Withdrawal[], answers: B
   return true;
 }
 
-/** The answer to one question was not taken. The answers before it stay. */
-export function returnAnswer(id: string, request: string, question: string) {
-  return write(id, waiting => {
+/** The answer to one question was not taken. Its words are in the message box afterwards. The answers before it stay. */
+export async function returnAnswer(id: string, request: string, question: string) {
+  const without = () => {
     const answer = answersTo(id, request);
     // Settled already, when the request closed.
-    if (!answer || !Object.hasOwn(answer.given, question)) return true;
+    if (!answer || !Object.hasOwn(answer.given, question)) return;
     const { [question]: words, ...given } = answer.given;
     const left = { request, given, own: answer.own.filter(q => q !== question) };
-    return giveBack(id, answer.own.includes(question) ? [words] : [], waiting,
-      [...otherAnswers(id, request), ...(Object.keys(given).length ? [left] : [])]);
+    return {
+      words: answer.own.includes(question) ? [words] : [],
+      answers: [...otherAnswers(id, request), ...(Object.keys(given).length ? [left] : [])],
+    };
+  };
+  const saved = await write(id, waiting => {
+    const next = without();
+    return !next || giveBack(id, next.words, waiting, next.answers);
   });
+  const next = without();
+  if (saved || !next) return true;
+  // Move them in this window all the same, like any edit that could not be saved. An answer left
+  // here would give its words back a second time when the request closes.
+  begun.set(id, next.answers);
+  if (next.words.length) await returnDraft(id, next.words[0], []);
+  return true;
 }
 
 /**
