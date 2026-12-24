@@ -103,7 +103,11 @@
     const ok = await onsend(t, i);
     busy = false;
     // Not taken: the words come back instead of being lost.
-    if (ok === false) [text, images] = [t, i];
+    if (ok === false) {
+      text = [t, text].filter(Boolean).join("\n");
+      images = [...i, ...images];
+      keep(name, text);
+    }
   }
 
   function key(e: KeyboardEvent) {

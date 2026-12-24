@@ -1,3 +1,4 @@
+import { forgetSaved, remember, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread } from "./types";
@@ -29,7 +30,7 @@ class Styr {
   /** The open thread. Null is the page for a new one. */
   current = $state<string | null>(null);
   talks = $state<Record<string, Talk>>({});
-  outbox = $state<Record<string, Outgoing[]>>({});
+  outbox = $state<Record<string, Outgoing[]>>(restore());
   /** Keeps the open thread where it was in the list when opening it marks it as read. */
   held = $state<string | null>(null);
   /** Set while a thread is opened to read an answer nobody has seen, so it opens at its start. */
@@ -209,6 +210,7 @@ class Styr {
     const out = this.outbox[id];
     if (!out?.length) return;
     const have = new Set(items.map((i) => (i.kind === "user" ? i.uuid : "")));
+    for (const o of out) if (have.has(o.uuid)) forgetSaved(o.uuid);
     this.outbox[id] = out.filter((o) => !have.has(o.uuid));
   }
 
@@ -261,6 +263,7 @@ class Styr {
   send(id: string, text: string, images: Picture[]) {
     if (this.held === id) this.held = null;
     const out: Outgoing = { uuid: crypto.randomUUID(), text, images, error: null };
+    if (!remember(id, out)) this.say("Utrymmet är slut. Håll fönstret öppet tills meddelandet kommit fram.");
     this.outbox[id] = [...(this.outbox[id] ?? []), out];
     void this.deliver(id, out.uuid);
   }
@@ -271,12 +274,14 @@ class Styr {
     out.error = null;
     try {
       await this.call("POST", `/api/threads/${id}/send`, { uuid, text: out.text, images: out.images });
+      forgetSaved(uuid);
     } catch (e) {
       out.error = e instanceof TypeError ? "Styrs server svarar inte" : (e as Error).message;
     }
   }
 
   forget(id: string, uuid: string) {
+    forgetSaved(uuid);
     this.outbox[id] = (this.outbox[id] ?? []).filter((o) => o.uuid !== uuid);
   }
 

@@ -33,3 +33,22 @@ test("every kind of news about a thread is taken in", async () => {
   styr.hear({ t: "drop", thread: "c", rev: 2, id: 1 });
   expect(styr.talks.c).toEqual({ rev: 2, items: [text(2)] });
 });
+
+test("an unacknowledged text survives window reload with its original id and is never resent automatically", async () => {
+  vi.stubGlobal("localStorage", {
+    setItem(key: string, value: string) { Object.assign(this, { [key]: value }); },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  });
+  const fetch = answer(false, { error: "offline" });
+  vi.stubGlobal("fetch", fetch);
+  styr.send("reload", "behåll mig", []);
+  const uuid = styr.outbox.reload[0].uuid;
+  await vi.waitFor(() => expect(styr.outbox.reload[0].error).toBe("offline"));
+  vi.resetModules();
+  const next = (await import("./styr.svelte")).styr;
+  expect(next.outbox.reload?.[0]).toMatchObject({ uuid, text: "behåll mig" });
+  expect(fetch).toHaveBeenCalledOnce();
+  next.forget("reload", uuid);
+  vi.resetModules();
+  expect((await import("./styr.svelte")).styr.outbox.reload).toBeUndefined();
+});
