@@ -1888,6 +1888,16 @@ async function runEngine(name, engine) {
           console.log(name, "replayed success leaves the second outcome unknown and both choices visible");
           return;
         }
+        if (mode === "--narrow") {
+          const { id } = await api("threads", { cwd, text: "lov", images: [], uuid: crypto.randomUUID() });
+          const page = await browser.newPage({ hasTouch: true });
+          page.setDefaultTimeout(5000);
+          await serve(page.context(), [origin]);
+          await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+          await require("./narrow-window.test.cjs")(page, api, id, cwd);
+          console.log(name, "narrow permissions passed");
+          return;
+        }
         assert.equal(mode, "", "Missing probe implementation");
         for (const scenario of ["crowded", "crowded-private", "exhausted", "replace", "full", "stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
           console.log(name, scenario);

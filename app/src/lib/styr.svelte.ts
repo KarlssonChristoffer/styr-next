@@ -62,6 +62,10 @@ class Styr {
   rememberPlace?: () => void;
   /** Words to go to in the thread that opens, after a search. */
   seek = $state("");
+  /** A narrow window has room for one pane at a time. True while the list covers the chat. */
+  listing = $state(false);
+  /** The open thread, when its end came on the screen under the list. */
+  #covered: string | null = null;
   toast = $state<{ text: string; undo?: () => void; archiveQueue?: { thread: string; withdrawn: string[] } } | null>(null);
 
   thread = $derived(this.current ? this.threads[this.current] : undefined);
@@ -166,11 +170,12 @@ class Styr {
     this.#opened = true;
   }
 
-  async call(method: string, path: string, body?: unknown): Promise<any> {
+  async call(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
     const r = await fetch(`http://127.0.0.1:${this.#server.port}${path}`, {
       method,
       headers: { authorization: `Bearer ${this.#server.token}`, ...(body ? { "content-type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
+      signal,
     }).catch(() => {
       throw new Error(AWAY);
     });
@@ -199,8 +204,9 @@ class Styr {
     return this.call("GET", `/api/files?${new URLSearchParams({ cwd, q })}`).catch(() => []);
   }
 
-  search(q: string): Promise<Record<string, string>> {
-    return this.call("GET", `/api/search?${new URLSearchParams({ q })}`).catch(() => ({}));
+  /** The server stops reading when `signal` hangs up. */
+  search(q: string, signal: AbortSignal): Promise<Record<string, string>> {
+    return this.call("GET", `/api/search?${new URLSearchParams({ q })}`, undefined, signal).catch(() => ({}));
   }
 
   async #picture(id: number): Promise<Blob> {
@@ -422,8 +428,22 @@ class Styr {
   seen() {
     const t = this.thread;
     if (!t?.unread) return;
+    if (this.listing) {
+      this.#covered = t.id;
+      return;
+    }
     t.unread = false;
     void this.call("PATCH", `/api/threads/${t.id}`, { seen: true }).catch(() => {});
+  }
+
+  /** Shows the list or the chat in a narrow window. */
+  show(list: boolean) {
+    this.listing = list;
+    // Ctrl+K asks for the list again when it already shows.
+    if (list) return;
+    const covered = this.#covered;
+    this.#covered = null;
+    if (covered && covered === this.current) this.seen();
   }
 
   /** Whether the user has said that agents may start in a folder, and whether it has git. Null when nobody could answer. */

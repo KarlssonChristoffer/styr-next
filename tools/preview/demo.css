@@ -6,6 +6,11 @@ body{display:grid;grid-template-rows:auto minmax(0,1fr);grid-template-columns:mi
 #switch{display:none}
 @media(max-width:760px){
  #switch{display:block}
+ /* The preview has its own switch. Leave out the one a narrow window gets, and its layout. */
+ .app{display:flex!important}
+ .app>.switch{display:none!important}
+ .app>main{overflow-y:visible!important}
+ .app>nav{visibility:visible!important}
  #demo{padding:0 6px;gap:6px;font-size:12px}
  body:not(.show-list) .app>nav,.show-list .app>main{display:none}
  .show-list .app>nav{width:100%!important}

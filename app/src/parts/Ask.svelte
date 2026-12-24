@@ -6,7 +6,7 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { changes } from "../lib/diff";
   import { answersTo, claimAnswer, drafts, keepAnswer, returnAnswer } from "../lib/drafts.svelte";
   import { styr } from "../lib/styr.svelte";
@@ -43,6 +43,24 @@
   let visibleHeight = $state(0);
   let contentHeight = $state(0);
   let typed = "";
+  // A choice begun before the list covered the card is not one Enter may take afterwards.
+  $effect(() => {
+    if (styr.listing) [mark, typed] = [-1, ""];
+  });
+  /** In a low, narrow window the whole chat scrolls, and can take the buttons with it. */
+  function scroller() {
+    const main = panel.closest("main");
+    return main && getComputedStyle(main).overflowY === "auto" ? main : null;
+  }
+  // Show the request together with every way to answer it, after the message box has taken the focus. If all of it does
+  // not fit, a question starts with its words. A command keeps its buttons in sight, and scrolls on its own.
+  $effect(() => {
+    void at; // The next question takes this one's place.
+    void tick().then(() => {
+      const view = panel?.isConnected && scroller();
+      if (view) panel.scrollIntoView({ block: q || panel.offsetHeight <= view.clientHeight ? "start" : "end" });
+    });
+  });
   const at = $derived(questions.findIndex((q) => !(q.question in given)));
   const q = $derived(questions[Math.max(0, at)]);
   const command = $derived(/^(Bash|PowerShell)$/.test(ask.tool) ? String(ask.input.command ?? "") : "");
@@ -138,7 +156,7 @@
     return panel.querySelectorAll<HTMLButtonElement>(q ? ".options button" : "footer button")[mark];
   }
   function key(e: KeyboardEvent) {
-    if (!(e.target instanceof HTMLElement)) return;
+    if (styr.listing || !(e.target instanceof HTMLElement)) return;
     let el = e.target;
     const modified = e.ctrlKey || e.altKey || e.metaKey;
     // The digits on the buttons also count with focus elsewhere, such as after a click in the thread or in the details.
@@ -194,7 +212,8 @@
       const button = markedButton();
       const bounds = panel.closest(".decision")?.getBoundingClientRect();
       const rect = button?.getBoundingClientRect();
-      if (bounds && rect && (rect.top < bounds.top || rect.bottom > bounds.bottom)) {
+      const view = scroller()?.getBoundingClientRect();
+      if (bounds && rect && (rect.top < Math.max(bounds.top, view?.top ?? 0) || rect.bottom > Math.min(bounds.bottom, view?.bottom ?? Infinity))) {
         e.preventDefault();
         e.stopPropagation();
         reveal(button);
@@ -344,5 +363,11 @@
     .what { margin: 0 12px; max-height: 22vh; }
     pre { padding-block: 4px; }
     h2 { font-size: 14px; }
+  }
+  @media (width < 552px) and (height < 400px) {
+    header { padding-block: 4px; }
+    footer { gap: 6px; padding-block: 6px; }
+    footer .btn { height: 28px; }
+    .what { max-height: 36vh; }
   }
 </style>

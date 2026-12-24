@@ -34,6 +34,15 @@ test("a message that did not get through stays, says why, and can be sent again 
   expect(sent.uuid).toBe(uuid);
 });
 
+test("a search that another one replaces hangs up, so the server can stop reading", async () => {
+  const fetch = vi.fn((_: string, { signal }: RequestInit) => new Promise<Response>((_, no) => signal?.addEventListener("abort", no)));
+  vi.stubGlobal("fetch", fetch);
+  const replaced = new AbortController();
+  const said = styr.search("knapp", replaced.signal);
+  replaced.abort();
+  expect(await said).toEqual({});
+});
+
 test("the next waiting thread is every one of them in turn", () => {
   const t = (id: string, over: object) => ({ id, title: id, state: "idle", archived: false, unread: false, updated: 1, ...over }) as any;
   styr.threads = { q: t("q", { state: "needs_you" }), f: t("f", { state: "failed" }), u: t("u", { unread: true }), r: t("r", {}) };
@@ -42,6 +51,40 @@ test("the next waiting thread is every one of them in turn", () => {
   vi.stubGlobal("document", { hasFocus: () => true });
   const seen = [1, 2, 3, 4].map(() => (styr.nextWaiting(), styr.current));
   expect(seen).toEqual(["q", "f", "u", "q"]);
+});
+
+test("an answer that ends under the list is read once the chat is back, and only in the same thread", () => {
+  const t = (id: string) => ({ id, title: id, state: "idle", archived: false, unread: true, updated: 1 }) as any;
+  const fetch = answer(true);
+  vi.stubGlobal("fetch", fetch);
+  styr.threads = { a: t("a"), b: t("b") };
+  styr.current = "a";
+  styr.show(true);
+  styr.seen();
+  expect(styr.threads.a.unread).toBe(true);
+  expect(fetch).not.toHaveBeenCalled();
+  styr.current = "b";
+  styr.show(false);
+  expect([styr.threads.a.unread, styr.threads.b.unread]).toEqual([true, true]);
+  styr.show(true);
+  styr.seen();
+  styr.show(false);
+  expect([styr.threads.a.unread, styr.threads.b.unread]).toEqual([true, false]);
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
+test("opening the search in the list does not forget the answer that ended under it", () => {
+  const fetch = answer(true);
+  vi.stubGlobal("fetch", fetch);
+  styr.threads = { a: { id: "a", title: "a", state: "idle", archived: false, unread: true, updated: 1 } as any };
+  styr.current = "a";
+  styr.show(true);
+  styr.seen();
+  // Ctrl+K asks for the list again.
+  styr.show(true);
+  styr.show(false);
+  expect(styr.threads.a.unread).toBe(false);
+  expect(fetch).toHaveBeenCalledOnce();
 });
 
 test("every kind of news about a thread is taken in", async () => {

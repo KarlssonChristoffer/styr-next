@@ -355,6 +355,9 @@ export function shelf(t: Thread): "you" | "working" | "rest" | "done" {
   return t.state === "working" ? "working" : "rest";
 }
 
+/** The amber light in the list: the thread asks something of the user, not only to be read. */
+export const asksUser = (t: Thread): boolean => !t.archived && (t.state === "needs_you" || (t.state === "failed" && !t.error) || (t.state === "idle" && !!(t.unsent || t.question)));
+
 /** Those that cannot go on without an answer first, then what broke, then what is only to be read. */
 export function byNeed(a: Thread, b: Thread): number {
   const need = (t: Thread) => (t.state === "needs_you" || t.unsent ? 0 : t.state === "failed" ? 1 : t.question ? 2 : 3);
