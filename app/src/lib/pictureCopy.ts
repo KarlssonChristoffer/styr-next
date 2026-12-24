@@ -98,8 +98,6 @@ export function prepareCopy(data: string) {
   return work;
 }
 
-export const isPrepared = (data: string) => ready.has(data);
-
 // Leave room for the text of other threads.
 const spare = " ".repeat(256 * 1024);
 

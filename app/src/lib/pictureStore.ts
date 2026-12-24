@@ -1,4 +1,4 @@
-import { isPrepared, prepareCopy, privateCopy } from "./pictureCopy";
+import { prepareCopy, privateCopy } from "./pictureCopy";
 // Large attachments need one durable copy across the draft -> outbox handoff.
 // Only storage uses references. The network, editor and comparison code see full data.
 const byData = new Map<string, string>();
@@ -38,176 +38,59 @@ function publish(pin: string, ids: string) {
   }
 }
 
-function pinOf(raw: string | null) {
-  if (!raw) return;
-  try {
-    const pin = JSON.parse(raw)?.picturePin;
-    if (typeof pin === "string" && /^[0-9a-f-]{36}$/.test(pin)) return pinPrefix + pin;
-  } catch {
-    // Older or damaged checkpoints have no usable pin.
-  }
-}
-
-// Pins are the fallback when a tab has no room for its own bytes. Only the
-// document holding the pin lock may release that pin.
-const owned = new Map<string, () => void>();
+// Pins are the fallback when a tab has no room for its own bytes. Once a tab
+// has held a reference, it may have been duplicated, and the duplicate may not
+// have run any script yet. Nothing reveals that, so a pin is never removed.
+// Each names only pictures that had none, so repeats add nothing.
+const pinned = new Set<string>();
 const references = (raw: string) => [...raw.matchAll(/"picture":"([0-9a-f-]+)"/g)].map(m => m[1]);
+// A reference beside its own packed bytes needs no pin.
+const unprotected = (raw: string) => [...raw.matchAll(/"picture":"([0-9a-f-]+)"}/g)].map(m => m[1]).filter(id => !pinned.has(id));
 
-// Every duplicate made while a tab was away names the pin it left with. The
-// first to return takes a new pin and parks the old one for a possible twin.
-// The second consumes it. Nothing reveals whether a twin exists, so a parked
-// pin is never removed just because it has waited.
-type Pin = { ids: string[]; parked: boolean };
-// Pins that could not be handed over. A twin may still depend on them.
-const retained = new Set<string>();
-
-function readPin(raw: string | null): Pin {
-  const value = JSON.parse(raw ?? "[]");
-  const ids = Array.isArray(value) ? value : value?.ids;
-  if (!Array.isArray(ids) || !ids.every(id => typeof id === "string")) throw new Error("Invalid picture pin");
-  return { ids, parked: value.state === "parked" };
+function pin(raw: string) {
+  const ids = [...new Set(unprotected(raw))];
+  if (!ids.length) return;
+  publish(pinPrefix + crypto.randomUUID(), JSON.stringify(ids));
+  for (const id of ids) pinned.add(id);
 }
 
-function releasePin(pin?: string) {
-  if (!pin) return;
-  const release = owned.get(pin);
-  if (!release) return;
-  owned.delete(pin);
-  try {
-    if (!retained.delete(pin)) localStorage.removeItem(pin);
-  } finally { release(); }
-}
-
-async function ownPin(pin: string) {
-  return new Promise<boolean>((resolve, reject) => {
-    void navigator.locks.request(pin, { ifAvailable: true }, lock => {
-      if (!lock) return resolve(false);
-      return new Promise<void>(release => {
-        owned.set(pin, release);
-        resolve(true);
-      });
-    }).catch(reject);
-  });
-}
-
-async function restorePins(scope: string) {
-  for (const key of Object.keys(sessionStorage)) {
-    if (!key.startsWith("thread-draft:" + scope + ":")) continue;
-    const raw = sessionStorage.getItem(key);
-    const pin = pinOf(raw);
-    if (!raw || !pin) continue;
-    const ids = references(raw);
-    const checkpoint = JSON.parse(raw);
-    const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
-    const held = await ownPin(pin);
-    const current = held ? localStorage.getItem(pin) : null;
-    const { ids: known, parked } = readPin(current);
-    if (held && navigation?.type === "reload") {
-      // The document never left, so no unseen twin was made meanwhile.
-      if (JSON.stringify(known) !== JSON.stringify(ids)) publish(pin, JSON.stringify(ids));
-      continue;
-    }
-    // Back, a fresh address and a popup all look the same as a twin's return.
-    const picturePin = crypto.randomUUID();
-    const next = pinPrefix + picturePin;
-    if (held) retained.add(pin);
-    publish(next, JSON.stringify(ids));
+function readPins() {
+  let valid = true;
+  for (const key of Object.keys(localStorage)) {
+    if (!key.startsWith(pinPrefix)) continue;
     try {
-      sessionStorage.setItem(key, JSON.stringify({ ...checkpoint, picturePin }));
-    } catch (error) {
-      localStorage.removeItem(next);
-      throw error;
+      const value = JSON.parse(localStorage.getItem(key) ?? "[]");
+      // Earlier versions also wrote an object while a tab was away.
+      const ids = Array.isArray(value) ? value : value?.ids;
+      if (!Array.isArray(ids) || !ids.every(id => typeof id === "string")) throw new Error("Invalid picture pin");
+      for (const id of ids) pinned.add(id);
+    } catch {
+      valid = false;
     }
-    if (held) {
-      if (parked) localStorage.removeItem(pin);
-      else if (current !== null) publish(pin, JSON.stringify({ ids: known, state: "parked" }));
-      releasePin(pin);
-    }
-    await ownPin(next);
   }
-}
-
-export function forgetCheckpoint(key: string) {
-  const pin = pinOf(sessionStorage.getItem(key));
-  sessionStorage.removeItem(key);
-  releasePin(pin);
+  return valid;
 }
 
 export function checkpoint(key: string, value: object) {
-  const old = pinOf(sessionStorage.getItem(key));
-  if (privateCopy(key, value, data => byData.get(data))) {
-    releasePin(old);
-    return;
-  }
+  if (privateCopy(key, value, data => byData.get(data))) return;
   const raw = JSON.stringify(value);
   // A second inline image may exceed the remaining quota even below 5 MiB.
   if (raw.length < 5 * 1024 * 1024) {
     try {
       sessionStorage.setItem(key, raw);
-      releasePin(old);
       return;
     } catch (error) {
       if (!byData.size && !key.includes(":copy:")) throw error;
     }
   }
-  // Text-only changes can keep a pin even when shared storage is full.
-  const picturePin = old && owned.has(old) ? old.slice(pinPrefix.length) : crypto.randomUUID();
-  let saved = pack({ ...value, picturePin });
-  const ids = references(saved);
-  if (!ids.length) {
-    sessionStorage.setItem(key, raw);
-    releasePin(old);
-    return;
-  }
-  let pin = pinPrefix + picturePin;
-  if (pin === old) {
-    if (JSON.stringify(readPin(localStorage.getItem(pin)).ids) === JSON.stringify(ids)) {
-      sessionStorage.setItem(key, saved);
-      return;
-    }
-    const next = crypto.randomUUID();
-    saved = pack({ ...value, picturePin: next });
-    pin = pinPrefix + next;
-  }
+  const saved = pack(value);
+  sessionStorage.setItem(key, saved);
   try {
-    publish(pin, JSON.stringify(ids));
+    pin(saved);
   } catch {
     // A best-effort record may still recover the bytes on return, but must
     // never tell the editor that it is safe to leave.
-    sessionStorage.setItem(key, saved);
-    releasePin(old);
     return false;
-  }
-  try {
-    sessionStorage.setItem(key, saved);
-  } catch (error) {
-    localStorage.removeItem(pin);
-    throw error;
-  }
-  // This random pin was just created by this document. It can be replaced
-  // synchronously in pagehide before the first lock callback ever runs.
-  owned.set(pin, () => {});
-  void ownPin(pin).then(held => {
-    if (!held) owned.delete(pin);
-    else if (pinOf(sessionStorage.getItem(key)) !== pin) releasePin(pin);
-  }).catch(() => {
-    owned.delete(pin);
-  });
-  releasePin(old);
-  void unshare(key, saved, value);
-}
-
-// Pictures opened from the shared draft are packed only once a conflict
-// needs them. Then drop the pin, unless the record has changed meanwhile.
-async function unshare(key: string, saved: string, value: object) {
-  const images = "images" in value && Array.isArray(value.images) ? value.images : [];
-  const waiting = images.map(p => p?.data).filter(data => byData.has(data) && !isPrepared(data));
-  if (!waiting.length) return;
-  for (const data of waiting) await prepareCopy(data);
-  try {
-    if (sessionStorage.getItem(key) === saved && privateCopy(key, value, data => byData.get(data))) releasePin(pinOf(saved));
-  } catch {
-    // The pin still protects the pictures.
   }
 }
 
@@ -240,13 +123,21 @@ export async function stagePicture(data: string) {
   if (data.length < 1024 * 1024 || byData.has(data)) return;
   await prepareCopy(data);
   if (!database) return;
-  const id = crypto.randomUUID();
+  // Pinned pictures stay, so attaching the same one again must reuse its record.
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(data)));
+  const id = Array.from(digest, b => b.toString(16).padStart(2, "0")).join("");
   try {
-    await transaction(database, store => store.add(data, id));
+    await transaction(database, store => store.put(data, id));
     cache(id, data);
   } catch {
     // Fall back to inline storage. The normal quota warning applies if neither fits.
   }
+}
+
+// Pack pictures opened from the shared draft on the first edit or conflict.
+// The next checkpoint then holds them in this tab instead of pinning them for good.
+export function preparePictures(images: { data: string }[]) {
+  for (const { data } of images) if (byData.has(data)) void prepareCopy(data);
 }
 
 export async function openPictures(scope: string) {
@@ -254,7 +145,11 @@ export async function openPictures(scope: string) {
   if (typeof navigator === "undefined" || !navigator.locks) return;
   let collect = true;
   try {
-    await restorePins(scope);
+    collect = readPins();
+    // Checkpoints written while a pin could not be saved.
+    for (const key of Object.keys(sessionStorage)) {
+      if (key.startsWith("thread-draft:" + scope + ":")) pin(sessionStorage.getItem(key) ?? "");
+    }
   } catch {
     // Lack of space to register a pin must not prevent reading saved pictures.
     collect = false;
@@ -273,17 +168,10 @@ export async function openPictures(scope: string) {
     // Another open editor may still be about to publish a reference. Only
     // collect orphans on an uncontended start, before accepting new files.
     await navigator.locks.request(name, { ifAvailable: true }, async lock => {
+      // Another tab may have pinned more since this one started.
+      if (!readPins()) collect = false;
       const used = new Set<string>();
-      const pinned = new Set<string>();
       for (const storage of [localStorage, sessionStorage]) for (const key of Object.keys(storage)) {
-        if (key.startsWith(pinPrefix)) {
-          try {
-            for (const id of readPin(storage.getItem(key)).ids) pinned.add(id);
-          } catch {
-            collect = false;
-          }
-          continue;
-        }
         if (!key.startsWith("thread-draft:" + scope + ":") && !key.startsWith("server-outgoing:" + scope + ":")) continue;
         for (const id of references(storage.getItem(key) ?? "")) used.add(id);
       }

@@ -682,8 +682,8 @@ async function pictureKeys(page, token, seed = false) {
   }), { scope, seed });
 }
 
-// At quota a tab that left and came back keeps one reference for a possible
-// duplicate. Everything else should be collected when the sole tab reloads.
+// At quota a tab keeps each picture it referenced for a possible duplicate.
+// Everything else should be collected when the sole tab reloads.
 async function checkCollected(page, token, kept = 0) {
   assert.equal((await pictureKeys(page, token)).length, kept, "Retained pictures");
   assert.equal(await page.evaluate(() => Object.keys(localStorage).filter(k => k.includes(":picture-pin:")).length), kept, "Retained pins");
@@ -929,7 +929,7 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
     assert.equal(posts, 0);
     if (scenario === "quota") await fillSession(a);
     await box(a).fill("local version");
-    const racing = scenario === "pin-race" || scenario === "pin-immediate";
+    const racing = scenario === "pin-immediate";
     const big = scenario === "large-copy" || scenario === "away" || scenario === "blocked-pin" || racing;
     // Exercise the shared reference path even when a single compact
     // checkpoint would otherwise fit in an empty session.
@@ -941,13 +941,6 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
           if (this === localStorage && k.includes(":picture-pin:")) throw new DOMException("full", "QuotaExceededError");
           set.call(this, k, v);
         };
-      });
-    }
-    if (scenario === "pin-race") {
-      // Hold even the first request across the keystroke and pagehide.
-      await a.evaluate(() => {
-        const request = navigator.locks.request.bind(navigator.locks);
-        navigator.locks.request = (k, ...args) => k.includes(":picture-pin:") ? new Promise(() => {}) : request(k, ...args);
       });
     }
     const bytes = big ? noisy(5) : Buffer.from(c, "base64");
@@ -972,7 +965,7 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
         await a.getByRole("button", { name: "Dismiss local copy" }).click();
         await a.reload();
         await box(a).waitFor();
-        await checkCollected(a, token);
+        await checkCollected(a, token, 1);
         return;
       }
       if (racing) {
@@ -982,7 +975,7 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
         await a.getByRole("button", { name: "Dismiss local copy" }).click();
         await a.reload();
         await box(a).waitFor();
-        await checkCollected(a, token);
+        await checkCollected(a, token, 1);
         return;
       }
       const verify = async () => {
@@ -1068,7 +1061,7 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
       await box(a).waitFor();
       assert.equal(await box(a).inputValue(), "other version");
       assert.equal(await a.locator(".composer .recovery").count(), 0);
-      assert.equal(await a.evaluate(() => Object.keys(localStorage).some(k => k.includes(":picture-pin:"))), false);
+      assert.equal(await a.evaluate(() => Object.keys(localStorage).filter(k => k.includes(":picture-pin:")).length), 1);
       // The shared draft itself can also contain a reference that no longer resolves.
       await a.evaluate(id => {
         const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
@@ -1749,7 +1742,7 @@ async function runEngine(name, engine) {
       try {
         if (mode === "--tab-pictures") {
           await competingDrafts(browser, server, cwd, "resume");
-          for (const scenario of ["resaved", "full-3", "full-5", "away", "blocked-pin", "pin-race", "pin-immediate"]) {
+          for (const scenario of ["resaved", "full-3", "full-5", "away", "blocked-pin", "pin-immediate"]) {
             console.log(name, scenario);
             await competingDrafts(browser, server, cwd, scenario);
           }

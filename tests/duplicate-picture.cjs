@@ -61,7 +61,28 @@ async function attach(page, list) {
   await page.locator(".composer input[type=file]").setInputFiles(files(list));
   await page.waitForFunction(n => Object.keys(sessionStorage).some(k => k.endsWith(":copy:chat") && JSON.parse(sessionStorage[k]).images.length === n), list.length);
 }
+async function size(page) {
+  return page.evaluate(scope => new Promise((resolve, reject) => {
+    const open = indexedDB.open("styr-pictures:" + scope);
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      let units = 0;
+      open.result.transaction("pictures").objectStore("pictures").openCursor().onsuccess = ({ target: { result: row } }) => {
+        if (row) {
+          units += row.value.length;
+          return row.continue();
+        }
+        open.result.close();
+        const pins = Object.keys(localStorage).filter(k => k.includes(":picture-pin:"));
+        resolve({ units, pinUnits: pins.reduce((sum, k) => sum + k.length + localStorage[k].length, 0) });
+      };
+    };
+  }), scope);
+}
 async function run(order, dir, crowded) {
+  // Without private room each picture stays pinned once, for a duplicate
+  // nobody can see. Navigating or duplicating again must not add more.
+  const kept = n => ({ count: crowded ? n : 0, control: false, pins: crowded ? n : 0 });
   let bytes = attachment();
   let posts = 0;
   const ext = path.join(dir, "worker");
@@ -191,6 +212,73 @@ async function run(order, dir, crowded) {
         return collect();
       } finally { release(); }
     }
+    if (order === "opened") {
+      // The picture comes from the shared draft. Another window then changes
+      // that draft before or after this one starts typing.
+      await dismiss(original);
+      for (const typed of [false, true]) {
+        const [page, other] = [await ctx.newPage(), await ctx.newPage()];
+        bytes = attachment();
+        await show(other);
+        const removed = other.locator(".composer .images button");
+        while (await removed.count()) await removed.first().click();
+        await other.locator(".composer input[type=file]").setInputFiles(files([bytes]));
+        await save(other, "with picture " + typed);
+        await other.waitForFunction(() => Object.keys(localStorage).some(k => k.endsWith(":chat") && JSON.parse(localStorage[k]).images.length === 1));
+        await show(page);
+        await page.locator(".composer .images img").waitFor();
+        if (typed) await save(page, "first edit");
+        await page.waitForTimeout(1500);
+        await other.reload();
+        await save(other, "changed elsewhere " + typed);
+        await page.locator(".composer [role=alert]").filter({ hasText: "another window" }).waitFor();
+        await page.waitForTimeout(1500);
+        await box(page).fill("local");
+        await page.waitForFunction(() => Object.keys(sessionStorage).some(k => k.endsWith(":copy:chat") && JSON.parse(sessionStorage[k]).text === "local"));
+        await page.reload();
+        await verify(page, bytes);
+        await dismiss(page);
+        const { pins } = await counts(page);
+        console.log("opened, edited first:", typed, "exact bytes,", pins, "pins remain");
+        assert.equal(pins, crowded ? 1 : 0);
+        await other.locator(".composer .images button").click();
+        await page.close();
+        await other.close();
+      }
+      return;
+    }
+    if (order === "growth") {
+      // Never duplicated. Each round attaches, recovers after a reload and dismisses.
+      await dismiss(original);
+      async function round(n, list) {
+        await original.reload();
+        const other = await ctx.newPage();
+        await show(other);
+        await save(other, "shared " + n);
+        await other.close();
+        await attach(original, bytes = list);
+        await original.reload();
+        await verify(original, bytes);
+        await dismiss(original);
+        await original.reload();
+        await box(original).waitFor();
+        const left = await counts(original);
+        const { units, pinUnits } = await size(original);
+        console.log("round", n, left.count, "pictures", (units / 2 ** 20).toFixed(1), "Mi base64 characters,", left.pins, "pins", pinUnits, "characters");
+        return left;
+      }
+      const one = await round("one", [attachment()]);
+      // The crowded setup already pinned its own picture.
+      assert.equal(one.count, 2 * Number(crowded), "One picture");
+      let last;
+      for (let n = 1; n <= 3; n++) {
+        last = await round(n, [attachment(), attachment()]);
+        assert.equal(last.count, one.count + 2 * n, "Two pictures");
+      }
+      assert.deepEqual(await round("same", bytes), last, "The same pictures must not take more room");
+      assert.equal(posts, 0);
+      return;
+    }
     if (order === "running" || order === "running-two") {
       if (order === "running-two") {
         // Two of these never fit in one tab's session storage, crowded or not.
@@ -206,6 +294,9 @@ async function run(order, dir, crowded) {
       }
       const left = await delayedDuplicate(original);
       console.log(order, "exact bytes,", left.count, "pictures", left.pins, "pins remain,", posts, "send");
+      // In normal room both pictures share one pin. Crowded, the first already had its own.
+      const count = order === "running-two" ? 2 : Number(crowded);
+      assert.deepEqual(left, { count, control: false, pins: crowded ? count : count / 2 });
       return;
     }
     if (order === "cycles") {
@@ -229,7 +320,7 @@ async function run(order, dir, crowded) {
         const left = await collect();
         console.log("round", round, left.count, "pictures", left.pins, "pins");
         // Without private room, an unseen duplicate may need each picture.
-        if (!crowded) assert.deepEqual(left, { count: 0, control: false, pins: 0 }, "Solo navigation must not retain pictures");
+        assert.deepEqual(left, kept(round), "Solo navigation");
         await show(original);
       }
       return;
@@ -256,7 +347,7 @@ async function run(order, dir, crowded) {
       await finish(original);
       const left = await finish(twin);
       console.log("interrupted save, exact bytes,", left.count, "pictures", left.pins, "pins remain");
-      assert.deepEqual(left, { count: 0, control: false, pins: 0 });
+      assert.deepEqual(left, kept(2));
       return;
     }
     if (["address", "address-clone", "later", "live", "three"].includes(order)) {
@@ -283,7 +374,7 @@ async function run(order, dir, crowded) {
       let left = await finish(next);
       if (third) left = await finish(third);
       console.log(order, "exact bytes,", left.count, "pictures", left.pins, "pins remain");
-      if (!crowded) assert.deepEqual(left, { count: 0, control: false, pins: 0 });
+      assert.deepEqual(left, kept(1));
       return;
     }
     if (order === "fresh") {
@@ -296,10 +387,7 @@ async function run(order, dir, crowded) {
       await original.reload();
       await box(original).waitFor();
       const left = await counts(original);
-      // At quota, a duplicate made before any of these returns would look the
-      // same. Keep one picture for it, however often this tab navigates.
-      if (crowded) assert.equal(left.count, 1);
-      else assert.deepEqual(left, { count: 0, control: false, pins: 0 });
+      assert.deepEqual(left, kept(1));
       console.log("four navigations,", left.count, "pictures", left.pins, "pins remain");
       return;
     }
@@ -348,15 +436,13 @@ async function run(order, dir, crowded) {
     await last.reload();
     await box(last).waitFor();
     const left = await counts(last);
-    // At quota, the last tab's second return may again hide a new duplicate.
-    if (crowded && both) assert.equal(left.count, 1);
-    else assert.deepEqual(left, { count: 0, control: false, pins: 0 });
+    assert.deepEqual(left, kept(1));
     console.log(ctx.browser().version(), order, length, "history entries, exact bytes,", left.count, "pictures", left.pins, "pins remain");
   } finally { await ctx.close(); }
 }
 
 const orders = ["fresh", "clone-only", "original-only", "original-first", "clone-first", "reset",
-  "address", "address-clone", "later", "live", "running", "running-two", "three", "cycles", "interrupted"];
+  "address", "address-clone", "later", "live", "running", "running-two", "three", "cycles", "interrupted", "opened", "growth"];
 // Optional filters let independent cases run in separate processes.
 const [wanted, room] = process.argv.slice(2);
 if ((wanted && !orders.includes(wanted)) || (room && !["normal", "crowded"].includes(room))) {

@@ -1,5 +1,5 @@
 import { expandCopy } from "./pictureCopy";
-import { checkpoint, forgetCheckpoint, MissingPicture, openPictures, pack, stagePicture, unpack } from "./pictureStore";
+import { checkpoint, MissingPicture, openPictures, pack, preparePictures, stagePicture, unpack } from "./pictureStore";
 import type { Picture } from "./styr.svelte";
 import type { Item } from "./types";
 
@@ -49,7 +49,7 @@ const copyKey = (id: string) => prefix + "copy:" + id;
 
 export function dismissCopy(id: string, fromEdit = false) {
   try {
-    forgetCheckpoint(fromEdit ? prefix + id : copyKey(id));
+    sessionStorage.removeItem(fromEdit ? prefix + id : copyKey(id));
     delete (fromEdit ? interrupted : localCopies)[id];
   } catch {
     // Leave the copy visible if the browser refuses to remove it.
@@ -65,6 +65,8 @@ export function preserveConflict(id: string, leaving = false) {
   const first = leaving && id === "new" && creating;
   const draft = first ? prepend(first, current(id)) : current(id);
   const base = stored.get(id);
+  // A conflict known before the first keystroke gives time to pack.
+  preparePictures(draft.images);
   // A stale but unedited display may already have been sent in another window.
   if (!draft.text && !draft.images.length) return true;
   try {
@@ -121,7 +123,7 @@ export function dismissIncomplete(id: string) {
   try {
     const key = prefix + id;
     const raw = sessionStorage.getItem(key);
-    if (raw && JSON.parse(raw).incomplete) forgetCheckpoint(key);
+    if (raw && JSON.parse(raw).incomplete) sessionStorage.removeItem(key);
   } catch {
     // The session store may be unavailable.
   }
@@ -237,7 +239,7 @@ async function resumeEdits() {
       const missing = available.length !== images.length;
       if (copy || stale || missing) {
         if (!copy && !text && !images.length) {
-          forgetCheckpoint(key);
+          sessionStorage.removeItem(key);
           continue;
         }
         const copies = copy ? localCopies : interrupted;
@@ -355,7 +357,7 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
   if (checkpoint !== undefined) {
     const key = prefix + id;
     try {
-      if (sessionStorage.getItem(key) === checkpoint) forgetCheckpoint(key);
+      if (sessionStorage.getItem(key) === checkpoint) sessionStorage.removeItem(key);
       resumed.delete(id);
     } catch {
       // Keep the comparison for another save if session storage is blocked.
@@ -413,7 +415,10 @@ export function retireSent(id: string, uuid: string, sent: Content) {
 }
 
 export function keep(id: string, text: string, images: Picture[] = []) {
-  if (!sameDraft(current(id), { text, images })) edited.add(id);
+  if (!sameDraft(current(id), { text, images })) {
+    edited.add(id);
+    preparePictures(images);
+  }
   const previous = pictures[id] ?? [];
   if (images.some((image, i) => image.data !== previous[i]?.data || image.media !== previous[i]?.media)) markEdit(id, "styrImages");
   update(id, { text, images });
