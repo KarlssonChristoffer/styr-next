@@ -86,6 +86,20 @@ impl Store {
         Ok(())
     }
 
+    /// Last chance during shutdown. Older builds stored the same flag in JSON and recovery still reads it.
+    pub(crate) fn preserve_answer_warning(&self, id: &str) -> Result<()> {
+        let db = self.db();
+        if db.query_row("SELECT answer_unconfirmed FROM threads WHERE id = ?1", [id], |row| row.get::<_, bool>(0))? {
+            return Ok(());
+        }
+        let changed = db.execute(
+            "UPDATE threads SET data = json_set(data, '$.answer_unconfirmed', json('true')) WHERE id = ?1 AND answer_unconfirmed = 0",
+            [id],
+        )?;
+        anyhow::ensure!(changed == 1, "Styr could not save the answer warning.");
+        Ok(())
+    }
+
     pub fn items(&self, thread: &str) -> Result<Vec<Item>> {
         let db = self.db();
         let mut q = db.prepare_cached("SELECT id, data FROM items WHERE thread = ?1 ORDER BY id")?;
