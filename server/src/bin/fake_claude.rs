@@ -1,5 +1,6 @@
 //! Pretends to be Claude Code, for tests and for trying the window without spending anything. It answers to words in the
-//! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar", "döv", "abandoned", "busy".
+//! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar", "döv", "abandoned", "busy",
+//! "bakgrund" (leaves something running).
 //! Everything else is echoed. `FAKE_COPY` cuts off its start in a separate copy: "none" before it is made, "partial" halfway, "held"
 //! after, and "outlive" also when the server has gone.
 //! At the usual pace, the tool in "långsamt" runs until a file named `go` is in the agent's folder. With a pace above 1, for a while.
@@ -345,6 +346,9 @@ impl Fake {
             // One answer cannot say which of the two it was for. The other still waits when the ID is used again.
             let third = self.ask_with_id("shared", "Bash", json!({"command":"echo THIRD"}), json!({}))?;
             return self.text(if third["behavior"] == "allow" { "third allowed" } else { "third denied" });
+        }
+        if has("bakgrund") {
+            say(json!({"type":"system","subtype":"task_started","task_id":"server","is_backgrounded":true}));
         }
         if has("kvar") {
             // Something left in the background asks, and nobody waits for it before the turn is done.

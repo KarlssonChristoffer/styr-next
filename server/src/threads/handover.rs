@@ -7,9 +7,45 @@ use crate::terminal::{self, Command};
 const FROM_TERMINAL: &str = "This conversation began outside Styr. What was said before is not shown here, but the agent has it.";
 const NEWER: &str = "The conversation has newer messages than Styr has followed, probably from a terminal. They are not shown here, but the \
                      agent has them.";
+const MEANWHILE: &str = "Something was written in this conversation from a terminal while the agent worked here. It is not shown here, and the \
+                         agent may not have all of it.";
 const OPEN: &str = "This conversation is open in a terminal. Close it there first, then send again.";
+const UNCHECKED: &str =
+    "Styr could not check whether this conversation is still open in a terminal. Send only if you have closed it there.";
+const STILL_RUNS: &str = "Something the agent started here still runs in the background. Stop it first, then try again.";
+const STAYS: &str = "The agent here has not ended yet. Wait a moment, then try again.";
+const STOPPED: &str = "You stopped what the agent had left running in the background.";
 /// Claude Code saves its last words a moment after it has told them.
 const SETTLING: i64 = 1000;
+/// How long an agent gets to end by itself. Claude Code first ends what it has started.
+const ENDING: Duration = Duration::from_secs(10);
+
+/// Styr does not know if a terminal has the conversation, and only the user can.
+#[derive(Debug)]
+pub struct Unchecked;
+
+impl std::fmt::Display for Unchecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(UNCHECKED)
+    }
+}
+impl std::error::Error for Unchecked {}
+
+/// What Styr is about to do with a conversation.
+#[derive(Clone, Copy)]
+pub(super) enum For {
+    /// Start an agent ahead of the next message.
+    Warmth,
+    /// `closed`: the user says that no terminal has it.
+    Message { closed: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Elsewhere {
+    Open,
+    Free,
+    Unknown,
+}
 
 impl Threads {
     /// Earlier conversations in a folder the user has approved, and the thread each one already has here.
@@ -23,7 +59,7 @@ impl Threads {
         .await?;
         let threads = self.list().await;
         let told = found.into_iter().map(|c: Conversation| {
-            let thread = threads.iter().find(|t| t.session.as_ref() == Some(&c.id));
+            let thread = threads.iter().find(|t| t.session.as_deref().is_some_and(|s| conversations::same(s, &c.id)));
             let mut about = json!(c);
             about["thread"] = json!(thread.map(|t| &t.id));
             about
@@ -53,10 +89,17 @@ impl Threads {
         if !here.await? {
             bail!("Styr cannot find this conversation in {folder} any more. Nothing was sent.");
         }
-        if let Some(thread) = self.list().await.into_iter().find(|t| t.session.as_deref() == Some(conversation)) {
+        if let Some(thread) =
+            self.list().await.into_iter().find(|t| t.session.as_deref().is_some_and(|s| conversations::same(s, conversation)))
+        {
             bail!("This conversation is already in Styr, in the thread \"{}\". Go on there. Nothing was sent.", thread.title);
         }
-        if is_open(folder, conversation, None).await {
+        Ok(())
+    }
+
+    /// Refuses a conversation that is known to be open. Not asked while others wait.
+    pub(super) async fn is_free(folder: &str, conversation: &str) -> Result<()> {
+        if elsewhere(folder, conversation, None).await == Elsewhere::Open {
             bail!(OPEN);
         }
         Ok(())
@@ -66,49 +109,180 @@ impl Threads {
         Item { id: 0, ts: now(), body: Body::Note { text: FROM_TERMINAL.into() } }
     }
 
-    /// Lets go of the conversation and tells how to go on with it in a terminal.
+    /// Lets go of the conversation and tells how to go on with it in a terminal, once the agent here has ended.
     pub async fn hand_over(&self, id: &str) -> Result<Vec<Command>> {
         let live = self.get(id)?;
+        let _door = self.door(id)?.lock_owned().await;
         let mut live = live.lock().await;
         self.still_open()?;
         let session = live.thread.session.clone().context("There is no conversation to carry on yet. Send a message first.")?;
-        if !live.rests() {
+        if live.turn.is_some() || !live.sent.is_empty() {
             bail!("The agent is not done here. Wait for it or stop it first, so that two do not work at once.");
         }
-        let commands = terminal::commands(&live.thread.cwd, &session)?;
-        live.let_go();
-        live.thread.terminal = true;
-        self.changed(&mut live);
+        if !live.rests() {
+            bail!(STILL_RUNS);
+        }
+        let t = &live.thread;
+        // The terminal must never ask less than the thread does. An agent can go to plan mode by itself.
+        let plans = t.mode_now.as_deref() == Some("plan");
+        let mode = if plans { Some("plan") } else { t.mode.as_deref().or(t.mode_dropped.then_some("default")) };
+        let commands = terminal::commands(&t.cwd, &session, mode, t.model.as_deref())?;
+        live.returned = false;
+        // Asked again, nothing is new, and no window has to hear of it.
+        if live.proc.is_some() || !live.thread.terminal {
+            live.let_go();
+            live.thread.mode_now = plans.then(|| "plan".into());
+            live.thread.terminal = true;
+            self.changed(&mut live);
+        }
+        let (remote, leaving) = (live.is_remote(), live.leaving());
+        drop(live);
+        if !over(leaving, remote).await {
+            bail!(STAYS);
+        }
         Ok(commands)
     }
 
+    /// Stops what an agent at rest has left running. Only its end does that for certain, and its next start remembers the talk.
+    pub(super) fn stop_background(&self, live: &mut Live) {
+        live.background.clear();
+        live.let_go();
+        self.add(live, Body::Note { text: STOPPED.into() });
+        self.changed(live);
+        // Claude Code ends what it started before it ends itself, so it is killed only if it does not.
+        tokio::spawn(over(live.leaving(), live.is_remote()));
+    }
+
     /// Before Styr goes on: makes sure nobody else has the conversation, and that its own agent does not go on with an older
-    /// memory of it. Over SSH neither can be told, so there an agent never stays after a turn once the user has had the command.
-    pub(super) async fn catch_up(&self, live: &mut Live) -> Result<()> {
-        if !live.rests() || crate::ssh::parse(&live.thread.cwd)?.is_some() || !self.trusts(&live.thread.cwd).unwrap_or(false) {
-            return Ok(());
+    /// memory of it. Gives the thread back locked. Everything slow happens while it is not, so the caller holds its door.
+    pub(super) async fn catch_up(&self, id: &str, what: For) -> Result<OwnedMutexGuard<Live>> {
+        let handle = self.get(id)?;
+        let closed = matches!(what, For::Message { closed: true });
+        loop {
+            let mut live = self.locked(&handle).await?;
+            // What comes in the middle of a turn goes to the agent that is at it.
+            let Some(session) = live.thread.session.clone().filter(|_| live.turn.is_none() && live.sent.is_empty()) else {
+                return Ok(live);
+            };
+            let marked = live.thread.terminal;
+            if matches!(what, For::Warmth) && marked && live.proc.is_some() {
+                // The message replaces it anyway.
+                return Ok(live);
+            }
+            if live.is_remote() {
+                // Nobody here can see what a terminal over there adds or has.
+                if !marked || live.proc.is_none() && live.leaving().is_empty() {
+                    return Ok(live);
+                }
+                self.replace(live).await?;
+                continue;
+            }
+            if !self.trusts(&live.thread.cwd).unwrap_or(false) {
+                return Ok(live);
+            }
+            let before = live.at();
+            let told = live.thread.followed.unwrap_or(live.thread.created);
+            let (updated, pid) = (live.thread.updated, live.proc.as_ref().and_then(|p| p.pid));
+            let (cwd, known) = (live.thread.cwd.clone(), live.stamp.filter(|_| !marked));
+            drop(live);
+
+            let (at, of) = (cwd.clone(), session.clone());
+            let look = move |known| conversations::latest(&conversations::home()?, &at, &of, known);
+            let again = look.clone();
+            let found = tokio::task::spawn_blocking(move || look(known)).await?;
+            // By the time, or by who wrote it: what a terminal adds during a turn is older than the end of the turn.
+            let after = found.is_some_and(|f| f.said > told.max(updated + SETTLING));
+            let typed = found.and_then(|f| f.typed.filter(|at| f.marked && *at > told));
+            let grown = after || typed.is_some();
+            if !marked && !grown {
+                live = self.locked(&handle).await?;
+                if live.at() != before {
+                    continue;
+                }
+                live.stamp = found.map(|f| f.stamp).or(live.stamp);
+                return Ok(live);
+            }
+
+            let mut there = elsewhere(&cwd, &session, pid).await;
+            // One can have written and closed while the list was asked for.
+            let stamp = found.map(|f| f.stamp);
+            let same = tokio::task::spawn_blocking(move || again(stamp)).await?.is_none();
+            live = self.locked(&handle).await?;
+            if live.at() != before {
+                continue;
+            }
+            // The user has been back once, no terminal has it, and all that was said since came from here. Then the agent knows
+            // all of it, and the command no longer matters. Anything less than that leaves the mark.
+            let free = there == Elsewhere::Free || there == Elsewhere::Unknown && closed;
+            let known = found.is_some_and(|f| f.marked) && same && !grown;
+            if matches!(what, For::Message { .. }) && marked && live.returned && free && known {
+                live.thread.terminal = false;
+                live.stamp = found.map(|f| f.stamp);
+                self.changed(&mut live);
+                return Ok(live);
+            }
+            if live.proc.is_some() || !live.leaving().is_empty() {
+                if !live.rests() {
+                    match there {
+                        Elsewhere::Open => bail!(OPEN),
+                        Elsewhere::Unknown if marked && !closed => return Err(Unchecked.into()),
+                        _ => bail!(STILL_RUNS),
+                    }
+                }
+                live = self.replace(live).await?;
+                if live.turn.is_some() || !live.sent.is_empty() || live.proc.is_some() || live.thread.cwd != cwd {
+                    continue;
+                }
+                if there == Elsewhere::Open {
+                    // It can have been Styr's own, which has now ended.
+                    let before = live.at();
+                    drop(live);
+                    there = elsewhere(&cwd, &session, None).await;
+                    live = self.locked(&handle).await?;
+                    if live.at() != before {
+                        continue;
+                    }
+                }
+            }
+            match there {
+                Elsewhere::Open => bail!(OPEN),
+                Elsewhere::Unknown if marked && !closed => return Err(Unchecked.into()),
+                _ => {}
+            }
+            if let Some(found) = found.filter(|_| grown) {
+                // Remembered as told up to here, also after a restart.
+                live.thread.followed = Some(if after { found.said } else { told }.max(typed.unwrap_or(told)));
+                let during = typed.is_some_and(|at| at <= updated);
+                self.add(&mut live, Body::Note { text: if during { MEANWHILE } else { NEWER }.into() });
+                self.changed(&mut live);
+            }
+            live.stamp = found.map(|f| f.stamp).or(live.stamp);
+            if let For::Message { .. } = what {
+                live.returned = true;
+            }
+            return Ok(live);
         }
-        let Some(session) = live.thread.session.clone() else { return Ok(()) };
-        let (at, id, known) = (live.thread.cwd.clone(), session.clone(), live.followed);
-        let look = move || conversations::latest(&conversations::home()?, &at, &id, known);
-        let found = tokio::task::spawn_blocking(look).await?;
-        let grown = found.map(|(at, _)| at).filter(|at| *at > live.thread.updated + SETTLING);
-        if !live.thread.terminal && grown.is_none() {
-            live.followed = found.map(|(_, stamp)| stamp).or(live.followed);
-            return Ok(());
+    }
+
+    async fn locked(&self, live: &Arc<Mutex<Live>>) -> Result<OwnedMutexGuard<Live>> {
+        let live = live.clone().lock_owned().await;
+        self.still_open()?;
+        Ok(live)
+    }
+
+    /// Ends the agent at rest and waits for that with the thread unlocked.
+    async fn replace(&self, mut live: OwnedMutexGuard<Live>) -> Result<OwnedMutexGuard<Live>> {
+        if !live.rests() {
+            bail!(STILL_RUNS);
         }
-        if is_open(&live.thread.cwd, &session, live.proc.as_ref().and_then(|p| p.pid)).await {
-            bail!(OPEN);
+        live.let_go();
+        let (remote, leaving) = (live.is_remote(), live.leaving());
+        let handle = OwnedMutexGuard::mutex(&live).clone();
+        drop(live);
+        if !over(leaving, remote).await {
+            bail!(STAYS);
         }
-        live.followed = found.map(|(_, stamp)| stamp).or(live.followed);
-        if grown.is_some() {
-            live.let_go();
-            // Remembered as followed up to now, also after a restart.
-            live.thread.updated = now();
-            self.add(live, Body::Note { text: NEWER.into() });
-            self.changed(live);
-        }
-        Ok(())
+        self.locked(&handle).await
     }
 }
 
@@ -118,24 +292,68 @@ impl Live {
         self.turn.is_none() && self.sent.is_empty() && self.background.is_empty() && self.asks.is_empty()
     }
 
-    /// Closes the engine's input, which ends it when it has read what is there. The next message starts one that reads the
-    /// conversation again.
-    pub(super) fn let_go(&mut self) {
-        self.stale = false;
-        self.proc = None;
+    fn is_remote(&self) -> bool {
+        self.thread.cwd.starts_with("ssh://")
+    }
+
+    /// What must be as it was when the thread is locked again, for what was found meanwhile to count.
+    fn at(&self) -> (u64, bool, usize, usize, usize, bool, Option<String>, String) {
+        let t = &self.thread;
+        let session = t.session.clone();
+        (self.run, self.turn.is_some(), self.sent.len(), self.background.len(), self.asks.len(), t.terminal, session, t.cwd.clone())
+    }
+
+    /// Those that have been told to end and have not.
+    fn leaving(&mut self) -> Vec<claude::Ending> {
+        self.leaving.retain(|e| !e.is_over());
+        self.leaving.clone()
+    }
+
+    /// Closes the engine's input, which ends it when it has read what is there.
+    pub(super) fn close_engine(&mut self) {
+        self.leaving.retain(|e| !e.is_over());
+        self.leaving.extend(self.proc.take().map(Proc::close));
         self.run = 0;
+    }
+
+    /// The next message starts one that reads the conversation again.
+    pub(super) fn let_go(&mut self) {
+        self.close_engine();
+        self.stale = false;
         self.thread.answer_unconfirmed = false;
         self.thread.mode_now = None;
     }
 }
 
-/// Whether another Claude Code has the conversation now, by its own documented list. No when it cannot tell: an older one has no
-/// such list, and must not keep the user from the thread.
-async fn is_open(folder: &str, session: &str, ours: Option<u32>) -> bool {
-    let Some(program) = claude::find() else { return false };
-    let Some(said) = run(folder, &program.to_string_lossy(), &["agents", "--json"]).await else { return false };
-    let all: Value = serde_json::from_str(&said).unwrap_or_default();
-    all.as_array().into_iter().flatten().any(|a| a["sessionId"] == session && (ours.is_none() || a["pid"].as_u64() != ours.map(u64::from)))
+/// Waits for agents to end, and kills those on this computer that do not. The end of an ssh does not prove the end of an agent over
+/// there, so none is killed: that could only hide it.
+async fn over(leaving: Vec<claude::Ending>, remote: bool) -> bool {
+    let until = tokio::time::Instant::now() + ENDING;
+    for mut one in leaving {
+        if one.within(until.saturating_duration_since(tokio::time::Instant::now())).await {
+            continue;
+        }
+        if remote {
+            return false;
+        }
+        one.kill();
+        if !one.within(Duration::from_secs(2)).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether another Claude Code has the conversation now, by its own documented list. An older one has no such list.
+async fn elsewhere(folder: &str, session: &str, ours: Option<u32>) -> Elsewhere {
+    let Some(program) = claude::find() else { return Elsewhere::Unknown };
+    let Some(said) = run(folder, &program.to_string_lossy(), &["agents", "--json"]).await else { return Elsewhere::Unknown };
+    let Ok(Value::Array(all)) = serde_json::from_str(&said) else { return Elsewhere::Unknown };
+    let has = |a: &Value| a["sessionId"].as_str().is_some_and(|s| conversations::same(s, session));
+    if all.iter().any(|a| has(a) && (ours.is_none() || a["pid"].as_u64() != ours.map(u64::from))) {
+        return Elsewhere::Open;
+    }
+    Elsewhere::Free
 }
 
 #[cfg(test)]
@@ -180,6 +398,54 @@ mod tests {
         live.lock().await.background.clear();
         assert_eq!(hub.hand_over(&id).await?.len(), 2);
         assert!(live.lock().await.proc.is_none());
+        Ok(())
+    }
+
+    /// The choice is only Styr's until an agent has run with it, and must not be lost on the way to a terminal.
+    #[tokio::test]
+    async fn the_terminal_never_asks_less_than_the_thread() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let hub = Threads::new(Store::open(&folder.path().join("test.db"))?)?;
+        hub.trust("ssh://box/tmp/project")?;
+        let mut live = hub.new_live("ssh://box/tmp/project", None, Some("acceptEdits".into()))?;
+        let id = live.thread.id.clone();
+        live.thread.session = Some("one".into());
+        let live = Arc::new(Mutex::new(live));
+        hub.list_live(&id, &live)?;
+        let given = async || -> Result<String> { Ok(hub.hand_over(&id).await?[0].command.replace(['\'', '\\'], "")) };
+        assert!(given().await?.contains("--permission-mode acceptEdits"));
+        // The agent went to plan mode by itself. Also the second time.
+        live.lock().await.thread.mode_now = Some("plan".into());
+        for _ in 0..2 {
+            assert!(given().await?.contains("--permission-mode plan"));
+        }
+        // Taken back, the conversation still ends in it, and a terminal would restore that.
+        hub.patch(&id, &json!({ "mode": null })).await?;
+        assert!(given().await?.contains("--permission-mode default"));
+        let mut news = hub.listen();
+        given().await?;
+        assert!(news.try_recv().is_err(), "nothing was new");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_ends_what_runs_in_the_background() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let hub = Threads::new(Store::open(&folder.path().join("test.db"))?)?;
+        hub.trust("ssh://box/tmp/project")?;
+        let mut live = hub.new_live("ssh://box/tmp/project", None, None)?;
+        let (id, (proc, _line)) = (live.thread.id.clone(), Proc::never_reads());
+        (live.proc, live.thread.session) = (Some(proc), Some("one".into()));
+        let live = Arc::new(Mutex::new(live));
+        hub.list_live(&id, &live)?;
+        let mut held = live.lock().await;
+        hub.on_system(&mut held, &json!({ "subtype": "task_started", "is_backgrounded": true, "task_id": "server" }));
+        assert!(held.thread.background, "the window can offer to stop it");
+        drop(held);
+        assert!(hub.hand_over(&id).await.is_err());
+        hub.stop(&id, false, None, None).await?;
+        assert!(!live.lock().await.thread.background && live.lock().await.proc.is_none());
+        assert_eq!(hub.hand_over(&id).await?.len(), 2);
         Ok(())
     }
 }

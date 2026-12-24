@@ -24,7 +24,10 @@ const AWAY = "Styr is not responding";
 const WAITING_TO_ARCHIVE = "A message is waiting. Take it back or wait until the agent has read it.";
 type InThread = Extract<News, { thread: string }>;
 
-class Rejected extends Error {}
+class Rejected extends Error {
+  /** Set when the server could not find out if a terminal has the conversation, and the user has to say. */
+  unchecked = false;
+}
 
 // A malformed user row must never look like a missing message.
 function withdrawalSnapshot(talk: Talk): Item[] {
@@ -48,6 +51,8 @@ class Styr {
   decisionIds = $state(false);
   /** Whether this server can move conversations to and from a terminal. */
   canMove = $state(false);
+  /** Messages the user can send by saying that no terminal has the conversation, by uuid. */
+  unchecked = $state<Record<string, boolean>>({});
   link = $state<"connecting" | "on" | "lost">("connecting");
   problem = $state<string | null>(null);
   /** The open thread. Null is the page for a new one. */
@@ -186,7 +191,9 @@ class Styr {
     if (!r.ok) {
       // Older servers identify this queue warning by its Swedish text.
       const legacy = "Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.";
-      throw new Rejected(said.error === legacy ? WAITING_TO_ARCHIVE : (said.error ?? `Styr returned ${r.status}`));
+      const no = new Rejected(said.error === legacy ? WAITING_TO_ARCHIVE : (said.error ?? `Styr returned ${r.status}`));
+      no.unchecked = said.unchecked === "terminal";
+      throw no;
     }
     return said;
   }
@@ -576,13 +583,14 @@ class Styr {
     }
   }
 
-  async deliver(id: string, uuid: string) {
+  async deliver(id: string, uuid: string, closed = false) {
     const out = this.outbox[id]?.find((o) => o.uuid === uuid);
     if (!out || out.takenBack) return;
     const retry = !!out.error;
     out.error = null;
+    delete this.unchecked[uuid];
     try {
-      await this.call("POST", `/api/threads/${id}/send`, { uuid, text: out.text, images: out.images });
+      await this.call("POST", `/api/threads/${id}/send`, { uuid, text: out.text, images: out.images, ...(closed ? { closed } : {}) });
       if (this.outbox[id]?.some((m) => m.uuid === uuid)) {
         // A duplicate POST succeeds without a new socket event. Read after the receipt.
         if (this.#loading.has(id)) this.#refresh.add(id);
@@ -594,6 +602,7 @@ class Styr {
       }
     } catch (e) {
       out.error = (e as Error).message;
+      if (e instanceof Rejected && e.unchecked) this.unchecked[uuid] = true;
       if (retry && e instanceof Rejected) await this.#confirmedRow(id, [], uuid, out);
     }
   }
@@ -657,8 +666,17 @@ class Styr {
     }
     return true;
   }
-  again = (id: string, uuid: string, confirmUncertain = false) =>
-    this.#ask("POST", `/api/threads/${id}/again`, confirmUncertain ? { uuid, confirm_uncertain: true } : { uuid });
+  async again(id: string, uuid: string, confirmUncertain = false, closed = false) {
+    delete this.unchecked[uuid];
+    try {
+      await this.call("POST", `/api/threads/${id}/again`, { uuid, ...(confirmUncertain ? { confirm_uncertain: true } : {}), ...(closed ? { closed } : {}) });
+      return true;
+    } catch (e) {
+      if (e instanceof Rejected && e.unchecked) this.unchecked[uuid] = true;
+      this.say((e as Error).message);
+      return false;
+    }
+  }
   answer(id: string, body: { request: string; choice: string; message?: string; answers?: Record<string, string> }) {
     if (!this.decisionIds || !this.historyReady(id) || !this.talks[id].items.some(i => i.kind === "ask" && i.status === "open" && i.request === body.request)) {
       return Promise.resolve(false);

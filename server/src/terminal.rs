@@ -8,22 +8,32 @@ pub struct Command {
     pub command: String,
 }
 
-/// One for each kind of shell, the most likely on this computer first.
-pub fn commands(cwd: &str, session: &str) -> Result<Vec<Command>> {
+/// One for each kind of shell, the most likely on this computer first. A mode or model the user has chosen in the thread goes with
+/// it: the conversation remembers only what an agent has run with.
+pub fn commands(cwd: &str, session: &str, mode: Option<&str>, model: Option<&str>) -> Result<Vec<Command>> {
     // Inside quotes these are safe to a shell, but a terminal can act on them as they are pasted.
     ensure!(
-        !cwd.chars().chain(session.chars()).any(char::is_control),
+        !cwd.chars().chain(session.chars()).chain(model.unwrap_or("").chars()).any(char::is_control),
         "The name of this folder has characters that cannot be pasted safely in a terminal."
     );
+    let claude = |quote: fn(&str) -> String| {
+        let mut line = format!("claude --resume {}", quote(session));
+        for (flag, value) in [("--permission-mode", mode), ("--model", model)] {
+            if let Some(value) = value {
+                line += &format!(" {flag} {}", quote(value));
+            }
+        }
+        line
+    };
     let (unix, power) = match crate::ssh::parse(cwd)? {
         Some(remote) => {
-            let (host, script) = remote.in_terminal(session);
+            let (host, script) = remote.in_terminal(&claude(crate::ssh::quote));
             (format!("ssh -t {host} {}", crate::ssh::quote(&script)), format!("ssh -t {host} {}", power_quote(&script)))
         }
         None => (
-            format!("cd {} && claude --resume {}", crate::ssh::quote(cwd), crate::ssh::quote(session)),
+            format!("cd {} && {}", crate::ssh::quote(cwd), claude(crate::ssh::quote)),
             // The PowerShell that comes with Windows has no &&.
-            format!("Set-Location -LiteralPath {}; if ($?) {{ claude --resume {} }}", power_quote(cwd), power_quote(session)),
+            format!("Set-Location -LiteralPath {}; if ($?) {{ {} }}", power_quote(cwd), claude(power_quote)),
         ),
     };
     let mut both = vec![Command { shell: "Bash or Zsh", command: unix }, Command { shell: "PowerShell", command: power }];
@@ -50,7 +60,7 @@ mod tests {
     use super::*;
 
     fn both(cwd: &str) -> (String, String) {
-        let all = commands(cwd, "11111111-1111-4111-8111-111111111111").expect("commands");
+        let all = commands(cwd, "11111111-1111-4111-8111-111111111111", None, None).expect("commands");
         let of = |shell: &str| all.iter().find(|c| c.shell == shell).expect("a shell").command.clone();
         (of("Bash or Zsh"), of("PowerShell"))
     }
@@ -67,8 +77,21 @@ mod tests {
     #[test]
     fn nothing_that_a_terminal_acts_on_is_copied() {
         for bad in ["/tmp/a\nrm -rf x", "/tmp/\u{1b}[201~x", "ssh://box/tmp/\rx", "/tmp/\u{9b}x"] {
-            assert!(commands(bad, "x").is_err());
+            assert!(commands(bad, "x", None, None).is_err());
         }
+        assert!(commands("/tmp", "x", None, Some("a\nb")).is_err());
+    }
+
+    #[test]
+    fn choices_go_with_it_in_quotes() -> Result<()> {
+        for cwd in ["/tmp/x", "ssh://box/tmp/x"] {
+            for one in commands(cwd, "x", Some("plan"), Some("it's"))? {
+                let plain = one.command.replace(['\'', '\\'], "");
+                assert!(plain.contains("claude --resume x --permission-mode plan --model its"), "{}", one.command);
+            }
+        }
+        assert!(commands("/tmp/x", "x", None, Some("a'; b"))?.iter().any(|c| c.command.contains(r"'a'\''; b'")));
+        Ok(())
     }
 
     #[test]

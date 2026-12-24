@@ -44,9 +44,10 @@ impl<'a> Remote<'a> {
 
     /// The host, and what its shell runs to carry on a conversation in a terminal. Without any double quote: the PowerShell that
     /// comes with Windows drops them on the way to a program.
-    pub(crate) fn in_terminal(self, session: &str) -> (&'a str, String) {
-        let folder = quote(self.path).replace('"', "'$(printf '\\042')'");
-        (self.host, format!("cd {folder} && PATH=$HOME/.local/bin:$PATH && exec claude --resume {}", quote(session)))
+    pub(crate) fn in_terminal(self, claude: &str) -> (&'a str, String) {
+        let plain = |text: String| text.replace('"', "'$(printf '\\042')'");
+        let (folder, claude) = (plain(quote(self.path)), plain(claude.into()));
+        (self.host, format!("cd {folder} && PATH=$HOME/.local/bin:$PATH && exec {claude}"))
     }
 
     pub(crate) fn command(self, program: &str, args: &[&str]) -> Result<Command> {

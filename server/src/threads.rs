@@ -16,6 +16,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, oneshot};
 
 mod handover;
+pub use handover::Unchecked;
 
 const FOLLOW_CHECKS: i64 = 6 * 60 * 60 * 1000;
 /// An engine nobody has used for this long is stopped; the next message starts it again.
@@ -172,7 +173,11 @@ pub struct Live {
     /// Uncertain messages sent again with a yes, by uuid, until they are read. An earlier one may have been read, so they are never just unread.
     repeats: HashSet<String>,
     /// Claude Code's own file of the conversation as it was when nobody else had added to it. See `handover.rs`.
-    followed: Option<crate::conversations::Stamp>,
+    stamp: Option<crate::conversations::Stamp>,
+    /// Agents that were told to end and may not have done so yet.
+    leaving: Vec<claude::Ending>,
+    /// The user has written here since the command for a terminal was given.
+    returned: bool,
     /// Last sign of use, for `IDLE_STOP`.
     used: i64,
     /// Started ahead of its first message. Nobody sees it and nothing is saved until then.
@@ -276,7 +281,9 @@ impl Live {
         }
     }
 
-    fn new(thread: Thread) -> Self {
+    fn new(mut thread: Thread) -> Self {
+        // Whatever it was, it does not belong to an agent of this server.
+        thread.background = false;
         Self {
             thread,
             rev: 0,
@@ -316,7 +323,9 @@ impl Live {
             read_now: false,
             certain: false,
             repeats: HashSet::new(),
-            followed: None,
+            stamp: None,
+            leaving: vec![],
+            returned: false,
             used: now(),
             spare: false,
         }
@@ -349,6 +358,9 @@ const UNSAVED_REQUEST: &str = "Styr could not save this request, so it was refus
 pub struct Threads {
     pub store: Store,
     lives: StdMutex<HashMap<String, Arc<Mutex<Live>>>>,
+    /// One at a time may give a thread something to do, in the order they came. Held while Styr looks for a terminal, when the
+    /// thread itself must not be locked: the list of all threads would wait for it.
+    doors: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Shutdown has begun, for good. Set under `lives`; see `list_live` and `still_open`.
     closing: AtomicBool,
     /// Listed but never run or modified. Retry normal recovery on the next startup after repair.
@@ -432,6 +444,7 @@ impl Threads {
         let hub = Arc::new(Self {
             store,
             lives: StdMutex::new(lives),
+            doors: StdMutex::default(),
             closing: AtomicBool::new(false),
             unreadable,
             tx: broadcast::channel(4096).0,
@@ -477,6 +490,11 @@ impl Threads {
             bail!(UNREADABLE);
         }
         held(&self.lives).get(id).cloned().context("Thread not found.")
+    }
+
+    fn door(&self, id: &str) -> Result<Arc<Mutex<()>>> {
+        self.get(id)?;
+        Ok(held(&self.doors).entry(id.into()).or_default().clone())
     }
 
     /// Lists a thread, unless shutdown has begun. Under the same lock as `shut_down` takes its list, so no thread is missed.
@@ -559,6 +577,7 @@ impl Threads {
         if live.spare {
             return;
         }
+        live.thread.background = !live.background.is_empty();
         saved(self.save_thread(live));
         let thread = json!(live.thread);
         self.say_in(live, json!({ "t": "thread", "data": thread }));
@@ -644,6 +663,13 @@ impl Threads {
         }
     }
 
+    /// Between turns nothing else tells the window that something still runs, or no longer does.
+    fn tell_background(&self, live: &mut Live) {
+        if live.turn.is_none() && live.thread.background == live.background.is_empty() {
+            self.changed(live);
+        }
+    }
+
     fn doing(&self, live: &mut Live, phase: &str, tool: Option<Value>) {
         if live.stopping && phase != "stopping" {
             return;
@@ -705,6 +731,9 @@ impl Threads {
             unsent: 0,
             answer_unconfirmed: false,
             terminal: false,
+            followed: None,
+            mode_dropped: false,
+            background: false,
             branch: None,
             pr: None,
         }))
@@ -793,6 +822,13 @@ impl Threads {
         conversation: Option<String>,
     ) -> Result<String> {
         check_message(uuid, text, &images)?;
+        if let Some(id) = &conversation
+            && self.store.thread_of_message(uuid, text, &images)?.is_none()
+        {
+            // Slow, so before anyone else has to wait for this start.
+            self.may_carry_on(cwd, copy, id).await?;
+            Self::is_free(cwd, id).await?;
+        }
         // A saved retry need not wait for an unrelated start. Only contention costs an extra
         // lookup: after waiting, check again in case the previous holder saved this UUID.
         let beginning = match self.beginning.try_lock() {
@@ -808,6 +844,7 @@ impl Threads {
             return Ok(thread);
         }
         if let Some(id) = &conversation {
+            // Again, since another could have begun with it meanwhile.
             self.may_carry_on(cwd, copy, id).await?;
         }
         let mut note = conversation.is_some().then(Self::from_terminal);
@@ -869,17 +906,21 @@ impl Threads {
 
     /// Starts the engine when it is not running, so it is ready when the message comes.
     pub async fn warm(self: &Arc<Self>, id: &str) -> Result<()> {
-        let live = self.get(id)?;
-        let mut live = live.lock().await;
-        if crate::ssh::parse(&live.thread.cwd)?.is_some() {
-            return Ok(());
+        // Somebody who is at it already starts the agent.
+        let Ok(_door) = self.door(id)?.try_lock_owned() else { return Ok(()) };
+        {
+            let live = self.get(id)?;
+            let live = live.lock().await;
+            if crate::ssh::parse(&live.thread.cwd)?.is_some() {
+                return Ok(());
+            }
+            self.still_open()?;
+            if live.thread.copy {
+                // Its start was cut off. Finding the copy again can take a while, and only a message is worth that.
+                return Ok(());
+            }
         }
-        self.still_open()?;
-        if live.thread.copy {
-            // Its start was cut off. Finding the copy again can take a while, and only a message is worth that.
-            return Ok(());
-        }
-        self.catch_up(&mut live).await?;
+        let mut live = self.catch_up(id, handover::For::Warmth).await?;
         self.ensure(&mut live).await
     }
 
@@ -945,6 +986,7 @@ impl Threads {
             live.copy_job = Some(job.clone());
         }
         live.proc = Some(proc);
+        live.thread.mode_dropped = false;
         live.results.clear();
         live.owed = Owed::default();
         live.unconfirmed = 0;
@@ -993,14 +1035,18 @@ impl Threads {
     }
 
     pub async fn send(self: &Arc<Self>, id: &str, uuid: &str, text: &str, images: Vec<Image>) -> Result<()> {
+        self.send_when(id, uuid, text, images, false).await
+    }
+
+    /// `closed`: the user says that no terminal has the conversation, for when Styr cannot find out.
+    pub async fn send_when(self: &Arc<Self>, id: &str, uuid: &str, text: &str, images: Vec<Image>, closed: bool) -> Result<()> {
         check_message(uuid, text, &images)?;
         let live = self.get(id)?;
-        let mut live = live.lock().await;
-        self.still_open()?;
+        let _door = self.door(id)?.lock_owned().await;
         // One that is here already sends nothing.
-        if !self.store.knows(uuid)? {
-            self.catch_up(&mut live).await?;
-        }
+        let mut live =
+            if self.store.knows(uuid)? { live.lock_owned().await } else { self.catch_up(id, handover::For::Message { closed }).await? };
+        self.still_open()?;
         let mut item = sending(uuid, text);
         if !self.store.take_message(&live.thread.id, &mut item, &images)? {
             return Ok(());
@@ -1039,9 +1085,6 @@ impl Threads {
             self.changed(live);
             return Ok(());
         }
-        if !live.thread.cwd.starts_with("ssh://") {
-            live.thread.terminal = false;
-        }
         live.sent.insert(uuid.into(), item_id);
         if live.turn.is_none() {
             live.turn = Some(now());
@@ -1061,6 +1104,8 @@ impl Threads {
     /// Restores a pending, failed or uncertain message to the window. This cannot undo work.
     pub async fn withdraw(&self, id: &str, uuid: &str) -> Result<()> {
         let thread = self.get(id)?;
+        // After a message that came first, which is not saved while Styr looks for a terminal.
+        drop(self.door(id)?.lock_owned().await);
         let mut live = thread.lock().await;
         if live.sent.contains_key(uuid) {
             // The engine reports cancellation first. Only the waiting request may delete
@@ -1095,9 +1140,17 @@ impl Threads {
     }
 
     pub async fn retry(self: &Arc<Self>, id: &str, uuid: &str, confirm_uncertain: bool) -> Result<()> {
-        let live = self.get(id)?;
-        let mut live = live.lock().await;
+        self.retry_when(id, uuid, confirm_uncertain, false).await
+    }
+
+    /// `closed` as in `send_when`.
+    pub async fn retry_when(self: &Arc<Self>, id: &str, uuid: &str, confirm_uncertain: bool, closed: bool) -> Result<()> {
+        self.get(id)?;
+        let _door = self.door(id)?.lock_owned().await;
         self.still_open()?;
+        // Before anything slow is asked, and again below.
+        self.recoverable(id, uuid)?;
+        let mut live = self.catch_up(id, handover::For::Message { closed }).await?;
         let (item, body) = self.recoverable(id, uuid)?;
         let Body::User { text, images, status, .. } = body else { bail!("Message not found.") };
         if status == "uncertain" && !confirm_uncertain {
@@ -1107,7 +1160,6 @@ impl Threads {
             // Reject before replacing the original message and its receipt.
             copy::is_own(&live.thread.cwd, &copy::name(id), live.copy_project()?)?;
         }
-        self.catch_up(&mut live).await?;
         let mut pictures = vec![];
         for &image in &images {
             let (media, bytes) = self.store.image(image)?.context("This image is no longer available.")?;
@@ -1162,6 +1214,10 @@ impl Threads {
             // Something it left running asked. There is no turn to stop, only a question to say no to.
             self.refuse_asks(&mut live, "stopped");
             self.after_ask(&mut live);
+            return Ok(());
+        }
+        if live.turn.is_none() && !live.background.is_empty() {
+            self.stop_background(&mut live);
             return Ok(());
         }
         if live.turn.is_none() || live.stopping {
@@ -1252,10 +1308,10 @@ impl Threads {
     fn drop_engine(&self, live: &mut Live) {
         // Retire queued decisions before the writer can resume while the process exits.
         live.take_back_answers();
-        if let Some(proc) = live.proc.take() {
+        if let Some(proc) = &live.proc {
             proc.kill();
         }
-        live.run = 0;
+        live.close_engine();
         live.background.clear();
     }
 
@@ -1442,6 +1498,12 @@ impl Threads {
         }
         if let Some(mode) = mode {
             live.stale = mode.is_none() && live.proc.is_some();
+            live.thread.mode_dropped =
+                mode.is_none() && live.thread.session.is_some() && (live.thread.mode_dropped || live.thread.mode.is_some());
+            if live.proc.is_none() {
+                // What the last agent ended in, which this choice replaces.
+                live.thread.mode_now = None;
+            }
             if let Some(proc) = &live.proc {
                 // Only a new start brings back what the user's own settings say. Until then it asks about everything.
                 let mode = mode.as_deref().unwrap_or("default");
@@ -1507,8 +1569,7 @@ impl Threads {
                 && live.first_pending_message().is_none()
             {
                 // Closing its input lets it end by itself, after what is already there.
-                live.proc = None;
-                live.run = 0;
+                live.close_engine();
                 if std::mem::take(&mut live.thread.answer_unconfirmed) {
                     self.changed(&mut live);
                 }
@@ -1712,10 +1773,12 @@ impl Threads {
             }
             "task_started" if m["is_backgrounded"] == true => {
                 live.background.extend(m["task_id"].as_str().map(String::from));
+                self.tell_background(live);
             }
             "task_notification" => {
                 if let Some(id) = m["task_id"].as_str() {
                     live.background.remove(id);
+                    self.tell_background(live);
                 }
             }
             _ => {}
@@ -2138,9 +2201,11 @@ impl Threads {
         live.proc = None;
         live.run = 0;
         live.background.clear();
+        self.tell_background(live);
         if said.contains("No conversation found") {
             // Its memory of the talk is gone from disk; the next message starts a fresh one.
             live.thread.session = None;
+            live.thread.terminal = false;
             let text = "Claude Code can no longer find this conversation. Your next message will start a new conversation without the history above.";
             self.add(live, Body::Note { text: text.into() });
             self.changed(live);

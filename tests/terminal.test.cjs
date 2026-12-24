@@ -122,6 +122,42 @@ const cases = {
     assert.ok(!(await page.locator("main").innerText()).includes("Typed in the terminal"));
     await t.shot("back");
   }],
+  "when Styr cannot check, the user decides": [{ width: 340, height: 700 }, 0, async t => {
+    const { page, box } = t;
+    await box.fill("Begin here");
+    await box.press("Enter");
+    await page.locator("main .row.turn").waitFor();
+    await page.getByRole("button", { name: "Continue in a terminal" }).click();
+    await page.getByRole("button", { name: /^Copy for/ }).first().waitFor();
+    await page.keyboard.press("Escape");
+    t.unreadable();
+    await box.fill("Nobody can tell");
+    await box.press("Enter");
+    await page.getByText(/could not check/).first().waitFor();
+    await t.shot("unchecked");
+    const yes = page.getByRole("button", { name: "I closed it, send" });
+    await yes.focus();
+    await page.keyboard.press("Enter");
+    await until("both turns", async () => await page.locator("main .row.turn").count() === 2);
+    assert.equal(await yes.count(), 0);
+  }],
+  "background work can be stopped to go to the terminal": [{ width: 1200, height: 800 }, 0, async t => {
+    const { page, box } = t;
+    await box.fill("bakgrund");
+    await box.press("Enter");
+    const stop = page.getByRole("button", { name: "Stop background work" });
+    await stop.waitFor();
+    await page.getByRole("button", { name: "Continue in a terminal" }).click();
+    await page.getByText(/still runs in the background/).waitFor();
+    await t.shot("background");
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await stop.focus();
+    await page.keyboard.press("Enter");
+    await page.getByText(/You stopped what the agent had left running/).waitFor();
+    assert.equal(await stop.count(), 0);
+    await page.getByRole("button", { name: "Continue in a terminal" }).click();
+    await page.getByRole("button", { name: /^Copy for/ }).first().waitFor();
+  }],
   "narrow: everything fits": [{ width: 340, height: 700 }, 60, async t => {
     const { page, box } = t;
     const fits = async what => assert.ok(await page.evaluate(() => {
@@ -184,6 +220,7 @@ async function run(browser, name) {
     await steps({ page, write, box: page.locator("main .composer textarea"),
       threads: async () => (await (await api("state")).json()).threads,
       openElsewhere: sessionId => fs.writeFileSync(agents, JSON.stringify(sessionId ? [{ pid: 1, kind: "interactive", sessionId }] : [])),
+      unreadable: () => fs.writeFileSync(agents, "not a list"),
       shot: file => SHOTS && page.screenshot({ path: path.join(SHOTS, file + ".png") }) });
   } catch (e) { failed = `${name}: ${e.message.split("\n").slice(0, 4).join(" ")}`; }
   finally {
