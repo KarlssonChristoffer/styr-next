@@ -41,25 +41,23 @@ struct Reply {
 
 /// How the result of a tool shows that the engine has read the user's answer about it.
 struct Proof {
-    tool: String,
     /// The reason a refused tool gives back. None when the answer was yes, and the tool must have succeeded.
     no: Option<String>,
 }
 
 impl Proof {
     fn of(ask: &Body) -> Option<Self> {
-        let Body::Ask { tool_id: Some(tool), answer: Some(answer), .. } = ask else { return None };
+        let Body::Ask { tool_id: Some(_), answer: Some(answer), .. } = ask else { return None };
         let why = answer["message"].as_str().filter(|m| !m.trim().is_empty()).unwrap_or(REFUSED);
-        Some(Self { tool: tool.clone(), no: (answer["choice"] == "deny").then(|| why.into()) })
+        Some(Self { no: (answer["choice"] == "deny").then(|| why.into()) })
     }
 
     /// An error after a yes proves nothing: the engine may have given up without reading.
-    fn shown(&self, tool: &str, failed: bool, said: &str) -> bool {
-        self.tool == tool
-            && match &self.no {
-                Some(why) => failed && said.trim() == why.trim(),
-                None => !failed,
-            }
+    fn shown(&self, failed: bool, said: &str) -> bool {
+        match &self.no {
+            Some(why) => failed && said.trim() == why.trim(),
+            None => !failed,
+        }
     }
 }
 
@@ -98,6 +96,9 @@ pub struct Live {
     /// What this engine has been told under each request ID. Kept when the ID is used again: without a receipt from the
     /// engine, a later cancellation can still mean that an earlier reply is unread.
     replies: HashMap<String, Reply>,
+    /// Engine tool ID to the one request its next result can confirm. None if several asked about it.
+    /// The window uses a separate row UUID, never an engine receipt.
+    tool_requests: HashMap<String, Option<String>>,
     /// The number of the latest reply.
     replied: u64,
     /// Messages the engine is not known to have, by uuid, with the latest reply sent before each. It reads in order, so
@@ -175,12 +176,19 @@ impl Live {
 
     /// Frees the ID of an answer that this result shows was read. Not after a cancellation: what the engine did then is unclear.
     fn has_result(&mut self, tool: &str, failed: bool, said: &str) {
-        self.replies.retain(|_, r| r.cancelled || !r.proof.as_ref().is_some_and(|p| p.shown(tool, failed, said)));
-        for (item, answer) in &self.answering {
-            let proof = self.open.get(item).and_then(|i| Proof::of(&i.body));
-            if answer.sent() && proof.is_some_and(|p| p.shown(tool, failed, said)) {
-                answer.read.set(()).ok();
+        // Even a mismatched result ends this use. A second result cannot prove anything about it.
+        let Some(Some(request)) = self.tool_requests.remove(tool) else { return };
+        if let Some(reply) = self.replies.get(&request) {
+            if !reply.cancelled && reply.proof.as_ref().is_some_and(|p| p.shown(failed, said)) {
+                self.replies.remove(&request);
+                self.forget_finished();
             }
+        } else if let Some(item) = self.asks.get(&request)
+            && let Some(answer) = self.answering.get(item)
+            && answer.sent()
+            && self.open.get(item).and_then(|i| Proof::of(&i.body)).is_some_and(|p| p.shown(failed, said))
+        {
+            answer.read.set(()).ok();
         }
     }
 
@@ -188,6 +196,8 @@ impl Live {
     fn has_message(&mut self, uuid: &str) {
         if let Some(read) = self.after_reply.remove(uuid) {
             self.replies.retain(|_, reply| reply.number > read);
+            self.tool_requests
+                .retain(|_, request| request.as_ref().is_some_and(|r| self.asks.contains_key(r) || self.replies.contains_key(r)));
             self.forget_finished();
         }
     }
@@ -241,6 +251,7 @@ impl Live {
             asks: HashMap::new(),
             answering: HashMap::new(),
             replies: HashMap::new(),
+            tool_requests: HashMap::new(),
             replied: 0,
             after_reply: HashMap::new(),
             finished: VecDeque::new(),
@@ -761,6 +772,7 @@ impl Threads {
         }
         live.proc = Some(proc);
         live.replies.clear();
+        live.tool_requests.clear();
         live.after_reply.clear();
         live.finished.clear();
         live.run = run;
@@ -1491,6 +1503,8 @@ impl Threads {
             match block["type"].as_str() {
                 Some("tool_use") => {
                     let (Some(tool_id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) else { continue };
+                    // A new use can never provide a receipt for a question about an earlier one.
+                    live.tool_requests.remove(tool_id);
                     let mut row = None;
                     // Questions and plans show as a card of their own.
                     if !matches!(name, "AskUserQuestion" | "ExitPlanMode") {
@@ -1644,6 +1658,7 @@ impl Threads {
             Some(Stage::Waiting | Stage::TakenBack) | None => {}
         }
         live.asks.remove(request);
+        live.tool_requests.retain(|_, r| r.as_deref() != Some(request));
         let how = if live.stopping { "stopped" } else { "gone" };
         self.edit(live, item, false, |b| {
             close(b, how);
@@ -1718,6 +1733,9 @@ impl Threads {
             return;
         }
         self.announce(live, &item);
+        if let Some(id) = q["tool_use_id"].as_str().filter(|id| !id.trim().is_empty() && !live.tools.get(*id).is_some_and(|u| u.shared)) {
+            live.tool_requests.entry(id.into()).and_modify(|r| *r = None).or_insert_with(|| Some(request.into()));
+        }
         live.asks.insert(request.into(), item.id);
         live.open.insert(item.id, item);
         live.asked_at.get_or_insert(now());
