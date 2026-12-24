@@ -5,6 +5,7 @@
   import { styr } from "../lib/styr.svelte";
   import { inside, lasted, result, silent, tool, UNCLEAR, verb } from "../lib/words";
   import Icon from "./Icon.svelte";
+  import Lines from "./Lines.svelte";
   import Mark from "./Mark.svelte";
 
   let { item, leave, waited }: { item: ToolItem; leave?: string; waited: [number, number][] } = $props();
@@ -55,7 +56,7 @@
     <div class="more">
       {#if lines}
         <p class="path">{path(item.input.file_path)}</p>
-        <pre>{#each lines as l, i (i)}<span class={l.sign === "+" ? "plus" : l.sign === "-" ? "minus" : ""}>{l.sign} {l.text}{"\n"}</span>{/each}</pre>
+        <Lines {lines} />
         {#if item.status === "failed"}<pre class="bad">{item.output}</pre>{/if}
       {:else}
         {#if item.input?.command}<pre class="command">{item.input.command}</pre>
@@ -85,7 +86,4 @@
   pre { margin: 0; padding: 8px 12px; max-height: 360px; overflow: auto; font-size: 13px; line-height: 20px; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
   .command { color: var(--text); }
   .command + pre { border-top: 1px solid var(--line); }
-  .plus, .minus { display: block; margin: 0 -12px; padding: 0 12px; }
-  .plus { background: var(--green-bg); color: var(--green); }
-  .minus { background: var(--red-bg); color: var(--red); }
 </style>
