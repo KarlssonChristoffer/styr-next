@@ -67,6 +67,15 @@ function handle(page, acts) {
       await t.say("listening");
       await t.shows("Microphone on");
     },
+    go: async title => {
+      await page.locator("nav").getByText(title).first().click();
+      await page.locator("header h1", { hasText: title }).waitFor();
+    },
+    async ask(word) {
+      await t.api(`threads/${t.id}/send`, { text: word, images: [], uuid: crypto.randomUUID() });
+      await page.locator("main .ask").waitFor();
+      await sleep(500); // The card ignores presses meant for the one before it.
+    },
     settle: () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))),
   };
   return t;
@@ -347,6 +356,112 @@ const cases = {
     await sleep(200);
     assert.deepEqual(t.acts, []);
   },
+  // Faults found in review. Each one fails until it is fixed.
+  async "red: Enter meant for the microphone does not approve a marked permission in a thread the user came back to"(t) {
+    await t.thread("Annan tråd");
+    await t.ask("lov");
+    await t.go("Annan tråd");
+    await t.go(t.title);
+    await t.page.locator("main .ask").waitFor();
+    await sleep(500);
+    await t.box.focus();
+    await t.page.keyboard.press("1");
+    await t.listen();
+    await t.page.keyboard.press("Enter");
+    await sleep(300);
+    assert.deepEqual(t.acts, []);
+    assert.deepEqual(await t.log(), ["start", "stop"]);
+  },
+  async "red: Enter does not answer from a button while the sign says that Enter stops the microphone"(t) {
+    await t.ask("lov");
+    await t.box.focus();
+    for (let i = 0; i < 20 && !await t.page.evaluate(() => !!document.activeElement.closest(".ask footer")); i++) await t.page.keyboard.press("Shift+Tab");
+    await t.listen();
+    await t.page.getByText("Enter to stop").waitFor();
+    await t.page.keyboard.press("Enter");
+    await sleep(300);
+    assert.deepEqual(t.acts, []);
+    assert.deepEqual(await t.log(), ["start", "stop"]);
+  },
+  ...Object.fromEntries([false, true].map(speech => [`${speech ? "red: words" : "control: no words"} between a decision and Enter on Interrupt and send do not count as choosing it again`, async t => {
+    await t.api(`threads/${t.id}/send`, { text: "shared tool: +echo hi;@decide;?echo hi", images: [], uuid: crypto.randomUUID() });
+    await until("the agent works", async () => (await t.api("threads/" + t.id)).items.some(i => i.kind === "tool"));
+    await t.api(`threads/${t.id}/send`, { text: "Alpha", images: [], uuid: crypto.randomUUID() });
+    const button = t.page.getByRole("button", { name: "Interrupt and send" });
+    await button.waitFor();
+    await t.listen();
+    const reached = () => button.evaluate(el => el === document.activeElement);
+    for (let i = 0; i < 40 && !await reached(); i++) await t.page.keyboard.press("Shift+Tab");
+    assert.ok(await reached());
+    fs.writeFileSync(path.join(t.cwd, "decide"), "");
+    await t.page.locator("main .ask").waitFor();
+    await sleep(500);
+    if (speech) await t.say("words", "hej");
+    assert.ok(await reached());
+    await t.page.keyboard.press("Enter");
+    await sleep(300);
+    assert.deepEqual(t.acts, []);
+    const asks = (await t.api("threads/" + t.id)).items.filter(i => i.kind === "ask");
+    assert.deepEqual(asks.map(i => i.status), ["open"]);
+  }])),
+  async "red: late words are not lost when the user is back in the thread but writes in another field"(t) {
+    await t.thread("Annan tråd");
+    await t.box.fill("A");
+    await t.listen();
+    await t.go("Annan tråd");
+    await t.go(t.title);
+    await t.page.keyboard.press("Control+k");
+    await t.say("words", "B");
+    await t.say("done");
+    await t.box.click();
+    await until("the words", t.text, x => x === "A B");
+  },
+  async "red: a message is held back until the last words come, also after a visit to another thread"(t) {
+    await t.thread("Annan tråd");
+    await t.box.fill("Ta bort mappen");
+    await t.listen();
+    await t.go("Annan tråd");
+    await t.go(t.title);
+    await t.box.focus();
+    await t.page.keyboard.press("Enter");
+    await sleep(300);
+    await t.say("words", "men inte bilderna");
+    await t.say("done");
+    assert.deepEqual(t.acts, []);
+    assert.equal(await t.text(), "Ta bort mappen men inte bilderna");
+  },
+  ...Object.fromEntries([["the last words land", ["words", "slut"], ["done"]], ["dictation fails", ["fail", "failed"]]].map(([why, ...events]) => [
+    `red: Esc pressed just as ${why} does not stop the agent`, async t => {
+      await t.api(`threads/${t.id}/send`, { text: "långsamt", images: [], uuid: crypto.randomUUID() });
+      await t.page.getByRole("button", { name: "Stop agent" }).waitFor();
+      await t.box.click();
+      await t.listen();
+      if (events.length > 1) await t.page.keyboard.press("Enter");
+      for (const e of events) await t.say(...e);
+      await t.page.keyboard.press("Escape");
+      await sleep(300);
+      assert.deepEqual(t.acts, []);
+    },
+  ])),
+  ...Object.fromEntries([["ends by itself", ["done"]], ["fails", ["fail", "failed"]]].map(([why, event]) => [
+    `red: Enter pressed just as dictation ${why} does not send half a message`, async t => {
+      await t.box.click();
+      await t.listen();
+      await t.say("words", "Ta bort mappen");
+      await t.say("guess", "men inte");
+      await t.say(...event);
+      await t.page.keyboard.press("Enter");
+      await sleep(300);
+      assert.deepEqual(t.acts, []);
+    },
+  ])),
+  async "red: Enter held on the button does not throw the last words away or start again"(t) {
+    await t.listen();
+    await t.button.focus();
+    for (let i = 0; i < 3; i++) await t.page.keyboard.down("Enter");
+    await t.page.keyboard.up("Enter");
+    assert.deepEqual(await t.log(), ["start", "stop"]);
+  },
 };
 
 // Win+H writes through the system's text input, so the page sees text and compositions but no key presses.
@@ -469,7 +584,7 @@ const plain = {
           return t;
         };
         const t = await window();
-        await cases[name](Object.assign(t, { api, id, title, thread, window }));
+        await cases[name](Object.assign(t, { api, cwd, id, title, thread, window }));
         assert.deepEqual(errors, [], "no errors in the page");
         console.log("ok  ", name);
       } catch (e) {
