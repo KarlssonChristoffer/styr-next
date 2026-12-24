@@ -389,17 +389,24 @@ class Styr {
     }
     this.#creating = true;
     try {
-      if (!await beginCreation(text, images)) {
+      const first = await beginCreation(text, images, [cwd, model, mode, copy]);
+      if (!first) {
         this.say("Could not save your message. Check other windows and available space.");
         return false;
       }
-      const { id } = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, copy, uuid: crypto.randomUUID() });
+      const { id } = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, copy, uuid: first.uuid });
+      // The thread can be there without the message, when the user has taken it back in the meantime.
+      if (first.known && await this.#withdrawn(id, first.uuid)) {
+        endCreation(true);
+        this.say("You already took this message back. Send it again to start a new thread.");
+        return false;
+      }
       const generation = this.#generation;
       await this.#read(id);
       const had = !!this.talks[id];
       this.held = id;
       // What was written while the thread was being made belongs in it.
-      endCreation();
+      endCreation(true);
       if (!await transferNewDraft(id)) this.say("Could not move the draft. Check other windows and available space.");
       this.fresh = null;
       this.current = id;

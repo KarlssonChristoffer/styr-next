@@ -227,7 +227,7 @@ test("kept history never takes in the new line's messages, even when it could no
 test("a thread created across a reconnect still gets its history", async () => {
   const styr = await start();
   const created = styr.create("/tmp/example", "first", [], null, null);
-  await settle();
+  await vi.waitFor(() => expect(asks("/api/threads")).toHaveLength(1));
   await asks("/api/threads")[0].reply({ id: "c" });
   hangUp();
   (await dial()).say({ t: "hello" });
@@ -264,7 +264,7 @@ test("a new thread whose history was dropped by the state answer is read again",
   hangUp();
   (await dial()).say({ t: "hello" });
   const created = styr.create("/tmp/example", "first", [], null, null);
-  await settle();
+  await vi.waitFor(() => expect(asks("/api/threads")).toHaveLength(1));
   vi.stubGlobal("navigator", { locks: { request: async (_: string, commit: () => boolean) => (await gate, commit()) } });
   await asks("/api/threads")[0].reply({ id: "c" });
   await history("c")[0].reply({ rev: 1, items: [note(1)] });
@@ -278,7 +278,7 @@ test("a new thread whose history was dropped by the state answer is read again",
 test("creating a thread does not add reads after a second gap", async () => {
   const styr = await start();
   const created = styr.create("/tmp/example", "first", [], null, null);
-  await settle();
+  await vi.waitFor(() => expect(asks("/api/threads")).toHaveLength(1));
   await asks("/api/threads")[0].reply({ id: "c" });
   Line.all[0].say(item(5, note(5), "c"));
   await history("c")[0].reply({ rev: 1, items: [] });

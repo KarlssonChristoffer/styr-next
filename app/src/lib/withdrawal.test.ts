@@ -75,7 +75,7 @@ test("no receipt means no copy in the composer after a retry replaced the UUID",
 
 test("a full store keeps an interrupted first message until the draft can be saved", async () => {
   const first = await boot();
-  await first.beginCreation("B", b.images);
+  await first.beginCreation("B", b.images, []);
   await first.keep("new", "C", c);
   const original = Object.keys(localStorage).find(k => k.endsWith(":new"))!;
   const before = localStorage.getItem(original);

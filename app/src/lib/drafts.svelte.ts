@@ -3,7 +3,9 @@ import type { Item } from "./types";
 
 type Content = { text: string; images: Picture[] };
 type Withdrawal = Content & { uuid: string };
-type Saved = Content & { revision?: string; pending: Withdrawal[]; creating?: Content };
+/** The last first message that was sent without a confirmation. The digest tells whether a new try is the same request. */
+type Attempt = { uuid: string; digest: string };
+type Saved = Content & { revision?: string; pending: Withdrawal[]; creating?: Content; attempt?: Attempt };
 
 export const pictures: Record<string, Picture[]> = Object.create(null);
 export const drafts = $state<Record<string, string>>({});
@@ -11,6 +13,7 @@ export let recoveredFirst = false;
 
 let prefix = "";
 let creating: Content | undefined;
+let attempt: Attempt | undefined;
 const unsaved = new Set<string>();
 const stored = new Map<string, { raw: string; revision: string }>();
 const pending = new Map<string, Withdrawal[]>();
@@ -190,6 +193,7 @@ export async function openDrafts(token: string) {
         Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw)))).join(".");
       stored.set(id, { raw, revision });
       if (data.creating) recoveredFirst = true;
+      if (id === "new" && typeof data.attempt?.uuid === "string" && typeof data.attempt.digest === "string") attempt = data.attempt;
       update(id, data.creating ? prepend(data.creating, data) : data);
       if (data.pending.length) pending.set(id, data.pending);
     } catch {
@@ -226,7 +230,7 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
   const first = id === "new" ? creating : undefined;
   if (content.text || content.images.length || waiting.length || first) {
     const previous = stored.get(id);
-    const data = { ...content, pending: waiting, creating: first };
+    const data = { ...content, pending: waiting, creating: first, attempt: id === "new" ? attempt : undefined };
     if (!previous || JSON.stringify({ ...data, revision: previous.revision }) !== previous.raw) {
       const revision = crypto.randomUUID();
       const raw = JSON.stringify({ ...data, revision });
@@ -248,18 +252,43 @@ export function keep(id: string, text: string, images: Picture[] = []) {
   const previous = pictures[id] ?? [];
   if (images.some((image, i) => image.data !== previous[i]?.data || image.media !== previous[i]?.media)) markEdit(id, "styrImages");
   update(id, { text, images });
+  // An emptied draft is done with. The same words written again are a new message.
+  if (id === "new" && !creating && !text && !images.length) attempt = undefined;
   unsaved.add(id);
   if (!text && !images.length && stored.has(id) && !(id === "new" && creating)) markEdit(id, "styrCleared");
   return write(id, waiting => save(id, current(id), waiting));
 }
 
-export function beginCreation(text: string, images: Picture[]) {
-  creating = { text, images };
-  return keep("new", "");
+// Only a digest, so the message is not stored twice. The UUID in it keeps equal messages from having equal digests.
+async function digestOf(uuid: string, { text, images }: Content, settings: unknown[]) {
+  const request = JSON.stringify([uuid, text, images.map(p => [p.media, p.data]), settings]);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(request));
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
 }
 
-export function endCreation() {
+/**
+ * Saves the first message before it is sent and gives its UUID, or null when it could not be saved. The very same request
+ * as the last unconfirmed one keeps that UUID, so the server can give back the thread it already made.
+ */
+export async function beginCreation(text: string, images: Picture[], settings: unknown[]) {
+  // At once. What is written while the digest is made is the next draft.
+  creating = { text, images };
+  update("new", { text: "", images: [] });
+  const before = attempt;
+  const known = !!before && before.digest === await digestOf(before.uuid, creating, settings);
+  const uuid = known ? before.uuid : crypto.randomUUID();
+  attempt = known ? before : { uuid, digest: await digestOf(uuid, { text, images }, settings) };
+  const draft = current("new");
+  if (await keep("new", draft.text, draft.images)) return { uuid, known };
+  // Not sent, so the one before it is still the last.
+  attempt = before;
+  return null;
+}
+
+/** With `settled` the UUID is used up, and the next first message gets a new one. */
+export function endCreation(settled = false) {
   creating = undefined;
+  if (settled) attempt = undefined;
 }
 
 // Read the latest text and pictures inside the destination lock. A keystroke can arrive

@@ -398,6 +398,84 @@ async function compareServers(home, a, cwd) {
   });
 }
 
+// The server takes the first message, but its answer never arrives. Then the window is reloaded, or both start again.
+async function firstMessage(browser, home, cwd, { restart = false, change }) {
+  const context = await browser.newContext();
+  const posts = [];
+  let lose = true;
+  const record = async route => {
+    if (route.request().method() !== "POST") return route.fallback();
+    posts.push(route.request().postDataJSON());
+    if (!lose) return route.continue();
+    assert.equal((await route.fetch()).status(), 200);
+    await route.abort();
+  };
+  const open = async (page, { origin, token }) => {
+    await page.goto("about:blank");
+    await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+    await page.locator("main .composer textarea").waitFor();
+  };
+  const messages = async api => {
+    const all = await Promise.all((await api("state")).threads.map(t => api("threads/" + t.id)));
+    return all.flatMap(t => t.items.filter(i => i.kind === "user"));
+  };
+  const answered = async (api, count) => {
+    for (let i = 0; i < 200; i++) {
+      const { threads } = await api("state");
+      if (threads.length === count && threads.every(t => t.state === "idle")) return;
+      await sleep(50);
+    }
+    assert.fail("The threads never became idle");
+  };
+  const page = await context.newPage();
+  page.setDefaultTimeout(9000);
+  const box = page.locator("main .composer textarea");
+  const picture = page.locator("main .composer img");
+  const first = async server => {
+    await server.api("trust", { cwd });
+    await serve(context, [server.origin]);
+    await context.route("**/api/threads", record);
+    await page.addInitScript(cwd => { localStorage.folder ??= cwd; }, cwd);
+    await open(page, server);
+    await box.fill("first message");
+    await page.locator("main .composer input[type=file]").setInputFiles({ name: "b.gif", mimeType: "image/gif", buffer: Buffer.from(b, "base64") });
+    await picture.waitFor();
+    await page.locator("main button.send:enabled").click();
+    await page.locator("nav .toast").filter({ hasText: "not responding" }).waitFor();
+    await answered(server.api, 1);
+  };
+  const again = async server => {
+    await open(page, server);
+    await page.waitForFunction(() => document.querySelector("main .composer textarea")?.value === "first message");
+    assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + b);
+    await page.locator("main button.send:enabled").waitFor();
+    await sleep(300);
+    assert.equal(posts.length, 1, "Nothing is sent again by itself");
+    lose = false;
+    if (change) await box.fill(change);
+    await page.locator("main button.send:enabled").click();
+    await page.locator("main .row.mine").getByText(change ?? "first message", { exact: true }).waitFor();
+    await answered(server.api, change ? 2 : 1);
+    assert.equal(posts.length, 2);
+    assert.equal(posts[0].uuid === posts[1].uuid, !change);
+    const sent = await messages(server.api);
+    assert.deepEqual(sent.map(i => i.text).sort(), change ? [change, "first message"].sort() : ["first message"]);
+    assert(sent.every(i => i.images.length === 1));
+    await page.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("thread-draft:")));
+  };
+  try {
+    if (restart) {
+      await withServer(home, first);
+      fs.rmSync(path.join(home, "port"), { force: true });
+      await withServer(home, async server => {
+        await serve(context, [server.origin]);
+        await context.route("**/api/threads", record);
+        await again(server);
+      });
+    } else await withServer(home, async server => { await first(server); await again(server); });
+  } finally { await context.close(); }
+}
+
 async function withServer(home, use) {
   const child = spawn(exe("styrd"), [], { stdio: "ignore", windowsHide: true,
     env: { ...process.env, STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: "25" } });
@@ -438,6 +516,15 @@ async function runEngine(name, engine) {
       if (process.argv.includes("--outbox")) return compareServers(home, server, cwd);
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
+        if (process.argv.includes("--first")) {
+          for (const [what, how] of Object.entries({ reload: {}, restart: { restart: true }, edited: { change: "edited message" }, "edited after restart": { restart: true, change: "edited message" } })) {
+            const own = path.join(home, what.replaceAll(" ", "-"));
+            fs.mkdirSync(own);
+            await firstMessage(browser, own, cwd, how);
+            console.log(name, "first message with a lost answer:", what);
+          }
+          return;
+        }
         if (process.argv.includes("--decisions")) {
           await decisions(browser, server, cwd);
           console.log(name, "two decisions with one agent request ID");
@@ -459,7 +546,7 @@ async function runEngine(name, engine) {
 // Do not carry outstanding fake turns or browser state between engines.
 async function run() {
   if (process.argv.includes("--outbox")) return runEngine();
-  for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) await runEngine(name, engine);
+  for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) if ((process.env.ENGINE ?? name) === name) await runEngine(name, engine);
 }
 
 run().catch(error => {

@@ -189,6 +189,31 @@ test("a refused first message can be sent again unchanged", async () => {
   expect(threads.size).toBe(1);
 });
 
+test("a changed message that could not be saved is not sent, and leaves the ID of the one before it", async () => {
+  const w = await boot();
+  answer = "lost";
+  await w.submit();
+  const { setItem } = localStorage;
+  localStorage.setItem = () => { throw Error("full"); };
+  expect(await w.submit({ text: "changed" })).toBe(false);
+  expect(posts).toHaveLength(1);
+  localStorage.setItem = setItem;
+  answer = "ok";
+  await w.submit();
+  expect(ids()[1]).toBe(ids()[0]);
+});
+
+test("words written before the first message is saved stay in the draft once", async () => {
+  const before = await boot();
+  answer = "never";
+  void before.send(request);
+  void before.keep("new", "next");
+  await vi.waitFor(() => expect(posts).toHaveLength(1));
+  const w = await boot();
+  expect(w.drafts.new).toBe("first\nnext");
+  expect(w.pictures.new).toEqual([gif]);
+});
+
 test("a first message that was taken back is not mistaken for sent", async () => {
   const w = await boot();
   answer = "lost";
