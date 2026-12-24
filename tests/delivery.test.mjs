@@ -34,6 +34,15 @@ function filesIn(folder) {
   });
 }
 
+// Dots as in x.test.cjs, or Python's own test_x.py and x_test.py.
+const isTest = file => /[.](?:test|spec)[.]|(?:^|\/)(?:test_[^/]+|[^/]+_test)[.]py$/.test(file);
+
+// Only an unconditional step with one plain command counts. bash and python3 run their first file, node --test runs all.
+function filesRunBy(step) {
+  const command = step.match(/^run: (?:node --test((?: +[\w.][\w./-]*)+)|(?:bash|python3) +([\w.][\w./-]*))(?:\s+#.*)?$/);
+  return (command?.[1] ?? command?.[2] ?? "").split(" ").filter(Boolean).map(file => path.posix.normalize(file));
+}
+
 // Check whole steps so an extra condition or error override cannot hide below a required command.
 function requiredJob(name) {
   const jobs = workflow.split(/^jobs:\n/m)[1];
@@ -69,12 +78,27 @@ test("the window job checks the whole app and delivery workflow", () => {
 });
 
 test("every script test runs in the window job or says why not", () => {
-  // Only a step that is nothing but the command counts, so it cannot be conditional.
-  const run = requiredJob("window").steps.flatMap(step => step.match(/^run: (?:node --test|bash|python3) (.+)$/)?.[1].split(/\s+/) ?? []);
+  const run = requiredJob("window").steps.flatMap(filesRunBy);
   const known = new Set([...run, ...probes.map(name => `tests/${name}.test.cjs`), ...Object.keys(elsewhere)]);
-  const files = [...filesIn("tests"), ...filesIn("tools").filter(file => /[.](?:test|spec)[.]/.test(file))];
+  const files = [...filesIn("tests"), ...filesIn("tools").filter(isTest)];
   assert.deepEqual(files.filter(file => !known.has(file)), [], "Run these in the window job, or give the reason in elsewhere");
   assert.deepEqual(Object.keys(elsewhere).filter(file => !files.includes(file)), [], "Remove missing files from elsewhere");
+});
+
+test("only files a step really runs count, however the path is written", () => {
+  for (const [command, ...files] of [
+    ["node --test tests/a.test.mjs ./tests/b.test.cjs", "tests/a.test.mjs", "tests/b.test.cjs"],
+    ["bash ./tools/a.test.sh # tests/b.test.cjs", "tools/a.test.sh"],
+    ["python3 tools/test_a.py", "tools/test_a.py"],
+    ["bash tools/a.test.sh tools/b.test.sh"],
+    ["node --test tests/a.test.mjs || echo tests/b.test.cjs"],
+    ["bash tools/a.test.sh\n        if: false"],
+  ]) assert.deepEqual(filesRunBy("run: " + command), files, command);
+});
+
+test("Python test names count as tests, but runners do not", () => {
+  const names = ["tools/a.test.sh", "tools/test_a.py", "tools/preview/a_test.py", "tools/test-server.sh", "tools/probe-timeout.py"];
+  assert.deepEqual(names.filter(isTest), names.slice(0, 3));
 });
 
 const vitest = "app/node_modules/vitest/vitest.mjs";
