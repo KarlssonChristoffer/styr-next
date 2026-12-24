@@ -176,3 +176,77 @@ async fn recovered_messages_can_be_withdrawn_or_sent_again() -> Result<()> {
     assert!(items.iter().any(|i| matches!(&i.body, Body::Text { text, .. } if text.contains("retry once"))));
     Ok(())
 }
+
+/// Every row recovery may touch, and the receipts and pictures it may not.
+fn on_disk(sql: &rusqlite::Connection) -> Result<(Vec<String>, Vec<String>)> {
+    let rows = |query| -> rusqlite::Result<Vec<String>> { sql.prepare(query)?.query_map([], |r| r.get(0))?.collect() };
+    Ok((
+        rows("SELECT id || data FROM threads UNION ALL SELECT id || thread || data FROM items ORDER BY 1")?,
+        rows("SELECT uuid || thread FROM sent UNION ALL SELECT id || media || hex(bytes) FROM images ORDER BY 1")?,
+    ))
+}
+
+/// Recovery itself is cut off twice: between the messages and the list of the resting threads, then between two threads that
+/// were working. Each cut leaves what a server that died there would, and the next start must finish the rest once.
+#[tokio::test]
+async fn recovery_cut_off_between_threads_is_finished_once() -> Result<()> {
+    use styrd::model::Image;
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("test.db");
+    let folder = dir.path().to_string_lossy().into_owned();
+    let threads = Threads::new(Store::open(&db)?)?;
+    threads.trust(&folder)?;
+    // Archived, so a message that is recovered without its thread stays out of sight.
+    for (title, state) in [("resting", State::Idle), ("one", State::Working), ("two", State::Working)] {
+        let mut thread = threads.create(&folder, None, None, false, title).await?;
+        (thread.state, thread.archived) = (state, true);
+        threads.store.save_thread(&thread)?;
+        let body = Body::User { uuid: format!("sent-{title}"), text: title.into(), images: vec![], status: "queued".into() };
+        let picture = Image { media: "image/png".into(), bytes: title.into() };
+        assert!(threads.store.take_message(&thread.id, &mut Item { id: 0, ts: 1, body }, &[picture])?);
+    }
+    drop(threads);
+    let sql = rusqlite::Connection::open(&db)?;
+    let (before, kept) = on_disk(&sql)?;
+    assert_eq!(kept.len(), 6);
+
+    sql.execute_batch("CREATE TRIGGER cut BEFORE UPDATE ON threads BEGIN SELECT RAISE(ABORT, 'first cut'); END;")?;
+    let error = Threads::new(Store::open(&db)?).err().expect("the list was cut off");
+    assert!(format!("{error:#}").contains("first cut"));
+    assert_eq!(on_disk(&sql)?, (before, kept.clone()), "messages were recovered without their thread");
+
+    sql.execute_batch(
+        "DROP TRIGGER cut;
+         CREATE TRIGGER cut BEFORE INSERT ON items WHEN EXISTS (SELECT 1 FROM items WHERE data ->> 'kind' = 'note')
+         BEGIN SELECT RAISE(ABORT, 'second cut'); END;",
+    )?;
+    let error = Threads::new(Store::open(&db)?).err().expect("the second thread was cut off");
+    assert!(format!("{error:#}").contains("second cut"));
+    let half = "SELECT count(*) FROM threads t JOIN items i ON i.thread = t.id AND i.data ->> 'kind' = 'user'
+                WHERE t.data ->> 'state' = 'working' AND t.data ->> 'archived' AND i.data ->> 'status' = 'queued'";
+    assert_eq!(sql.query_row(half, [], |r| r.get::<_, i64>(0))?, 1, "one thread is whole and the other untouched");
+    sql.execute_batch("DROP TRIGGER cut")?;
+
+    let mut first = None;
+    for _ in 0..2 {
+        let threads = Threads::new(Store::open(&db)?)?;
+        let list = threads.list().await;
+        assert_eq!(list.len(), 3);
+        for thread in list {
+            let resting = thread.title == "resting";
+            let state = if resting { State::Idle } else { State::Failed };
+            assert_eq!((thread.state, thread.unsent, thread.archived), (state, 1, false), "{}", thread.title);
+            let (_, items) = threads.read(&thread.id).await?;
+            let notes = items.iter().filter(|i| matches!(i.body, Body::Note { .. })).count();
+            assert_eq!((items.len(), notes), if resting { (1, 0) } else { (2, 1) }, "{}", thread.title);
+            let Body::User { text, images, status, .. } = &items[0].body else { anyhow::bail!("missing message") };
+            assert_eq!((text, status.as_str()), (&thread.title, "uncertain"));
+            assert_eq!(threads.store.image(images[0])?, Some(("image/png".into(), text.as_bytes().to_vec())));
+            assert!(!threads.has_engine(&thread.id).await, "a restart must not send anything by itself");
+        }
+        let now = on_disk(&sql)?;
+        assert_eq!(now.1, kept, "receipts and pictures");
+        assert_eq!(first.get_or_insert_with(|| now.clone()), &now, "a second restart must change nothing");
+    }
+    Ok(())
+}
