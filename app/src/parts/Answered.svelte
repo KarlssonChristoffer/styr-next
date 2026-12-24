@@ -5,7 +5,7 @@
   import Icon from "./Icon.svelte";
   import Reply from "./Reply.svelte";
 
-  let { ask }: { ask: AskItem } = $props();
+  let { ask, alone }: { ask: AskItem; alone?: boolean } = $props();
   let open = $state(false);
   const long = $derived(String(ask.input.plan ?? "").split("\n").length > 10);
   const questions = $derived<{ question: string }[]>(ask.input.questions ?? []);
@@ -15,7 +15,9 @@
   <div class="card">
     {#each questions as q (q.question)}
       <p>{q.question}</p>
-      {#if ask.answer?.answers?.[q.question]}<p class="said"><span>You replied</span> {ask.answer.answers[q.question]}</p>{/if}
+      {#if ask.answer?.answers?.[q.question]}
+        <p class="said"><span>{ask.status === "gone" ? "Your answer" : "You replied"}</span> {ask.answer.answers[q.question]}</p>
+      {/if}
     {/each}
     {#if answered(ask)}<p class="said"><span>{answered(ask)}</span></p>{/if}
   </div>
@@ -26,7 +28,7 @@
     <p class="said"><span>{answered(ask)}</span></p>
   </div>
 {:else}
-  <p class="note">{answered(ask)}</p>
+  <p class="note">{answered(ask, alone)}</p>
 {/if}
 
 <style>

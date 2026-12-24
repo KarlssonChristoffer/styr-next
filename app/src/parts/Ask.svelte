@@ -196,7 +196,7 @@
         <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1 && (typing || mark !== i), marked: mark === i }]} disabled={sending}
           onfocus={() => (mark = i)} onblur={() => (mark = -1)} onclick={a.run}>{a.name}{#if !typing}<kbd>{i + 1}</kbd>{/if}</button>
       {/each}
-      {#if typing}<span class="hint">Press Enter to send your reply instead</span>{:else if mark >= 0}<span class="hint">Enter to select</span>{/if}
+      {#if typing}<span class="hint">Press Enter to send your reply instead</span>{:else if mark >= 0}<span class="hint shortcut">Enter to select</span>{/if}
       {#if ask.what === "permission" && covers}<p class="covers">What “Allow in this thread” would permit<br />{covers}</p>{/if}
     </footer>
   {/if}
@@ -204,6 +204,9 @@
 
 <style>
   .ask { background: var(--side); }
+  /* Reserve the controls first. Only the request needs to scroll on a long command. */
+  .ask:has(> .what) { display: flex; flex-direction: column; min-height: 0; }
+  header, footer { flex: none; }
   header { display: flex; align-items: baseline; gap: 12px; padding: 14px 16px 10px; }
   h2 { flex: 1; overflow-wrap: anywhere; color: var(--text); font-size: 16px; line-height: 22px; font-weight: 600; }
   header span { color: var(--muted); font-size: 12px; }
@@ -217,20 +220,27 @@
   kbd { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 4px; background: var(--raised); color: var(--text-2); font-size: 12px; flex: none; }
   b { display: block; font-weight: 500; }
   small { display: block; margin-top: 2px; font-size: 13px; line-height: 18px; color: var(--muted); }
-  .what { max-height: min(44vh, 480px); overflow-y: auto; margin: 0 16px; }
+  .what { min-height: 32px; max-height: 480px; overflow-y: auto; margin: 0 16px; }
   .what .why { overflow-wrap: anywhere; margin: 0 0 8px; font-size: 14px; color: var(--text-2); }
   .what p:not(.why) { margin: 8px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
   pre { margin: 0; padding: 10px 12px; border-radius: var(--r-s); background: var(--bg); font-size: 14px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; }
   .plus, .minus { display: block; margin: 0 -12px; padding: 0 12px; }
   .plus { background: var(--green-bg); color: var(--green); }
   .minus { background: var(--red-bg); color: var(--red); }
-  footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 14px; }
+  footer { container-type: inline-size; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 14px; }
   footer .btn { font-size: 14px; }
   footer kbd { width: 18px; height: 18px; background: color-mix(in srgb, currentColor 10%, transparent); color: inherit; font-size: 12px; }
   .btn.marked { box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--accent); }
   .extra { margin-top: 4px; color: var(--text-2); }
   .hint { margin-left: auto; font-size: 12px; color: var(--muted); }
   .covers { width: 100%; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  /* If the focus hint would wrap, pressing a button can move it before release. */
+  @container (max-width: 620px) {
+    .shortcut { display: none; }
+  }
+  @media (max-width: 380px) {
+    footer .btn { padding-inline: 6px; gap: 4px; }
+  }
   @media (max-height: 640px) {
     header, footer { padding: 8px 12px; }
     .what { margin: 0 12px; max-height: 22vh; }
