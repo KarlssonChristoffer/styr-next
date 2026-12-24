@@ -1,12 +1,26 @@
 import DOMPurify from "dompurify";
 import hljs from "highlight.js/lib/common";
-import { Lexer, Marked, Tokenizer } from "marked";
+import { Lexer, Marked, Tokenizer, type Token } from "marked";
 
 /** How much may still be searched for the ends of marks in the block being drawn. */
 let left = 0;
-/** When to give up on the block being drawn. Ordinary text of 100,000 characters takes a tenth of this. */
+/** When to give up on the text being read. Ordinary text of 100,000 characters takes a tenth of this. */
 let until = 0;
 const LONGEST = 500;
+/** Cells and tags that may still be made. Ordinary text of 100,000 characters has fewer. */
+let cells = 0;
+let tags = 0;
+
+function begin(text: string) {
+  left = 100 * text.length;
+  until = performance.now() + LONGEST;
+  cells = 100_000;
+  tags = 5000;
+}
+
+function slow(yes: boolean) {
+  if (yes) throw new Error("This takes too long to draw.");
+}
 
 /** Marks that nothing closes each search the rest of their text, which takes seconds when there are thousands. After a while
  * the rest of them are shown as they are written. */
@@ -26,10 +40,32 @@ const marked = new Marked({
   ...HOW,
   async: false,
   tokenizer: {
-    // Asked first at every place in a text, so it is where whatever takes too long can be stopped.
+    // These two are asked first at every place in a text, so there whatever takes too long can be stopped.
+    space(src) {
+      slow(performance.now() > until);
+      return usual.space.call(this, src);
+    },
     escape(src) {
-      if (performance.now() > until) throw new Error("This takes too long to draw.");
+      slow(performance.now() > until);
       return usual.escape.call(this, src);
+    },
+    // Every row is filled up to the width of the first, so a small text can make millions of cells.
+    table(src) {
+      const [first, second] = src.split("\n", 2);
+      if (first.includes("|") && second?.includes("-")) {
+        const end = src.search(/\n[ \t]*(?:\n|$)/);
+        const rows = (end < 0 ? src : src.slice(0, end)).split("\n").length;
+        const found = rows * first.split("|").length;
+        slow(found > cells);
+        cells -= found;
+      }
+      return usual.table.call(this, src);
+    },
+    // Thousands inside each other take long to make safe.
+    tag(src) {
+      const found = usual.tag.call(this, src);
+      if (found) slow(--tags < 0);
+      return found;
     },
     emStrong(src, masked, before = "") {
       return /^[*_]/.test(src) ? within(() => usual.emStrong.call(this, src, masked, before), src, before) : undefined;
@@ -40,15 +76,22 @@ const marked = new Marked({
   },
 });
 
+/** Every run of backticks can search all the text for another, before the first place where it could be stopped. */
+class Careful extends Lexer {
+  override inlineTokens(src: string, tokens?: Token[]) {
+    if (src.length > 10_000) slow((src.match(/`+/g)?.length ?? 0) * src.length > 5e8);
+    return super.inlineTokens(src, tokens);
+  }
+}
+
 /** Quotes and lists this deep inside each other are not drawn, since every level is read again for the next. */
 const DEEP = /^(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])(?=[ \t]))){100}/m;
 
 /** The block as HTML, not yet safe. What cannot be drawn is shown as it is written. */
 export function draw(block: string): string {
-  left = 100 * block.length;
-  until = performance.now() + LONGEST;
+  begin(block);
   try {
-    if (!DEEP.test(block)) return marked.parse(block) as string;
+    if (!DEEP.test(block)) return marked.parser(new Careful(marked.defaults).lex(block));
   } catch {
     // Too much inside each other, or too slow.
   }
@@ -57,11 +100,12 @@ export function draw(block: string): string {
 
 /** Splits a text into its paragraphs, lists and code blocks, so a growing answer only redraws its last one. */
 export function blocks(text: string): string[] {
+  begin(text);
   try {
     // Only the blocks. What is in them is read when they are drawn.
-    if (!DEEP.test(text)) return new Lexer(HOW).blockTokens(text.replace(/\r\n?/g, "\n")).filter((t) => t.type !== "space").map((t) => t.raw);
+    if (!DEEP.test(text)) return new Careful(marked.defaults).blockTokens(text.replace(/\r\n?/g, "\n")).filter((t) => t.type !== "space").map((t) => t.raw);
   } catch {
-    // Too much inside each other.
+    // Too much inside each other, or too slow.
   }
   return [text];
 }
@@ -97,7 +141,7 @@ DOMPurify.addHook?.("uponSanitizeAttribute", (el, { attrName, attrValue }) => {
 /** Safe HTML for one block. `colour` waits until the code is all there. */
 export function html(block: string, colour: boolean): string {
   const raw = draw(block);
-  const page: DocumentFragment = DOMPurify.sanitize(raw, { ALLOWED_URI_REGEXP: SAFE, FORBID_TAGS: ["style", "img", "form", "input", "button", "video", "audio"], FORBID_ATTR: ["style", "id"], RETURN_DOM_FRAGMENT: true })!;
+  const page: DocumentFragment = DOMPurify.sanitize(raw, { ALLOWED_URI_REGEXP: SAFE, FORBID_TAGS: ["style", "img", "image", "feimage", "form", "input", "button", "video", "audio"], FORBID_ATTR: ["style", "id"], RETURN_DOM_FRAGMENT: true })!;
   // Only the language of a code block may stay: any other class could borrow the look of Styr's own buttons.
   for (const el of page.querySelectorAll("[class]")) if (!el.matches("pre > code") || !/^language-[\w+#-]+$/.test(el.className)) el.removeAttribute("class");
   for (const code of page.querySelectorAll("pre > code")) {

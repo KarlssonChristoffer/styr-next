@@ -1,3 +1,4 @@
+import { untrack } from "svelte";
 import { named, words, type Named } from "./named";
 import { styr } from "./styr.svelte";
 import { sshFolder } from "./words";
@@ -201,7 +202,8 @@ function candidates(box: HTMLElement): { el: HTMLElement | Text; names: ReturnTy
 export const links = (_text: string) => (box: HTMLElement) => {
   const thread = styr.current;
   // Only in the thread. In a question that waits, Enter means something else.
-  if (!thread || !box.closest("[data-key]") || sshFolder(styr.threads[thread]?.cwd ?? "")) return;
+  // The thread is replaced at every message about it, which is no reason to look again.
+  if (!thread || !box.closest("[data-key]") || sshFolder(untrack(() => styr.threads[thread]?.cwd) ?? "")) return;
   let gone = false;
   const stop = files.near(box, async () => {
     const names = candidates(box).flatMap((c) => c.names.map((n) => n.name));

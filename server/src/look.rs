@@ -340,6 +340,10 @@ fn may_be_secret(path: &str) -> bool {
     while let Some(whole) = [".bak", ".backup", ".old", ".orig", ".save", ".swp", ".tmp", "~"].iter().find_map(|e| name.strip_suffix(e)) {
         name = whole;
     }
+    // server.key.1
+    if let Some((whole, _)) = name.rsplit_once('.').filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+        name = whole;
+    }
     let ends = |all: &[&str]| all.iter().any(|e| name.ends_with(e));
     if ends(&[".example", ".sample", ".template", ".pub"]) {
         return false;
@@ -348,7 +352,7 @@ fn may_be_secret(path: &str) -> bool {
     let (stem, kind) = bare.rsplit_once('.').unwrap_or((bare, ""));
     // Not the code that handles them, such as token.ts.
     let data = ["", "json", "yaml", "yml", "toml", "txt", "ini", "xml", "csv", "properties", "conf", "cfg"].contains(&kind);
-    let words = ["credential", "credentials", "secret", "secrets", "password", "passwords", "passwd", "token", "tokens"];
+    let words = ["credential", "credentials", "secret", "secrets", "password", "passwords", "passwd", "token", "tokens", "creds"];
     let joined: String = stem.chars().filter(|c| c.is_alphanumeric()).collect();
     let known = [
         ".claude.json",
@@ -368,6 +372,20 @@ fn may_be_secret(path: &str) -> bool {
         "auth.json",
         "local.settings.json",
         "wp-config.php",
+        ".terraformrc",
+    ];
+    // Written as one word, also with something between the parts.
+    let joint = [
+        "serviceaccount",
+        "apikey",
+        "privatekey",
+        "accesskey",
+        "deploykey",
+        "clientsecret",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "firebaseadminsdk",
     ];
     let keys = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
     let kinds = [".env", ".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".ovpn", ".tfvars", ".kubeconfig"];
@@ -379,10 +397,12 @@ fn may_be_secret(path: &str) -> bool {
         || ends(&kinds)
         || name.contains(".tfstate")
         || data && stem.split(|c: char| !c.is_alphanumeric()).any(|w| words.contains(&w))
-        || data && ["serviceaccount", "apikey", "privatekey", "accesskey"].iter().any(|w| joined.contains(w))
+        || data && joint.iter().any(|w| joined.contains(w))
         || kept_in.iter().any(|f| folders.contains(&format!("/{f}/")))
-        || [".config/gh", ".config/gcloud"].iter().any(|f| folders.contains(&format!("/{f}/")))
+        || [".config/gh", ".config/gcloud", ".config/op"].iter().any(|f| folders.contains(&format!("/{f}/")))
+        || data && ["secrets", "credentials"].iter().any(|f| folders.contains(&format!("/{f}/")))
         || folders.ends_with("/.git/") && name == "config"
+        || folders.ends_with("/.m2/") && name.starts_with("settings")
 }
 
 /// The folder, for the button that shows it in the computer's file manager. A Mac would start a folder that is a program, and
@@ -422,7 +442,7 @@ fn text(bytes: &[u8]) -> Option<Text> {
     let bytes = &bytes[..bytes.len().min(MOST_TEXT)];
     // PowerShell on Windows writes this.
     let wide = |of: fn([u8; 2]) -> u16| {
-        let units = bytes[2..].chunks_exact(2).map(|c| of([c[0], c[1]]));
+        let units = bytes[2..].as_chunks::<2>().0.iter().map(|c| of(*c));
         char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect::<String>()
     };
     let mut shown = if bytes.starts_with(&[0xff, 0xfe]) {

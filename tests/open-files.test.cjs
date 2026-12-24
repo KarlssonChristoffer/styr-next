@@ -99,7 +99,7 @@ const cases = {
     await view(t).getByText("Line 9999 is not in this file.").waitFor();
   },
   "nothing in a page or a drawing runs": async t => {
-    const bad = "<script>window.hacked=1</script><img src=x onerror='window.hacked=1'><svg onload='window.hacked=1'></svg><iframe srcdoc='<script>parent.hacked=1</script>'></iframe>";
+    const bad = "<script>window.hacked=1</script><img src=x onerror='window.hacked=1'><svg onload='window.hacked=1'></svg><iframe srcdoc='<script>parent.hacked=1</script>'></iframe><svg><image href='https://example.invalid/x.png'/></svg>";
     t.write("page.html", bad);
     t.write("logo.svg", `<svg xmlns="http://www.w3.org/2000/svg" onload="window.hacked=1"><script>window.hacked=1</script></svg>`);
     t.write("notes.md", `# Notes\n\n${bad}\n\n[go](javascript:window.hacked=1) [other](page.html)\n\n<a href="#" class="btn" style="position:fixed">x</a>\n`);
@@ -109,7 +109,7 @@ const cases = {
       await link(t, name).click();
       await view(t).locator(name === "notes.md" ? ".page h1" : ".text").waitFor();
       if (name !== "notes.md") assert.match(await view(t).locator(".text").innerText(), /hacked=1/);
-      assert.equal(await view(t).locator("iframe, script, img, [onerror], [onload], [href^=javascript], [style*=fixed]").count(), 0, name);
+      assert.equal(await view(t).locator("iframe, script, img, image, [onerror], [onload], [href^=javascript], [style*=fixed]").count(), 0, name);
       if (name === "page.html") await t.shot("html");
       await sleep(150);
       await t.page.keyboard.press("Escape");
@@ -246,14 +246,16 @@ const cases = {
     // Code that takes long to colour.
     t.write("code.md", "```java\n" + "a".repeat(18000) + "\n```\n");
     t.write("lines.md", "- " + "=\n".repeat(49000));
-    await t.say("See marks.md and code.md and lines.md");
+    t.write("table.md", "|a".repeat(5500) + "|\n" + "|-".repeat(5500) + "|\n" + "b\n".repeat(5500));
+    t.write("tags.md", "<b>".repeat(30000));
+    await t.say("See marks.md and code.md and lines.md and table.md and tags.md");
     await link(t, "marks.md").waitFor();
     await t.page.evaluate(() => {
       window.longest = 0;
       let last = performance.now();
       setInterval(() => { const now = performance.now(); window.longest = Math.max(window.longest, now - last); last = now; }, 20);
     });
-    for (const name of ["marks.md", "code.md", "lines.md"]) {
+    for (const name of ["marks.md", "code.md", "lines.md", "table.md", "tags.md"]) {
       await t.page.evaluate(() => { window.longest = 0; });
       await link(t, name).click();
       await view(t).locator(".page, .text").first().waitFor({ timeout: 40000 });
@@ -270,6 +272,18 @@ const cases = {
     await t.say("See deep.md");
     await link(t, "deep.md").click();
     await view(t).locator(".page, .text").first().waitFor();
+  },
+  "messages about a thread do not make a missing name be asked about again": async t => {
+    await t.say("See missing.md");
+    await until("the first question", () => t.asked().length);
+    await sleep(1000);
+    const before = t.asked().length;
+    await t.box.fill("word ".repeat(400));
+    await t.box.press("Enter");
+    await t.page.locator(".reply.writing").waitFor();
+    await sleep(1000);
+    assert.ok(await t.page.locator(".reply.writing").count(), "still writing");
+    assert.equal(t.asked().length, before);
   },
   "a slow answer about the open file is waited for, not asked for again": async t => {
     t.write("a.md", "a\n");

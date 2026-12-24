@@ -18,8 +18,12 @@ test("marks that are not closed yet never show", () => {
   expect(settled("Klar **text** och `kod`.")).toBe("Klar **text** och `kod`.");
 });
 
+/** Every short row is filled up to the width of the first. */
+const table = (n: number) => `${"|a".repeat(n)}|\n${"|-".repeat(n)}|\n${"b\n".repeat(n)}`;
+const WIDE = table(9000);
+
 test("text made to be slow is drawn anyway", () => {
-  for (const part of ["*a_", "_a*b~", "~~a_", "1. ", "- ", ">", "> ", "[", "    a\n***_*", "*a **b **a*~~~\n", "``` \\"]) {
+  for (const part of ["*a_", "_a*b~", "~~a_", "1. ", "- ", ">", "> ", "[", "    a\n***_*", "*a **b **a*~~~\n", "``` \\", WIDE, `${table(300)}\n`]) {
     const text = part.repeat(90_000 / part.length);
     const since = performance.now();
     for (const block of blocks(text)) draw(settled(block));
@@ -31,6 +35,11 @@ test("ordinary marks are drawn in a long text too", () => {
   const line = "Some **bold**, _soft_ and ~~old~~ in snake_case, 2 * 3 * 4.\n";
   const page = draw(line.repeat(1500));
   for (const tag of ["<strong>bold", "<em>soft", "<del>old"]) expect(page.split(tag)).toHaveLength(1501);
+});
+
+test("a large ordinary table is drawn", () => {
+  const page = draw(`|a|b|c|\n|-|-|-|\n${"|1|2|3|\n".repeat(9000)}`);
+  expect(page.split("<tr>")).toHaveLength(9002);
 });
 
 test("what is too deep to draw is shown as it is written", () => {

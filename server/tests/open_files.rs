@@ -490,6 +490,16 @@ async fn common_files_with_keys_are_not_read_before_the_user_says_so() -> Result
         "local.settings.json",
         ".git-credentials.bak",
         "server.key.bak",
+        "server.key.1",
+        "oauth_creds.json",
+        "clientSecret.json",
+        "accessToken.txt",
+        "deploy_key",
+        "myapp-firebase-adminsdk-x.json",
+        ".terraformrc",
+        ".m2/settings.xml",
+        ".config/op/config",
+        "secrets/db.txt",
     ] {
         let file = styr.project.join(name);
         std::fs::create_dir_all(file.parent().context("a folder")?)?;
@@ -604,9 +614,11 @@ async fn nothing_is_told_about_a_file_outside_when_a_folder_is_swapped() -> Resu
 async fn names_through_many_links_do_not_keep_the_server_busy() -> Result<()> {
     let styr = Styr::start().await?;
     std::fs::create_dir(styr.project.join("d"))?;
+    // macOS allows 1024 characters in a link.
+    let turns = if cfg!(target_os = "macos") { 200 } else { 800 };
     // Each link goes in and out of a folder many times before it reaches the next.
     for i in 0..15 {
-        std::os::unix::fs::symlink(format!("{}l{}", "d/../".repeat(800), i + 1), styr.project.join(format!("l{i}")))?;
+        std::os::unix::fs::symlink(format!("{}l{}", "d/../".repeat(turns), i + 1), styr.project.join(format!("l{i}")))?;
     }
     styr.write("l15", "end")?;
     let names: Vec<String> = (0..200).map(|i| format!("{}l0", "./".repeat(i))).collect();
