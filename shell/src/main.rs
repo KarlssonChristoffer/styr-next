@@ -409,6 +409,15 @@ fn invalid_targets_report_errors_in_english() {
     assert_eq!(open_folder("\0".into()).unwrap_err(), "Styr could not find the folder.");
 }
 
+#[test]
+fn tauri_defaults_reviewed_for_the_linked_version() {
+    assert_eq!(
+        tauri::VERSION,
+        "2.12.5",
+        "Check Tauri's default features against shell/Cargo.toml and tests/package.test.mjs before updating the reviewed version. Only compression should be omitted."
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn isolated_windows_are_invisible_to_default_start_and_quit() {
