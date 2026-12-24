@@ -38,6 +38,7 @@ function update(id: string, { text, images }: Content) {
 }
 
 // A conflict copy stays in this tab, outside the sendable draft and the outbox.
+export const unavailable = $state<Record<string, string>>({});
 export const localCopies = $state<Record<string, Content & { missing?: boolean }>>({});
 const copyKey = (id: string) => prefix + "copy:" + id;
 
@@ -108,7 +109,7 @@ export function dismissIncomplete(id: string) {
   try {
     const key = prefix + id;
     const raw = sessionStorage.getItem(key);
-    if (raw) forgetCheckpoint(key);
+    if (raw && (JSON.parse(raw).incomplete || JSON.parse(raw).picturePin)) forgetCheckpoint(key);
   } catch {
     // The session store may be unavailable.
   }
@@ -193,8 +194,9 @@ function resumeEdits() {
   for (const key of keys) {
     if (!key.startsWith(prefix)) continue;
     const id = key.slice(prefix.length);
+    let raw;
     try {
-      const raw = sessionStorage.getItem(key);
+      raw = sessionStorage.getItem(key);
       if (!raw || !id || Object.hasOwn(Object.prototype, id)) continue;
       if (id.startsWith("copy:")) {
         const copy = unpack(raw);
@@ -218,8 +220,8 @@ function resumeEdits() {
         edits.set(id, draft);
       }
     } catch (error) {
-      if (error instanceof MissingPicture) {
-        const { text } = JSON.parse(sessionStorage.getItem(key)!);
+      if (error instanceof MissingPicture && raw) {
+        const { text } = JSON.parse(raw);
         if (typeof text !== "string") continue;
         if (id.startsWith("copy:")) {
           const thread = id.slice(5);
@@ -244,8 +246,9 @@ export async function openDrafts(token: string) {
     if (!key.startsWith(prefix)) continue;
     const id = key.slice(prefix.length);
     if (!id || id.startsWith("picture-pin:") || Object.hasOwn(Object.prototype, id)) continue;
+    let raw;
     try {
-      const raw = localStorage.getItem(key);
+      raw = localStorage.getItem(key);
       if (!raw) continue;
       const data: Saved = unpack(raw);
       if (!valid(data) || !Array.isArray(data.pending) || !data.pending.every(p => valid(p) && typeof p.uuid === "string")) continue;
@@ -258,7 +261,11 @@ export async function openDrafts(token: string) {
       if (id === "new" && typeof data.attempt?.uuid === "string" && typeof data.attempt.digest === "string") attempt = data.attempt;
       update(id, data.creating ? prepend(data.creating, data) : data);
       if (data.pending.length) pending.set(id, data.pending);
-    } catch {
+    } catch (error) {
+      if (error instanceof MissingPicture && raw) {
+        const data = JSON.parse(raw);
+        unavailable[id] = [data.creating?.text, data.text].filter(t => typeof t === "string").join("\n");
+      }
       // A damaged record must not prevent other threads opening or be silently overwritten.
     }
   }

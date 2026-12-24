@@ -763,6 +763,21 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
       await box(a).waitFor();
       assert.equal(await box(a).inputValue(), "other version");
       assert.equal(await a.locator(".composer .recovery").count(), 0);
+      assert.equal(await a.evaluate(() => Object.keys(localStorage).some(k => k.includes(":picture-pin:"))), false);
+      // The shared draft itself can also contain a reference that no longer resolves.
+      await a.evaluate(id => {
+        const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
+        const draft = JSON.parse(localStorage[key]);
+        draft.images = [{ media: "image/gif", data: { picture: crypto.randomUUID() } }];
+        localStorage.setItem(key, JSON.stringify(draft));
+      }, id);
+      await a.reload();
+      await box(a).waitFor();
+      const alert = a.locator(".composer .recovery");
+      assert.match(await alert.innerText(), /image.*unavailable/i);
+      assert.match(await alert.innerText(), /other version/);
+      assert(await a.locator("main button.send").isDisabled());
+      assert.equal(posts, 0);
       return;
     }
     if (scenario === "quota") {
@@ -1315,7 +1330,11 @@ async function runEngine(name, engine) {
       if (process.argv.includes("--outbox")) return compareServers(home, server, cwd);
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
-        if (process.argv.includes("--tab-pictures")) return await competingDrafts(browser, server, cwd, "large-copy");
+        if (process.argv.includes("--tab-pictures")) {
+          await competingDrafts(browser, server, cwd, "large-copy");
+          console.log(name, "tab picture recovery passed");
+          return;
+        }
         if (process.argv.includes("--large")) return await largeFollowups(browser, server, cwd);
         if (process.argv.includes("--revision")) {
           console.log("Loopback ports", new URL(origin).port, new URL(windowOrigin).port);
