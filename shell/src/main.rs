@@ -105,26 +105,52 @@ fn start() -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| format!("Styr could not start the server ({}). {e}", program.display()))
 }
 
+// Serialize cold starts across windows. Only the launcher holding this handle may
+// clear or interpret error.txt. The server's lifetime lock stays independent.
+fn server_port(dir: &Path) -> Result<u16, String> {
+    if let Some(port) = running(dir) {
+        return Ok(port);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("Styr could not create its data folder. {e}"))?;
+    let guard = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("startup.lock"))
+        .map_err(|e| format!("Styr could not open its startup lock. {e}"))?;
+    let began = Instant::now();
+    let timeout = Duration::from_secs(15);
+    let poll = Duration::from_millis(50);
+    loop {
+        match guard.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < timeout => std::thread::sleep(poll),
+            Err(std::fs::TryLockError::WouldBlock) => return Err("Another Styr window is still starting the server.".into()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("Styr could not lock its startup file. {e}")),
+        }
+    }
+    if let Some(port) = running(dir) {
+        return Ok(port);
+    }
+    std::fs::remove_file(dir.join("error.txt")).ok();
+    start()?;
+    while began.elapsed() < timeout {
+        std::thread::sleep(poll);
+        if let Some(port) = running(dir) {
+            return Ok(port);
+        }
+        if let Ok(why) = std::fs::read_to_string(dir.join("error.txt")) {
+            return Err(format!("The Styr server did not start. {why}"));
+        }
+    }
+    Err("The Styr server is not responding.".into())
+}
+
 /// Where the server is and the key to it. Starts it first when it is not running.
 #[tauri::command(async)]
 fn server() -> Result<serde_json::Value, String> {
     let dir = home();
-    let mut port = running(&dir);
-    if port.is_none() {
-        std::fs::remove_file(dir.join("error.txt")).ok();
-        start()?;
-        let began = Instant::now();
-        while port.is_none() && began.elapsed() < Duration::from_secs(15) {
-            std::thread::sleep(Duration::from_millis(50));
-            port = running(&dir);
-            if port.is_none()
-                && let Ok(why) = std::fs::read_to_string(dir.join("error.txt"))
-            {
-                return Err(format!("The Styr server did not start. {why}"));
-            }
-        }
-    }
-    let port = port.ok_or("The Styr server is not responding.")?;
+    let port = server_port(&dir)?;
     let token = std::fs::read_to_string(dir.join("token")).map_err(|e| format!("Styr could not read the server key. {e}"))?;
     Ok(serde_json::json!({ "port": port, "token": token.trim() }))
 }
