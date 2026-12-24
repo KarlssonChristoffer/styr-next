@@ -30,7 +30,7 @@
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class={["reply", { writing: !done }]} onclick={click} {@attach ended && links(said)}>
+<div data-find class={["reply", { writing: !done }]} onclick={click} {@attach ended && links(said)}>
   {#each parts as part, i (i)}
     <!-- Derived values, so that a new word makes safe HTML of its own block only and not of all before it. -->
     {const whole = $derived(ended || i < parts.length - 1)}

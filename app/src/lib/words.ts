@@ -144,6 +144,16 @@ export function silent(t: ToolItem, leave = ""): string {
   return t.status === "failed" ? "Failed. No output." : "Done. No output.";
 }
 
+/** What a tool was asked for, without the names of fields. */
+export function asked(t: ToolItem, cwd: string): string {
+  const i = t.input ?? {};
+  const known = [inside(i.file_path ?? i.notebook_path ?? "", cwd), i.pattern && `Searched for: ${i.pattern}`, i.path && `Path: ${i.path}`, i.query, i.url, i.prompt, i.skill].filter(Boolean);
+  return known.length ? known.join("\n") : Object.values(i).map((v) => (typeof v === "string" ? v : JSON.stringify(v))).join("\n");
+}
+
+/** What it printed. Claude Code writes a line of its own when it is stopped; the row says it already. */
+export const printed = (t: ToolItem) => (t.status === "stopped" && t.output.length < 200 ? "" : t.output);
+
 /** From when to when the user may have been waited for. Nothing says when a question was answered, only when its tool ended. */
 export function waits(items: Item[]): [number, number][] {
   const ends = new Map(items.flatMap((i) => (i.kind === "tool" ? [[i.tool_id, i.ended ?? Infinity] as const] : [])));
@@ -281,6 +291,12 @@ function attempted(a: AskItem): string {
   if (choice === "allow") return a.what === "plan" ? " You chose “Run plan”." : " You chose “Allow once”.";
   if (choice === "deny") return a.what === "plan" ? " You chose “Reject plan”." : " You chose “Deny”.";
   return choice === "allow_thread" ? " You chose “Allow in this thread”." : "";
+}
+
+/** The user's answer to one of several questions, with who said it. */
+export function replied(a: AskItem, question: string): string {
+  const said = a.answer?.answers?.[question];
+  return said ? `${a.status === "gone" ? "Your answer" : "You replied"} ${said}` : "";
 }
 
 /** What an answered question left behind, in one line. `alone` when no tool row says what it was about. */

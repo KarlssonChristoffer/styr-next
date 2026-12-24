@@ -1,0 +1,572 @@
+// Finds words in an open thread as a user does, in the built window against a private loopback styrd and fake_claude.
+// Scratch data only. Needs `cargo build -p styrd`, the built app, Node 22.13 or later (node:sqlite) and playwright-core on
+// NODE_PATH. Leave ENGINE unset for all three browsers or choose chrome, webkit or firefox. Give a case's name to run only
+// that. SHOTS is a file prefix for screenshots.
+//
+// The last case times the search in 10,000 messages while an agent writes, and fails above LIMITS.
+const { chromium, firefox, webkit } = require("playwright-core");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const { DatabaseSync } = require("node:sqlite");
+const { setTimeout: sleep } = require("node:timers/promises");
+
+const engines = { chrome: chromium, webkit, firefox };
+const chosen = process.env.ENGINE === undefined ? Object.keys(engines) : [process.env.ENGINE];
+if (chosen.some(name => !engines[name]) || process.argv.length > 3) {
+  console.error("Usage: node tests/find-in-thread.test.cjs [case]\nENGINE must be chrome, webkit or firefox when set.");
+  process.exit(2);
+}
+const bin = path.resolve(process.env.CARGO_TARGET_DIR || "target", "debug");
+const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe" : ""));
+const dist = path.resolve(process.env.APP_DIST || "app/dist");
+const MESSAGES = 10_000;
+/** Milliseconds. A few times the slowest seen, so a slow computer passes and a search that holds up the window does not. */
+const LIMITS = { firstCount: 4000, step: 1500, pause: 200 };
+let windowOrigin;
+
+async function until(what, get, ok = Boolean, ms = 9000) {
+  let got;
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(25)) if (ok(got = await get())) return got;
+  throw Error(`Timed out: ${what}. Last: ${JSON.stringify(got)?.slice(0, 200)}`);
+}
+
+// ---- What the threads hold ----
+
+const user = text => ({ kind: "user", uuid: crypto.randomUUID(), text, images: [], status: "read" });
+const reply = text => ({ kind: "text", text, done: true });
+let tools = 0;
+const tool = (name, input, output, more) => ({ kind: "tool", tool_id: "t" + ++tools, name, input, output, status: "ok", ended: 2, inside: null, steps: 0, images: [], ...more });
+const ask = (what, input, answer, status = "allowed") => ({ kind: "ask", request: "r" + ++tools, tool_id: null, what, tool: "X", input, rules: [], reason: null, status, answer });
+const done = { kind: "turn", ms: 2000, result: "done", error: null };
+const filler = n => Array.from({ length: n }, (_, i) => i % 2 ? reply(`Reply ${i} about nothing much.\n\nWith a second paragraph.`) : user(`Message ${i} about nothing much.`));
+const long = word => Array.from({ length: 60 }, (_, i) => i === 45 ? `line with ${word}` : `line ${i}`).join("\n");
+
+/** As much as an ordinary reply. */
+const body = "\n\nThis part has **some** words with `code` in them and [a link](https://part.example/page) too.".repeat(6);
+
+const seeds = {
+  big: Array.from({ length: MESSAGES }, (_, n) => n === 0 ? user("Start here: zebrafirst") : n === 4001 ? reply("The **zebra** middle is `quagga` land") :
+    n % 2 ? reply(`Reply ${n}: the **lantern** is checked, see \`src/part-${n % 97}.ts\`.\n\n- one thing changed\n- the tests pass${body}`) : user(`Message ${n}: please check the lantern.`)),
+  steps: [...filler(30), user("first giraffe"), ...filler(30), reply("a Giraffe and a **gir**affe"), ...filler(30), reply("last [giraffe](http://giraffe.example)"), ...filler(30)],
+  folded: [...filler(20),
+    tool("Bash", { command: "cat okapi.txt" }, "nothing"), tool("Bash", { command: "ls", description: "List it" }, long("tapir")), tool("Read", { file_path: "C:\\proj\\a.ts" }, "x"), reply("After the steps."),
+    ...filler(10), tool("Edit", { file_path: "C:\\proj\\b.ts", old_string: "a", new_string: "a\nconst tapir = 1;" }, "ok"), reply("Edited."),
+    ...filler(10), user(long("tapir")), ...filler(10), ask("plan", { plan: long("tapir").replaceAll("\n", "\n\n") }, { choice: "allow", message: null, answers: null }), ...filler(10),
+    { kind: "turn", ms: 5, result: "failed", error: "API Error: 529 tapir" }, { kind: "note", text: "note ".repeat(300) + "tapir" }, ...filler(20)],
+  letters: [user("ÅNGSTRÖM på ön"), reply("Vi mäter i **ångs**tröm."), done, ...filler(4)],
+};
+
+function seed(home) {
+  const db = new DatabaseSync(path.join(home, "styr.db"));
+  const threads = db.prepare("INSERT INTO threads (id, data) VALUES (?, ?)"), items = db.prepare("INSERT INTO items (thread, data) VALUES (?, ?)");
+  db.exec("BEGIN");
+  for (const [id, list] of Object.entries(seeds)) {
+    threads.run(id, JSON.stringify({ id, title: "Thread " + id, cwd: home, copy: false, model: null, mode: null, model_now: null, mode_now: null, session: null,
+      state: "idle", activity: null, created: 1, updated: 1, archived: false, unread: false, branch: null, pr: null }));
+    list.forEach((item, n) => items.run(id, JSON.stringify({ id: 0, ts: n + 1, ...item })));
+  }
+  db.exec("COMMIT");
+  db.close();
+}
+
+// ---- One window ----
+
+async function open(browser, server, id, { width = 1100, height = 720, scale = 1 } = {}) {
+  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: scale });
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  const t = { page, context, id, acts: [], errors: [], api: server.api };
+  // Firefox reports one from its own empty page, before the window has loaded.
+  page.on("pageerror", e => page.url() === "about:blank" || t.errors.push(e.message));
+  page.on("request", r => {
+    const what = r.method() !== "GET" && new URL(r.url()).pathname.match(/\/(stop|answer|send|withdraw)$/)?.[1];
+    if (what) t.acts.push(what);
+  });
+  await page.addInitScript(id => { localStorage.open = id; }, id);
+  await page.goto(`${windowOrigin}/#port=${server.port}&token=${server.token}`);
+  t.box = page.locator("main .composer textarea");
+  t.view = page.locator("main .view");
+  t.dialog = page.getByRole("dialog", { name: "Find in thread" });
+  t.field = t.dialog.getByRole("textbox", { name: "Find in thread" });
+  t.count = () => t.dialog.locator("[data-count]").innerText();
+  t.counts = text => until(`count ${text}`, t.count, got => got === text);
+  t.told = () => t.dialog.getByRole("status").innerText();
+  t.settle = () => page.evaluate(() => new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok))));
+  t.top = () => t.view.evaluate(v => v.scrollTop);
+  t.focus = () => page.evaluate(() => document.activeElement.getAttribute("aria-label") ?? document.activeElement.tagName);
+  t.rows = () => page.locator("main .view .row").count();
+  t.find = async words => { await page.keyboard.press("Control+f"); await t.field.fill(words); };
+  /** The marked match: its words, the row it is in, and whether all of it can be seen. */
+  t.here = () => page.evaluate(() => {
+    const [range] = CSS.highlights.get("here") ?? [];
+    if (!range?.startContainer.isConnected) return null;
+    const box = range.getBoundingClientRect(), x = box.x + box.width / 2, y = box.y + box.height / 2;
+    const seen = document.elementFromPoint(x, y);
+    return { text: range.toString(), row: range.startContainer.parentElement.closest(".row")?.innerText.slice(0, 60), y: Math.round(box.y),
+      seen: box.height > 0 && !!seen?.closest(".view") && range.commonAncestorContainer.parentElement.closest(".row").contains(seen) };
+  });
+  t.lands = async (text, row) => {
+    const here = await until(`${text} is in sight`, t.here, h => h?.seen && h.text.toLowerCase() === text.toLowerCase() && (!row || h.row.includes(row)));
+    await t.settle();
+    return here;
+  };
+  await until("the thread shows", () => page.locator("main .view .row").count());
+  await until("ready", () => page.locator("main .talk:not([inert])").count());
+  await t.settle();
+  return t;
+}
+
+// ---- Cases ----
+
+const cases = {
+  "a match far back is found, and Escape returns to the same place": ["big", async t => {
+    await t.box.fill("my draft");
+    await t.box.evaluate(el => el.setSelectionRange(2, 4));
+    await t.view.evaluate(v => { v.scrollTop -= 700; });
+    await t.settle();
+    const before = [await t.top(), await t.rows()];
+    await t.find("zebrafirst");
+    await t.counts("1 of 1");
+    await t.lands("zebrafirst", "Start here");
+    assert(await t.rows() < 400, "only a part of the thread is drawn: " + await t.rows());
+    assert.equal(await t.focus(), "Find in thread");
+    await t.page.keyboard.press("Escape");
+    await t.settle();
+    assert.equal(await t.dialog.count(), 0);
+    assert.deepEqual([await t.top(), await t.rows()], before);
+    assert.equal(await t.focus(), "Message");
+    assert.deepEqual(await t.box.evaluate(el => [el.value, el.selectionStart, el.selectionEnd]), ["my draft", 2, 4]);
+    assert.equal(await t.page.evaluate(() => CSS.highlights.size), 0);
+    assert.deepEqual(t.acts, []);
+  }],
+  "Enter, Shift+Enter, F3 and the buttons step through every match": ["steps", async t => {
+    await t.find("GIRAFFE");
+    await t.counts("4 of 4");
+    assert.equal((await t.lands("giraffe", "last")).text, "giraffe");
+    await t.page.keyboard.press("Enter");
+    await t.counts("1 of 4");
+    await t.lands("giraffe", "first");
+    await t.shot("steps");
+    await t.page.keyboard.press("F3");
+    await t.counts("2 of 4");
+    assert.equal((await t.lands("giraffe", "a Giraffe")).text, "Giraffe");
+    await t.dialog.getByRole("button", { name: "Next match" }).click();
+    await t.counts("3 of 4");
+    // The letters are on both sides of a mark for bold.
+    await until("across bold", t.here, h => h?.text === "giraffe");
+    await t.page.keyboard.press("Shift+F3");
+    await t.counts("2 of 4");
+    await t.page.keyboard.press("Shift+Enter");
+    await t.dialog.getByRole("button", { name: "Previous match" }).click();
+    await t.counts("4 of 4");
+    await t.field.fill("no such words");
+    await t.counts("No matches");
+    assert.equal(await t.here(), null);
+    await t.field.fill("");
+    await t.counts("");
+  }],
+  "marking changes no element on the page": ["steps", async t => {
+    const page = () => t.view.evaluate(v => v.querySelector(".inner").innerHTML);
+    const before = await page();
+    await t.find("nothing much");
+    await t.lands("nothing much");
+    assert(await t.page.evaluate(() => CSS.highlights.get("found").size) > 2);
+    assert.equal(await page(), before);
+  }],
+  "matches in folded groups open them, and they fold again": ["folded", async t => {
+    const opened = () => t.page.locator("main .view [aria-expanded=true]").count();
+    await t.find("tapir");
+    await t.counts("6 of 6");
+    await t.lands("tapir", "note");
+    const at = async (n, row, open) => {
+      await t.counts(`${n} of 6`);
+      await t.lands("tapir", row);
+      assert.equal(await opened(), open, "opened at " + n);
+    };
+    await t.page.keyboard.press("Enter");
+    // The group and the command in it.
+    await at(1, "", 2);
+    await t.page.keyboard.press("Enter");
+    await t.shot("folded");
+    await at(2, "Edited b.ts", 1);
+    await t.shot("edited");
+    await t.page.keyboard.press("Enter");
+    await at(3, "line 0", 0);
+    await t.page.getByRole("button", { name: "Show less" }).waitFor();
+    await t.page.keyboard.press("Enter");
+    await at(4, "plan", 1);
+    assert.equal(await t.page.getByRole("button", { name: "Show less" }).count(), 0);
+    await t.page.keyboard.press("Enter");
+    await at(5, "Claude is overloaded", 0);
+    await t.field.fill("cat okapi");
+    await t.counts("1 of 1");
+    await t.lands("cat okapi");
+    assert.equal(await opened(), 2);
+    // The user can still fold what the search opened.
+    await t.page.locator("main .view .sum[aria-expanded=true]").click();
+    assert.equal(await opened(), 0);
+    await t.page.keyboard.press("F3");
+    await t.lands("cat okapi");
+    await t.field.focus();
+    await t.page.keyboard.press("Escape");
+    await until("all folded", opened, n => n === 0);
+  }],
+  "Å, Ä and Ö in either case, and across bold": ["letters", async t => {
+    await t.find("Ångström");
+    await t.counts("1 of 2");
+    assert.equal((await t.lands("ångström")).text, "ÅNGSTRÖM");
+    await t.page.keyboard.press("Enter");
+    await t.counts("2 of 2");
+    assert.equal((await t.lands("ångström")).text, "ångström");
+    // Only the start of a word, and no page address or mark.
+    await t.field.fill("angstrom");
+    await t.counts("No matches");
+    await t.field.fill("**");
+    await t.counts("No matches");
+  }],
+  "a thread opened from the list search lands on the match": ["letters", async t => {
+    const search = t.page.locator("nav .search input");
+    const goes = async (words, thread, row) => {
+      await search.fill(words);
+      await t.page.locator("nav .thread").filter({ hasText: "Thread " + thread }).click();
+      await until("the match is in sight", () => t.page.evaluate(() => {
+        const [hit] = CSS.highlights.get("hit") ?? [];
+        const box = hit?.startContainer.isConnected && hit.getBoundingClientRect(), view = document.querySelector("main .view").getBoundingClientRect();
+        return box && box.height > 0 && box.top >= view.top && box.bottom <= view.bottom && hit.startContainer.parentElement.closest(".row").innerText;
+      }), text => text && text.includes(row));
+    };
+    await goes("zebrafirst", "big", "Start here");
+    assert(await t.rows() < 400, "only a part of the thread is drawn: " + await t.rows());
+    // The rest of the thread is still within reach.
+    await t.view.evaluate(v => { v.scrollTop = v.scrollHeight; });
+    const rows = await t.rows();
+    await t.page.getByRole("button", { name: "Show later messages" }).click();
+    await until("later messages", t.rows, n => n > rows);
+    await t.page.getByRole("button", { name: "Jump to bottom" }).click();
+    await t.page.locator("main .view .row").filter({ hasText: `Reply ${MESSAGES - 1}:` }).waitFor();
+    await until("the end", () => t.view.evaluate(v => v.scrollHeight - v.scrollTop - v.clientHeight), n => n < 2);
+    // Inside a long message that is cut short.
+    await goes("line with tapir", "folded", "line with tapir");
+  }],
+  "leaving the thread keeps the place, and the box closes": ["steps", async t => {
+    await t.find("first giraffe");
+    const { y } = await t.lands("first giraffe");
+    await t.page.locator("nav .thread").filter({ hasText: "Thread letters" }).click();
+    await t.page.getByText("ÅNGSTRÖM på ön").waitFor();
+    assert.equal(await t.dialog.count(), 0);
+    await t.page.locator("nav .thread").filter({ hasText: "Thread steps" }).click();
+    const row = t.page.locator("main .view .row").filter({ hasText: "first giraffe" });
+    await row.waitFor();
+    await t.settle();
+    assert(Math.abs((await row.locator("p").boundingBox()).y - y) < 60, "the row is where it was");
+    // The same in an early part of a long thread, which is still not drawn whole.
+    await t.page.locator("nav .thread").filter({ hasText: "Thread big" }).click();
+    await t.page.locator("main .view .row").filter({ hasText: `Reply ${MESSAGES - 1}:` }).waitFor();
+    await t.find("zebrafirst");
+    await t.lands("zebrafirst");
+    await t.page.locator("nav .thread").filter({ hasText: "Thread letters" }).click();
+    await t.page.getByText("ÅNGSTRÖM på ön").waitFor();
+    await t.page.locator("nav .thread").filter({ hasText: "Thread big" }).click();
+    await until("the first message", () => t.page.getByText("zebrafirst").evaluate(el => el.getBoundingClientRect().bottom > el.closest(".view").getBoundingClientRect().top));
+    assert(await t.rows() < 400);
+  }],
+  "Close stays at the match": ["big", async t => {
+    await t.find("quagga");
+    await t.counts("1 of 1");
+    const { y } = await t.lands("quagga");
+    await t.dialog.getByRole("button", { name: "Close" }).click();
+    await t.settle();
+    const box = await t.page.locator("main .view code", { hasText: "quagga" }).boundingBox();
+    assert(Math.abs(box.y - y) < 8, `the words stay still: ${y} to ${box.y}`);
+    assert.equal(await t.focus(), "Message");
+    // The words are kept for the next time.
+    await t.page.keyboard.press("F3");
+    assert.equal(await t.field.inputValue(), "quagga");
+  }],
+  "nothing in the find box answers a permission or stops the agent": ["ask", async t => {
+    await t.page.locator("main .ask").waitFor();
+    // Clicks and answers count only once the request has been on the screen for a moment.
+    await sleep(500);
+    await t.page.keyboard.press("Control+f");
+    const open = async () => (await t.api("threads/" + t.id)).items.filter(i => i.kind === "ask" && i.status === "open").length;
+    for (const key of ["1", "Enter", "2", "Enter", "Enter", "3", "Enter", "ArrowDown", "Enter", " ", "Enter"]) await t.page.keyboard.press(key);
+    assert.equal(await t.field.inputValue(), "123 ");
+    await t.field.fill("lov");
+    await t.counts("1 of 1");
+    for (const name of ["Previous match", "Next match", "Close"]) {
+      const button = t.dialog.getByRole("button", { name });
+      await button.focus();
+      for (const key of ["1", "2", "a"]) await t.page.keyboard.press(key);
+      assert.equal(await t.page.locator("main .ask button.at, main .ask button.mark").count(), 0);
+      if (name !== "Close") await t.page.keyboard.press("Enter");
+      assert.equal(await t.dialog.count(), 1);
+    }
+    assert.equal(await t.box.inputValue(), "");
+    await t.field.focus();
+    // A held Escape closes the box and nothing more.
+    for (let i = 0; i < 4; i++) await t.page.keyboard.down("Escape");
+    await t.page.keyboard.up("Escape");
+    await sleep(300);
+    assert.equal(await t.dialog.count(), 0);
+    assert.deepEqual(t.acts, []);
+    assert.equal(await open(), 1);
+    // Clicking in the thread leaves the box open. Escape there is still about the box.
+    await t.find("lov");
+    await t.counts("1 of 1");
+    await t.page.locator("main .view .row").first().click({ position: { x: 2, y: 2 } });
+    await t.page.keyboard.press("Escape");
+    assert.equal(await t.dialog.count(), 0);
+    await sleep(200);
+    assert.deepEqual(t.acts, []);
+    // The next one has its ordinary meaning, and so has one in the message box.
+    await t.page.keyboard.press("Control+f");
+    await t.box.focus();
+    await t.page.keyboard.press("Escape");
+    await until("the agent is stopped", () => t.acts.join(), got => got === "stop");
+  }],
+  "other keys keep their meaning in the find box": ["letters", async t => {
+    await t.find("ön");
+    await t.counts("1 of 1");
+    await t.page.keyboard.press("Control+k");
+    assert.equal(await t.focus(), "Search threads");
+    await t.page.keyboard.press("Control+f");
+    assert.equal(await t.focus(), "Find in thread");
+    assert.equal(await t.page.evaluate(() => getSelection().toString() || document.activeElement.value.slice(document.activeElement.selectionStart, document.activeElement.selectionEnd)), "ön");
+    await t.page.keyboard.press("Control+n");
+    await t.page.getByRole("button", { name: "Choose folder" }).waitFor();
+    assert.equal(await t.dialog.count(), 0);
+  }],
+  "new text moves neither the reader nor the match": ["write", async t => {
+    const size = () => t.page.locator("main .view .answer").last().innerText().then(s => s.length);
+    await t.box.fill("lång okapi");
+    await until("can send", () => t.page.locator("main .composer .send").isEnabled());
+    await t.box.press("Enter");
+    await until("it writes", () => t.page.locator("main .view .writing").count());
+    await until("some text", size, n => n > 150);
+    // At the end, with the box open and nothing to look for yet.
+    await t.page.keyboard.press("Control+f");
+    await t.settle();
+    let [top, length] = [await t.top(), await size()];
+    await until("more text", size, n => n > length + 150);
+    assert.equal(await t.top(), top);
+    await t.field.fill("okapi");
+    const { y } = await t.lands("okapi");
+    const [n] = (await t.count()).split(" of ");
+    length = await size();
+    await until("more text", size, n => n > length + 200);
+    const after = await t.here();
+    assert.equal(after.y, y);
+    assert.equal((await t.count()).split(" of ")[0], n);
+    // What it wrote meanwhile is found as well.
+    const word = "stycke";
+    await t.field.fill(word);
+    const total = async () => Number((await t.count()).split(" of ")[1] ?? 0);
+    const first = await until("matches", total);
+    await until("new matches", total, now => now > first);
+    await t.page.keyboard.press("Escape");
+    // Back to following the end.
+    await until("the end", () => t.view.evaluate(v => v.scrollHeight - v.scrollTop - v.clientHeight), n => n < 2);
+    length = await size();
+    await until("more text", size, n => n > length + 100);
+    await t.settle();
+    assert(await t.view.evaluate(v => v.scrollHeight - v.scrollTop - v.clientHeight) < 48);
+    // Sending goes to the end and follows. The next step reads in peace again.
+    await t.page.keyboard.press("Control+f");
+    await t.box.fill("okapi again");
+    await t.box.press("Enter");
+    await t.page.locator("main .view .mine p", { hasText: "okapi again" }).waitFor();
+    await t.field.fill("okapi");
+    await t.counts("2 of 2");
+    await t.page.keyboard.press("Enter");
+    await t.counts("1 of 2");
+    const still = await t.lands("okapi");
+    await sleep(700);
+    assert.equal((await t.here()).y, still.y);
+    assert.deepEqual(t.acts, ["send", "send"]);
+  }],
+  "a screen reader is told the place and the line": ["steps", async t => {
+    await t.find("giraffe");
+    await t.counts("4 of 4");
+    await until("told", t.told, s => s === "Match 4 of 4. Agent: last giraffe");
+    await t.page.keyboard.press("Enter");
+    await until("told", t.told, s => s === "Match 1 of 4. You: first giraffe");
+    await t.field.fill("no such words");
+    await until("told", t.told, s => s === "No matches");
+    // With the keyboard only: from the field through the buttons and back.
+    const names = [];
+    await t.field.fill("giraffe");
+    await t.field.focus();
+    for (let i = 0; i < 3; i++) { await t.page.keyboard.press("Tab"); names.push(await t.focus()); }
+    assert.deepEqual(names, ["Previous match", "Next match", "Close and stay here"]);
+  }],
+};
+
+for (const [name, size] of Object.entries({ "narrow": { width: 380, height: 700 }, "200 % zoom of the smallest": { width: 380, height: 240, scale: 2 }, "200 % zoom": { width: 640, height: 400, scale: 2 } })) {
+  cases[`everything fits: ${name}`] = ["ask", async t => {
+    await t.page.locator("main .ask").waitFor();
+    await t.find("lov");
+    await t.counts("1 of 1");
+    await t.lands("lov");
+    const edge = t.page.viewportSize();
+    for (const part of [t.field, ...["Previous match", "Next match", "Close"].map(name => t.dialog.getByRole("button", { name }))]) {
+      const b = await part.boundingBox();
+      assert(b.x >= 0 && b.y >= 0 && b.x + b.width <= edge.width && b.y + b.height <= edge.height, JSON.stringify(b));
+      if (part !== t.field) assert(b.width >= 24 && b.height >= 24, JSON.stringify(b));
+    }
+    assert(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await t.shot(name.replace(/\W+/g, "-"));
+    await t.page.keyboard.press("Escape");
+    assert.equal(await t.focus(), "Message");
+    assert.deepEqual(t.acts, []);
+  }, size];
+}
+
+const timed = "10,000 messages while an agent writes";
+cases[timed] = ["big", async t => {
+  const { page } = t;
+  await t.box.fill("lång");
+  await until("can send", () => page.locator("main .composer .send").isEnabled());
+  await t.box.press("Enter");
+  await until("it writes", () => page.locator("main .view .writing").count());
+  // The longest time between two frames, and how much the agent wrote meanwhile.
+  const watch = ms => page.evaluate(async ms => {
+    const last = () => [...document.querySelectorAll("main .view .answer")].at(-1).textContent.length;
+    const [began, from] = [performance.now(), last()];
+    const gaps = [];
+    for (let at = began; at - began < ms;) {
+      const now = await new Promise(requestAnimationFrame);
+      gaps.push(now - at);
+      at = now;
+    }
+    gaps.sort((a, b) => b - a);
+    return { longest: Math.round(gaps[0]), frames: gaps.length, wrote: last() - from };
+  }, ms);
+  const time = async act => { const from = performance.now(); await act(); return Math.round(performance.now() - from); };
+  const plain = await watch(2000);
+  await page.keyboard.press("Control+f");
+  const watching = watch(2000);
+  let firstMatch;
+  const firstCount = await time(async () => {
+    firstMatch = await time(async () => { await t.field.fill("lantern"); await t.lands("lantern"); });
+    await until("a count", t.count, s => / of 9,99/.test(s));
+  });
+  const searching = await watching;
+  const open = await watch(2000);
+  const far = await time(async () => { await t.field.fill("zebrafirst"); await t.lands("zebrafirst"); });
+  const next = [];
+  await t.field.fill("lantern");
+  await until("a count", t.count, s => / of 9,99/.test(s));
+  for (let i = 0; i < 10; i++) {
+    const before = await t.count();
+    next.push(await time(async () => { await page.keyboard.press("Enter"); await until("a step", t.count, s => s !== before); }));
+  }
+  const broad = await time(async () => { await t.field.fill("e"); await until("a count", t.count, s => Number(s.split(" of ")[1]?.replace(",", "")) > 20_000); });
+  const step = Math.max(far, ...next);
+  console.log("     " + JSON.stringify({ plain, firstMatch, firstCount, searching, open, far, next: [...next].sort((a, b) => a - b)[5], broad }));
+  for (const w of [plain, searching, open]) assert(w.wrote > 100, "the agent writes during the measurement");
+  assert(firstCount < LIMITS.firstCount, `first count ${firstCount} ms`);
+  assert(firstMatch < LIMITS.step, `first match ${firstMatch} ms`);
+  assert(broad < LIMITS.firstCount, `one letter ${broad} ms`);
+  assert(step < LIMITS.step, `step ${step} ms`);
+  for (const w of [searching, open]) assert(w.longest < Math.max(LIMITS.pause, plain.longest * 2), `the window stood still for ${w.longest} ms`);
+  await page.keyboard.press("Escape");
+}];
+
+// ---- Running them ----
+
+async function run(browser, engine, server, name) {
+  const [kind, test, size] = cases[name];
+  let t, failed;
+  try {
+    let id = kind;
+    if (!seeds[kind]) {
+      const cwd = fs.mkdtempSync(path.join(server.home, "project-"));
+      await server.api("trust", { cwd });
+      ({ id } = await server.api("threads", { cwd, text: kind === "ask" ? "lov" : "hej", images: [], uuid: crypto.randomUUID() }));
+      const state = kind === "ask" ? "needs_you" : "idle";
+      await until(state, async () => (await server.api("threads/" + id)).items.some(i => kind === "ask" ? i.kind === "ask" : i.kind === "turn"));
+    }
+    t = await open(browser, server, id, size);
+    t.shot = what => process.env.SHOTS && t.page.screenshot({ path: `${process.env.SHOTS}${engine}-${what}.png` });
+    await test(t);
+    assert.deepEqual(t.errors, []);
+  } catch (e) {
+    failed = `${name}: ${e.message}`;
+    await t?.shot("failed-" + name.replace(/\W+/g, "-"))?.catch(() => {});
+  }
+  await t?.context.close();
+  console.log(failed ? "FAIL " + failed : "ok   " + name);
+  return failed;
+}
+
+async function check(engine, names) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "styr-find-"));
+  let child, exited, browser;
+  const server = { home };
+  const start = async () => {
+    fs.rmSync(path.join(home, "port"), { force: true });
+    child = spawn(exe("styrd"), [], { stdio: "ignore", windowsHide: true, env: { ...process.env, HOME: home, USERPROFILE: home,
+      STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: "12" } });
+    exited = new Promise((ok, no) => { child.once("exit", ok); child.once("error", no); });
+    exited.catch(() => {});
+    server.port = await until("styrd starts", () => fs.existsSync(path.join(home, "port")) && fs.readFileSync(path.join(home, "port"), "utf8").trim());
+    server.token = fs.readFileSync(path.join(home, "token"), "utf8").trim();
+    server.api = async (url, data) => {
+      const r = await fetch(`http://127.0.0.1:${server.port}/api/${url}`, { method: data ? "POST" : "GET",
+        headers: { authorization: "Bearer " + server.token, "content-type": "application/json" }, body: JSON.stringify(data) });
+      assert.equal(r.status, 200, url.replace(/[0-9a-f-]{20,}/g, "id"));
+      return r.json();
+    };
+  };
+  const stop = async () => {
+    if (!child) return;
+    await server.api?.("quit", {}).catch(() => {});
+    if (await Promise.race([exited, sleep(5000, "timeout")]) === "timeout") child.kill();
+    await exited;
+  };
+  try {
+    // The server makes its own database. The history goes in while it is closed.
+    await start();
+    await stop();
+    seed(home);
+    await start();
+    await server.api("trust", { cwd: home });
+    browser = await engines[engine].launch(engine === "chrome" ? { channel: "chrome" } : {});
+    console.log(engine, browser.version());
+    const failed = [], left = names.filter(name => name !== timed);
+    await Promise.all(Array.from({ length: 3 }, async () => { while (left.length) failed.push(await run(browser, engine, server, left.shift())); }));
+    // Alone, so that nothing else is in what it measures.
+    if (names.includes(timed)) failed.push(await run(browser, engine, server, timed));
+    assert.equal(failed.filter(Boolean).length, 0, `${engine}: ${failed.filter(Boolean).length} failed`);
+  } finally {
+    await browser?.close();
+    await stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+  require("./probe-result.cjs")("find-in-thread", engine);
+}
+
+(async () => {
+  assert.ok(fs.existsSync(path.join(dist, "index.html")), "Build the app first.");
+  const names = process.argv[2] ? [process.argv[2]] : Object.keys(cases);
+  assert(names.every(name => cases[name]), "No such case. Choose from:\n" + Object.keys(cases).join("\n"));
+  const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+  const windowServer = require("node:http").createServer((req, res) => {
+    const name = new URL(req.url, "http://127.0.0.1").pathname;
+    const file = path.join(dist, name === "/" ? "index.html" : name);
+    if (!file.startsWith(dist + path.sep) || !fs.existsSync(file)) return res.writeHead(404).end();
+    res.writeHead(200, { "Content-Type": types[path.extname(file)] || "application/octet-stream" });
+    res.end(fs.readFileSync(file));
+  });
+  await new Promise(ok => windowServer.listen(0, "127.0.0.1", ok));
+  windowOrigin = "http://127.0.0.1:" + windowServer.address().port;
+  try {
+    for (const engine of chosen) await check(engine, names);
+  } finally {
+    windowServer.closeAllConnections();
+    await new Promise(ok => windowServer.close(ok));
+  }
+})().catch(e => { console.error(e.message); process.exitCode = 1; });
