@@ -178,6 +178,91 @@ async fn nothing_starts_once_shutdown_has_begun() -> Result<()> {
     Ok(())
 }
 
+/// The agent reads a yes, too big for its input at once, just as shutdown takes the thread. It is killed before it says anything, so
+/// the next start must tell that Styr does not know, although the yes already reads as given.
+#[tokio::test]
+async fn an_answer_that_arrives_as_shutdown_begins_is_told_as_unconfirmed() -> Result<()> {
+    let fake = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_fake_claude"));
+    if std::env::var_os("STYR_CLAUDE").as_deref() != Some(fake) {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "an_answer_that_arrives_as_shutdown_begins_is_told_as_unconfirmed", "--nocapture"])
+            .env("STYR_CLAUDE", fake)
+            .env_remove("FAKE_PACE")
+            .status()?;
+        ensure!(status.success(), "isolated shutdown test failed: {status}");
+        return Ok(());
+    }
+    let ask = |items: &[Item]| {
+        items.iter().find_map(|i| match &i.body {
+            Body::Ask { request, status, answer, .. } => Some((request.clone(), status.clone(), answer.is_some())),
+            _ => None,
+        })
+    };
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("test.db");
+    let folder = dir.path().to_string_lossy();
+    let hub = Threads::new(Store::open(&db)?)?;
+    hub.trust(&folder)?;
+    let id = hub.create(&folder, None, None, false, "answer").await?.id;
+    hub.send(&id, &uuid::Uuid::now_v7().to_string(), "kvar large request busy", vec![]).await?;
+    let soon = Duration::from_secs(20);
+    let pause = || tokio::time::sleep(Duration::from_millis(10));
+    let request = tokio::time::timeout(soon, async {
+        while !hub.store.items(&id)?.iter().any(|i| matches!(i.body, Body::Turn { .. })) {
+            pause().await;
+        }
+        // It takes this and then nothing more, until there is a file named `go`.
+        hub.patch(&id, &serde_json::json!({ "mode": "plan" })).await?;
+        while hub.list().await[0].mode_now.as_deref() != Some("plan") {
+            pause().await;
+        }
+        ask(&hub.store.items(&id)?).context("no question").map(|(request, ..)| request)
+    })
+    .await??;
+    let answer = tokio::spawn({
+        let (hub, id, request) = (hub.clone(), id.clone(), request.clone());
+        async move { hub.answer(&id, &request, "allow", None, None).await }
+    });
+    // The choice is saved before it is sent, and the thread is let go once the agent turns out to be slow.
+    let live = hub.get(&id)?;
+    let held = tokio::time::timeout(soon, async {
+        loop {
+            let held = live.lock().await;
+            if ask(&hub.store.items(&id)?) == Some((request.clone(), "open".into(), true)) {
+                return anyhow::Ok(held);
+            }
+            drop(held);
+            pause().await;
+        }
+    })
+    .await??;
+    // Shutdown is next in line for the thread. The answer arrives, and can only be recorded after it.
+    let closing = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.shut_down().await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!closing.is_finished() && !answer.is_finished());
+    std::fs::write(dir.path().join("go"), "")?;
+    tokio::time::timeout(soon, async {
+        while !std::fs::read_to_string(dir.path().join("answered")).is_ok_and(|read| read.contains("allow")) {
+            pause().await;
+        }
+    })
+    .await?;
+    drop(held);
+    closing.await?;
+    answer.await?.context("the answer did arrive")?;
+    drop((live, hub));
+
+    let hub = Threads::new(Store::open(&db)?)?;
+    let (_, items) = hub.read(&id).await?;
+    assert_eq!(ask(&items), Some((request, "allowed".into(), true)));
+    let doubts = items.iter().filter(|i| matches!(&i.body, Body::Note { text } if text.contains("cannot tell if it got your answer")));
+    assert_eq!((hub.list().await[0].state, doubts.count()), (State::Failed, 1), "nothing tells that the agent may not have got the yes");
+    Ok(())
+}
+
 /// A request whose head has arrived, on a connection the server already accepted. The body follows when told to.
 async fn half_sent(port: u16, token: &str, thread: &str) -> Result<(tokio::net::TcpStream, String)> {
     use tokio::io::AsyncWriteExt;
