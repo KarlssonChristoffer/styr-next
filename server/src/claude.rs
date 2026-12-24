@@ -77,8 +77,7 @@ pub fn find() -> Option<PathBuf> {
     on_path.or_else(|| std::env::home_dir().map(|h| h.join(".local").join("bin").join(name)).filter(|f| f.is_file()))
 }
 
-/// Starts it. What it says goes to `out`, one line at a time.
-pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static, ()> + Send + 'static) -> Result<Proc> {
+fn arguments<'a>(s: &Start<'a>) -> Vec<&'a str> {
     let mut args = vec![
         "-p",
         "--input-format",
@@ -96,6 +95,12 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
             args.extend([flag, value]);
         }
     }
+    args
+}
+
+/// Starts it. What it says goes to `out`, one line at a time.
+pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static, ()> + Send + 'static) -> Result<Proc> {
+    let args = arguments(s);
     let remote = crate::ssh::parse(s.cwd)?;
     let mut cmd = match remote {
         Some(target) => target.command("claude", &args)?,
@@ -205,6 +210,19 @@ pub fn for_this_thread(suggestions: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_context_is_appended_on_start_and_resume() -> Result<()> {
+        for resume in [None, Some("session")] {
+            let args = arguments(&Start { cwd: ".", model: None, mode: None, resume, copy: false });
+            assert!(!args.contains(&"--system-prompt"));
+            let context = args.windows(2).find(|pair| pair[0] == "--append-system-prompt").context("missing window context")?[1];
+            for word in ["Styr", "Arkivera", "Ctrl+E"] {
+                assert!(context.contains(word));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn suggested_rules_stay_in_the_thread() {
