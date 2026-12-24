@@ -25,7 +25,9 @@ with [3939250c](https://github.com/KarlssonChristoffer/styr-next/tree/3939250ca7
 Tauri's default feature `compression` packs the window's files with Brotli inside the program and unpacks them when they are read.
 `shell/Cargo.toml` now lists Tauri's other default features by name and leaves that one out. `brotli`, `brotli-decompressor`,
 `alloc-stdlib` and `alloc-no-stdlib` are gone from the program, the build and the lockfile, also on macOS and Linux. No version changed.
-The Windows shell test stops on every Tauri version change, even if the defaults stayed the same. Before updating the reviewed
+The package tests and the Windows shell test stop on every Tauri version change, even if the defaults stayed the same. The package
+tests also stop if Tauri is declared twice or gets features from a `[features]` section. They read what the manifests declare, not
+features that another package turns on. Before updating the reviewed
 version in `shell/src/main.rs`, compare `features.default` for `tauri` in `cargo metadata --locked --format-version 1` with
 `shell/Cargo.toml` and `tests/package.test.mjs`. Only `compression` should be missing.
 

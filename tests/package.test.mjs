@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync, existsSync } from "node:fs";
 
 const workflow = readFileSync(".github/workflows/styr.yml", "utf8");
@@ -34,6 +35,24 @@ test("the window leaves out Tauri's asset compression and keeps its other defaul
   assert.match(tauri, /default-features = false/);
   assert.deepEqual(tauri.match(/ features = \[([^\]]*)\]/)[1].match(/[\w-]+/g).sort(), ["common-controls-v6", "dbus", "dynamic-acl", "wry", "x11"]);
   assert.doesNotMatch(readFileSync("Cargo.lock", "utf8"), /^name = "brotli/m);
+});
+
+test("nothing else in the workspace turns on Tauri features", () => {
+  // Cargo reads every section, also per platform. With --no-deps it needs no network or downloaded packages.
+  const { packages } = JSON.parse(execFileSync("cargo", ["metadata", "--no-deps", "--offline", "--locked", "--format-version", "1"], { encoding: "utf8" }));
+  const uses = packages.flatMap(p => p.dependencies.filter(d => d.name === "tauri").map(d => `${p.name} ${d.kind ?? "normal"} ${d.target ?? "everywhere"}`));
+  assert.deepEqual(uses, ["styr normal everywhere"], "Declare Tauri once, in the shell's ordinary dependencies");
+  const extra = packages.flatMap(p => Object.values(p.features).flat()).filter(f => /^tauri\??\//.test(f));
+  assert.deepEqual(extra, [], "Name Tauri's features on its dependency line, not under [features]");
+});
+
+test("the locked Tauri version is the one whose defaults were reviewed", () => {
+  // The shell's own test holds the version, but runs only after the Windows build.
+  const reviewed = readFileSync("shell/src/main.rs", "utf8")
+    .match(/^#\[test\]\s+fn tauri_defaults_reviewed_for_the_linked_version\(\) \{\s+assert_eq!\(\s*tauri::VERSION,\s*"([^"]+)"/m)?.[1];
+  assert.ok(reviewed, "Missing or ignored review of Tauri's defaults in shell/src/main.rs");
+  const locked = [...readFileSync("Cargo.lock", "utf8").matchAll(/^name = "tauri"\r?\nversion = "([^"]+)"/gm)].map(m => m[1]);
+  assert.deepEqual(locked, [reviewed], "Review Tauri's default features before changing its version");
 });
 
 test("the native folder button is registered and allowed only for a local folder", () => {
