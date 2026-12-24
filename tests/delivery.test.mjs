@@ -1,8 +1,38 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import path from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
 
 const workflow = readFileSync(new URL("../.github/workflows/styr.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+
+// Run in workshop by tools/browser-probes.sh.
+const probes = ["window", "read-thread", "approval-style", "take-back", "reply-redraw"];
+
+// Not run by the window job. A new file in tests/, or a new test in tools/, belongs in its commands or here with a reason.
+const elsewhere = {
+  "tests/deny-reflow.test.cjs": "opt-in: browsers",
+  "tests/outbox-withdrawn.test.cjs": "opt-in: browsers and a private server",
+  "tests/probe-result.cjs": "helper: browser probes",
+  "tests/recovery-options.cjs": "helper: withdraw-recovery",
+  "tests/response.cjs": "helper: withdraw-recovery --response",
+  "tests/scroll-frames.test.cjs": "opt-in: controls for scroll-performance, needs a browser",
+  "tests/scroll-performance.test.cjs": "opt-in: measurement with a browser and a private server",
+  "tests/sqlite-upgrade.test.sh": "opt-in: builds older versions from the full history",
+  "tests/withdraw-recovery.test.cjs": "opt-in: browsers and a private server",
+  "tools/preview/decisions.test.cjs": "opt-in: browsers and a prepared preview",
+  "tools/preview/reset.test.cjs": "opt-in: browsers and a prepared preview",
+  "tools/test-server-windows.test.sh": "server job: Windows only",
+};
+
+// Read the folders, not Git, so this also works in a source archive.
+function filesIn(folder) {
+  return readdirSync(folder, { withFileTypes: true }).flatMap(entry => {
+    if (entry.name.startsWith(".") || ["node_modules", "dist"].includes(entry.name)) return [];
+    const file = folder + "/" + entry.name;
+    return entry.isDirectory() ? filesIn(file) : [file];
+  });
+}
 
 // Check whole steps so an extra condition or error override cannot hide below a required command.
 function requiredJob(name) {
@@ -38,6 +68,27 @@ test("the window job checks the whole app and delivery workflow", () => {
   ]) assert.ok(steps.includes("run: " + command), "Missing or optional command: " + command);
 });
 
+test("every script test runs in the window job or says why not", () => {
+  // Only a step that is nothing but the command counts, so it cannot be conditional.
+  const run = requiredJob("window").steps.flatMap(step => step.match(/^run: (?:node --test|bash|python3) (.+)$/)?.[1].split(/\s+/) ?? []);
+  const known = new Set([...run, ...probes.map(name => `tests/${name}.test.cjs`), ...Object.keys(elsewhere)]);
+  const files = [...filesIn("tests"), ...filesIn("tools").filter(file => /[.](?:test|spec)[.]/.test(file))];
+  assert.deepEqual(files.filter(file => !known.has(file)), [], "Run these in the window job, or give the reason in elsewhere");
+  assert.deepEqual(Object.keys(elsewhere).filter(file => !files.includes(file)), [], "Remove missing files from elsewhere");
+});
+
+const vitest = "app/node_modules/vitest/vitest.mjs";
+// CI must never skip this. Elsewhere it needs the installed packages.
+test("npm test finds every app test", { skip: !existsSync(vitest) && !process.env.CI && "First run npm ci --prefix app" }, () => {
+  // Ask Vitest, since its configuration can come from several files.
+  const app = realpathSync("app");
+  const listed = execFileSync(process.execPath, [realpathSync(vitest), "list", "--filesOnly", "--json"], { cwd: app, encoding: "utf8" });
+  const found = new Set(JSON.parse(listed).map(({ file }) => "app/" + path.relative(app, file).replaceAll("\\", "/")));
+  const files = filesIn("app").filter(file => /[.](?:test|spec)(?:[.]svelte)?[.][cm]?[jt]sx?$/.test(file));
+  assert.ok(files.length, "No app tests");
+  assert.deepEqual(files.filter(file => !found.has(file)), [], "npm test does not run these");
+});
+
 test("both server platforms require Clippy and the full locked suite, with formatting on Linux", () => {
   const { settings, steps } = requiredJob("server");
   assert.match(settings, /^    runs-on: \$\{\{ matrix\.os \}\}$/m);
@@ -49,10 +100,9 @@ test("both server platforms require Clippy and the full locked suite, with forma
 
 test("the workshop runner requests all five committed probes", () => {
   const runner = readFileSync("tools/browser-probes.sh", "utf8");
-  const names = ["window", "read-thread", "approval-style", "take-back", "reply-redraw"];
-  assert.ok(runner.includes('node --input-type=module - "$1" "$scratch" ' + names.join(" ")));
+  assert.ok(runner.includes('node --input-type=module - "$1" "$scratch" ' + probes.join(" ")));
   for (const file of ["tools/probe-timeout.py", "tests/probe-result.cjs"]) assert.ok(readFileSync(file, "utf8").length);
-  for (const name of names) assert.ok(readFileSync("tests/" + name + ".test.cjs", "utf8").includes("probe-result.cjs"));
+  for (const name of probes) assert.ok(readFileSync("tests/" + name + ".test.cjs", "utf8").includes("probe-result.cjs"));
 });
 
 test("Windows packaging waits only for the window and both server matrix jobs", () => {
