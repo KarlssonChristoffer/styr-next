@@ -1652,6 +1652,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_question_saved_before_thread_status_expires_on_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let hub = Threads::new(Store::open(&path)?)?;
+        let cwd = dir.path().to_string_lossy();
+        hub.trust(&cwd)?;
+        let idle = hub.create(&cwd, None, None, false, "idle").await?.id;
+        let broken = hub.create(&cwd, None, None, false, "broken").await?.id;
+        let healthy = hub.create(&cwd, None, None, false, "healthy").await?.id;
+
+        // Persist the background request but interrupt the following thread-state write.
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch("CREATE TRIGGER cut BEFORE UPDATE ON threads BEGIN SELECT RAISE(ABORT,'cut'); END;")?;
+        for id in [&idle, &broken] {
+            let handle = hub.get(id)?;
+            let mut live = handle.lock().await;
+            hub.on_ask(
+                &mut live,
+                &json!({
+                    "request_id": "old",
+                    "request": {"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo test"}}
+                }),
+            );
+            assert_eq!(live.thread.state, State::NeedsYou);
+        }
+        drop(hub);
+        db.execute_batch("DROP TRIGGER cut; DROP INDEX IF EXISTS open_questions;")?;
+        db.execute("INSERT INTO items(thread,data) VALUES (?1,'bad JSON')", [&broken])?;
+        let damaged = db.last_insert_rowid();
+        assert!(Store::open(&path)?.threads()?.iter().all(|t| t.state == State::Idle));
+
+        for _ in 0..2 {
+            let hub = Threads::new(Store::open(&path)?)?;
+            let (_, items) = hub.read(&idle).await?;
+            assert!(matches!(&items[0].body, Body::Ask { status, answer: None, .. } if status == "gone"));
+            assert_eq!(items.len(), 2, "one request and one restart notice");
+            for choice in ["allow", "allow_thread", "deny"] {
+                assert!(hub.answer(&idle, "old", choice, None, None).await.is_err());
+            }
+            assert!(hub.read(&broken).await.expect_err("damaged history").to_string().contains("historik"));
+            let raw: String = db.query_row("SELECT data FROM items WHERE id = ?1", [damaged], |r| r.get(0))?;
+            assert_eq!(raw, "bad JSON");
+            assert!(hub.read(&healthy).await?.1.is_empty());
+            hub.patch(&healthy, &json!({"title":"still usable"})).await?;
+            assert_eq!(hub.runs.load(Ordering::Relaxed), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn damaged_interrupted_history_leaves_other_threads_available() -> Result<()> {
         for state in [State::Working, State::NeedsYou] {
             let dir = tempfile::tempdir()?;
