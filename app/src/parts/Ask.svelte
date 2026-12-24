@@ -15,14 +15,14 @@
   import Icon from "./Icon.svelte";
   import Reply from "./Reply.svelte";
 
-  let { ask, thread, cwd, more, type, onanswer }: {
+  let { ask, thread, cwd, more, type, focusComposer }: {
     ask: AskItem;
     thread: string;
     cwd: string;
     more: number;
     /** Puts text in the message box, for digits that turned out to be the start of a sentence. */
     type: (text: string) => void;
-    onanswer: () => void;
+    focusComposer: () => void;
   } = $props();
 
   interface Question {
@@ -74,7 +74,7 @@
     const ok = await styr.answer(thread, { request, choice, message, answers });
     sending = false;
     if (ok) delete begun[request];
-    onanswer();
+    focusComposer();
     return ok;
   }
   async function reply(text: string): Promise<boolean> {
@@ -111,12 +111,13 @@
       e.preventDefault();
       e.stopPropagation();
       [mark, typed, picked] = [-1, "", []];
+      if (el instanceof HTMLButtonElement) focusComposer();
       return;
     }
     const n = q ? q.options.length : acts.length;
     if (Number(e.key) >= 1 && Number(e.key) <= n) {
       mark = Number(e.key) - 1;
-      typed += e.key;
+      if (!(el instanceof HTMLButtonElement)) typed += e.key;
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       mark = mark < 0 ? (e.key === "ArrowDown" ? 0 : n - 1) : (mark + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
       typed = "";
@@ -128,6 +129,7 @@
       typed = "";
       if (q?.multiSelect) mark = -1;
     } else {
+      if (!q && el instanceof HTMLButtonElement) return;
       // "2 av dem borde vara blå": the digit was the start of an answer in the user's own words.
       if (typed && e.key.length === 1) type(typed);
       if (e.key.length === 1 || e.key === "Backspace") {
@@ -135,6 +137,10 @@
         typed = "";
       }
       return;
+    }
+    // Enter and Space activate the focused button, so move focus with the highlight.
+    if (!q && el instanceof HTMLButtonElement && mark >= 0) {
+      el.closest(".ask")?.querySelectorAll<HTMLButtonElement>("footer button")[mark]?.focus();
     }
     e.preventDefault();
     e.stopPropagation();
@@ -187,7 +193,8 @@
     </div>
     <footer>
       {#each acts as a, i (a.name)}
-        <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1, marked: mark === i }]} disabled={sending} onclick={a.run}>{a.name}{#if !typing}<kbd>{i + 1}</kbd>{/if}</button>
+        <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1 && (typing || mark !== i), marked: mark === i }]} disabled={sending}
+          onfocus={() => (mark = i)} onblur={() => (mark = -1)} onclick={a.run}>{a.name}{#if !typing}<kbd>{i + 1}</kbd>{/if}</button>
       {/each}
       {#if typing}<span class="hint">Enter skickar ditt svar i stället</span>{:else if mark >= 0}<span class="hint">Enter väljer</span>{/if}
       {#if ask.what === "permission" && covers}<p class="covers">Hela tråden betyder: {covers}</p>{/if}
@@ -196,9 +203,9 @@
 </section>
 
 <style>
-  .ask { background: rgb(243 188 112 / 5%); }
+  .ask { background: var(--side); }
   header { display: flex; align-items: flex-start; gap: 12px; padding: 16px 16px 12px; }
-  h2 { flex: 1; color: var(--amber); font-size: 16px; line-height: 20px; font-weight: 500; }
+  h2 { flex: 1; color: var(--text); font-size: 16px; line-height: 22px; font-weight: 600; }
   header span { color: var(--muted); font-size: 12px; }
   .place { max-width: 46%; overflow-wrap: anywhere; color: var(--text-2); }
   footer .quiet { border: 1px solid var(--line-strong); color: var(--text); }
@@ -220,7 +227,7 @@
   footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 16px; }
   footer kbd { border: 1px solid currentColor; background: none; color: inherit; opacity: 0.8; font-size: 11px; }
   .btn.marked { box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--accent); }
-  .extra { margin-top: 4px; color: var(--amber); }
+  .extra { margin-top: 4px; color: var(--text-2); }
   .hint { margin-left: auto; font-size: 12px; color: var(--muted); }
   .covers { width: 100%; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
   @media (max-height: 640px) {

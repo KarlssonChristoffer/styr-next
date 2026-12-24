@@ -8,7 +8,6 @@
   import Answered from "./Answered.svelte";
   import Icon from "./Icon.svelte";
   import Mine from "./Mine.svelte";
-  import Mark from "./Mark.svelte";
   import Reply from "./Reply.svelte";
   import Tools from "./Tools.svelte";
 
@@ -179,7 +178,7 @@
             {#if next && "item" in next && next.item.kind === "turn" && next.item.result === "done"}
               <div class="result"><Icon name="check" />Resultat</div>
             {:else}
-              <div class="author"><Mark state="rest" />Agenten</div>
+              <div class="author">Agenten</div>
             {/if}
             <Reply text={row.item.text} done={row.item.done} /></div>
         {:else if row.item.kind === "ask"}
@@ -222,7 +221,7 @@
   .older { display: flex; margin: 0 auto 16px; }
   .row { margin-top: 20px; }
   .author { display: none; }
-  .mine + .answer .author, .answer:first-child .author { display: flex; gap: 8px; align-items: center; font-size: 13px; font-weight: 550; color: var(--text-2); margin-bottom: 8px; }
+  .mine + .answer .author, .answer:first-child .author { display: block; font-size: 13px; font-weight: 550; color: var(--text-2); margin-bottom: 8px; }
   .row:first-child { margin-top: 0; }
   .tools { margin-top: 8px; }
   .tools + .row { margin-top: 20px; }

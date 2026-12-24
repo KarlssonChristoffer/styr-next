@@ -32,7 +32,7 @@
   </ol>
 {/if}
 <div class="now" role="status">
-  <Mark state={asks ? "you" : "working"} />
+  {#if !asks}<Mark state="working" />{/if}
   <span class="text">{said.text} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
   {#if since > 2000}<span class="time">{took(since)}</span>{/if}
   {#if a?.phase === "starting" && since > 15_000}<span class="time">Det tar längre än vanligt</span>{/if}
