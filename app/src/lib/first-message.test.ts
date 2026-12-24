@@ -1,0 +1,238 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { Picture } from "./styr.svelte";
+
+const gif = { media: "image/gif", data: "Yw==" };
+const png = { media: "image/png", data: "Yg==" };
+const request = { cwd: "/tmp/example", text: "first", images: [gif] as Picture[], model: "opus" as string | null, mode: "plan" as string | null, copy: false };
+type Request = typeof request;
+
+/** Like the real one: a known UUID gives back its thread, whatever else the request says. */
+let threads: Map<string, Request & { uuid: string }>;
+let posts: (Request & { uuid: string })[];
+let answer: "ok" | "lost" | "refused" | "never";
+let withdrawn: boolean;
+
+function memoryStore() {
+  const values: Record<string, string> = {};
+  return Object.assign(values, {
+    setItem(key: string, value: string) { values[key] = value; },
+    removeItem(key: string) { delete values[key]; },
+    getItem(key: string) { return values[key] ?? null; },
+  });
+}
+
+beforeEach(() => {
+  threads = new Map();
+  posts = [];
+  answer = "ok";
+  withdrawn = false;
+  vi.stubGlobal("navigator", { locks: { request: async (_: string, commit: () => boolean) => commit() } });
+  vi.stubGlobal("localStorage", memoryStore());
+  vi.stubGlobal("sessionStorage", memoryStore());
+  vi.stubGlobal("window", { setTimeout: () => 0 });
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+    if (url.includes("/withdraw?")) return Response.json({ withdrawn });
+    if (init.method !== "POST") return Response.json({ rev: 1, items: [] });
+    const post = JSON.parse(String(init.body));
+    posts.push(post);
+    if (answer === "refused") return Response.json({ error: "refused" }, { status: 400 });
+    if (!threads.has(post.uuid)) threads.set(post.uuid, post);
+    if (answer === "never") return new Promise<Response>(() => {});
+    if (answer === "lost") throw new TypeError("connection reset");
+    return Response.json({ id: "thread-" + [...threads.keys()].indexOf(post.uuid) });
+  }));
+});
+afterEach(() => vi.unstubAllGlobals());
+
+/** A window opened anew: only what was stored is left. */
+async function boot() {
+  vi.resetModules();
+  const drafts = await import("./drafts.svelte");
+  await drafts.openDrafts("test-server");
+  const { styr } = await import("./styr.svelte");
+  const send = ({ cwd, text, images, model, mode, copy }: Request) => styr.create(cwd, text, images, model, mode, copy);
+  /** As the composer does it: what was not taken comes back. */
+  async function submit(change: Partial<Request> = {}) {
+    const all = { ...request, ...change };
+    const ok = await send(all);
+    if (!ok) await drafts.returnDraft("new", all.text, all.images);
+    return ok;
+  }
+  return { ...drafts, styr, send, submit };
+}
+const record = () => Object.entries(localStorage).find(([key]) => key.startsWith("thread-draft:") && key.endsWith(":new"))?.[1] as string | undefined;
+const ids = () => posts.map((p) => p.uuid);
+
+test("sending the same first message again after a lost answer opens the thread it made", async () => {
+  const w = await boot();
+  answer = "lost";
+  expect(await w.submit()).toBe(false);
+  expect(w.drafts.new).toBe("first");
+  expect(posts).toHaveLength(1);
+  answer = "ok";
+  expect(await w.submit()).toBe(true);
+  expect(ids()[1]).toBe(ids()[0]);
+  expect(threads.size).toBe(1);
+  expect(w.styr.current).toBe("thread-0");
+  expect(record()).toBeUndefined();
+});
+
+test.each(["lost", "never"] as const)("a draft restored after a restart keeps its message ID when the answer was %s", async (how) => {
+  const before = await boot();
+  answer = how;
+  if (how === "lost") await before.submit();
+  else {
+    void before.send(request);
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+  }
+  // Twice, since a restored draft is saved again when the composer opens.
+  for (let i = 0; i < 2; i++) {
+    const w = await boot();
+    expect(w.drafts.new).toBe("first");
+    expect(w.pictures.new).toEqual([gif]);
+    await w.keep("new", w.drafts.new, w.pictures.new);
+  }
+  const w = await boot();
+  expect(posts).toHaveLength(1);
+  answer = "ok";
+  expect(await w.submit({ text: w.drafts.new, images: w.pictures.new })).toBe(true);
+  expect(posts).toHaveLength(2);
+  expect(ids()[1]).toBe(ids()[0]);
+  expect(threads.size).toBe(1);
+});
+
+test.each<[string, Partial<Request>]>([
+  ["text", { text: "first, but shorter" }],
+  ["another picture", { images: [png] }],
+  ["one more picture", { images: [gif, png] }],
+  ["no picture", { images: [] }],
+  ["picture type", { images: [{ ...gif, media: "image/png" }] }],
+  ["folder", { cwd: "/tmp/other" }],
+  ["model", { model: null }],
+  ["mode", { mode: null }],
+  ["working copy", { copy: true }],
+])("a first message with a changed %s is a new one, also after a restart", async (_, change) => {
+  answer = "lost";
+  await (await boot()).submit();
+  const w = await boot();
+  answer = "ok";
+  expect(await w.submit(change)).toBe(true);
+  expect(ids()[1]).not.toBe(ids()[0]);
+  expect(threads.size).toBe(2);
+  expect(posts[1]).toMatchObject({ ...request, ...change });
+});
+
+test("a draft edited before a restart is a new message, and an edit that was undone is not", async () => {
+  answer = "lost";
+  const before = await boot();
+  await before.submit();
+  await before.keep("new", "first and more", [gif]);
+  let w = await boot();
+  expect(w.drafts.new).toBe("first and more");
+  await w.keep("new", "first", [gif]);
+  w = await boot();
+  await w.submit({ text: w.drafts.new, images: w.pictures.new });
+  expect(ids()[1]).toBe(ids()[0]);
+  await w.keep("new", "first and more", [gif]);
+  w = await boot();
+  answer = "ok";
+  await w.submit({ text: w.drafts.new, images: w.pictures.new });
+  expect(ids()[2]).not.toBe(ids()[0]);
+  expect(threads.size).toBe(2);
+});
+
+test("words written while the first message was on its way make it a new one", async () => {
+  const before = await boot();
+  answer = "never";
+  void before.send(request);
+  await vi.waitFor(() => expect(posts).toHaveLength(1));
+  await before.keep("new", "and this");
+  const w = await boot();
+  expect(w.drafts.new).toBe("first\nand this");
+  answer = "ok";
+  await w.submit({ text: w.drafts.new, images: w.pictures.new });
+  expect(ids()[1]).not.toBe(ids()[0]);
+});
+
+test.each([false, true])("the same words written again after the draft was cleared are a new message (restart: %s)", async (restart) => {
+  let w = await boot();
+  answer = "lost";
+  await w.submit();
+  await w.keep("new", "");
+  expect(record()).toBeUndefined();
+  if (restart) w = await boot();
+  answer = "ok";
+  await w.submit();
+  expect(ids()[1]).not.toBe(ids()[0]);
+  expect(threads.size).toBe(2);
+});
+
+test("the same words after a confirmed first message start another thread", async () => {
+  const w = await boot();
+  answer = "lost";
+  await w.submit();
+  answer = "ok";
+  await w.submit();
+  await w.submit();
+  expect(ids()[1]).toBe(ids()[0]);
+  expect(ids()[2]).not.toBe(ids()[0]);
+  expect(threads.size).toBe(2);
+});
+
+test("a refused first message can be sent again unchanged", async () => {
+  const w = await boot();
+  answer = "refused";
+  await w.submit();
+  expect(threads.size).toBe(0);
+  answer = "ok";
+  expect(await w.submit()).toBe(true);
+  expect(threads.size).toBe(1);
+});
+
+test("a first message that was taken back is not mistaken for sent", async () => {
+  const w = await boot();
+  answer = "lost";
+  await w.submit();
+  answer = "ok";
+  withdrawn = true;
+  expect(await w.submit()).toBe(false);
+  expect(w.styr.current).toBeNull();
+  expect(w.drafts.new).toBe("first");
+  expect(w.pictures.new).toEqual([gif]);
+  expect(posts).toHaveLength(2);
+  // The next try is the user's own, and starts over.
+  const after = await boot();
+  expect(await after.submit()).toBe(true);
+  expect(ids()[2]).not.toBe(ids()[0]);
+});
+
+test("the message is stored once, and what was edited away is not kept", async () => {
+  const secret = { cwd: "/tmp/private-folder", text: "private words", images: [{ media: "image/gif", data: "cHJpdmF0ZQ==" }] };
+  const w = await boot();
+  const count = (what: string) => JSON.stringify([{ ...localStorage }, { ...sessionStorage }]).split(what).length - 1;
+  answer = "never";
+  void w.send({ ...request, ...secret });
+  await vi.waitFor(() => expect(posts).toHaveLength(1));
+  expect([count(secret.text), count(secret.images[0].data), count(secret.cwd)]).toEqual([1, 1, 0]);
+  expect(count(ids()[0])).toBe(1);
+  const next = await boot();
+  answer = "lost";
+  await next.submit(secret);
+  expect([count(secret.text), count(secret.images[0].data), count(secret.cwd)]).toEqual([1, 1, 0]);
+  await next.keep("new", "something else");
+  expect([count(secret.text), count(secret.images[0].data), count(secret.cwd)]).toEqual([0, 0, 0]);
+});
+
+test.each([{}, null, "x", { uuid: 1, digest: 2 }, { uuid: "not-an-id", digest: "x" }])("a damaged message ID (%j) never costs the draft", async (attempt) => {
+  const before = await boot();
+  answer = "lost";
+  await before.submit();
+  const key = Object.keys(localStorage).find((k) => k.endsWith(":new"))!;
+  localStorage.setItem(key, JSON.stringify({ ...JSON.parse(record()!), attempt }));
+  const w = await boot();
+  expect(w.drafts.new).toBe("first");
+  answer = "ok";
+  expect(await w.submit()).toBe(true);
+  expect(ids()[1]).toMatch(/^[0-9a-f-]{36}$/);
+  expect(ids()[1]).not.toBe(ids()[0]);
+});
