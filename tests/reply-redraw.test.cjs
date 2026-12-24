@@ -3,7 +3,8 @@
 const {chromium, firefox, webkit} = require("playwright-core");
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const REPLIES = 140;
+// The first 120 visible rows start with a reply to the user on the group boundary.
+const REPLIES = 248;
 (async()=>{
 for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  const browser = await engine.launch(name==="chrome" ? {channel:"chrome"} : {});
@@ -18,6 +19,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  const thread = {id:"long",title:"Long thread",cwd:"/tmp/project",state:"working",activity:{phase:"writing",since:now},created:now,updated:now};
  const text = (id, said, done=true) => ({id,ts:now,kind:"text",text:said,done});
  const items = Array.from({length:REPLIES}, (_, i)=>text(i+1,`Reply **${i+1}**\n\n- one\n- two`));
+ items[127] = {id:128, ts:now, kind:"user", text:"Next", uuid:"boundary", status:"read", images:[]};
  await page.route("**/*", route=>{
    const url = new URL(route.request().url());
    if (url.pathname==="/api/search") return route.fulfill({json:{long:"Corrected reply"}});
@@ -47,19 +49,37 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  const earlier = view.getByRole("button", {name:"Show earlier messages"});
  await earlier.focus();
  await page.keyboard.press("Control+Home");
- const position = () => row(21).evaluate(el=>el.getBoundingClientRect().top);
+ const position = () => row(129).evaluate(el=>el.getBoundingClientRect().top);
+ const anchor = await row(129).elementHandle();
  const before = await position();
  const button = await earlier.boundingBox();
  assert(Math.abs(before-button.y-button.height-36)<2, "the older button and first reply keep both margins");
  await earlier.press("Enter");
  await row(1).waitFor();
- assert.equal(await view.locator(".row.answer").count(), REPLIES);
+ assert.equal(await view.locator(".row.answer").count(), REPLIES-1);
+ assert(await row(129).evaluate((el,old)=>el===old,anchor), "opening earlier history must preserve the existing reply node");
  assert(Math.abs(await position()-before)<2, "loading older replies keeps the reading position");
  // A growing reply must not send all siblings through flex sizing on every update.
  assert.equal(await view.locator(".inner").evaluate(el=>getComputedStyle(el).display), "block");
+ // Older replies and the growing tail must have separate layout boxes.
+ const head = await row(1).elementHandle();
+ assert(await row(REPLIES).evaluate((tail,first)=>tail.closest(".row").parentElement!==first.closest(".row").parentElement,head));
+ assert(await row(129).locator("..").locator(".author").isVisible(), "keep the author after a user message");
+ assert(!await row(130).locator("..").locator(".author").isVisible(), "no extra author at a boundary");
+ // Text selection across the group boundary survives updates to later replies.
+ const selection = await row(130).evaluate((tail,first)=>{
+   const range = document.createRange();
+   range.setStartBefore(first);
+   range.setEndAfter(tail);
+   const selected = getSelection();
+   selected.removeAllRanges();
+   selected.addRange(range);
+   return selected.toString();
+ },anchor);
+ assert(selection.includes("Reply 129") && selection.includes("Reply 130"));
  const reading = await position();
- assert(await page.evaluate(()=>window.parses)>=REPLIES, "the counter sees replies being drawn");
- assert(await page.evaluate(()=>window.historyChecks)>=REPLIES, "the counter sees the original history");
+ assert(await page.evaluate(()=>window.parses)>=REPLIES-1, "the counter sees replies being drawn");
+ assert(await page.evaluate(()=>window.historyChecks)>=REPLIES-1, "the counter sees the original history");
  await page.evaluate(()=>{ window.historyChecks = 0; });
  let rev = 0;
  /** Sends one message and says how much HTML was parsed until the page showed it. */
@@ -76,7 +96,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
    // The same words, now finished: only then is the code coloured.
    finished: await parsed({t:"item",item:text(last,"Run\n\n```ts\nconst a = 1;\n```")}, ()=>row(last).locator(".hljs-keyword").waitFor()),
    turn: await parsed({t:"item",item:{id:last+2,ts:now,kind:"turn",result:"done",ms:500}}, ()=>page.locator(".turn").waitFor()),
-   changed: await parsed({t:"item",item:text(33,"Corrected **reply**")}, ()=>row(33).filter({hasText:"Corrected reply"}).waitFor()),
+   changed: await parsed({t:"item",item:text(213,"Corrected **reply**")}, ()=>row(213).filter({hasText:"Corrected reply"}).waitFor()),
    note: await parsed({t:"item",item:{id:last+1,ts:now,kind:"note",text:"A note"}}, ()=>page.locator(".note").waitFor()),
  };
  console.log(name, "HTML parses", JSON.stringify(count));
@@ -84,6 +104,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  assert.equal(await row(5).locator("strong").innerText(), "5");
  for (const [what, n] of Object.entries(count)) assert(n < 10, `${what}: ${n} parses, so unchanged replies were drawn again`);
  assert.equal(count.note, 0);
+ assert.equal(await page.evaluate(()=>getSelection().toString()), selection);
  assert(Math.abs(await position()-reading)<2, "changes below the reader leave the text in place");
  assert.equal(await page.evaluate(()=>window.historyChecks), 0, "a turn must not recheck unchanged replies");
  const search = page.getByLabel("Search threads");
@@ -91,7 +112,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await page.locator("nav button.thread").filter({hasText:"Corrected reply"}).waitFor();
  await search.press("Enter");
  await page.waitForFunction(()=>!CSS.highlights || CSS.highlights.get("hit")?.size);
- const hit = await row(33).boundingBox(), area = await view.boundingBox();
+ const hit = await row(213).boundingBox(), area = await view.boundingBox();
  assert(hit.y>=area.y && hit.y<area.y+area.height, "the matching reply is in view");
  assert.deepEqual(errors, []);
  } finally { await browser.close(); }

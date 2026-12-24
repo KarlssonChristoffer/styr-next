@@ -57,6 +57,27 @@
   const { rows, waiting } = $derived(history);
   const shown = $derived(rows.slice(-most));
 
+  // Keep the browser's layout work for a growing reply local. The boundaries
+  // follow the full history, so opening older rows leaves existing groups in place.
+  const groupSize = 128;
+  const groups = $derived.by(() => {
+    const result: { page: number; start: number; rows: Row[] }[] = [];
+    const hidden = rows.length - shown.length;
+    for (let start = 0; start < rows.length;) {
+      const page = Math.floor(start / groupSize);
+      let end = Math.min(rows.length, (page + 1) * groupSize);
+      // Keep adjacent tool styling and the author label with their neighbours.
+      while (end < rows.length) {
+        const prev = rows[end - 1], next = rows[end];
+        if ("item" in prev && "item" in next && !(prev.item.kind === "user" && next.item.kind === "text")) break;
+        end++;
+      }
+      if (end > hidden) result.push({ page, start: Math.max(0, start - hidden), rows: rows.slice(Math.max(start, hidden), end) });
+      start = end;
+    }
+    return result;
+  });
+
   let view: HTMLDivElement;
   let inner = $state<HTMLDivElement>();
   let end = $state(true);
@@ -176,48 +197,53 @@
   {:else}
     <div class="inner" bind:this={inner}>
       {#if rows.length > shown.length}<div class="older"><button class="btn quiet" onclick={older}>Show earlier messages</button></div>{/if}
-      {#each shown as row, i (row.key)}
-        {#if "tools" in row}
-          <div class="row tools"><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
-        {:else if row.item.kind === "user"}
-          {const m = $derived(row.item)}
-          <div class="row mine" data-key={row.key}>
-            {#if receipts[m.status]}
-              <Mine text={m.text} images={m.images}>{#snippet receipt()}
-                {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
-                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
-                {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
-                {#if m.status === "uncertain" && reviewing === m}
-                  <button onclick={() => reviewing = null}>Cancel retry</button>
-                  <button onclick={() => { reviewing = null; void styr.again(thread.id, m.uuid, true); }}>Send again anyway</button>
+      {#each groups as group (group.page)}
+        <div class="page">
+          {#each group.rows as row, offset (row.key)}
+            {const i = $derived(group.start + offset)}
+            {#if "tools" in row}
+              <div class="row tools"><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
+            {:else if row.item.kind === "user"}
+              {const m = $derived(row.item)}
+              <div class="row mine" data-key={row.key}>
+                {#if receipts[m.status]}
+                  <Mine text={m.text} images={m.images}>{#snippet receipt()}
+                    {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
+                    {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
+                    {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
+                    {#if m.status === "uncertain" && reviewing === m}
+                      <button onclick={() => reviewing = null}>Cancel retry</button>
+                      <button onclick={() => { reviewing = null; void styr.again(thread.id, m.uuid, true); }}>Send again anyway</button>
+                    {:else}
+                      {#if m.status === "uncertain"}<button onclick={() => reviewing = m}>Review retry</button>{/if}
+                      {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>{m.status === "uncertain" ? "Move to draft" : "Take back"}</button>{/if}
+                    {/if}{/snippet}</Mine>
+                {:else}<Mine text={m.text} images={m.images} />{/if}
+              </div>
+            {:else if row.item.kind === "text"}
+              <div class="row answer" data-key={row.key}>
+                {const next = $derived(shown[i + 1])}
+                {#if next && "item" in next && next.item.kind === "turn" && next.item.result === "done"}
+                  <div class="result"><Icon name="check" />Result</div>
                 {:else}
-                  {#if m.status === "uncertain"}<button onclick={() => reviewing = m}>Review retry</button>{/if}
-                  {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>{m.status === "uncertain" ? "Move to draft" : "Take back"}</button>{/if}
-                {/if}{/snippet}</Mine>
-            {:else}<Mine text={m.text} images={m.images} />{/if}
-          </div>
-        {:else if row.item.kind === "text"}
-          <div class="row answer" data-key={row.key}>
-            {const next = $derived(shown[i + 1])}
-            {#if next && "item" in next && next.item.kind === "turn" && next.item.result === "done"}
-              <div class="result"><Icon name="check" />Result</div>
+                  <div class="author">Agent</div>
+                {/if}
+                <Reply text={row.item.text} done={row.item.done} /></div>
+            {:else if row.item.kind === "ask"}
+              <div class="row"><Answered ask={row.item} alone={!decided.told.has(row.item.id)} /></div>
+            {:else if row.item.kind === "note"}
+              <p class="row note">{row.item.text}</p>
             {:else}
-              <div class="author">Agent</div>
+              {const t = $derived(row.item)}
+              <div class="row turn">
+                {#if t.error}<div class="error">{#if plain(t.error)}<p>{plain(t.error)}</p><details><summary>Show error</summary>{t.error}</details>{:else}<p>{t.error}</p>{/if}</div>{/if}
+                <span>{t.result === "done" ? "Done" : t.result === "stopped" ? "You stopped the agent" : t.result === "interrupted" ? "Stopped to read your message" : "Interrupted"}{t.ms > 1000 && t.result !== "interrupted" ? ` after ${took(t.ms)}` : ""}</span><span>·</span><span>{ago(t.ts, now)}</span>
+                {#if t.result === "done"}<button onclick={() => copy(rows.indexOf(row))} aria-label="Copy reply" title="Copy reply"><Icon name={copied === row.key ? "check" : "copy"} size={14} /></button>{/if}
+                {#if t.result === "failed" && i === shown.length - 1}<button class="again" onclick={() => styr.send(thread.id, GO_ON, [])}>Try again</button>{/if}
+              </div>
             {/if}
-            <Reply text={row.item.text} done={row.item.done} /></div>
-        {:else if row.item.kind === "ask"}
-          <div class="row"><Answered ask={row.item} alone={!decided.told.has(row.item.id)} /></div>
-        {:else if row.item.kind === "note"}
-          <p class="row note">{row.item.text}</p>
-        {:else}
-          {const t = $derived(row.item)}
-          <div class="row turn">
-            {#if t.error}<div class="error">{#if plain(t.error)}<p>{plain(t.error)}</p><details><summary>Show error</summary>{t.error}</details>{:else}<p>{t.error}</p>{/if}</div>{/if}
-            <span>{t.result === "done" ? "Done" : t.result === "stopped" ? "You stopped the agent" : t.result === "interrupted" ? "Stopped to read your message" : "Interrupted"}{t.ms > 1000 && t.result !== "interrupted" ? ` after ${took(t.ms)}` : ""}</span><span>·</span><span>{ago(t.ts, now)}</span>
-            {#if t.result === "done"}<button onclick={() => copy(rows.indexOf(row))} aria-label="Copy reply" title="Copy reply"><Icon name={copied === row.key ? "check" : "copy"} size={14} /></button>{/if}
-            {#if t.result === "failed" && i === shown.length - 1}<button class="again" onclick={() => styr.send(thread.id, GO_ON, [])}>Try again</button>{/if}
-          </div>
-        {/if}
+          {/each}
+        </div>
       {/each}
       {#each out as o (o.uuid)}
         <div class="row mine">
@@ -250,8 +276,8 @@
   .older { display: flex; justify-content: center; padding-bottom: 16px; }
   .row { margin-top: 20px; }
   .author { display: none; }
-  .mine + .answer .author, .answer:first-child .author { display: block; font-size: 13px; font-weight: 500; color: var(--muted); margin-bottom: 4px; }
-  .row:first-child { margin-top: 0; }
+  .mine + .answer .author, .page:first-child > .answer:first-child .author { display: block; font-size: 13px; font-weight: 500; color: var(--muted); margin-bottom: 4px; }
+  .page:first-child > .row:first-child, .inner > .row:first-child { margin-top: 0; }
   .tools { margin-top: 8px; }
   .tools + .row { margin-top: 20px; }
   .answer:has(+ .tools) { color: var(--text-2); }
