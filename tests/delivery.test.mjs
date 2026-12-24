@@ -30,6 +30,7 @@ test("the window job checks the whole app and delivery workflow", () => {
     "node --test tests/recovery-options.test.cjs",
     "python3 tools/preview/switch.test.py",
     "bash tools/browser-probes.test.sh",
+    "bash tools/test-server.test.sh",
     "npm run check --prefix app",
     "npm test --prefix app",
     "npm run build --prefix app",
@@ -42,7 +43,7 @@ test("both server platforms require Clippy and the full locked suite, with forma
   assert.match(settings, /^    runs-on: \$\{\{ matrix\.os \}\}$/m);
   assert.ok(steps.includes("run: cargo fmt --check -p styrd\n        if: matrix.os == 'ubuntu-latest'"));
   assert.ok(steps.includes("run: cargo clippy --locked -p styrd --all-targets -- -D warnings"));
-  assert.ok(steps.includes("run: cargo test --locked -p styrd"));
+  assert.ok(steps.includes("run: bash tools/test-server.sh"));
 });
 
 test("the workshop runner requests all five committed probes", () => {
@@ -67,7 +68,7 @@ test("macOS independently requires the locked server tests for the same checkout
   const { settings, steps } = requiredJob("macos");
   assert.match(settings, /^    runs-on: macos-latest$/m);
   assert.doesNotMatch(settings, /^    ['"]?needs['"]?\s*:/m);
-  assert.ok(steps.includes("run: cargo test --locked -p styrd"), "Require the full macOS server suite");
+  assert.ok(steps.includes("run: bash tools/test-server.sh"), "Require the full macOS server suite");
 });
 
 test("the installer requires shell, startup and shutdown tests before upload", () => {

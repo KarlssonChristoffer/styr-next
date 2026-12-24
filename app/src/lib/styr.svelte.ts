@@ -595,7 +595,8 @@ class Styr {
     }
     return true;
   }
-  again = (id: string, uuid: string) => this.#ask("POST", `/api/threads/${id}/again`, { uuid });
+  again = (id: string, uuid: string, confirmUncertain = false) =>
+    this.#ask("POST", `/api/threads/${id}/again`, confirmUncertain ? { uuid, confirm_uncertain: true } : { uuid });
   answer(id: string, body: { request: string; choice: string; message?: string; answers?: Record<string, string> }) {
     if (!this.decisionIds || !this.historyReady(id) || !this.talks[id].items.some(i => i.kind === "ask" && i.status === "open" && i.request === body.request)) {
       return Promise.resolve(false);

@@ -1,4 +1,5 @@
 //! Text the window has already shown must survive an orderly shutdown, and nothing may start behind its back. Fake agent.
+mod common;
 use anyhow::{Context, Result, ensure};
 use std::time::Duration;
 use styrd::model::{Body, Item, State};
@@ -85,7 +86,7 @@ async fn shutdown_keeps_the_text_already_shown() -> Result<()> {
         let (_, items) = hub.read(&id).await?;
         assert!(texts(&items) == [shown.as_str()], "restart lost or repeated text");
         assert!(items.iter().all(|i| !matches!(i.body, Body::Text { done: false, .. })));
-        assert_eq!(messages(&items), [(first, "lång", "read"), (second, "wait for me", "failed")]);
+        assert_eq!(messages(&items), [(first, "lång", "read"), (second, "wait for me", "uncertain")]);
         assert_eq!(items.iter().filter(|i| matches!(i.body, Body::Note { .. })).count(), 1);
         let now = serde_json::to_value(items)?;
         assert!(before.is_none_or(|b| b == now), "a second restart changed the history");
@@ -199,7 +200,7 @@ async fn an_accepted_connection_cannot_send_after_the_last_save() -> Result<()> 
     use tokio_tungstenite::tungstenite::Message;
     let dir = tempfile::tempdir()?;
     let home = dir.path().join("home");
-    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_styrd"))
+    let mut server = common::styrd()
         .env("STYR_HOME", &home)
         .env("HOME", dir.path())
         .env("USERPROFILE", dir.path())
@@ -207,7 +208,6 @@ async fn an_accepted_connection_cannot_send_after_the_last_save() -> Result<()> 
         .env("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude"))
         .env("FAKE_PACE", "12")
         .env_remove("STYR_DEV_ORIGIN")
-        .kill_on_drop(true)
         .spawn()?;
     let port: u16 = tokio::time::timeout(Duration::from_secs(30), async {
         loop {

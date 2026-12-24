@@ -28,12 +28,13 @@ async fn retry_replaces_the_original_and_its_receipt_atomically() -> Result<()> 
     let mut events = hub.listen();
     let sql = Connection::open(&db)?;
     sql.execute_batch("CREATE TRIGGER reject_delete BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT, 'retry interrupted'); END;")?;
-    let result = hub.again(&id, &uuid).await;
+    assert!(hub.again(&id, &uuid).await.expect_err("needs confirmation").to_string().contains("Delivery uncertain"));
+    let result = hub.retry(&id, &uuid, true).await;
     drop(hub);
 
     let hub = Threads::new(Store::open(&db)?)?;
     assert_eq!(hub.store.unsent(&id)?, 1, "only the original may be offered after a failed retry");
-    assert!(result.is_err());
+    assert!(format!("{:#}", result.expect_err("delete trigger")).contains("retry interrupted"));
     assert!(events.try_recv().is_err());
     assert_eq!(hub.read(&id).await?.1[0].id, original.id);
     assert_eq!(sql.query_row("SELECT count(*) FROM sent", [], |row| row.get::<_, i64>(0))?, 1);
@@ -41,7 +42,7 @@ async fn retry_replaces_the_original_and_its_receipt_atomically() -> Result<()> 
     sql.execute_batch("DROP TRIGGER reject_delete")?;
 
     // The replacement commits but its agent cannot start. Only that replacement may be retried.
-    hub.again(&id, &uuid).await?;
+    hub.retry(&id, &uuid, true).await?;
     assert!(hub.again(&id, &uuid).await.is_err());
     drop(hub);
     let hub = Threads::new(Store::open(&db)?)?;

@@ -1,7 +1,9 @@
-import type { Activity, AskItem, Json, Thread, ToolItem } from "./types";
+import type { Activity, AskItem, Item, Json, Thread, ToolItem } from "./types";
 
-/** What a tool does, in words: while it runs, when it is done, and with what. */
+/** What a tool does, in words: when only asked for, while it runs, when it is done, and with what. */
 export interface Said {
+  /** Claims nothing about whether it ran. */
+  ask: string;
   now: string;
   done: string;
   what: string;
@@ -47,48 +49,48 @@ export function tool(name: string, input: Json = {}): Said {
     case "Bash":
     case "PowerShell":
       return input?.description
-        ? { now: "", done: "", what: line(input.description), group: "run" }
-        : { now: "Running", done: "Ran", what: command(String(input?.command ?? "")), code: true, group: "run" };
+        ? { ask: "", now: "", done: "", what: line(input.description), group: "run" }
+        : { ask: "Run", now: "Running", done: "Ran", what: command(String(input?.command ?? "")), code: true, group: "run" };
     case "BashOutput":
     case "TaskOutput":
     case "Monitor":
-      return { now: "Waiting for a command", done: "Checked command output", what: "", group: "run" };
+      return { ask: "Check command output", now: "Waiting for a command", done: "Checked command output", what: "", group: "run" };
     case "Read":
-      return { now: "Reading", done: "Read", what: file, code: true, group: "read" };
+      return { ask: "Read", now: "Reading", done: "Read", what: file, code: true, group: "read" };
     case "Edit":
     case "MultiEdit":
     case "NotebookEdit":
-      return { now: "Editing", done: "Edited", what: file, code: true, group: "edit" };
+      return { ask: "Edit", now: "Editing", done: "Edited", what: file, code: true, group: "edit" };
     case "Write":
-      return { now: "Writing", done: "Wrote", what: file, code: true, group: "edit" };
+      return { ask: "Write", now: "Writing", done: "Wrote", what: file, code: true, group: "edit" };
     case "Grep":
-      return { now: "Searching for", done: "Searched for", what: line(input?.pattern), code: true, group: "search" };
+      return { ask: "Search for", now: "Searching for", done: "Searched for", what: line(input?.pattern), code: true, group: "search" };
     case "Glob":
-      return { now: "Finding files", done: "Looked for files", what: line(input?.pattern), code: true, group: "search" };
+      return { ask: "Find files", now: "Finding files", done: "Looked for files", what: line(input?.pattern), code: true, group: "search" };
     case "LS":
-      return { now: "Browsing", done: "Browsed", what: file, code: true, group: "read" };
+      return { ask: "Browse", now: "Browsing", done: "Browsed", what: file, code: true, group: "read" };
     case "WebSearch":
-      return { now: "Searching the web for", done: "Searched the web for", what: line(input?.query), group: "web" };
+      return { ask: "Search the web for", now: "Searching the web for", done: "Searched the web for", what: line(input?.query), group: "web" };
     case "WebFetch":
-      return { now: "Reading page", done: "Read page", what: host(input?.url), group: "web" };
+      return { ask: "Read page", now: "Reading page", done: "Read page", what: host(input?.url), group: "web" };
     case "Task":
     case "Agent":
-      return { now: "Subagent working on", done: "Subagent worked on", what: line(input?.description), group: "agent" };
+      return { ask: "Use a subagent for", now: "Subagent working on", done: "Subagent worked on", what: line(input?.description), group: "agent" };
     case "Skill":
-      return { now: "Using", done: "Used", what: `/${line(input?.skill ?? input?.command)}`, code: true, group: "other" };
+      return { ask: "Use", now: "Using", done: "Used", what: `/${line(input?.skill ?? input?.command)}`, code: true, group: "other" };
     case "TodoWrite":
     case "TaskCreate":
     case "TaskUpdate":
     case "TaskList":
-      return { now: "Updating tasks", done: "Updated tasks", what: line(input?.subject), group: "other" };
+      return { ask: "Update tasks", now: "Updating tasks", done: "Updated tasks", what: line(input?.subject), group: "other" };
     case "ToolSearch":
-      return { now: "Finding a tool", done: "Looked for a tool", what: "", group: "other" };
+      return { ask: "Find a tool", now: "Finding a tool", done: "Looked for a tool", what: "", group: "other" };
     case "EnterWorktree":
-      return { now: "Creating a worktree", done: "Created a worktree", what: line(input?.name), group: "other" };
+      return { ask: "Create a worktree", now: "Creating a worktree", done: "Created a worktree", what: line(input?.name), group: "other" };
   }
   const mcp = /^mcp__(.+?)__(.+)$/.exec(name);
-  if (mcp) return { now: "Using", done: "Used", what: `${mcp[2].replaceAll("_", " ")} (${mcp[1].replaceAll("_", " ")})`, group: "other" };
-  return { now: "Using", done: "Used", what: name, group: "other" };
+  if (mcp) return { ask: "Use", now: "Using", done: "Used", what: `${mcp[2].replaceAll("_", " ")} (${mcp[1].replaceAll("_", " ")})`, group: "other" };
+  return { ask: "Use", now: "Using", done: "Used", what: name, group: "other" };
 }
 
 function host(url: unknown) {
@@ -121,6 +123,39 @@ export function doing(a: Activity): { text: string; what: string; code?: boolean
   }
 }
 
+/** Said beside a tool when a question may be about it, but nothing proves that it is. */
+export const UNCLEAR = "not finished";
+
+/** The word before what a tool worked with. `leave` is what `decisions` put beside it. */
+export function verb(t: ToolItem, leave = ""): string {
+  const said = tool(t.name, t.input);
+  const held = t.outcome_unknown || leave === "you denied" || leave === "waiting for you" || leave === UNCLEAR;
+  if (t.status === "ok") return said.done;
+  return t.status === "running" && !held ? said.now : said.ask;
+}
+
+/** What an opened tool line says when there is no output to show. */
+export function silent(t: ToolItem, leave = ""): string {
+  if (t.outcome_unknown) return "Outcome unknown";
+  if (t.status === "running") return "";
+  if (leave === "you denied") return "Not run";
+  if (t.status === "stopped") return "Stopped before completion";
+  return t.status === "failed" ? "Failed. No output." : "Done. No output.";
+}
+
+/** From when to when the user may have been waited for. Nothing says when a question was answered, only when its tool ended. */
+export function waits(items: Item[]): [number, number][] {
+  const ends = new Map(items.flatMap((i) => (i.kind === "tool" ? [[i.tool_id, i.ended ?? Infinity] as const] : [])));
+  return items.flatMap((i) => (i.kind === "ask" ? [[i.ts, Math.max(i.ts, ends.get(i.tool_id ?? "") ?? 0)] as [number, number]] : []));
+}
+
+/** How long a tool took, when that is worth telling and none of it can have been spent waiting for the user. */
+export function lasted(t: ToolItem, waits: [number, number][]): string {
+  const { ts, ended } = t;
+  if (t.outcome_unknown || !ended || ended - ts <= 5000 || waits.some(([from, to]) => from <= ended && to >= ts)) return "";
+  return took(ended - ts);
+}
+
 const count = (n: number, one: string, many: string) => (n === 1 ? one : many.replace("#", String(n)));
 
 /** What the last command came to. */
@@ -129,11 +164,29 @@ export function outcome(tools: ToolItem[]): string {
   return last ? result(last) : "";
 }
 
-/** "Edited app.ts and ran 2 commands". What it looked at on the way is left out when it did something. */
+/** How the steps in a group stand, `leave` by item number, beside the sentence about those that finished. `allowed` overlaps the others, and `unknown` overlaps every decision. */
+export function tally(tools: ToolItem[], leave: Map<number, string>) {
+  const n = { allowed: 0, denied: 0, waiting: 0, failed: 0, stopped: 0, running: 0, unfinished: 0, unknown: 0 };
+  for (const t of tools) {
+    const said = leave.get(t.id) ?? "";
+    if (said.startsWith("you allowed")) n.allowed++;
+    if (t.outcome_unknown) n.unknown++;
+    if (said === "you denied") n.denied++;
+    else if ((t.outcome_unknown || t.status === "running") && said === "waiting for you") n.waiting++;
+    else if (t.outcome_unknown) continue; // Its own status says nothing about what happened.
+    else if (t.status === "running" && said === UNCLEAR) n.unfinished++;
+    else if (t.status !== "ok") n[t.status]++;
+  }
+  return n;
+}
+
+/** "Edited app.ts and ran 2 commands", of what finished. What it looked at on the way is left out when it did something. */
 export function sum(all: ToolItem[]): string {
+  const finished = all.filter((t) => t.status === "ok");
+  if (!finished.length) return count(all.length, "1 step", "# steps");
   const group = (t: ToolItem) => tool(t.name, t.input).group;
-  const did = all.filter((t) => !["read", "search"].includes(group(t)));
-  const tools = did.some((t) => group(t) === "edit") ? did : all;
+  const did = finished.filter((t) => !["read", "search"].includes(group(t)));
+  const tools = did.some((t) => group(t) === "edit") ? did : finished;
   const by = new Map<Said["group"], ToolItem[]>();
   for (const t of tools) {
     const g = tool(t.name, t.input).group;
@@ -166,6 +219,59 @@ export function leave(ask: AskItem) {
   return ask.status === "denied" && ask.answer ? "you denied" : "";
 }
 
+/**
+ * What the user said about each tool, by item number, and the questions those rows tell in full. The agent can use a tool ID
+ * again, so the ID alone does not say which use was asked about. When nothing else does, the rows tell no decision, and one
+ * that has not ended is `UNCLEAR`: it may be held up by the question, so it is not told as running either.
+ */
+export function decisions(items: Item[]): { beside: Map<number, string>; told: Set<number> } {
+  const uses = new Map<string, number>();
+  for (const i of items) if (i.kind === "tool") uses.set(i.tool_id, (uses.get(i.tool_id) ?? 0) + 1);
+  const only = new Map(items.flatMap((i) => (i.kind === "tool" && uses.get(i.tool_id) === 1 ? [[i.tool_id, i] as const] : [])));
+  const latest = new Map<string, ToolItem>();
+  const earlierEnd = new Map<string, number>();
+  const about = new Map<ToolItem, AskItem[]>();
+  for (const i of items) {
+    if (i.kind === "tool") {
+      const previous = latest.get(i.tool_id);
+      if (previous) earlierEnd.set(i.tool_id, Math.max(earlierEnd.get(i.tool_id) ?? 0, previous.ended ?? Infinity));
+      latest.set(i.tool_id, i);
+    }
+    if (i.kind !== "ask" || i.what !== "permission" || !i.tool_id) continue;
+    const t = only.get(i.tool_id) ?? latest.get(i.tool_id);
+    if (!t || t.name !== i.tool) continue;
+    // The server can omit an overlapping use of the same ID. Even a single visible row needs matching
+    // arguments. Keep the question separate if another use could still be active or the input was clipped.
+    if (i.ts < (earlierEnd.get(i.tool_id) ?? 0) || JSON.stringify(t.input) !== JSON.stringify(i.input)) continue;
+    // A tool is asked about before it ends, and one that was denied cannot succeed.
+    if (t.ended ? i.ts >= t.ended : t.status !== "running" && !only.has(i.tool_id)) continue;
+    if (t.status === "ok" && leave(i) === "you denied") continue;
+    about.set(t, [...(about.get(t) ?? []), i]);
+  }
+  const beside = new Map<number, string>();
+  const told = new Set<number>();
+  for (const [t, asks] of about) {
+    const open = asks.some((a) => a.status === "open");
+    const clash = !open && new Set(asks.map(leave).filter(Boolean)).size > 1;
+    const said = open ? "waiting for you" : clash ? "" : leave(asks.at(-1)!);
+    beside.set(t.id, said);
+    if (!clash) for (const a of asks) if (leave(a) === said) told.add(a.id);
+  }
+  const begun = new Map<string, ToolItem[]>();
+  for (const i of items) if (i.kind === "tool" && i.status === "running") begun.set(i.tool_id, [...(begun.get(i.tool_id) ?? []), i]);
+  for (const a of items) {
+    if (a.kind !== "ask" || a.what !== "permission" || !a.tool_id || told.has(a.id)) continue;
+    const said = leave(a);
+    if (said !== "waiting for you" && said !== "you denied") continue;
+    for (const t of begun.get(a.tool_id) ?? []) {
+      // What was denied before a later use began was not about that use. An open question can still be.
+      const before = said === "waiting for you" || only.has(t.tool_id) || t.id < a.id;
+      if (t.name === a.tool && before && !beside.get(t.id)) beside.set(t.id, UNCLEAR);
+    }
+  }
+  return { beside, told };
+}
+
 function attempted(a: AskItem): string {
   if (!a.answer) return "";
   const { message, choice } = a.answer;
@@ -176,30 +282,34 @@ function attempted(a: AskItem): string {
   return choice === "allow_thread" ? " You chose “Allow in this thread”." : "";
 }
 
-/** What an answered question left behind, in one line. */
-export function answered(a: AskItem): string {
+/** What an answered question left behind, in one line. `alone` when no tool row says what it was about. */
+export function answered(a: AskItem, alone = false): string {
   if (a.status === "gone") {
     const subject = a.what === "permission" ? tool(a.tool, a.input).what || a.tool : "";
     if (a.answer) return (subject ? subject + " — " : "") + "Delivery of your answer could not be confirmed." + attempted(a);
-    return "The agent no longer needs an answer" + (subject ? " about " + subject : "");
+    return "Closed without a confirmed answer" + (subject ? " about " + subject : "");
   }
+  // A stop also takes back an answer on its way, so the user may have tried to answer.
   const stopped = a.status === "denied" && !a.answer;
   if (a.what === "question") {
-    if (stopped) return "You stopped before answering";
+    if (stopped) return "Stopped without a confirmed answer";
     if (a.status !== "denied") return "";
     return a.answer?.message ? `You replied: ${a.answer.message}` : "You declined to answer";
   }
   if (a.what === "plan") {
     if (a.status === "allowed") return "You approved the plan";
-    if (stopped) return "You stopped before answering";
+    if (stopped) return "Stopped without a confirmed answer";
     return a.answer?.message ? `You requested changes: ${a.answer.message}` : "You rejected the plan";
   }
-  if (stopped) return `You stopped before answering about ${tool(a.tool, a.input).what || a.tool}`;
+  if (stopped) return `Stopped without a confirmed answer about ${tool(a.tool, a.input).what || a.tool}`;
   const t = tool(a.tool, a.input);
   const what = t.what || a.tool;
   if (a.status === "allowed") return a.answer?.choice === "allow_thread" ? `You allowed ${what} for this thread` : `You allowed ${what}`;
-  if (a.status === "denied") return a.answer?.message ? `You replied: ${a.answer.message}` : `You denied ${what}`;
-  return `The agent no longer needs an answer about ${what}`;
+  if (a.status === "denied") {
+    if (!a.answer?.message) return `You denied ${what}`;
+    return alone ? `You denied ${what} and replied: ${a.answer.message}` : `You replied: ${a.answer.message}`;
+  }
+  return `No confirmed answer about ${what}`;
 }
 
 /** What "allow in this thread" would let through, as Claude Code itself puts it. */
@@ -252,7 +362,7 @@ export function status(t: Thread): string {
     const d = t.activity ? doing(t.activity) : { text: "Working", what: "" };
     return `${d.text} ${d.what}`.trim();
   }
-  if (t.unsent) return t.unsent > 1 ? `${t.unsent} unsent messages` : "One unsent message";
+  if (t.unsent) return t.unsent > 1 ? `${t.unsent} messages need review` : "One message needs review";
   if (t.question && !t.archived) return t.question;
   if (t.unread) return "Unread reply";
   return t.archived || t.pr?.state !== "OPEN" ? (t.pr?.state === "MERGED" ? "Merged" : "") : (TESTS[t.pr.checks ?? ""] ?? "Open pull request");

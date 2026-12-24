@@ -25,7 +25,7 @@
   const needsUpdate = $derived(!!ask && !styr.decisionIds);
   /** Asks once before putting away something that is not done. */
   let sure = $state(false);
-  const loose = $derived(ask ? "The question will go unanswered." : thread.unsent ? "One message is unsent." : "");
+  const loose = $derived(ask ? "The question will go unanswered." : thread.unsent ? "Check messages that need review before archiving." : "");
   const working = $derived(thread.state === "working" || (thread.state === "needs_you" && !ask));
   const placeholder = $derived(
     ask ? (ask.what === "question" ? "Or write your own answer" : ask.what === "plan" ? "Suggest a change" : "Give other instructions") : working ? "Guide the agent" : "Message the agent",

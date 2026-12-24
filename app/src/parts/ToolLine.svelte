@@ -3,18 +3,20 @@
   import { changes } from "../lib/diff";
   import type { ToolItem } from "../lib/types";
   import { styr } from "../lib/styr.svelte";
-  import { inside, result, took, tool } from "../lib/words";
+  import { inside, lasted, result, silent, tool, UNCLEAR, verb } from "../lib/words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
 
-  let { item, leave }: { item: ToolItem; leave?: string } = $props();
+  let { item, leave, waited }: { item: ToolItem; leave?: string; waited: [number, number][] } = $props();
   let open = $state(false);
   const said = $derived(tool(item.name, item.input));
   const came = $derived(result(item));
   const path = (p: string) => inside(p, styr.thread?.cwd ?? "");
-  const running = $derived(item.status === "running");
+  const running = $derived(item.status === "running" && !item.outcome_unknown);
   const no = $derived(leave === "you denied");
   const asks = $derived(leave === "waiting for you" && running);
+  /** A question may hold it up, so nothing here says that it runs. */
+  const unclear = $derived(leave === UNCLEAR && running);
   const lines = $derived(changes(item.name, item.input));
   const plus = $derived(lines?.filter((l) => l.sign === "+").length ?? 0);
   const minus = $derived(lines?.filter((l) => l.sign === "-").length ?? 0);
@@ -27,17 +29,20 @@
   });
   // Claude Code writes a line of its own when it is stopped; the row says it already.
   const output = $derived(item.status === "stopped" && item.output.length < 200 ? "" : item.output);
-  const time = $derived(!leave && item.ended && item.ended - item.ts > 5000 ? took(item.ended - item.ts) : "");
+  const time = $derived(lasted(item, waited));
 </script>
 
 <div class="tool">
   <button class="line" onclick={() => (open = !open)} aria-expanded={open}>
-    <span class={["sign", !no && item.status]}>
-      {#if asks}<Mark state="you" />{:else if running}<Mark state="working" />{:else if item.status === "failed" && !no}<Icon name="x" size={14} />{:else}<span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>{/if}
+    <span class={["sign", !no && !item.outcome_unknown && item.status]}>
+      {#if asks}<Mark state="you" />{:else if running && !no && !unclear}<Mark state="working" />{:else if item.status === "failed" && !no}<Icon name="x" size={14} />{:else}<span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>{/if}
     </span>
-    <span class="said">{running || no ? said.now : said.done} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
+    <span class="said">{verb(item, leave)} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
     {#if lines}<span class="count"><b>+{plus}</b> <s>−{minus}</s></span>{/if}
-    {#if no || asks}<span>· {leave}</span>
+    {#if item.outcome_unknown}
+      <span>· outcome unknown</span>
+      {#if leave && leave !== UNCLEAR}<span>· {leave}</span>{/if}
+    {:else if no || asks}<span>· {leave}</span>
     {:else}
       {#if item.status === "failed"}<span class="bad">· failed</span>{:else if item.status === "stopped"}<span>· stopped</span>{:else if item.status === "ok" && !said.done && said.group === "run" && !came}<span>· done</span>{/if}
       {#if leave}<span>· {leave}</span>{/if}
@@ -55,7 +60,7 @@
       {:else}
         {#if item.input?.command}<pre class="command">{item.input.command}</pre>
         {:else if asked}<pre class="command">{asked}</pre>{/if}
-        {#if output}<pre class={{ bad: item.status === "failed" }}>{output}</pre>{:else if !running}<p class="path">{item.status === "stopped" ? "Stopped before completion" : "Done. No output."}</p>{/if}
+        {#if output}<pre class={{ bad: item.status === "failed" }}>{output}</pre>{:else if !running}<p class="path">{silent(item, leave)}</p>{/if}
       {/if}
     </div>
   {/if}
