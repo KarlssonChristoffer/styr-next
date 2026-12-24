@@ -99,7 +99,7 @@ impl Store {
         let db = self.db();
         // Compared here and not by SQLite, which only knows that A and a are the same letter, not Å and å.
         let mut q =
-            db.prepare_cached("SELECT thread, data ->> 'text' FROM items WHERE data ->> 'kind' IN ('user', 'text') ORDER BY id DESC")?;
+            db.prepare_cached("SELECT thread, data ->> 'text' FROM items WHERE json_valid(data) AND data ->> 'kind' IN ('user', 'text') AND typeof(data ->> 'text') = 'text' ORDER BY id DESC")?;
         let mut rows = q.query([])?;
         let mut found = vec![];
         let mut seen = HashSet::new();

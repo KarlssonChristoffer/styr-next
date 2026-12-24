@@ -95,9 +95,13 @@ impl Live {
     }
 }
 
+const UNREADABLE: &str = "Styr kan inte läsa trådens historik. Tråden finns kvar men kan inte fortsätta innan historiken har återställts.";
+
 pub struct Threads {
     pub store: Store,
     lives: StdMutex<HashMap<String, Arc<Mutex<Live>>>>,
+    /// Listed but never run or modified. Retry normal recovery on the next startup after repair.
+    unreadable: HashMap<String, Thread>,
     tx: broadcast::Sender<String>,
     runs: AtomicU64,
     /// The thread started ahead, by id.
@@ -122,6 +126,7 @@ fn saved(result: Result<()>) {
 impl Threads {
     pub fn new(store: Store) -> Result<Arc<Self>> {
         let mut lives = HashMap::new();
+        let mut unreadable = HashMap::new();
         let mut threads = store.threads()?;
         store.recover_pending(&mut threads)?;
         for mut thread in threads {
@@ -132,7 +137,17 @@ impl Threads {
                 thread.activity = None;
                 thread.wants = None;
                 thread.unread = true;
-                for mut item in store.items(&thread.id)? {
+                let items = match store.items(&thread.id) {
+                    Ok(items) => items,
+                    Err(error) if error.is::<serde_json::Error>() => {
+                        // Keep the interrupted state on disk. A partial history must never be treated as complete.
+                        thread.error = Some(UNREADABLE.into());
+                        unreadable.insert(thread.id.clone(), thread);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                for mut item in items {
                     if close(&mut item.body, "gone") {
                         store.save_item(&item)?;
                     }
@@ -147,6 +162,7 @@ impl Threads {
         let hub = Arc::new(Self {
             store,
             lives: StdMutex::new(lives),
+            unreadable,
             tx: broadcast::channel(4096).0,
             runs: AtomicU64::new(0),
             spare: StdMutex::new(None),
@@ -185,12 +201,16 @@ impl Threads {
     }
 
     pub fn get(&self, id: &str) -> Result<Arc<Mutex<Live>>> {
+        if self.unreadable.contains_key(id) {
+            bail!(UNREADABLE);
+        }
         held(&self.lives).get(id).cloned().context("Tråden finns inte")
     }
 
     pub async fn list(&self) -> Vec<Thread> {
         let all: Vec<_> = held(&self.lives).values().cloned().collect();
-        let mut out = Vec::with_capacity(all.len());
+        let mut out = Vec::with_capacity(all.len() + self.unreadable.len());
+        out.extend(self.unreadable.values().cloned());
         for live in all {
             let live = live.lock().await;
             if !live.spare {
@@ -1612,6 +1632,57 @@ mod tests {
             restarted.withdraw(&id, &uuid).await?;
             assert!(kept(&path, &id)?.is_empty());
             assert_eq!(restarted.list().await[0].unsent, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn damaged_interrupted_history_leaves_other_threads_available() -> Result<()> {
+        for state in [State::Working, State::NeedsYou] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (hub, handle, _) = with_waiting(&path).await?;
+            let mut broken = hub.list().await.remove(0);
+            broken.state = state;
+            hub.store.save_thread(&broken)?;
+            let folder = dir.path().to_string_lossy();
+            hub.trust(&folder)?;
+            let healthy = hub.create(&folder, None, None, false, "healthy").await?.id;
+            let body = Body::Text { text: "find me".into(), done: true };
+            hub.store.add_item(&healthy, &mut Item { id: 0, ts: 1, body })?;
+            drop(handle);
+            drop(hub);
+
+            let db = rusqlite::Connection::open(&path)?;
+            db.execute("INSERT INTO items(thread,data) VALUES (?1,'bad JSON')", [&broken.id])?;
+            let damaged = db.last_insert_rowid();
+            for _ in 0..2 {
+                let hub = Threads::new(Store::open(&path)?)?;
+                let list = hub.list().await;
+                assert_eq!(list.len(), 2);
+                let failed = list.iter().find(|t| t.id == broken.id).context("missing thread")?;
+                assert_eq!(failed.state, State::Failed);
+                assert!(failed.unread && failed.wants.is_none() && failed.activity.is_none());
+                let err = hub.read(&broken.id).await.expect_err("must report unreadable history");
+                assert!(err.to_string().contains("historik"));
+                assert!(hub.warm(&broken.id).await.is_err());
+                assert!(hub.send(&broken.id, &uuid::Uuid::new_v4().to_string(), "no", vec![]).await.is_err());
+                assert_eq!(hub.runs.load(Ordering::Relaxed), 0);
+                assert_eq!(hub.read(&healthy).await?.1.len(), 1);
+                assert_eq!(hub.store.search("find me")?, [(healthy.clone(), "find me".to_string())]);
+                hub.patch(&healthy, &json!({"title":"still usable"})).await?;
+                let raw: String = db.query_row("SELECT data FROM items WHERE id = ?1", [damaged], |r| r.get(0))?;
+                assert_eq!(raw, "bad JSON");
+            }
+            // Repair only the synthetic row. The original request and picture must still be there.
+            db.execute(
+                "UPDATE items SET data = ?1 WHERE id = ?2",
+                rusqlite::params![r#"{"id":0,"kind":"note","ts":1,"text":"fixed"}"#, damaged],
+            )?;
+            let hub = Threads::new(Store::open(&path)?)?;
+            assert_eq!(hub.read(&broken.id).await?.1.len(), 5);
+            assert_eq!(kept(&path, &broken.id)?, ["1 keep me failed [7]"]);
+            assert!(!hub.has_engine(&broken.id).await);
         }
         Ok(())
     }
