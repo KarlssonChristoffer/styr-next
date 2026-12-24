@@ -1,6 +1,7 @@
 //! Pretends to be Claude Code, for tests and for trying the window without spending anything. It answers to words in the
 //! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar", "döv", "abandoned", "busy".
 //! Everything else is echoed.
+//! At the usual pace, the tool in "långsamt" runs until a file named `go` is in the agent's folder. With a pace above 1, for a while.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -111,13 +112,29 @@ impl Fake {
         Ok(())
     }
 
+    /// Waits until the test puts a file named `go` in the folder, however long that takes, and meanwhile takes in what comes.
+    fn until_go(&mut self) -> Step {
+        while !std::path::Path::new("go").exists() {
+            match self.input.recv_timeout(Duration::from_millis(20)) {
+                Ok(v) => self.take(v)?,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => std::process::exit(0),
+            }
+        }
+        Ok(())
+    }
+
     fn tool(&mut self, name: &str, input: Value, output: &str, ms: u64) -> Step {
+        self.tool_while(name, input, output, |me| me.wait(ms))
+    }
+
+    fn tool_while(&mut self, name: &str, input: Value, output: &str, runs: impl FnOnce(&mut Self) -> Step) -> Step {
         self.n += 1;
         let id = format!("tool-{}-{}", std::process::id(), self.n);
         say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":name}}}));
         self.wait(3)?;
         say(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}}));
-        if self.wait(ms).is_err() {
+        if runs(self).is_err() {
             say(
                 json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":true,"content":"interrupted"}]}}),
             );
@@ -209,12 +226,8 @@ impl Fake {
             return Ok(());
         }
         if has("långsamt") {
-            self.tool(
-                "Bash",
-                json!({"command":"npm run build","description":"Bygg projektet"}),
-                "klart",
-                if self.pace > 1 { 3000 } else { 8000 },
-            )?;
+            let input = json!({"command":"npm run build","description":"Bygg projektet"});
+            self.tool_while("Bash", input, "klart", |me| if me.pace > 1 { me.wait(3000) } else { me.until_go() })?;
         }
         if has("lista") {
             for (i, step) in ["Läs koden i kassan", "Byt namn på knappen", "Kör testerna"].iter().enumerate() {

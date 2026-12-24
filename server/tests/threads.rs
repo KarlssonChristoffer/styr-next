@@ -154,6 +154,8 @@ async fn a_message_in_the_middle_steers_without_stopping() {
     styr.until(&t, "tool runs", |t, _| t["activity"]["phase"] == "tool" && t["activity"]["tool"]["input"].is_object()).await;
     styr.send(&t, "gör den blå").await;
     styr.until(&t, "queued", |_, i| i.iter().any(|x| x["status"] == "queued")).await;
+    // The tool ends only now, so neither it nor the message can be missed by a test that is late.
+    std::fs::write(dir.path().join("go"), "").unwrap();
     let items = styr.done(&t).await;
     assert!(said(&items).contains("Uppfattat: gör den blå"));
     assert_eq!(of(&items, "turn").len(), 1);
@@ -246,6 +248,61 @@ fn the_deaf_agent_ignores_even_an_immediate_stop() {
     let events: Vec<Value> = output.stdout.as_slice().lines().map(|line| serde_json::from_str(&line.unwrap()).unwrap()).collect();
     assert!(events.iter().any(|e| e["command_uuid"] == "B" && e["state"] == "queued"));
     assert!(!events.iter().any(|e| e["type"] == "result" || (e["command_uuid"] == "B" && e["state"] == "started")));
+}
+
+/// At pace 0 every timed wait is over at once, as for a test that gets no processor time until long afterwards. The slow
+/// tool must still run until the test has seen it, sent its message and said `go`.
+#[tokio::test]
+async fn the_slow_tool_runs_until_the_test_lets_it_go() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = TempDir::new().unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_fake_claude"))
+        .current_dir(dir.path())
+        .env("FAKE_PACE", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let go = dir.path().join("go");
+    // The test owns the child. Even a failed assertion in the conversation must close both pipes before we reap it.
+    let conversation = tokio::spawn(within(15, "slow tool, queued messages and result", async move {
+        let mut read_to = async |last: &(dyn Fn(&Value) -> bool + Sync)| {
+            let mut events: Vec<Value> = vec![];
+            while !events.last().is_some_and(last) {
+                events.push(serde_json::from_str(&lines.next_line().await.unwrap().expect("the agent ended")).unwrap());
+            }
+            events
+        };
+        let block = |e: &Value, kind: &str| e["message"]["content"][0]["type"] == kind;
+        let mut send = async |text: &str| {
+            let user = json!({"type":"user","uuid":text,"message":{"content":[{"type":"text","text":text}]}});
+            input.write_all(format!("{user}\n").as_bytes()).await.unwrap();
+        };
+        send("långsamt").await;
+        read_to(&|e| block(e, "tool_use")).await;
+        for text in ["A", "B"] {
+            send(text).await;
+            let events = read_to(&|e| e["command_uuid"] == text && e["state"] == "queued").await;
+            assert!(!events.iter().any(|e| block(e, "tool_result")), "the tool ended before the test let it go");
+        }
+        std::fs::write(go, "").unwrap();
+        let events = read_to(&|e| e["type"] == "result").await;
+        let at = |ok: &dyn Fn(&Value) -> bool| events.iter().position(ok).expect("an event");
+        let read = |text: &'static str| at(&move |e| e["command_uuid"] == text && e["state"] == "started");
+        assert!(at(&|e| block(e, "tool_result")) < read("A") && read("A") < read("B"), "waiting messages are read when the tool is done");
+    }))
+    .await;
+    let Ok(status) = tokio::time::timeout(Duration::from_secs(5), child.wait()).await else {
+        within(5, "reap the stuck agent", child.kill()).await.unwrap();
+        panic!("the agent did not exit after its input closed");
+    };
+    conversation.unwrap();
+    assert!(status.unwrap().success());
 }
 
 /// Fails with what it waited for, instead of hanging.
