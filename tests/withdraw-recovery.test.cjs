@@ -22,16 +22,7 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   const { id } = await post("threads", "långsamt " + scenario);
   const thread = "threads/" + id;
   await post(thread + "/send", "B", [{ media: "image/gif", data: b }]);
-  await context.route("**/*", route => {
-    const url = new URL(route.request().url());
-    if (url.protocol === "blob:") return route.continue();
-    if (url.origin === origin && url.pathname.startsWith("/api/")) return route.continue();
-    if (url.origin !== windowOrigin) return route.abort();
-    if (url.pathname === "/") return route.continue();
-    const file = path.join("app/dist", url.pathname);
-    if (!fs.existsSync(file)) return route.abort();
-    return route.fulfill({ path: file });
-  });
+  await serve(context, [origin]);
   await page.addInitScript(({ id, scenario }) => {
     localStorage.open = id;
     const fetch = window.fetch.bind(window);
@@ -98,16 +89,92 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   await context.close();
 }
 
-async function run() {
-  const home = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "hub-styr-withdraw-"));
-  const cwd = path.join(home, "project");
-  fs.mkdirSync(cwd);
-  const windowServer = require("node:http").createServer((req, res) => {
-    res.writeHead(200, { "Content-Type": "text/html" });
-    res.end(fs.readFileSync("app/dist/index.html"));
+async function serve(context, origins) {
+  await context.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.protocol === "blob:") return route.continue();
+    if (origins.includes(url.origin) && url.pathname.startsWith("/api/")) return route.continue();
+    if (url.origin !== windowOrigin) return route.abort();
+    if (url.pathname === "/") return route.continue();
+    const file = path.join("app/dist", url.pathname);
+    if (!fs.existsSync(file)) return route.abort();
+    return route.fulfill({ path: file });
   });
-  await new Promise(resolve => windowServer.listen(0, "127.0.0.1", resolve));
-  windowOrigin = "http://127.0.0.1:" + windowServer.address().port;
+}
+
+async function outbox(browser, a, other, id) {
+  const context = await browser.newContext();
+  const thread = "threads/" + id;
+  const uuid = crypto.randomUUID();
+  const legacy = JSON.stringify({ thread: id, message: { uuid, text: "unknown owner", images: [] } });
+  let attempts = 0;
+  await serve(context, [a.origin, other.origin]);
+  await context.route("**/send", route => {
+    attempts++;
+    return route.abort();
+  });
+  async function open(server) {
+    const page = await context.newPage();
+    page.setDefaultTimeout(9000);
+    await page.addInitScript(({ id, uuid }) => {
+      localStorage.open = id;
+      crypto.randomUUID = () => uuid;
+    }, { id, uuid });
+    await page.goto(windowOrigin + "/#port=" + new URL(server.origin).port + "&token=" + server.token);
+    await page.getByText("shared thread", { exact: true }).last().waitFor();
+    await page.locator("main .composer textarea").waitFor();
+    return page;
+  }
+  async function fail(page, text, gif) {
+    await page.locator("main .composer textarea").fill(text);
+    await page.locator("main .composer input[type=file]").setInputFiles({ name: "test.gif", mimeType: "image/gif", buffer: Buffer.from(gif, "base64") });
+    await page.locator("main .composer img").waitFor();
+    await page.locator("main button.send").click();
+    await page.locator(".row.mine .bad").waitFor();
+  }
+  const first = await open(a);
+  await fail(first, "private A", b);
+  await first.close();
+  const second = await open(other);
+  assert.equal(await second.locator(".row.mine .bad").count(), 0);
+  assert.equal(await second.getByText("private A").count(), 0);
+  assert.equal(await second.locator(".row.mine img").count(), 0);
+  await second.evaluate(({ uuid, legacy }) => localStorage.setItem("outgoing:" + uuid, legacy), { uuid, legacy });
+  await fail(second, "private B", c);
+  await second.close();
+  const again = await open(other);
+  assert.equal(await again.locator(".row.mine .bad").count(), 1);
+  await again.getByText("private B", { exact: true }).waitFor();
+  await again.getByRole("button", { name: "Ta bort", exact: true }).click();
+  await again.close();
+  const back = await open(a);
+  await back.getByText("private A", { exact: true }).waitFor();
+  assert.equal(await back.locator(".row.mine img").getAttribute("src"), "data:image/gif;base64," + b);
+  assert.equal(await back.getByText("unknown owner").count(), 0);
+  assert.equal(await back.evaluate(uuid => localStorage.getItem("outgoing:" + uuid), uuid), legacy);
+  assert.equal(attempts, 2);
+  for (const server of [a, other]) assert.equal((await server.api(thread)).items.filter(i => i.uuid === uuid).length, 0);
+  await context.close();
+}
+
+async function compareServers(home, a, cwd) {
+  const { DatabaseSync, backup } = require("node:sqlite");
+  const { id } = await a.api("threads", { cwd, text: "shared thread", images: [], uuid: crypto.randomUUID() });
+  const copy = path.join(home, "other");
+  fs.mkdirSync(copy);
+  const db = new DatabaseSync(path.join(home, "styr.db"), { readOnly: true });
+  try { await backup(db, path.join(copy, "styr.db")); } finally { db.close(); }
+  await withServer(copy, async other => {
+    assert.ok(other.token !== a.token);
+    for (const [name, engine] of Object.entries({ firefox, chrome: chromium, webkit })) {
+      const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+      try { await outbox(browser, a, other, id); console.log(name, "outbox"); }
+      finally { await browser.close(); }
+    }
+  });
+}
+
+async function withServer(home, use) {
   const child = spawn(exe("styrd"), [], { stdio: "ignore", windowsHide: true,
     env: { ...process.env, STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: "25" } });
   const exited = new Promise(resolve => child.once("exit", resolve));
@@ -122,21 +189,41 @@ async function run() {
       assert.equal(r.status, 200);
       return r.json();
     };
-    await api("trust", { cwd });
-    for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) {
-      const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
-      try {
-        for (const scenario of ["stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
-          console.log(name, scenario);
-          await probe(browser, scenario, origin, token, api, cwd);
-        }
-      } finally { await browser.close(); }
-    }
+    await use({ origin, token, api });
   } finally {
-    windowServer.close();
     if (api) await api("quit", {}).catch(() => {});
     if (await Promise.race([exited, sleep(3000, "timeout")]) === "timeout") child.kill();
     await exited;
+  }
+}
+
+async function run() {
+  const home = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "hub-styr-withdraw-"));
+  const cwd = path.join(home, "project");
+  fs.mkdirSync(cwd);
+  const windowServer = require("node:http").createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end(fs.readFileSync("app/dist/index.html"));
+  });
+  await new Promise(resolve => windowServer.listen(0, "127.0.0.1", resolve));
+  windowOrigin = "http://127.0.0.1:" + windowServer.address().port;
+  try {
+    await withServer(home, async server => {
+      const { api, origin, token } = server;
+      await api("trust", { cwd });
+      if (process.argv.includes("--outbox")) return compareServers(home, server, cwd);
+      for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) {
+        const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+        try {
+          for (const scenario of ["stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
+            console.log(name, scenario);
+            await probe(browser, scenario, origin, token, api, cwd);
+          }
+        } finally { await browser.close(); }
+      }
+    });
+  } finally {
+    windowServer.close();
     fs.rmSync(home, { recursive: true, force: true });
   }
 }
