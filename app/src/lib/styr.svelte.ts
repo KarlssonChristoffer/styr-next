@@ -414,7 +414,7 @@ class Styr {
       this.held = id;
       endCreation(true);
       const transfer = await transferNewDraft(id);
-      if (transfer === "separate") this.say("Your next draft is under New thread. The existing draft was kept.");
+      if (transfer === "separate") this.say("Your next draft was saved separately under New thread.");
       if (transfer === "unsaved") this.say("Message sent. Check New thread and keep this window open. The draft could not be saved.");
       this.fresh = null;
       this.current = id;

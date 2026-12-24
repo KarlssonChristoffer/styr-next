@@ -405,7 +405,7 @@ async function compareServers(home, a, cwd) {
 }
 
 // The server takes the first message, but its answer never arrives. Then the window is reloaded, or both start again.
-async function firstMessage(browser, home, cwd, { restart = false, change, withdraw = false }) {
+async function firstMessage(browser, home, cwd, { restart = false, change, withdraw = false, concurrent = false }) {
   // "egen tur" queues the first message until another client takes it back.
   const text = withdraw ? "egen tur" : "first message";
   let original;
@@ -469,6 +469,17 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
       await server.api(thread + "/withdraw", { uuid });
       assert.equal((await messages(server, original)).length, 0);
     } else await answered(server.api, 1);
+    if (concurrent) {
+      const other = await context.newPage();
+      await open(other, server);
+      await other.locator("nav button.thread").first().click();
+      await other.locator("main .row.mine").first().waitFor();
+      await other.locator("main .composer textarea").fill("existing draft");
+      await other.waitForFunction(id => Object.keys(localStorage).some(key =>
+        key.endsWith(":" + id) && JSON.parse(localStorage[key]).text === "existing draft"), original);
+      await other.close();
+      await page.locator("nav button.new").click();
+    }
   };
   const again = async server => {
     if (restart) await open(page, server);
@@ -480,6 +491,18 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
     assert.equal(posts.length, 1, "Nothing is sent again by itself");
     lose = false;
     if (change) await box.fill(change);
+    if (concurrent) {
+      // Hold the real receipt until a second, independent draft is complete.
+      await page.route("**/api/threads", async route => {
+        if (route.request().method() !== "POST") return route.fallback();
+        posts.push(route.request().postDataJSON());
+        const response = await route.fetch();
+        await box.fill("next draft");
+        await page.locator("main .composer input[type=file]").setInputFiles({ name: "next.gif", mimeType: "image/gif", buffer: Buffer.from(c, "base64") });
+        await picture.waitFor();
+        await route.fulfill({ response });
+      });
+    }
     await page.locator("main button.send:enabled").click();
     if (withdraw) {
       await page.locator("nav .toast").filter({ hasText: "already took this message back" }).waitFor();
@@ -502,8 +525,18 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
     await checkMessage(server, current, posts.at(-1).uuid, change ?? text);
     if (change) await checkMessage(server, original, posts[0].uuid, text);
     if (withdraw) assert.equal((await messages(server, original)).length, 0);
+    if (concurrent) {
+      await page.reload();
+      await page.locator("main .row.mine").first().waitFor();
+      assert.equal(await box.inputValue(), "existing draft");
+      assert.equal(await picture.count(), 0);
+      await page.locator("nav button.new").click();
+      await picture.waitFor();
+      assert.equal(await box.inputValue(), "next draft");
+      assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + c);
+      assert.equal(posts.length, 2);
+    } else await page.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("thread-draft:")));
     assert.equal(extra, 0, "No automatic send or retry");
-    await page.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("thread-draft:")));
   };
   try {
     if (restart) {
@@ -559,7 +592,10 @@ async function runEngine(name, engine) {
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
         if (process.argv.includes("--first")) {
-          for (const [what, how] of Object.entries({ reload: {}, withdrawn: { withdraw: true }, restart: { restart: true }, edited: { change: "edited message" }, "edited after restart": { restart: true, change: "edited message" } })) {
+          for (const [what, how] of Object.entries({
+            concurrent: { restart: true, concurrent: true }, reload: {}, withdrawn: { withdraw: true },
+            restart: { restart: true }, edited: { change: "edited message" }, "edited after restart": { restart: true, change: "edited message" },
+          })) {
             const own = path.join(home, what.replaceAll(" ", "-"));
             fs.mkdirSync(own);
             await firstMessage(browser, own, cwd, how);
