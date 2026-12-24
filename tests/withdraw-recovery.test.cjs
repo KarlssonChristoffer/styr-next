@@ -480,6 +480,7 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
     await page.locator("main button.send:enabled").click();
     await page.locator("nav .toast").filter({ hasText: "not responding" }).waitFor();
     await checkMessage(server, original, posts[0].uuid, text);
+    if (withdraw === "replacement") return; // Closing the server leaves the original unread.
     if (withdraw) {
       const thread = "threads/" + original;
       const { uuid } = posts[0];
@@ -497,6 +498,15 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
     }
   };
   const again = async server => {
+    if (withdraw === "replacement") {
+      const thread = "threads/" + original;
+      const { uuid } = posts[0];
+      await server.api(thread + "/again", { uuid });
+      const { replacement } = await server.api(thread + "/withdraw?uuid=" + uuid);
+      assert.ok(replacement && replacement !== uuid);
+      await server.api(thread + "/withdraw", { uuid: replacement });
+      assert.equal((await messages(server, original)).length, 0);
+    }
     if (restart) await open(page, server);
     else await page.reload();
     await page.waitForFunction(value => document.querySelector("main .composer textarea")?.value === value, text);
@@ -528,6 +538,13 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
       assert.equal(posts.length, 2);
       assert.equal(posts[1].uuid, posts[0].uuid);
       assert.equal((await messages(server, original)).length, 0);
+      if (withdraw === "replacement") {
+        await page.reload();
+        await page.locator("main button.send:enabled").waitFor();
+        assert.equal(await box.inputValue(), text);
+        assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + b);
+        assert.equal(posts.length, 2);
+      }
       await page.locator("main button.send").click();
     }
     await page.locator("main .row.mine").getByText(change ?? text, { exact: true }).waitFor();
@@ -1270,6 +1287,7 @@ async function runEngine(name, engine) {
         }
         if (process.argv.includes("--first")) {
           for (const [what, how] of Object.entries({
+            replacement: { restart: true, withdraw: "replacement" },
             live: { concurrent: "live" }, concurrent: { restart: true, concurrent: true }, reload: {}, withdrawn: { withdraw: true },
             restart: { restart: true }, edited: { change: "edited message" }, "edited after restart": { restart: true, change: "edited message" },
           })) {
