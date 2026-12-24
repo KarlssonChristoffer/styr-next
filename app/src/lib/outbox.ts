@@ -1,3 +1,4 @@
+import { pack, unpack } from "./pictureStore";
 import type { Outgoing } from "./styr.svelte";
 
 // Only unconfirmed messages. On restart let the server reconcile UUIDs before offering a manual retry.
@@ -11,7 +12,7 @@ export function remember(thread: string, message: Outgoing): boolean {
   // Never the same twice, and never back in time if the clock is.
   last = Math.max(Date.now(), last + 1);
   try {
-    localStorage.setItem(prefix + message.uuid, JSON.stringify({ thread, message, at: last }));
+    localStorage.setItem(prefix + message.uuid, pack({ thread, message, at: last }));
     return true;
   } catch {
     // Large attachments can exceed the webview quota. Delivery can still continue in this window.
@@ -29,7 +30,7 @@ export function restore(scope: string): Record<string, Outgoing[]> {
   for (const key of Object.keys(localStorage)) {
     if (!key.startsWith(prefix)) continue;
     try {
-      const { thread, message, at } = JSON.parse(localStorage[key]);
+      const { thread, message, at } = unpack(localStorage[key]);
       if (typeof thread !== "string" || Object.hasOwn(Object.prototype, thread) || key !== prefix + message.uuid || typeof message.text !== "string" || !Array.isArray(message.images)) continue;
       message.error = "Check the thread before trying again";
       // Records from before `at` was saved are older than all that have it.

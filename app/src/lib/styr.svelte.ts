@@ -282,7 +282,7 @@ class Styr {
     if (this.link === "on" && this.historyIssue[id]) return this.#read(id);
   }
 
-  async #read(id: string, retryGap = true) {
+  async #read(id: string, retryGap = true): Promise<void> {
     if (this.#loading.has(id)) return;
     const retrying = !!this.historyIssue[id];
     if (retrying) this.historyIssue[id] = "retrying";
@@ -309,8 +309,9 @@ class Styr {
       this.talks[id] = talk;
       delete this.historyIssue[id];
       // Image checks can take a network round trip. Let new socket events apply meanwhile.
-      void this.#arrived(id, talk.items);
       if (snapshot) void this.#recover(id, snapshot);
+      // Return the promise so finally releases the history buffer before image IO finishes.
+      return this.#arrived(id, talk.items, true);
     } catch (e) {
       // A discarded replay cannot request another read through its buffered drops.
       dropped = false;
@@ -328,10 +329,25 @@ class Styr {
     }
   }
 
-  async #withdrawn(id: string, uuid: string): Promise<boolean> {
+  async #receipt(id: string, uuid: string) {
     const receipt = await this.call("GET", `/api/threads/${id}/withdraw?${new URLSearchParams({ uuid })}`);
     if (typeof receipt.withdrawn !== "boolean") throw new Error("Missing withdrawal receipt.");
-    return receipt.withdrawn;
+    return receipt;
+  }
+
+  async #withdrawn(id: string, uuid: string): Promise<boolean> {
+    return (await this.#receipt(id, uuid)).withdrawn;
+  }
+
+  async #confirmedRow(id: string, items: Item[], uuid: string) {
+    const find = (key: string) => items.find((item): item is UserItem => item.kind === "user" && item.uuid === key);
+    const original = find(uuid);
+    if (original) return original;
+    // Send now replaces the UUID. Missing or older receipts prove nothing.
+    const receipt = await this.#receipt(id, uuid).catch(() => null);
+    if (receipt?.withdrawn === false && typeof receipt.replacement === "string" && receipt.replacement.trim()) {
+      return find(receipt.replacement);
+    }
   }
 
   async #recover(id: string, items: Item[]) {
@@ -359,9 +375,10 @@ class Styr {
     }
   }
 
-  async #arrived(id: string, items: Item[]) {
+  async #arrived(id: string, items: Item[], history = false) {
     for (const out of this.outbox[id] ?? []) {
-      const row = items.find((item): item is UserItem => item.kind === "user" && item.uuid === out.uuid);
+      const row = history ? await this.#confirmedRow(id, items, out.uuid)
+        : items.find((item): item is UserItem => item.kind === "user" && item.uuid === out.uuid);
       if (!row) continue;
       if (await this.#matches(row, out)) this.forget(id, out.uuid);
       else out.error = "Delivery could not be confirmed. Check the text and images in this thread.";
@@ -426,7 +443,7 @@ class Styr {
       await this.#read(id);
       if (!this.talks[id] && generation !== this.#generation) await this.#read(id);
       const talk = this.talks[id];
-      const row = talk?.items.find((item): item is UserItem => item.kind === "user" && item.uuid === first.uuid);
+      const row = talk && await this.#confirmedRow(id, talk.items, first.uuid);
       if (!row || !await this.#matches(row, { text, images })) {
         if (this.historyIssue[id] && this.toast) throw new Error(this.toast.text + " " + uncertain);
         throw new Error(uncertain);
@@ -478,7 +495,8 @@ class Styr {
         // A duplicate POST succeeds without a new socket event. Read after the receipt.
         if (this.#loading.has(id)) this.#refresh.add(id);
         else await this.#read(id);
-        if (this.outbox[id]?.some((m) => m.uuid === uuid)) {
+        if (this.outbox[id]?.some((m) => m.uuid === uuid) &&
+          !this.talks[id]?.items.some(i => i.kind === "user" && i.uuid === uuid)) {
           out.error = "Check the thread before trying again";
         }
       }

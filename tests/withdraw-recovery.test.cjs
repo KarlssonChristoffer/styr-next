@@ -954,6 +954,71 @@ async function interruptedFirst(browser, { origin, token, api }, cwd) {
   } finally { await context.close(); }
 }
 
+async function largeFollowups(browser, server, cwd) {
+  const { api, token, origin } = server;
+  const context = await browser.newContext();
+  try {
+    await serve(context, [origin]);
+    const create = text => api("threads", { cwd, text, images: [], uuid: crypto.randomUUID() });
+    const first = await create("Large first");
+    const second = await create("Large second");
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    await page.addInitScript(id => localStorage.open = id, first.id);
+    await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+    const box = page.locator("main .composer textarea");
+    const picture = page.locator("main .composer img");
+    const pick = page.locator("main .composer input[type=file]");
+    async function attach(size, fill) {
+      const buffer = Buffer.concat([Buffer.from(b, "base64"), Buffer.alloc(Math.floor(size * 1024 * 1024), fill)]);
+      await box.fill("Attachment " + fill);
+      await pick.setInputFiles({ name: "large.gif", mimeType: "image/gif", buffer });
+      await picture.waitFor();
+      return buffer.toString("base64");
+    }
+    const select = title => page.locator("button.thread").filter({ hasText: title }).click();
+    let falseFailure = false;
+    await page.route("**/api/images/*", async route => {
+      await sleep(2000);
+      await route.continue().catch(() => {});
+    });
+    async function send(id, data, fill) {
+      assert.equal(await box.inputValue(), "Attachment " + fill);
+      assert(await picture.evaluate((img, expected) => img.src.endsWith(expected), data));
+      const posted = page.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
+      await page.locator("main button.send").click();
+      assert.equal((await posted).status(), 200);
+      const rows = (await api("threads/" + id)).items.filter(i => i.text === "Attachment " + fill);
+      assert.equal(rows.length, 1);
+      await checkPicture(server, rows[0], data);
+      await page.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("server-outgoing:")));
+      falseFailure ||= await page.evaluate(() => window.failed);
+      console.log("exact image", fill);
+    }
+    await box.waitFor();
+    await page.evaluate(() => {
+      window.failed = false;
+      new MutationObserver(() => {
+        if (document.querySelector(".row.mine .bad")) window.failed = true;
+      }).observe(document.body, { childList: true, subtree: true });
+    });
+    await send(first.id, await attach(2, 1), 1);
+    const a = await attach(1.5, 2);
+    await select("Large second");
+    const d = await attach(1.5, 3);
+    await select("Large first");
+    await send(first.id, a, 2);
+    await select("Large second");
+    await send(second.id, d, 3);
+    await select("Large first");
+    const big = await attach(4.9, 4);
+    await page.reload();
+    await picture.waitFor();
+    await send(first.id, big, 4);
+    assert(!falseFailure, "Delayed image checks must not mark the message as failed");
+  } finally { await context.close(); }
+}
+
 // Force a saved revision collision. Ordinary take-back generates a fresh revision.
 async function reusedWithdrawal(browser, home, cwd, otherThread) {
   const context = await browser.newContext();
@@ -1082,6 +1147,7 @@ async function runEngine(name, engine) {
       if (process.argv.includes("--outbox")) return compareServers(home, server, cwd);
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
+        if (process.argv.includes("--large")) return await largeFollowups(browser, server, cwd);
         if (process.argv.includes("--revision")) {
           console.log("Loopback ports", new URL(origin).port, new URL(windowOrigin).port);
           await interruptedFirst(browser, server, cwd);

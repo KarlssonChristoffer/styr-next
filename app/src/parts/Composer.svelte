@@ -5,6 +5,7 @@
   import { claimDraft, dismissCopy, dismissIncomplete, draftChanged, drafts, incomplete, keep, localCopies,
     pictures, preserveConflict, receiveDraft, returnDraft } from "../lib/drafts.svelte";
   import { styr, type Picture } from "../lib/styr.svelte";
+  import { stagePicture } from "../lib/pictureStore";
   import { base } from "../lib/words";
   import Icon from "./Icon.svelte";
 
@@ -191,7 +192,9 @@
           r.onload = () => done(String(r.result));
           r.readAsDataURL(file);
         });
-        images.push({ media: file.type, data: url.slice(url.indexOf(",") + 1) });
+        const data = url.slice(url.indexOf(",") + 1);
+        await stagePicture(data);
+        images.push({ media: file.type, data });
       }
     }
   }

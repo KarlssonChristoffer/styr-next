@@ -1,3 +1,4 @@
+import { openPictures, pack, unpack } from "./pictureStore";
 import type { Picture } from "./styr.svelte";
 import type { Item } from "./types";
 
@@ -61,9 +62,11 @@ export function preserveConflict(id: string, leaving = false) {
   // A stale but unedited display may already have been sent in another window.
   if (!draft.text && !draft.images.length) return true;
   try {
-    if (!first && base && sameDraft(draft, JSON.parse(base.raw))) {
+    if (!first && base && sameDraft(draft, unpack(base.raw))) {
       const shared = localStorage.getItem(prefix + id);
-      if (!edited.has(id) || !shared || sameDraft(draft, JSON.parse(shared))) return true;
+      if (!edited.has(id) || !shared) return true;
+      const { text, images } = JSON.parse(shared);
+      if (pack(draft) === pack({ text, images })) return true;
     }
     if (localCopies[id]) return false;
     sessionStorage.setItem(copyKey(id), JSON.stringify(draft));
@@ -127,7 +130,7 @@ export function checkpointDrafts() {
       if (!unsaved.has(id)) continue;
       const draft = id === "new" && creating ? prepend(creating, current(id)) : current(id);
       // Keep references to unchanged images, never a copy of the previous draft.
-      const prior: Saved | undefined = base && JSON.parse(base.raw);
+      const prior: Saved | undefined = base && unpack(base.raw);
       const saved = prior?.images ?? [];
       const images = draft.images.map(image => {
         const index = saved.findIndex(p => p.media === image.media && p.data === image.data);
@@ -206,7 +209,7 @@ function resumeEdits() {
       sessionStorage.removeItem(key);
       const base = stored.get(id);
       if (revision !== (base?.revision ?? null)) continue;
-      const saved: Picture[] = base ? JSON.parse(base.raw).images : [];
+      const saved: Picture[] = base ? unpack(base.raw).images : [];
       const draft = { text, images: images.map((p: Picture | number) => typeof p === "number" ? saved[p] : p) };
       // A later edit supersedes an earlier clear. Issue just one locked save.
       if (valid(draft)) {
@@ -227,6 +230,7 @@ function resumeEdits() {
 export async function openDrafts(token: string) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
   const scope = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+  await openPictures(scope);
   prefix = "thread-draft:" + scope + ":";
   for (const key of Object.keys(localStorage)) {
     if (!key.startsWith(prefix)) continue;
@@ -235,7 +239,7 @@ export async function openDrafts(token: string) {
     try {
       const raw = localStorage.getItem(key);
       if (!raw) continue;
-      const data: Saved = JSON.parse(raw);
+      const data: Saved = unpack(raw);
       if (!valid(data) || !Array.isArray(data.pending) || !data.pending.every(p => valid(p) && typeof p.uuid === "string")) continue;
       if (data.creating && (id !== "new" || !valid(data.creating))) continue;
       // Older records lack a revision. Identify them without rewriting another window's draft.
@@ -295,9 +299,9 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
   if (content.text || content.images.length || waiting.length || first) {
     const previous = stored.get(id);
     const data = { ...content, pending: waiting, creating: first, attempt: id === "new" ? attempt : undefined };
-    if (!previous || JSON.stringify({ ...data, revision: previous.revision }) !== previous.raw) {
+    if (!previous || pack({ ...data, revision: previous.revision }) !== previous.raw) {
       const revision = crypto.randomUUID();
-      const raw = JSON.stringify({ ...data, revision });
+      const raw = pack({ ...data, revision });
       localStorage.setItem(prefix + id, raw);
       stored.set(id, { raw, revision });
     }
@@ -318,7 +322,7 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
 function savedId(id: string, draft: Content) {
   const entry = stored.get(id);
   if (!entry || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(entry.revision)) return;
-  const base: Saved = JSON.parse(entry.raw);
+  const base: Saved = unpack(entry.raw);
   if (!base.creating && sameDraft({ ...base, text: base.text.trim() }, draft)) return entry.revision;
 }
 
@@ -403,7 +407,11 @@ export async function transferNewDraft(id: string) {
   });
   // Even when the destination is full or changed, retire the confirmed first message.
   const next = current("new");
-  if (moved || (!next.text && !next.images.length)) return await keep("new", "") ? "done" : "unsaved";
+  if (moved || (!next.text && !next.images.length)) {
+    if (await keep("new", "")) return "done";
+    if (!next.text && !next.images.length && draftChanged("new")) return "done";
+    return "unsaved";
+  }
   return await keep("new", next.text, next.images) ? "separate" : "unsaved";
 }
 

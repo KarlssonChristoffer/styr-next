@@ -234,3 +234,28 @@ test("a missing revision during a pending snapshot triggers a fresh read without
   await vi.waitFor(() => expect(styr.talks.a?.rev).toBe(4));
   expect(fetch).toHaveBeenCalledTimes(3);
 });
+
+test.each(["exact", "text", "picture", "missing", "legacy", "withdrawn"])("Send now receipt: %s", async scenario => {
+  const { styr } = await reload();
+  const images = [{ media: "image/png", data: "QQ==" }];
+  const out = { ...said("original", "local"), images };
+  remember("a", out);
+  styr.outbox.a = [out];
+  styr.talks.a = { rev: 0, items: [] };
+  vi.spyOn(styr, "pictureData").mockResolvedValue(scenario === "picture" ? { media: "image/png", data: "Qg==" } : images[0]);
+  const row = { kind: "user", uuid: "latest", id: 1, status: "read", text: scenario === "text" ? "other" : "local", images: [1] };
+  const receipt = { withdrawn: scenario === "withdrawn", replacement: scenario === "legacy" ? undefined : "latest" };
+  vi.stubGlobal("fetch", vi.fn(async (url, init) => {
+    if (init.method === "POST") return Response.json({});
+    if (String(url).endsWith("/api/threads/a/withdraw?uuid=original")) return Response.json(receipt);
+    return Response.json({ rev: 1, items: scenario === "missing" ? [] : [row] });
+  }));
+  await styr.deliver("a", out.uuid);
+  if (scenario === "exact") {
+    expect(styr.outbox.a).toEqual([]);
+    expect(restore(scope)).toEqual({});
+  } else {
+    expect(styr.outbox.a[0].error).toBeTruthy();
+    expect(restore(scope).a[0]).toMatchObject({ uuid: out.uuid, text: out.text, images });
+  }
+});
