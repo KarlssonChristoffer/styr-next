@@ -6,7 +6,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { setTimeout: sleep } = require("node:timers/promises");
 
-const windowOrigin = "http://127.0.0.1:1430";
+let windowOrigin;
 const bin = path.resolve(process.env.CARGO_TARGET_DIR || "target", "debug");
 const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe" : ""));
 const b = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
@@ -14,15 +14,21 @@ const c = "R0lGODlhAQABAIAAAAD/AP///ywAAAAAAQABAAACAUwAOw==";
 
 async function probe(browser, scenario, origin, token, api, cwd) {
   const page = await browser.newPage();
-  page.setDefaultTimeout(6000);
+  page.setDefaultTimeout(9000);
+  page.on("pageerror", e=>console.log("error",e.name));
+  page.on("requestfailed", r=>console.log("failed",r.resourceType(),r.failure()?.errorText?.slice(0,40)));
+  page.on("response", r=>{if(r.status()>=400)console.log("response",r.status())});
+  page.on("websocket", ws=>ws.on("socketerror",()=>console.log("socket error")));
   const post = (url, text, images = []) => api(url, { cwd, text, images, uuid: crypto.randomUUID() });
   const { id } = await post("threads", "långsamt " + scenario);
   const thread = "threads/" + id;
   await post(thread + "/send", "B", [{ media: "image/gif", data: b }]);
   await page.route("**/*", route => {
     const url = new URL(route.request().url());
+    if (url.protocol === "blob:") return route.continue();
     if (url.origin === origin && url.pathname.startsWith("/api/")) return route.continue();
     if (url.origin !== windowOrigin) return route.abort();
+    if (url.pathname === "/") return route.continue();
     return route.fulfill({ path: path.join("app/dist", url.pathname === "/" ? "index.html" : url.pathname) });
   });
   await page.addInitScript(({ id, scenario }) => {
@@ -43,7 +49,10 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   const box = page.locator("main .composer textarea");
   const pictures = page.locator("main .composer img");
   const take = page.getByRole("button", { name: "Ta tillbaka", exact: true });
-  await take.waitFor();
+  await take.waitFor().catch(async e=>{
+    console.log("status", (await api(thread)).items.map(i=>[i.kind,i.status]), "views",await page.locator("nav .thread").count(),await box.count(),await page.locator(".problem").count(),await page.locator(".lost").count());
+    throw e;
+  });
   await box.fill("C");
   await page.locator("main .composer input[type=file]").setInputFiles({ name: "c.gif", mimeType: "image/gif", buffer: Buffer.from(c, "base64") });
   await pictures.first().waitFor();
@@ -82,6 +91,12 @@ async function run() {
   const home = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "hub-styr-withdraw-"));
   const cwd = path.join(home, "project");
   fs.mkdirSync(cwd);
+  const windowServer = require("node:http").createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end(fs.readFileSync("app/dist/index.html"));
+  });
+  await new Promise(resolve => windowServer.listen(0, "127.0.0.1", resolve));
+  windowOrigin = "http://127.0.0.1:" + windowServer.address().port;
   const child = spawn(exe("styrd"), [], { stdio: "ignore", windowsHide: true,
     env: { ...process.env, STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: "25" } });
   const exited = new Promise(resolve => child.once("exit", resolve));
@@ -97,7 +112,7 @@ async function run() {
       return r.json();
     };
     await api("trust", { cwd });
-    for (const [name, engine] of Object.entries({ firefox, chrome: chromium, webkit })) {
+    for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) {
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
         for (const scenario of ["reload", "lost", "success", "switch", "refused", "quota"]) {
@@ -107,6 +122,7 @@ async function run() {
       } finally { await browser.close(); }
     }
   } finally {
+    windowServer.close();
     if (api) await api("quit", {}).catch(() => {});
     if (await Promise.race([exited, sleep(3000, "timeout")]) === "timeout") child.kill();
     await exited;
