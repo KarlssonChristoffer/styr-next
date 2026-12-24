@@ -281,9 +281,8 @@ const cases = {
     await t.box.fill("word ".repeat(400));
     await t.box.press("Enter");
     await t.page.locator(".reply.writing").waitFor();
-    await sleep(1000);
-    assert.ok(await t.page.locator(".reply.writing").count(), "still writing");
-    assert.equal(t.asked().length, before);
+    // Counted before looking, since the agent may finish in between.
+    for (let asked = t.asked().length; await t.page.locator(".reply.writing").count(); asked = t.asked().length) assert.equal(asked, before);
   },
   "a slow answer about the open file is waited for, not asked for again": async t => {
     t.write("a.md", "a\n");
