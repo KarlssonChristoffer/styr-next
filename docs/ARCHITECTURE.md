@@ -53,7 +53,7 @@ The window and sample preview use English even with a Swedish browser locale. Da
 
 The header uses the folder picker’s “Separate copy” label for worktrees, whether the folder name is clickable or plain text. Show all and Show less expand and collapse long messages without changing their text.
 
-Every whole-item update builds new rows for the thread. Reply.svelte derives its `text` and `done` props before using them, so only a reply whose text or state changed is parsed and sanitized again.
+Transcript.svelte reuses single rows by item identity and checks completed text for blanks only when it changes. Whole-item replacements get fresh rows. Tool groups, permissions and queue order still follow the full history. Reply.svelte derives its `text` and `done` props before using them, so only a reply whose text or state changed is parsed and sanitized again.
 
 Take back restores a queued or failed message to the composer after a successful withdrawal. Remove discards a local outbox entry. Only the original queue warning for this thread clears when the last waiting message is withdrawn.
 
@@ -102,7 +102,7 @@ All five probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebK
 - `read-thread` checks the unread list, scroll position, navigation to the next question and live completion.
 - `approval-style` checks permission controls, keyboard focus and status placement at three widths.
 - `take-back` checks competing notices and two confirmed withdrawals before the corresponding WebSocket removals.
-- `reply-redraw` counts HTML parses to check that an update redraws the changed reply and leaves the others alone.
+- `reply-redraw` counts blank checks on old replies and HTML parses to check that an update redraws the changed reply and leaves the others alone.
 
 Set `SHOTS` to a temporary file prefix for Chrome screenshots of the window fixtures and approval views in all three engines.
 These probes cannot certify native behavior, connectivity or authentication.
