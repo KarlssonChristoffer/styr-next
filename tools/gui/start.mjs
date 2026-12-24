@@ -51,14 +51,15 @@ export default async function start(args) {
 
   await packages();
   const programs = await build();
-  const home = path.join(scratch, "data");
-  await sweep(home);
-  mkdirSync(home, { recursive: true });
 
-  let examples, page, stopping;
-  const branch = spawnSync("git", ["branch", "--show-current"], { cwd: root, encoding: "utf8", windowsHide: true }).stdout?.trim() || path.basename(root);
+  let examples, served, stopping;
+  const git = (...args) => spawnSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true }).stdout?.trim() ?? "";
+  const branch = git("branch", "--show-current") || path.basename(root);
+  // What the pictures from `check` compare with: how it was when work on this branch began.
+  const baseFile = path.join(scratch, "base");
+  if (read(baseFile).split(" ")[1] !== branch) writeFileSync(baseFile, `${git("rev-parse", "HEAD")} ${branch}`);
   const actions = {
-    list: () => ({ scenes: examples.list.map(({ id, name }) => ({ id, name })), branch, light: hasLight() }),
+    list: () => ({ scenes: examples?.list.map(({ id, name }) => ({ id, name })) ?? [], branch, light: hasLight() }),
     go: ({ scene }) => examples.go(scene),
     unplug: () => examples.unplug(),
   };
@@ -67,8 +68,8 @@ export default async function start(args) {
     stopping = true;
     console.log("\nStopping…");
     // Pages that are open would otherwise keep Vite waiting.
-    page?.vite.httpServer?.closeAllConnections?.();
-    await Promise.allSettled([examples?.close(), page?.vite.close()]);
+    served?.page.httpServer?.closeAllConnections?.();
+    await Promise.allSettled([examples?.close(), served?.page.close()]);
     rmSync(path.join(scratch, "port"), { force: true });
     process.exit(status);
   };
@@ -76,13 +77,18 @@ export default async function start(args) {
   try {
     // Usually the same port for the same folder, and another for the next one.
     const wanted = 14_300 + createHash("sha256").update(root).digest().readUInt16BE(0) % 600;
-    page = await serve({ wanted, key, actions });
-    examples = gallery({ programs, home, origin: page.origin });
+    served = await serve({ wanted, key, actions });
+    // Said early, so that a second start in the same folder finds this one instead of clearing its data.
+    writeFileSync(path.join(scratch, "port"), String(served.port));
+    const home = path.join(scratch, "data");
+    await sweep(home);
+    mkdirSync(home, { recursive: true });
+    examples = gallery({ programs, home, origin: served.origin });
     await examples.open();
   } catch (error) {
     if (!stopping) console.error(`\n${error.friendly ? error.message : error.stack}`);
     return stop(1);
   }
-  writeFileSync(path.join(scratch, "port"), String(page.port));
-  console.log(`\nReady in ${((performance.now() - began) / 1000).toFixed(1)} s. Open:\n\n  ${page.origin}/gui#key=${key}\n\nSave a file in app/src and it shows at once. Keep the address to yourself. Ctrl+C stops everything.`);
+  if (stopping) return;
+  console.log(`\nReady in ${((performance.now() - began) / 1000).toFixed(1)} s. Open:\n\n  ${served.origin}/gui#key=${key}\n\nSave a file in app/src and it shows at once. Keep the address to yourself. Ctrl+C stops everything.`);
 }

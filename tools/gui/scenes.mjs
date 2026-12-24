@@ -163,6 +163,7 @@ export function scenes() {
   const { names, steps } = plays();
   const more = words => ({ send: words });
   const list = [
+    // `list` is about the thread list, so a narrow window shows that and not the chat.
     { id: "empty", name: "Nothing yet", server: "empty" },
     { id: "new", name: "New thread" },
     { id: "first", name: "First message sent", text: "Add a phone number to the order form.", until: "working" },
@@ -185,7 +186,7 @@ export function scenes() {
     { id: "offline", name: "No connection", server: "offline", text: names.done, until: "idle" },
     { id: "pictures", name: "Pictures", text: "Make the start page look like this picture.", until: "idle", images: [png(picture(960, 600, [40, 90, 200])), png(picture(300, 640, [200, 90, 60]))] },
     { id: "names", name: "Long names", text: "Tidy up the names in the settings file.", until: "idle", folder: "customer-portal-with-an-unusually-long-project-name-that-never-seems-to-end", then: [{ title: "Tidy up every name in the settings file so that the shop, the customer portal and the warehouse all call the same thing by the same name, incl. Donaudampfschifffahrtsgesellschaftskapitänsmütze" }] },
-    { id: "many", name: "Many threads", server: "many" },
+    { id: "many", name: "Many threads", server: "many", list: true },
     { id: "archived", name: "Archived", text: "Old question about opening hours.", until: "idle", then: [{ archive: true }] },
   ];
   for (const scene of list) if (scene.text && !steps[scene.text]) throw Error(`The example "${scene.id}" has no steps`);
@@ -283,7 +284,7 @@ export function gallery({ programs, home, origin }) {
       });
       // Again after it was stopped on purpose.
       if (name !== "main") await on.start();
-      return { scene: id, server: name, port: on.port, token: on.token, open: ids[id] ?? null, unsent: scene.unsent ?? null, offline: name === "offline" };
+      return { scene: id, server: name, port: on.port, token: on.token, open: ids[id] ?? null, unsent: scene.unsent ?? null, list: !!scene.list, offline: name === "offline" };
     },
     /** The connection breaks for real. */
     unplug: () => servers.offline.stop(),

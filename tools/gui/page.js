@@ -43,8 +43,8 @@ async function go(id, afresh = false) {
     if (reload) {
       if (at.unsent) sessionStorage.setItem("gui-unsent", at.unsent);
       // A new number makes the browser load it again even when the rest is the same.
-      frame.src = `/?${new URLSearchParams({ open: at.open ?? "", n: Date.now() })}#${new URLSearchParams({ port: at.port, token: at.token })}`;
-    } else frame.contentWindow.postMessage({ gui: "open", thread: at.open }, location.origin);
+      frame.src = `/?${new URLSearchParams({ open: at.open ?? "", list: at.list ? 1 : "", n: Date.now() })}#${new URLSearchParams({ port: at.port, token: at.token })}`;
+    } else frame.contentWindow.postMessage({ gui: "open", thread: at.open, list: at.list }, location.origin);
     await Promise.race([ready, new Promise(done => setTimeout(done, 15_000))]);
     if (mine !== turn) return;
     if (at.offline) await ask("unplug");
@@ -66,8 +66,7 @@ function wide(width) {
 }
 function look(colours) {
   localStorage.setItem("gui-look", colours);
-  // A page in a frame is asked for the colours its frame has, as if the computer was set to them.
-  frame.style.colorScheme = colours;
+  frame.contentWindow.postMessage({ look: colours }, location.origin);
   press("look", colours);
   lookNote = colours === "light" && !hasLight ? "Styr has no light colours yet, so this looks the same as dark." : "";
   about(lookNote);
@@ -85,7 +84,8 @@ $("scene").onchange = () => go($("scene").value);
 document.addEventListener("click", e => {
   const { width, look: colours } = e.target.dataset;
   if (width !== undefined) wide(width);
-  if (colours) look(colours);
+  // A change can have brought light colours since the page was opened.
+  if (colours) void ask("list").then(({ light }) => (hasLight = light), () => {}).then(() => look(colours));
 });
 
 try {

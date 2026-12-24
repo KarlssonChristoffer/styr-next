@@ -95,27 +95,48 @@ export function copyWindow(folder, commit) {
   return app;
 }
 
+const vite = app => import(pathToFileURL(path.join(realpathSync(path.join(app, "node_modules")), "vite/dist/node/index.js")));
+
+/** Tries `listen` on one port after another, since another program can have any of them. */
+async function onFreePort(wanted, listen) {
+  for (let port = wanted; port < wanted + 50; port++) {
+    try {
+      return { ...await listen(port), port, origin: `http://127.0.0.1:${port}` };
+    } catch (error) {
+      // Taken by another program, or kept by Windows for its own use.
+      if (!/EADDRINUSE|EACCES|already in use/.test(`${error.code} ${error.message}`)) throw error;
+    }
+  }
+  throw trouble(`No free port between ${wanted} and ${wanted + 49}.`);
+}
+
+/** The window as it is shipped, built into `outDir` and shown from there. Nothing from here is in it. */
+export async function shipped({ app = path.join(root, "app"), outDir, wanted }) {
+  const { build, preview } = await vite(app);
+  const settings = { root: app, configFile: path.join(app, "vite.config.ts"), logLevel: "warn", build: { outDir, emptyOutDir: true } };
+  await build(settings);
+  return onFreePort(wanted, async port => ({ page: await preview({ ...settings, preview: { host: "127.0.0.1", port, strictPort: true, open: false } }) }));
+}
+
 /**
  * Starts Vite on a free port, near `wanted` so the address is usually the same as last time. `app` can be an older copy of the
  * window. The settings are its own, except where it listens.
  */
 export async function serve({ app = path.join(root, "app"), wanted, key, actions, cacheDir }) {
   const packages = realpathSync(path.join(app, "node_modules"));
-  const { createServer } = await import(pathToFileURL(path.join(packages, "vite/dist/node/index.js")));
-  for (let port = wanted; port < wanted + 50; port++) {
-    const vite = await createServer({
+  const { createServer } = await vite(app);
+  return onFreePort(wanted, async port => {
+    const page = await createServer({
       root: app, configFile: path.join(app, "vite.config.ts"), logLevel: "warn", ...(cacheDir ? { cacheDir } : {}),
       plugins: [around(key, actions)],
       server: { host: "127.0.0.1", port, strictPort: true, open: false, fs: { allow: [app, realpathSync(app), packages, here, realpathSync(here)] } },
     });
     try {
-      await vite.listen();
-      return { vite, port, origin: `http://127.0.0.1:${port}` };
+      await page.listen();
     } catch (error) {
-      await vite.close();
-      // Taken by another program, or kept by Windows for its own use.
-      if (!/EADDRINUSE|EACCES|already in use/.test(`${error.code} ${error.message}`)) throw error;
+      await page.close();
+      throw error;
     }
-  }
-  throw trouble(`No free port between ${wanted} and ${wanted + 49}.`);
+    return { page };
+  });
 }

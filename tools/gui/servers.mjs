@@ -192,7 +192,8 @@ export function server({ programs, home, origin, scenes, env = {} }) {
     async stop(hard = false) {
       if (!child) return;
       const mine = child;
-      if (hard) mine.kill("SIGKILL");
+      // One that has not opened yet has no agents, and nobody to ask.
+      if (hard || !port) mine.kill("SIGKILL");
       else await ask(me, "POST", "quit", {}, 3000).catch(() => {});
       await Promise.race([ended, sleep(12_000)]);
       if (child === mine) mine.kill("SIGKILL");

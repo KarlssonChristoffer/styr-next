@@ -44,7 +44,7 @@ before(async () => {
 
 after(async () => {
   await browser?.close();
-  await Promise.all([examples?.close(), page?.vite.close()]);
+  await Promise.all([examples?.close(), page?.page.close()]);
   rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
@@ -114,6 +114,26 @@ for (const [i, [what, name, change, again]] of cases.entries()) {
     assert.equal(starts - startsBefore, again ? 1 : 0, "How often the page started over");
   });
 }
+
+test("the page can be looked at in light and dark, also after a change", async () => {
+  const file = path.join(app, "src/app.css");
+  const source = readFileSync(file, "utf8");
+  const shows = (colour, media) => window.waitForFunction(([colour, media]) =>
+    getComputedStyle(document.body).backgroundColor === colour && matchMedia("(prefers-color-scheme: light)").matches === media, [colour, media], { timeout: 5000 });
+  for (const light of ["rgb(250, 250, 240)", "rgb(240, 250, 250)"]) {
+    writeFileSync(file, `${source}\n@media (prefers-color-scheme: light) and (width > 10px) { :root { --bg: ${light}; } }\n`);
+    await view.getByRole("button", { name: "Light" }).click();
+    await shows(light, true);
+    await view.getByRole("button", { name: "Dark" }).click();
+    await shows("rgb(25, 25, 25)", false);
+  }
+  writeFileSync(file, source.replace("--bg: #191919;", "--bg: light-dark(#fffffe, #191919);").replace("color-scheme: dark;", "color-scheme: light dark;"));
+  await view.getByRole("button", { name: "Light" }).click();
+  await shows("rgb(255, 255, 254)", true);
+  await view.getByRole("button", { name: "Dark" }).click();
+  await shows("rgb(25, 25, 25)", false);
+  writeFileSync(file, source);
+});
 
 test("a mistake in a file is shown, and is gone when it is corrected", async () => {
   const file = path.join(app, "src/parts/Reply.svelte");
