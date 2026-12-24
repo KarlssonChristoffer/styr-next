@@ -30,6 +30,8 @@ const LONG_TEXT: usize = 20_000;
 const LONG_OUTPUT: usize = 12_000;
 /// Finished messages still remembered while the engine is not known to have read a reply sent before them.
 const FINISHED_KEPT: usize = 32;
+/// Tool IDs remembered because a turn ended before their result. Far more than one engine leaves behind.
+const OWED_KEPT: usize = 4096;
 
 /// The latest reply under one request ID, from the user or from Styr itself. Only the engine knows when it has read it.
 struct Reply {
@@ -47,7 +49,52 @@ struct ToolUse {
     rows: Vec<i64>,
     /// Results still to come.
     waiting: usize,
+    /// A result under this ID can belong to another command: one of these, or an earlier one whose result never came.
     shared: bool,
+    /// More than one of these ran at the same time.
+    overlapped: bool,
+}
+
+/// Results the engine still owes, by its tool ID. A turn can end without them, and one that comes late names only the ID, so it could
+/// pass for the result of the next command. Only hashes of the IDs are kept, and at most `OWED_KEPT`.
+#[derive(Default)]
+struct Owed {
+    results: HashMap<u64, usize>,
+    /// Some had no room. From then on no result of this engine proves anything.
+    full: bool,
+}
+
+impl Owed {
+    fn stamp(&self, tool: &str) -> u64 {
+        self.results.hasher().hash_one(tool)
+    }
+
+    fn has(&self, tool: &str) -> bool {
+        self.results.contains_key(&self.stamp(tool))
+    }
+
+    fn add(&mut self, tool: &str, results: usize) {
+        let stamp = self.stamp(tool);
+        if results == 0 {
+            return;
+        }
+        if self.results.len() >= OWED_KEPT && !self.results.contains_key(&stamp) {
+            self.full = true;
+            return;
+        }
+        *self.results.entry(stamp).or_default() += results;
+    }
+
+    /// One of them came.
+    fn settle(&mut self, tool: &str) {
+        let stamp = self.stamp(tool);
+        if let Some(left) = self.results.get_mut(&stamp) {
+            *left -= 1;
+            if *left == 0 {
+                self.results.remove(&stamp);
+            }
+        }
+    }
 }
 
 /// One thread while the server runs.
@@ -69,6 +116,8 @@ pub struct Live {
     tools: HashMap<String, ToolUse>,
     /// Fingerprints only. The same engine can replay output across turns, even after a later use of the ID.
     results: HashSet<u64>,
+    /// What this engine still owes from before the tools above.
+    owed: Owed,
     /// Open item IDs by engine request ID. Only Styr decision IDs go to windows.
     asks: HashMap<String, i64>,
     /// Those of them with an answer on its way to the engine.
@@ -226,6 +275,7 @@ impl Live {
             writing: None,
             tools: HashMap::new(),
             results: HashSet::new(),
+            owed: Owed::default(),
             asks: HashMap::new(),
             answering: HashMap::new(),
             replies: HashMap::new(),
@@ -794,6 +844,7 @@ impl Threads {
         }
         live.proc = Some(proc);
         live.results.clear();
+        live.owed = Owed::default();
         live.replies.clear();
         live.after_reply.clear();
         live.finished.clear();
@@ -1550,12 +1601,13 @@ impl Threads {
                 Some("tool_use") => {
                     let (Some(tool_id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) else { continue };
                     let mut row = None;
+                    let owed = live.owed.has(tool_id);
                     // Questions and plans show as a card of their own.
                     if !matches!(name, "AskUserQuestion" | "ExitPlanMode") {
                         let input = clip(&block["input"], LONG_TEXT);
                         let body = Body::Tool {
                             tool_id: uuid::Uuid::new_v4().to_string(),
-                            outcome_unknown: live.tools.contains_key(tool_id),
+                            outcome_unknown: owed || live.tools.contains_key(tool_id),
                             name: name.into(),
                             input: input.clone(),
                             output: String::new(),
@@ -1573,7 +1625,8 @@ impl Threads {
                     let used = live.tools.entry(tool_id.into()).or_default();
                     used.waiting += 1;
                     used.rows.extend(row);
-                    if used.waiting > 1 {
+                    used.overlapped |= used.waiting > 1;
+                    if owed || used.waiting > 1 {
                         let known = std::mem::replace(&mut used.shared, true);
                         // Saved on the rows at once, so it also holds after a stop or a restart.
                         for row in used.rows.clone() {
@@ -1610,13 +1663,23 @@ impl Threads {
             // The engine gives no occurrence number. Even a genuine repeat is indistinguishable
             // from an old result. A collision or a full set must only hide an outcome, never prove one.
             let stamp = live.results.hasher().hash_one((id, block["is_error"] == true, &said));
-            let fresh = live.results.len() < 65_536 && live.results.insert(stamp);
-            let Some(used) = live.tools.get_mut(id) else { continue };
+            let fresh = !live.owed.full && live.results.len() < 65_536 && live.results.insert(stamp);
+            let Some(used) = live.tools.get_mut(id) else {
+                // Late, from a turn that has ended. What may be a replay settles nothing.
+                if fresh {
+                    live.owed.settle(id);
+                }
+                continue;
+            };
             used.waiting -= 1;
             if used.waiting > 0 {
                 continue;
             }
             let Some(used) = live.tools.remove(id) else { continue };
+            if !fresh && !used.overlapped {
+                // It may be a replay, and then the one for this command is still to come.
+                live.owed.add(id, 1);
+            }
             if used.shared {
                 // All have ended, but how each of them did is not known.
                 for row in used.rows {
@@ -1808,7 +1871,9 @@ impl Threads {
         let ms = live.turn.take().map_or(0, |t| (now() - t - waited).max(0));
         live.stopping = false;
         let result = if std::mem::take(&mut live.read_now) && result == "stopped" { "interrupted" } else { result };
-        live.tools.clear();
+        for (id, used) in std::mem::take(&mut live.tools) {
+            live.owed.add(&id, used.waiting);
+        }
         // Something it left running in the background may still wait for its answer when the turn is done.
         if result != "done" || live.proc.is_none() {
             self.refuse_asks(live, if matches!(result, "stopped" | "interrupted") { "stopped" } else { "gone" });
@@ -2694,6 +2759,51 @@ mod tests {
 
     fn message_state(uuid: &str, state: &str) -> Value {
         json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": state })
+    }
+
+    /// An engine can live for days and leave a result out in every turn. What is remembered of that has a limit, and past it no
+    /// result is taken for a success.
+    #[tokio::test]
+    async fn owed_results_are_bounded_and_never_forgotten_into_a_success() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (hub, handle, _, _line) = with_silent_engine(&dir.path().join("test.db")).await?;
+        let mut live = handle.lock().await;
+        let starts = |id: &str| json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": {} }] } });
+        let result = |id: &str, said: &str| json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": said }] } });
+        let shown = |hub: &Threads, live: &Live| {
+            let Ok(items) = hub.store.items(&live.thread.id) else { return None };
+            items.into_iter().rev().find_map(|i| match i.body {
+                Body::Tool { status, outcome_unknown, .. } => Some((status, outcome_unknown)),
+                _ => None,
+            })
+        };
+        for n in 0..OWED_KEPT {
+            live.owed.add(&format!("old-{n}"), 1);
+        }
+        assert!(!live.owed.full);
+        // Full, but all are known, so an ordinary command is as before.
+        hub.on_line(&mut live, &starts("ordinary"));
+        hub.on_line(&mut live, &result("ordinary", "done"));
+        assert_eq!(shown(&hub, &live), Some(("ok".into(), false)));
+        assert_eq!(live.owed.results.len(), OWED_KEPT);
+
+        // A turn ends without this one, and there is no room to remember it.
+        hub.on_line(&mut live, &starts("one more"));
+        hub.on_line(&mut live, &json!({ "type": "result", "subtype": "success" }));
+        assert_eq!((live.owed.results.len(), live.owed.full), (OWED_KEPT, true));
+        hub.on_line(&mut live, &starts("one more"));
+        hub.on_line(&mut live, &result("one more", "late"));
+        assert_eq!(shown(&hub, &live), Some(("stopped".into(), true)));
+
+        // Nothing is left behind by results that do come.
+        let mut owed = Owed::default();
+        owed.add("a", 2);
+        owed.settle("a");
+        assert!(owed.has("a"));
+        owed.settle("a");
+        owed.settle("a");
+        assert!(!owed.has("a") && owed.results.is_empty());
+        Ok(())
     }
 
     /// An engine may finish a message without ever saying that it queued or started it. It lives for many turns, so what is
