@@ -198,7 +198,7 @@
           <Mine text={o.text} sources={o.images.map((p) => `data:${p.media};base64,${p.data}`)}>
             {#snippet receipt()}
               {#if o.error}
-                <span class="bad">Not sent: {o.error}</span>
+                <span class="bad">Delivery unconfirmed. {o.error}</span>
                 <button onclick={() => styr.deliver(thread.id, o.uuid)}>Try again</button>
                 <button onclick={() => styr.forget(thread.id, o.uuid)}>Remove</button>
               {:else}<span>Sending</span>{/if}

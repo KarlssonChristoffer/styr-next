@@ -24,7 +24,7 @@ The server listens on 127.0.0.1, normally on port 7979. The health check shows t
 
 Styr stores history and images locally in SQLite. The window may also store drafts and messages awaiting confirmation. Keep secrets out of both places. SSH sends text and attachments to the selected machine. Check the machine and folder in the header before sending anything private.
 
-If the connection drops during your first message, Styr restores the text. Check whether the thread already exists before sending again. You may need to attach the files again. In an existing thread, **Try again** uses the same message ID. If you see a storage warning, keep the window open until Styr confirms receipt.
+If the connection drops during your first message, Styr restores the message. Send it again unchanged, with the same folder and settings, and Styr opens the thread if it was already created. If you change anything or empty the message box, check whether the thread already exists before sending. You may need to attach the files again. In an existing thread, **Try again** uses the same message ID. If you see a storage warning, keep the window open until Styr confirms receipt.
 
 <a name="återställning"></a>
 
