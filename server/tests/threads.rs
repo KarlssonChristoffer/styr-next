@@ -337,6 +337,29 @@ async fn a_restart_keeps_everything_and_goes_on_with_the_same_talk() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_between_turns_keeps_the_queue_withdrawable() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("vänta mellan turer").await;
+    styr.send(&t, "B").await;
+    let items = styr
+        .until(&t, "between turns", |t, i| {
+            t["state"] == "idle" && of(i, "turn").len() == 1 && i.iter().any(|i| i["text"] == "B" && i["status"] == "queued")
+        })
+        .await;
+    let b = items.iter().find(|i| i["text"] == "B").unwrap();
+    let archive = || styr.http.patch(format!("{}/api/threads/{t}", styr.base)).bearer_auth(TOKEN).json(&json!({"archived": true}));
+    assert_eq!(archive().send().await.unwrap().status(), 400);
+    assert_eq!(styr.thread(&t).await["archived"], false);
+    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({"uuid": b["uuid"]})).await.0, 200);
+    let remaining = styr.items(&t).await;
+    assert!(!remaining.iter().any(|i| i["uuid"] == b["uuid"]));
+    assert_eq!(of(&remaining, "turn").len(), 1);
+    assert_eq!(archive().send().await.unwrap().status(), 200);
+    assert_eq!(styr.thread(&t).await["archived"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_is_refused_while_working_and_undone_by_a_message() {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
