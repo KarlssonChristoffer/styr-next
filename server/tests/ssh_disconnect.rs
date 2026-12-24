@@ -7,6 +7,8 @@
 #![cfg(unix)]
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -17,7 +19,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 /// The local `ssh` program. Each connection gets a folder with what Styr wrote (`up`) and what it may read (`down`), and lasts until
-/// there is a file named `cut`, Styr closes its input, the folder goes away or five minutes have passed. Git is never there.
+/// there is a file named `cut`, Styr closes its input, the folder goes away or five minutes have passed. With a file named `lingers`
+/// in the lab a closed input does not end it, as when the agent over there does not leave. Git is never there.
 /// It ends its own process group, so it first checks that it leads one, as every agent Styr starts does.
 const SSH: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
@@ -37,12 +40,21 @@ up=$!
 tail -n +1 -f "$link/down" &
 : >"$link/open"
 i=0
-while [ -d "$link" ] && [ ! -e "$link/cut" ] && kill -0 "$up" 2>/dev/null && [ "$i" -lt 15000 ]; do sleep 0.02; i=$((i + 1)); done
+while [ -d "$link" ] && [ ! -e "$link/cut" ] && [ "$i" -lt 15000 ]; do
+    kill -0 "$up" 2>/dev/null || [ -e "$LAB/lingers" ] || break
+    sleep 0.02
+    i=$((i + 1))
+done
 trap '' TERM
 kill -TERM 0
 wait
 exit 255
 "#;
+
+/// How long Styr is watched for connecting by itself. Later than this is not seen.
+const QUIET: Duration = Duration::from_millis(1500);
+/// Longer than the server lets shown text wait before it saves it, when there is more.
+const SAVE_DUE: Duration = Duration::from_millis(1100);
 
 async fn until<T>(what: &str, ready: impl AsyncFn() -> Option<T>) -> Result<T> {
     let wait = async {
@@ -82,6 +94,11 @@ impl Lab {
         format!("ssh://stand-in.invalid{}", self.at("Åsa's project").display())
     }
 
+    /// From now on only a kill ends the local `ssh`, not a closed input.
+    fn linger(&self) -> Result<()> {
+        Ok(std::fs::write(self.at("lingers"), "")?)
+    }
+
     /// How many times Styr has connected to start an agent.
     fn links(&self) -> usize {
         (1..10).take_while(|n| self.at(&format!("link-{n}")).exists()).count()
@@ -94,7 +111,7 @@ impl Lab {
     }
 
     /// Lets connection `n` through and runs what it asks for, in a shell as `sshd` does. Everything passes in both directions, but
-    /// only the first `pieces` of text from the agent.
+    /// only the first `pieces` of text from the agent. The rest is held back.
     async fn accept(&self, n: usize, pieces: usize) -> Result<Link> {
         let dir = self.dialled(n).await?;
         let command = std::fs::read_to_string(dir.join("command"))?;
@@ -115,6 +132,7 @@ impl Lab {
             down: true.into(),
             pieces: pieces.into(),
             cut: false.into(),
+            held: Mutex::default(),
             written: Mutex::default(),
             heard: Mutex::default(),
             said: Mutex::default(),
@@ -140,6 +158,8 @@ struct Wire {
     down: AtomicBool,
     pieces: AtomicUsize,
     cut: AtomicBool,
+    /// Lines from the agent that have not got through.
+    held: Mutex<VecDeque<String>>,
     /// By Styr, to its own `ssh`.
     written: Mutex<Vec<Value>>,
     /// By the agent, of that.
@@ -180,6 +200,8 @@ impl Wire {
                 if piece(&value).is_some() && self.pieces.fetch_sub(1, SeqCst) == 1 {
                     self.down.store(false, SeqCst);
                 }
+            } else {
+                self.held.lock().unwrap().push_back(line);
             }
             self.said.lock().unwrap().push(value);
         }
@@ -209,6 +231,19 @@ impl Link {
     fn cut(&self) -> Result<()> {
         std::fs::write(self.dir.join("cut"), "")?;
         self.wire.cut.store(true, SeqCst);
+        Ok(())
+    }
+
+    /// Lets `n` more pieces of text through. The agent must have finished its turn, so that nothing else is written meanwhile.
+    fn more(&self, n: usize) -> Result<()> {
+        let mut held = self.wire.held.lock().unwrap();
+        let mut down = std::fs::File::options().append(true).open(self.dir.join("down"))?;
+        let mut left = n;
+        while left > 0 {
+            let line = held.pop_front().context("the agent wrote no more")?;
+            left -= usize::from(piece(&serde_json::from_str(&line)?).is_some());
+            down.write_all(format!("{line}\n").as_bytes())?;
+        }
         Ok(())
     }
 
@@ -375,11 +410,27 @@ impl Styr {
         until(what, async || self.view().await.ok().filter(&ok)).await
     }
 
-    /// Failed with the connection, and not trying again by itself. A connection it opened would stay, since nobody takes it.
-    async fn lost(&self) -> Result<View> {
+    /// Failed with the connection, and not trying again by itself.
+    async fn lost(&self, lab: &Lab) -> Result<View> {
         let view = self.until("the lost connection", View::lost).await?;
-        self.rests().await?;
+        self.waits_for_the_user(lab).await?;
         Ok(view)
+    }
+
+    /// Starts no agent by itself, neither at once nor a moment later, and changes nothing the user sees. Every connection leaves
+    /// its folder behind, so one that comes and goes is seen too, and one on its way is still a program that runs.
+    async fn waits_for_the_user(&self, lab: &Lab) -> Result<()> {
+        let (before, links) = (self.view().await?, lab.links());
+        let since = std::time::Instant::now();
+        while since.elapsed() < QUIET {
+            ensure!(lab.links() == links, "Styr connected by itself");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.rests().await?;
+        ensure!(lab.links() == links, "Styr connected by itself");
+        let after = self.view().await?;
+        ensure!((after.told(), &after.items) == (before.told(), &before.items), "the thread changed by itself");
+        Ok(())
     }
 
     /// It runs no other program, so no agent and no `ssh`.
@@ -433,7 +484,7 @@ async fn a_cut_in_the_middle_of_an_answer_keeps_what_was_seen_and_repeats_nothin
     assert_eq!(before.thread["state"], "working");
     link.cut()?;
 
-    let after = styr.lost().await?;
+    let after = styr.lost(&lab).await?;
     let [text] = after.of("text")[..] else { anyhow::bail!("the text was lost or repeated") };
     assert_eq!((&text["text"], &text["done"]), (&json!(seen), &json!(true)));
     assert_eq!(after.messages(), [("lång", "read")]);
@@ -471,7 +522,7 @@ async fn follow_up(read_there: bool) -> Result<Value> {
     }
     link.cut()?;
 
-    let lost = styr.lost().await?;
+    let lost = styr.lost(&lab).await?;
     assert_eq!(lost.messages(), [("långsamt", "read"), ("nästa", "failed")]);
     assert_eq!(lost.thread["unsent"], 1);
     let told = lost.told();
@@ -522,7 +573,7 @@ async fn text_that_never_arrived_is_kept_until_the_user_gets_it_through() -> Res
     assert_eq!(styr.view().await?.messages(), [("hej", "read"), (TEXT, "sending")], "it is not read until the agent says so");
     link.cut()?;
     let kept = [("hej", "read"), (TEXT, "failed")];
-    let lost = styr.lost().await?;
+    let lost = styr.lost(&lab).await?;
     assert_eq!((lost.messages(), &lost.thread["unsent"]), (kept.to_vec(), &json!(1)));
     assert_eq!(link.messages(), ["hej"]);
 
@@ -535,7 +586,7 @@ async fn text_that_never_arrived_is_kept_until_the_user_gets_it_through() -> Res
     styr.tell("again", json!({ "uuid": first })).await?;
     lab.lose(2, "rad ett").await?;
     let lost = styr.until("the second lost connection", |v| v.lost() && v.of("turn").len() == 3).await?;
-    styr.rests().await?;
+    styr.waits_for_the_user(&lab).await?;
     assert_eq!((lost.messages(), &lost.thread["unsent"]), (kept.to_vec(), &json!(1)));
 
     let styr = styr.restart(&lab, false).await?;
@@ -561,7 +612,7 @@ async fn an_approval_that_waited_when_the_connection_broke_can_never_be_given() 
     let asked = styr.until("the question", |v| v.thread["state"] == "needs_you").await?;
     let old = asked.asks()[0].0.clone();
     link.cut()?;
-    let lost = styr.lost().await?;
+    let lost = styr.lost(&lab).await?;
     assert_eq!(lost.asks(), [(old.clone(), "gone")]);
     assert_eq!(lost.thread["wants"], Value::Null);
     styr.stale(&old).await?;
@@ -601,7 +652,7 @@ async fn an_answer_lost_on_the_way_is_not_told_as_done_and_not_sent_again() -> R
     let answered = styr.view().await?;
     assert_eq!((answered.asks(), &answered.thread["state"]), (vec![(request.clone(), "allowed")], &json!("working")));
     link.cut()?;
-    let lost = styr.lost().await?;
+    let lost = styr.lost(&lab).await?;
     assert!(link.decisions().is_empty());
     let [tool] = lost.of("tool")[..] else { anyhow::bail!("one command") };
     assert_eq!((&tool["status"], &tool["output"]), (&json!("stopped"), &json!("")));
@@ -618,7 +669,8 @@ async fn an_answer_lost_on_the_way_is_not_told_as_done_and_not_sent_again() -> R
     Ok(())
 }
 
-/// The server goes away while the agent waits for a yes, with a follow-up in its queue.
+/// The server goes away while the agent waits for a yes, with a follow-up in its queue. An orderly end kills the local `ssh`, which
+/// would otherwise stay. A killed server cannot, so there only the closed input ends it.
 async fn restart_while_waiting(killed: bool) -> Result<()> {
     let lab = Lab::new()?;
     let styr = Styr::start(&lab).await?;
@@ -629,9 +681,12 @@ async fn restart_while_waiting(killed: bool) -> Result<()> {
     let before = styr.until("the queue", |v| v.messages() == [("lov", "read"), ("nästa", "queued")]).await?;
     let request = before.asks()[0].0.clone();
 
+    if !killed {
+        lab.linger()?;
+    }
     let styr = styr.restart(&lab, killed).await?;
-    styr.rests().await?;
     link.client_ended().await?;
+    styr.waits_for_the_user(&lab).await?;
     let back = styr.view().await?;
     assert_eq!((&back.thread["state"], &back.thread["unsent"], &back.thread["wants"]), (&json!("failed"), &json!(1), &Value::Null));
     assert_eq!(back.messages(), [("lov", "read"), ("nästa", "failed")]);
@@ -664,23 +719,35 @@ async fn a_restart_while_an_approval_waits_gives_back_the_follow_up_and_nothing_
     Ok(())
 }
 
-/// The server goes away in the middle of an answer. An orderly end keeps all the user saw. A killed one can lose the latest of it.
+/// The server goes away in the middle of an answer. An orderly end keeps all the user saw. A killed one can lose the latest of it,
+/// but not what was there at the last periodic save. The fourth piece comes when that save is due, and the user sees it only once
+/// it is saved. The fifth comes right after.
 async fn restart_while_writing(killed: bool) -> Result<()> {
     let lab = Lab::new()?;
     let styr = Styr::start(&lab).await?;
     styr.begin(&lab, "lång").await?;
     let link = lab.accept(1, 3).await?;
     link.agent_said("the end of its turn", |v| v["type"] == "result").await?;
-    let (seen, _) = link.text(3);
-    let before = styr.until("the first words", |v| v.of("text").iter().any(|t| t["text"] == seen)).await?;
+    let [(first, _), (saved, _), (seen, _)] = [3, 4, 5].map(|n| link.text(n));
+    let shows = |text: String| move |v: &View| v.of("text").iter().any(|t| t["text"] == text);
+    styr.until("the first words", shows(first)).await?;
+    tokio::time::sleep(SAVE_DUE).await;
+    link.more(1)?;
+    styr.until("the words that are saved", shows(saved.clone())).await?;
+    link.more(1)?;
+    let before = styr.until("the last words", shows(seen.clone())).await?;
 
+    if !killed {
+        lab.linger()?;
+    }
     let styr = styr.restart(&lab, killed).await?;
-    styr.rests().await?;
     link.client_ended().await?;
+    styr.waits_for_the_user(&lab).await?;
     let back = styr.view().await?;
     let [text] = back.of("text")[..] else { anyhow::bail!("the text was lost or repeated") };
     let kept = text["text"].as_str().context("text")?;
-    assert!(if killed { seen.starts_with(kept) } else { seen == kept }, "kept {} of {} bytes", kept.len(), seen.len());
+    let enough = if killed { seen.starts_with(kept) && kept.starts_with(&saved) } else { seen == kept };
+    assert!(enough, "kept {} of {} bytes, and {} were due to be saved", kept.len(), seen.len(), saved.len());
     assert_eq!(text["done"], true);
     assert_eq!((back.messages(), &back.thread["unsent"]), (vec![("lång", "read")], &json!(0)));
     assert_eq!((&back.thread["state"], back.of("note").len()), (&json!("failed"), 1));

@@ -1,6 +1,6 @@
 <!-- för: Christoffer -->
 # Work on another machine over SSH
-<!-- covers: server/src/ssh.rs, server/src/claude.rs, server/src/threads.rs, server/src/api.rs, server/tests/ssh.rs, server/tests/ssh_live.rs -->
+<!-- covers: server/src/ssh.rs, server/src/claude.rs, server/src/threads.rs, server/src/api.rs, server/tests/ssh.rs, server/tests/ssh_disconnect.rs, server/tests/ssh_live.rs -->
 <a name="en-tråd-på-en-annan-dator"></a>
 
 When you start a thread, enter a folder such as `ssh://bygg/home/dev/projekt`. Use a host name your usual SSH client knows, such as `bygg`. Set the user name, port and key in your SSH configuration. Enter the full path, including any spaces. You can pick the folder again from the recent list.
@@ -9,7 +9,7 @@ When you start a thread, enter a folder such as `ssh://bygg/home/dev/projekt`. U
 - SSH must already recognize the host key and sign in without prompting. Verify the host key separately the first time. Styr disables SSH agent and port forwarding.
 - The remote machine needs a shell that understands standard Unix commands. Sign in to Claude Code there and make sure SSH can run `claude`. Styr searches `~/.local/bin` first, then the existing `PATH`. Avoid hosts that require a different startup command.
 - Files, the Git branch and Claude’s conversation stay on the remote machine. Styr stores the thread history locally. Keep using the same SSH name for the same machine. After a restart, the next message uses the same conversation ID.
-- If the connection drops, check what ran before asking the agent to try again. A forced stop closes SSH and may leave remote programs running.
+- If the connection drops, Styr does not reconnect by itself. Your next message, or sending a failed one again, does. Check what ran before asking the agent to try again. A forced stop closes SSH and may leave remote programs running.
 
 <a name="prova"></a>
 
