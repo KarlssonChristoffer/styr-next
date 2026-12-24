@@ -210,7 +210,11 @@ async fn recovery_cut_off_between_threads_is_finished_once() -> Result<()> {
     let (before, kept) = on_disk(&sql)?;
     assert_eq!(kept.len(), 6);
 
-    sql.execute_batch("CREATE TRIGGER cut BEFORE UPDATE ON threads BEGIN SELECT RAISE(ABORT, 'first cut'); END;")?;
+    // Only the resting thread is refused. If every thread were, the working ones would report the cut even if the resting pass hid it.
+    sql.execute_batch(
+        "CREATE TRIGGER cut BEFORE UPDATE ON threads WHEN OLD.data ->> 'title' = 'resting'
+         BEGIN SELECT RAISE(ABORT, 'first cut'); END;",
+    )?;
     let error = Threads::new(Store::open(&db)?).err().expect("the list was cut off");
     assert!(format!("{error:#}").contains("first cut"));
     assert_eq!(on_disk(&sql)?, (before, kept.clone()), "messages were recovered without their thread");
