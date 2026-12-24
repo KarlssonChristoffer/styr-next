@@ -10,7 +10,7 @@
   import Reply from "./Reply.svelte";
 
   /** More than this takes a while to draw as Markdown. */
-  const DRAWN = 200_000;
+  const DRAWN = 100_000;
   const view = $derived(files.view);
   const file = $derived(view?.file);
   const name = $derived(base(file?.path ?? view?.name ?? ""));
@@ -163,7 +163,7 @@
   header .btn { padding: 0 8px; font-size: 13px; }
   .notes.some { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 8px 20px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--amber); }
   .body { flex: 1; min-height: 0; overflow: auto; }
-  .body:focus-visible { outline-offset: -2px; }
+  .body:focus-visible { outline-offset: -2px; border-radius: 0 0 calc(var(--r-l) - 1px) calc(var(--r-l) - 1px); }
   .say { display: grid; justify-items: center; align-content: center; gap: 16px; min-height: 100%; padding: 24px; text-align: center; color: var(--text-2); }
   .wait { animation: late 0.3s 0.4s both; }
   @keyframes late { from { opacity: 0; } }
