@@ -29,8 +29,8 @@ pub struct Start<'a> {
 
 pub enum Out {
     Line(Value),
-    /// It ended, with its exit code and the last it wrote about errors.
-    Gone(Option<i32>, String),
+    /// It ended, with its exit code, the last it wrote about errors, and whether that proves which messages it read.
+    Gone(Option<i32>, String, bool),
 }
 
 /// How far an answer has come on its way to the engine.
@@ -188,8 +188,13 @@ fn arguments<'a>(s: &Start<'a>) -> Vec<&'a str> {
 pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + 'static) -> Result<Proc> {
     let args = arguments(s);
     let remote = crate::ssh::parse(s.cwd)?;
+    let mut launch = None;
     let mut cmd = match remote {
-        Some(target) => target.command("claude", &args)?,
+        Some(target) => {
+            let (ssh, this) = target.agent(&args)?;
+            launch = Some(this);
+            ssh
+        }
         None => {
             let program = find().context("Claude Code was not found on this computer. Install it and sign in, then try again.")?;
             let mut local = std::process::Command::new(program);
@@ -253,7 +258,9 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
     tokio::spawn(async move {
         let mut stdout = BufReader::new(stdout);
         let mut line = vec![];
+        let mut heard = false;
         while stdout.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
+            heard = true;
             let said = serde_json::from_str(&String::from_utf8_lossy(&line));
             line.clear();
             // Anything that is not JSON is a stray print from a hook or a plugin.
@@ -265,8 +272,12 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         // Something it left running can hold the error pipe open.
         let said = tokio::time::timeout(std::time::Duration::from_secs(1), errors).await;
         let said = said.ok().and_then(Result::ok).unwrap_or_default();
-        let reason = if via_ssh { crate::ssh::reason(code, said) } else { said };
-        out(Out::Gone(code, reason)).await;
+        let certain = launch.as_ref().is_none_or(|launch| launch.never_started(code, &said, heard));
+        let reason = match launch {
+            Some(launch) => launch.reason(code, said),
+            None => said,
+        };
+        out(Out::Gone(code, reason, certain)).await;
     });
     let proc = Proc {
         pid,

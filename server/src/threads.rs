@@ -111,6 +111,10 @@ pub struct Live {
     stale: bool,
     /// Stopped only to read what the user wrote meanwhile.
     read_now: bool,
+    /// The way the engine ended proves which messages it read. Over SSH it seldom does.
+    certain: bool,
+    /// Messages sent again over SSH with a yes, by uuid, until they are read. An earlier one may have been read, so they are never just unread.
+    repeats: HashSet<String>,
     /// Last sign of use, for `IDLE_STOP`.
     used: i64,
     /// Started ahead of its first message. Nobody sees it and nothing is saved until then.
@@ -124,6 +128,11 @@ impl Live {
             "Nothing was sent. Styr cannot be sure this is the original project. Check the folder and any earlier work in \
              .claude/worktrees, then start a new thread.",
         )
+    }
+
+    /// What to call a message that the engine did not get.
+    fn unread_status(&mut self, uuid: &str) -> &'static str {
+        if self.repeats.remove(uuid) { "uncertain" } else { "failed" }
     }
 
     /// Resolve a window decision only among this thread's open requests, under the thread lock.
@@ -239,6 +248,8 @@ impl Live {
             stops: 0,
             stale: false,
             read_now: false,
+            certain: false,
+            repeats: HashSet::new(),
             used: now(),
             spare: false,
         }
@@ -761,7 +772,10 @@ impl Threads {
                 }
                 match out {
                     Out::Line(line) => hub.on_line(&mut live, &line),
-                    Out::Gone(code, said) => hub.on_gone(&mut live, code, &said),
+                    Out::Gone(code, said, certain) => {
+                        live.certain = certain;
+                        hub.on_gone(&mut live, code, &said);
+                    }
                 }
             })
         });
@@ -784,6 +798,7 @@ impl Threads {
         live.after_reply.clear();
         live.finished.clear();
         live.run = run;
+        live.certain = false;
         live.stale = false;
         Ok(())
     }
@@ -855,7 +870,8 @@ impl Threads {
         live.thread.archived = false;
         let cold = live.proc.is_none();
         if let Err(e) = self.ensure(live).await {
-            self.edit(live, item_id, false, |b| set_status(b, "failed"));
+            let status = live.unread_status(uuid);
+            self.edit(live, item_id, false, |b| set_status(b, status));
             self.add(live, Body::Turn { ms: 0, result: "failed".into(), error: Some(format!("{e:#}")) });
             live.thread.error = Some(clip_str(&format!("{e:#}"), 300));
             live.thread.unsent = self.store.unsent(&live.thread.id)?;
@@ -938,6 +954,9 @@ impl Threads {
         let body = Body::User { uuid: next.clone(), text: text.clone(), images, status: "sending".into() };
         let mut replacement = Item { id: 0, ts: now(), body };
         live.thread.unsent = self.store.retry_message(id, item, uuid, &mut replacement)?;
+        if status == "uncertain" && live.thread.cwd.starts_with("ssh://") {
+            live.repeats.insert(next.clone());
+        }
         live.left.retain(|pending| pending.id != item);
         self.say_in(&mut live, json!({ "t": "drop", "id": item }));
         self.deliver(&mut live, &next, &text, &pictures, replacement).await
@@ -1022,7 +1041,7 @@ impl Threads {
 
     async fn read_next(self: Arc<Self>, id: String, waiting: Vec<String>) {
         for uuid in waiting {
-            // Those it did read are not found, and stay as they are.
+            // Those it did read are not found, and stay as they are. So do those it may have read, until the user says yes.
             self.again(&id, &uuid).await.ok();
         }
     }
@@ -1376,6 +1395,7 @@ impl Threads {
             Some("queued") if !read => self.edit(live, item, true, |b| set_status(b, "queued")),
             Some("started") if !read => {
                 live.engine_started = true;
+                live.repeats.remove(uuid);
                 self.edit(live, item, true, |b| set_status(b, "read"));
                 if live.turn.is_none() {
                     live.turn = Some(now());
@@ -1397,7 +1417,7 @@ impl Threads {
                         live.open.remove(&item);
                     }
                 } else if let Some(mut unread) = live.open.remove(&item) {
-                    set_status(&mut unread.body, "failed");
+                    set_status(&mut unread.body, live.unread_status(uuid));
                     self.put(live, &unread);
                     if live.turn.is_some() && live.first != item {
                         live.left.push(unread);
@@ -1796,12 +1816,20 @@ impl Threads {
         // Messages it has not read yet start the next turn, or are given back when there is no engine to read them.
         let engine = live.proc.is_some();
         let waiting: HashSet<i64> = live.sent.values().copied().collect();
+        // Without the connection nobody knows whether the agent there read them. It may even still be working on them.
+        let unsure = !engine && !live.certain && live.thread.cwd.starts_with("ssh://");
+        let repeats = live.repeats.clone();
         let open: Vec<i64> = live.open.keys().copied().collect();
         for id in open {
             if engine && waiting.contains(&id) || live.unsaved.contains(&id) || live.asks.values().any(|a| *a == id) {
                 continue;
             }
             self.edit(live, id, false, |b| {
+                if matches!(b, Body::User { uuid, status, .. }
+                    if (unsure || repeats.contains(uuid)) && matches!(status.as_str(), "sending" | "queued"))
+                {
+                    return set_status(b, "uncertain");
+                }
                 close(b, if matches!(result, "stopped" | "interrupted") { "stopped" } else { "gone" });
             });
             if waiting.contains(&id) && id != live.first {
@@ -1810,6 +1838,7 @@ impl Threads {
         }
         if !engine {
             live.sent.clear();
+            live.repeats.clear();
             live.withdrawn.clear();
         }
         live.thread.error = error.as_deref().map(|e| clip_str(e, 300));
@@ -1871,7 +1900,14 @@ impl Threads {
             } else {
                 said.trim().into()
             };
-            let error = (!stopped).then(|| format!("Claude Code exited unexpectedly: {}", clip_str(&why, 800)));
+            let error = (!stopped).then(|| {
+                let prefix = if live.certain && live.thread.cwd.starts_with("ssh://") {
+                    "Claude Code did not start"
+                } else {
+                    "Claude Code exited unexpectedly"
+                };
+                format!("{prefix}: {}", clip_str(&why, 800))
+            });
             self.end_turn(live, if stopped { "stopped" } else { "failed" }, error);
         } else {
             self.forget_asks(live);
@@ -2179,6 +2215,28 @@ mod tests {
             threads.add(&mut live, Body::Note { text: "later".into() });
         }
         Ok((threads, live, uuid))
+    }
+
+    #[tokio::test]
+    async fn only_a_proven_ssh_start_failure_says_the_agent_did_not_start() -> Result<()> {
+        for (remote, certain, prefix) in [
+            (true, true, "Claude Code did not start"),
+            (true, false, "Claude Code exited unexpectedly"),
+            (false, true, "Claude Code exited unexpectedly"),
+        ] {
+            let (threads, live, _) = with_waiting(std::path::Path::new(":memory:")).await?;
+            let mut live = live.lock().await;
+            if remote {
+                live.thread.cwd = "ssh://example.invalid/tmp".into();
+            }
+            live.certain = certain;
+            threads.on_gone(&mut live, Some(125), "test reason");
+            let expected = format!("{prefix}: test reason");
+            assert_eq!(live.thread.error.as_deref(), Some(expected.as_str()));
+            let items = threads.store.items(&live.thread.id)?;
+            assert!(items.iter().any(|i| matches!(&i.body, Body::Turn { error: Some(e), .. } if e == &expected)));
+        }
+        Ok(())
     }
 
     /// Every message from the user with its place, text, status and picture, as a server that starts now would find them.
