@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
 use std::time::Duration;
 use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, oneshot};
 
+pub mod limit;
+
 const FOLLOW_CHECKS: i64 = 6 * 60 * 60 * 1000;
 /// An engine nobody has used for this long is stopped; the next message starts it again.
 const IDLE_STOP: i64 = 30 * 60_000;
@@ -169,6 +171,8 @@ pub struct Live {
     certain: bool,
     /// Uncertain messages sent again with a yes, by uuid, until they are read. An earlier one may have been read, so they are never just unread.
     repeats: HashSet<String>,
+    /// What it has said about the plan's limit.
+    heard: limit::Heard,
     /// Last sign of use, for `IDLE_STOP`.
     used: i64,
     /// Started ahead of its first message. Nobody sees it and nothing is saved until then.
@@ -312,6 +316,7 @@ impl Live {
             read_now: false,
             certain: false,
             repeats: HashSet::new(),
+            heard: limit::Heard::default(),
             used: now(),
             spare: false,
         }
@@ -389,6 +394,8 @@ impl Threads {
                 thread.activity = None;
                 thread.wants = None;
                 thread.unread = true;
+                // Something was cut off or is in doubt, so going on is up to the user.
+                thread.limit = None;
                 if interrupted.contains(&thread.id) {
                     // An error from an earlier turn is not why this work ended.
                     thread.error = None;
@@ -436,6 +443,7 @@ impl Threads {
             engine: StdMutex::new(Value::Null),
             limit: StdMutex::new(Value::Null),
         });
+        Self::watch(&hub);
         let tidy = Arc::downgrade(&hub);
         tokio::spawn(async move {
             loop {
@@ -699,6 +707,7 @@ impl Threads {
             asked: false,
             unsent: 0,
             answer_unconfirmed: false,
+            limit: None,
             branch: None,
             pr: None,
         }))
@@ -923,6 +932,7 @@ impl Threads {
         live.run = run;
         live.certain = false;
         live.stale = false;
+        live.heard = limit::Heard::default();
         Ok(())
     }
 
@@ -966,6 +976,9 @@ impl Threads {
         let mut live = live.lock().await;
         self.still_open()?;
         let mut item = sending(uuid, text);
+        if live.thread.limit.as_ref().is_some_and(|l| l.wait) {
+            return self.hold(&mut live, item, &images);
+        }
         if !self.store.take_message(&live.thread.id, &mut item, &images)? {
             return Ok(());
         }
@@ -986,6 +999,7 @@ impl Threads {
         let item_id = item.id;
         self.announce(live, &item);
         live.open.insert(item_id, item);
+        self.forget_limit(live);
         live.thread.updated = now();
         live.thread.question = None;
         live.thread.asked = false;
@@ -1046,6 +1060,9 @@ impl Threads {
         live.left.retain(|pending| pending.id != item);
         self.say_in(&mut live, json!({ "t": "drop", "id": item }));
         live.thread.unsent = remaining;
+        if let Some(limit) = &mut live.thread.limit {
+            limit.held.retain(|held| held != uuid);
+        }
         self.changed(&mut live);
         Ok(())
     }
@@ -1111,44 +1128,49 @@ impl Threads {
         if decisions.is_some_and(|seen| seen != live.asks.values().copied().collect()) {
             bail!("The agent's questions have changed. Check what it waits for before you interrupt.");
         }
+        self.stop_now(&mut live, read, one)
+    }
+
+    /// `stop` for whoever has the thread already.
+    fn stop_now(self: &Arc<Self>, live: &mut Live, read: bool, one: Option<&str>) -> Result<()> {
         if live.turn.is_none() && !live.asks.is_empty() {
             if live.asks.values().any(|item| live.answering.contains_key(item)) {
                 // An answer is stuck on its way and could still arrive after a no. Ending the engine takes a moment, in which
                 // it could read again.
                 live.stopping = true;
-                self.stop_engine(&mut live);
+                self.stop_engine(live);
                 return Ok(());
             }
             // Something it left running asked. There is no turn to stop, only a question to say no to.
-            self.refuse_asks(&mut live, "stopped");
-            self.after_ask(&mut live);
+            self.refuse_asks(live, "stopped");
+            self.after_ask(live);
             return Ok(());
         }
         if live.turn.is_none() || live.stopping {
             return Ok(());
         }
-        self.doing(&mut live, "stopping", None);
+        self.doing(live, "stopping", None);
         live.stopping = true;
         live.stops += 1;
         live.read_now = read && !live.sent.is_empty();
         // The engine reads in order, so a yes still in line would run before it hears the stop.
         if live.take_back_answers() {
-            let waiting = self.replace_engine(&mut live);
-            tokio::spawn(self.clone().read_next(id.into(), waiting));
+            let waiting = self.replace_engine(live);
+            tokio::spawn(self.clone().read_next(live.thread.id.clone(), waiting));
             return Ok(());
         }
         let (run, stop) = (live.run, live.stops);
         for (uuid, item) in &live.sent {
             let waits = !matches!(live.open.get(item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
             if waits && !read && Some(uuid.as_str()) != one {
-                cancel(&live, uuid);
+                cancel(live, uuid);
             }
         }
         if let Some(proc) = &live.proc {
             proc.send(claude::control("stop", json!({ "subtype": "interrupt" })));
         }
         let hub = self.clone();
-        let id = id.to_string();
+        let id = live.thread.id.clone();
         tokio::spawn(async move {
             tokio::time::sleep(STOP_GRACE).await;
             let Ok(live) = hub.get(&id) else { return };
@@ -1424,6 +1446,7 @@ impl Threads {
                 live.thread.unread = false;
                 live.thread.answer_unconfirmed = false;
                 live.warning = None;
+                live.thread.limit = None;
                 self.drop_engine(&mut live);
                 self.forget_asks(&mut live);
             }
@@ -1538,15 +1561,20 @@ impl Threads {
             "command_lifecycle" => self.on_message_state(live, m),
             "system" => self.on_system(live, m),
             "stream_event" => self.on_stream(live, &m["event"]),
-            "assistant" => self.on_assistant(live, &m["message"]),
+            "assistant" => {
+                Self::hear_refusal(live, m);
+                self.on_assistant(live, &m["message"]);
+            }
             "user" => self.on_results(live, &m["message"]["content"]),
             "control_request" => self.on_ask(live, m),
             "control_cancel_request" => self.cancel_ask(live, m),
             "rate_limit_event" => {
                 *held(&self.limit) = m["rate_limit_info"].clone();
                 self.say(json!({ "t": "limit", "data": m["rate_limit_info"] }));
+                self.hear_limit(live, &m["rate_limit_info"]);
             }
             "result" => {
+                Self::hear_result(live, m);
                 let stopped = live.stopping;
                 let failed = m["is_error"] == true || m["subtype"].as_str().is_some_and(|s| s.starts_with("error"));
                 let error = m["result"].as_str().map(String::from).or_else(|| {
@@ -2004,6 +2032,8 @@ impl Threads {
         }
         self.finish_text(live);
         self.save_read(live);
+        let (result, error) =
+            if self.limit_at_end(live, result) { ("failed", Some("Stopped because of paid extra usage.".into())) } else { (result, error) };
         let waited = std::mem::take(&mut live.waited) + live.asked_at.take().map_or(0, |t| now() - t);
         live.engine_started = false;
         let ms = live.turn.take().map_or(0, |t| (now() - t - waited).max(0));
