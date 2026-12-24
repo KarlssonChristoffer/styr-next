@@ -286,24 +286,32 @@ async fn taken_back_while_a_deaf_agent_is_replaced(full: bool) {
     let held = live.lock().await;
     in_hand(&live, 2, "only the list and the test have the thread").await;
     let stop = async { styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await };
-    let withdrawal = async {
+    let registered = async {
         in_hand(&live, 3, "the stop is in line").await;
-        styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": message_uuid(&items, "ångrat", "queued") })).await
-    };
-    let replacement = async {
-        in_hand(&live, 4, "the withdrawal is in line behind the stop").await;
         let since = std::time::Instant::now();
         drop(held);
-        // Behind both: the stop has started its clock, and the withdrawal has said what it takes back.
         let held = live.lock().await;
-        // Kept from looking, the withdrawal cannot give up before the replacement is next in line.
-        in_hand(&live, 4, "the deaf agent is to be replaced").await;
-        assert!(since.elapsed() >= Duration::from_secs(8), "the agent must be replaced during the withdrawal");
-        drop(held);
+        // A different owner can satisfy the count, and even a no-op stop returns 200.
+        assert_eq!(held.thread.activity.as_ref().map(|a| a.phase.as_str()), Some("stopping"), "stop must precede withdrawal");
+        (held, since)
     };
-    let ((stopped, _), (status, body), ()) =
-        within(60, "the stop and the withdrawal are answered", async { tokio::join!(stop, withdrawal, replacement) }).await;
-    assert_eq!(stopped, 200);
+    let exchange = async {
+        let ((stopped, _), (held, since)) = tokio::join!(stop, registered);
+        assert_eq!(stopped, 200);
+        let path = format!("/api/threads/{t}/withdraw");
+        let withdrawal = styr.post(&path, json!({ "uuid": message_uuid(&items, "ångrat", "queued") }));
+        let replacement = async {
+            in_hand(&live, 3, "the withdrawal is in line").await;
+            drop(held);
+            // Reacquire behind the withdrawal so it cannot time out before replacement.
+            let held = live.lock().await;
+            in_hand(&live, 4, "the deaf agent is to be replaced").await;
+            assert!(since.elapsed() >= Duration::from_secs(8), "the agent must be replaced during the withdrawal");
+            drop(held);
+        };
+        tokio::join!(withdrawal, replacement).0
+    };
+    let (status, body) = within(60, "the stop and the withdrawal are answered", exchange).await;
     assert_eq!(status, 200, "{body}");
     assert!(!styr.items(&t).await.iter().any(|i| i["text"] == "ångrat"), "it is gone when the server says so, not later");
 
