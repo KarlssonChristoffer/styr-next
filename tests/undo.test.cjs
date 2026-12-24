@@ -216,13 +216,12 @@ const cases = {
     await t.page.route("**/api/state", async route => {
       const answer = await route.fetch();
       const { undo, ...rest } = await answer.json();
-      assert.equal(undo, 1);
       await route.fulfill({ response: answer, json: rest });
     });
     await t.page.reload();
     await t.say("hello");
     assert.deepEqual(asked, []);
-    // It hears of points all the same here, so that is what a newer server says after an upgrade. A real older one never does.
+    // With APP_DIST or CARGO_TARGET_DIR from an older build, this case also tries that window or server.
   },
 };
 

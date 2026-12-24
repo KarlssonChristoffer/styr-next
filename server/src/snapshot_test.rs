@@ -546,7 +546,8 @@ mod unix {
                 fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
                 symlink(if dice.throw(2) == 0 { outside } else { Path::new("a") }, &path).expect("a link");
             }
-            9 if fs::symlink_metadata(&path).is_ok_and(|about| about.is_file()) => {
+            // Not through a link.
+            9 if path.canonicalize().is_ok_and(|real| real == path) && path.is_file() => {
                 set_mode(&path, [0o644, 0o755, 0o600, 0o444][dice.throw(4) as usize]).expect("permissions");
             }
             10 => put(root, ".gitignore", ["*.log\nbuild/\n", "*.log\n", "a/b\n", ""][dice.throw(4) as usize]),
@@ -577,6 +578,7 @@ mod unix {
         for _ in 0..4 {
             for _ in 0..dice.throw(12) {
                 edit(&place.root, &outside, &mut dice);
+                assert_eq!(all(&outside), theirs, "seed {seed}: the test itself reached outside");
             }
             points.push((place.take(), place.all(), ignored()));
             // Whatever was there is saved or known not to be. Anything else would look new later, and go.
@@ -588,6 +590,7 @@ mod unix {
         }
         for _ in 0..dice.throw(12) {
             edit(&place.root, &outside, &mut dice);
+            assert_eq!(all(&outside), theirs, "seed {seed}: the test itself reached outside");
         }
         for _ in 0..4 {
             let (id, then, ignored_then) = &points[dice.throw(4) as usize];

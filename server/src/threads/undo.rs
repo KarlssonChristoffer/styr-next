@@ -13,8 +13,9 @@ use tokio::sync::{oneshot, watch};
 
 /// How long a message waits for its snapshot. Most take a small part of this.
 const LIMIT: Duration = Duration::from_secs(2);
-/// How long the first message waits for the engine to have started, which it would do anyway.
-const START: Duration = Duration::from_secs(30);
+/// How long the first message waits for the engine to have started. It reads nothing before that, but one that never tells
+/// must not hold up the message for long.
+const START: Duration = Duration::from_secs(10);
 /// How long after that for the copy to be whole.
 const WHOLE: Duration = Duration::from_secs(1);
 
