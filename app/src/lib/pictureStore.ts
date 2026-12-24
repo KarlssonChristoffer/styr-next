@@ -162,6 +162,37 @@ export function preparePictures(images: { data: string }[]) {
   for (const { data } of images) if (byData.has(data)) void prepareCopy(data);
 }
 
+/** Reads the large pictures these records point to from what was kept under another key. Nothing there is changed. */
+export async function borrowPictures(scope: string, raws: string[]) {
+  const wanted = new Set(raws.flatMap(references).filter(id => !byId.has(id)));
+  if (!wanted.size || typeof indexedDB === "undefined") return;
+  try {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("styr-pictures:" + scope, 1);
+      // Nothing was kept there. Do not leave an empty store behind.
+      request.onupgradeneeded = () => request.transaction?.abort();
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => resolve(request.result);
+    });
+    try {
+      const store = db.transaction("pictures").objectStore("pictures");
+      await Promise.all([...wanted].map(id => new Promise<void>((resolve, reject) => {
+        const request = store.get(id);
+        request.onerror = () => reject(request.error);
+        // Only for reading. A new record must point to this server's own copy.
+        request.onsuccess = () => {
+          if (typeof request.result === "string") byId.set(id, request.result);
+          resolve();
+        };
+      })));
+    } finally {
+      db.close();
+    }
+  } catch {
+    // The text is still there. The missing picture is told beside it.
+  }
+}
+
 export async function openPictures(scope: string) {
   pinPrefix = "thread-draft:" + scope + ":picture-pin:";
   if (typeof navigator === "undefined" || !navigator.locks) return;

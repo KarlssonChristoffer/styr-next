@@ -365,6 +365,26 @@ async fn the_port_of_an_earlier_server_is_gone_before_a_new_one_opens() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn a_server_without_a_lock_can_still_be_found_after_a_refused_start() -> Result<()> {
+    // Version 0.2.0 holds no lock, and may still run when a newer one starts.
+    let earlier = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let port = earlier.local_addr()?.port();
+    for used in [false, true] {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("port"), port.to_string())?;
+        if used {
+            std::fs::write(dir.path().join("used"), "1")?;
+        }
+        let said = refused(dir.path(), port).await?;
+        assert!(said.contains("already in use") && said.contains("earlier version"), "{said}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("port"))?, port.to_string(), "its window and --quit cannot find it");
+        // A window trusts that port only while a server holds the lock.
+        std::fs::File::open(dir.path().join("lock"))?.try_lock()?;
+    }
+    Ok(())
+}
+
 /// Only the server that holds the folder may say where it is.
 #[tokio::test]
 async fn a_refused_start_leaves_the_port_of_the_running_server() -> Result<()> {

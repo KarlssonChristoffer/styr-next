@@ -26,6 +26,8 @@ const MAX_IMAGE: usize = 5 * 1024 * 1024;
 pub struct App {
     pub threads: Arc<Threads>,
     pub token: Arc<str>,
+    /// The key is not the first one. What the window saved under an earlier key can be this server's too.
+    pub new_key: bool,
     pub port: u16,
     /// One more address the window may have, while Styr itself is being developed (`STYR_DEV_ORIGIN`).
     pub dev: Option<Arc<str>>,
@@ -121,6 +123,7 @@ async fn state(State(app): State<App>) -> Json<Value> {
     Json(json!({
         "threads": threads,
         "decision_ids": 1,
+        "new_key": app.new_key,
         "folders": folders,
         "engine": engine,
         "limit": limit,

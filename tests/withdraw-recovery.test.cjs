@@ -234,7 +234,7 @@ async function outbox(browser, a, other, id) {
   const thread = "threads/" + id;
   const uuid = crypto.randomUUID();
   const privateText = "private A " + uuid;
-  const legacy = JSON.stringify({ thread: id, message: { uuid, text: "unknown owner", images: [] } });
+  const legacy = JSON.stringify({ thread: crypto.randomUUID(), message: { uuid, text: "unknown owner", images: [] } });
   let attempts = 0;
   let retry = false;
   await serve(context, [a.origin, other.origin]);
@@ -482,6 +482,8 @@ async function compareServers(home, a, cwd) {
   fs.mkdirSync(copy);
   const db = new DatabaseSync(path.join(home, "styr.db"), { readOnly: true });
   try { await backup(db, path.join(copy, "styr.db")); } finally { db.close(); }
+  // Without a key it would look like a server that lost its own, and that one looks for its drafts.
+  fs.writeFileSync(path.join(copy, "token"), crypto.randomUUID().repeat(2));
   await withServer(copy, async other => {
     assert.ok(other.token !== a.token);
     for (const name of engines) {
