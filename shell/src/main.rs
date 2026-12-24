@@ -27,14 +27,21 @@ fn ask(port: u16, method: &str, path: &str, token: &str) -> Option<String> {
     Some(said)
 }
 
-/// The port the server wrote down, when it runs and answers there.
+/// The port the server wrote down, when it runs and answers there. None can also mean that it was just replaced: look again.
 fn running(dir: &Path) -> Option<u16> {
-    // Styr's server holds this file. Without that, whatever answers on the port is something else.
-    if std::fs::File::options().write(true).open(dir.join("lock")).ok()?.try_lock().is_ok() {
-        return None;
-    }
-    let (port, _) = port_record(dir)?;
-    healthy(&ask(port, "GET", "/health", "")?).then_some(port)
+    find(dir, &ask)
+}
+
+fn find(dir: &Path, ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>) -> Option<u16> {
+    let record = port_record(dir)?;
+    let (port, _) = record;
+    // Checked again after the answer: the window gives its key to this port.
+    (still_there(dir, record) && healthy(&ask(port, "GET", "/health", "")?) && still_there(dir, record)).then_some(port)
+}
+
+/// Styr's server holds the lock, and the port is the one it wrote. Without both, whatever answers there is something else.
+fn still_there(dir: &Path, record: PortRecord) -> bool {
+    unheld(&dir.join("lock")) == Ok(false) && port_record(dir) == Some(record)
 }
 
 fn healthy(reply: &str) -> bool {
@@ -137,7 +144,7 @@ fn ask_to_stop(dir: &Path, record: PortRecord, ask: &dyn Fn(u16, &str, &str, &st
     let (to, _) = record;
     ask(to, "GET", "/health", "").filter(|reply| healthy(reply))?;
     let token = std::fs::read_to_string(dir.join("token")).ok().filter(|t| !t.trim().is_empty())?;
-    if !unheld(&dir.join("startup.lock")).ok()? || unheld(&dir.join("lock")).ok()? || port_record(dir)? != record {
+    if !unheld(&dir.join("startup.lock")).ok()? || !still_there(dir, record) {
         return None;
     }
     ask(to, "POST", "/api/quit", token.trim()).filter(|said| said.starts_with("HTTP/1.1 200 ")).map(|_| ())
@@ -679,6 +686,29 @@ mod quit_tests {
         });
         assert!(stopped.is_err());
         assert_eq!(server.told_to_stop(), [1]);
+    }
+
+    #[test]
+    fn the_window_is_only_told_of_a_server_that_is_still_there_after_the_health_check() {
+        let look = |server: &Server, during: &dyn Fn()| {
+            find(&server.dir, &|port, method, path, token| {
+                assert_eq!((port, method, path, token), (1, "GET", "/health", ""), "only an open question to the port in the file");
+                during();
+                Some(STYR.into())
+            })
+        };
+        let server = Server::new("find", Some(1));
+        assert_eq!(look(&server, &|| {}), Some(1));
+        assert_eq!(look(&server, &|| server.rewrite_same_port()), None, "another server wrote the same port");
+        assert_eq!(look(&server, &|| server.write_port(2)), None, "the server has another port");
+        server.write_port(1);
+        assert_eq!(look(&server, &|| std::fs::remove_file(server.dir.join("port")).unwrap()), None, "a new server has not told its port");
+        server.write_port(1);
+        assert_eq!(look(&server, &|| server.let_go()), None, "the server ended");
+        assert_eq!(look(&server, &|| panic!("asked without a server")), None);
+        // The next look finds whoever is there then.
+        server.hold();
+        assert_eq!(look(&server, &|| {}), Some(1));
     }
 
     /// Two real servers after each other on one loopback port. The second is up before the first request returns, so no
