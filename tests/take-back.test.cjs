@@ -36,8 +36,8 @@ async function probe(page, name) {
     await page.getByRole("button", { name: "Arkivera", exact: true }).click();
     await toast.filter({ hasText: text }).waitFor();
   }
-  for (const scenario of ["last", "another pending", "other thread", "new error"]) {
-    second = scenario === "another pending";
+  for (const scenario of ["last", "another pending", "both", "other thread", "new error"]) {
+    second = scenario === "another pending" || scenario === "both";
     blocked = new Promise(resolve => release = resolve);
     await page.goto("about:blank");
     await page.goto("http://127.0.0.1:1430/#port=1430&token=fixture");
@@ -45,14 +45,22 @@ async function probe(page, name) {
     await refuse(warning);
     if (scenario === "other thread") await open("Alfa");
     const action = page.locator("main .row.mine").first().getByRole("button", { name: "Ta tillbaka", exact: true });
-    assert.equal(await action.count(), 1, "Missing Ta tillbaka action");
+    await action.waitFor();
     const requested = page.waitForRequest("**/Alfa/withdraw");
     await action.click();
     await requested;
+    if (scenario === "both") {
+      const next = page.waitForRequest("**/Alfa/withdraw");
+      await page.getByRole("button", { name: "Ta tillbaka", exact: true }).last().click();
+      assert.equal((await next).postDataJSON().uuid, "c");
+    }
     if (scenario === "new error") await refuse("Annat fel");
     release();
-    await page.waitForFunction(() => localStorage.getItem("draft:Alfa") === "B");
-    if (scenario === "last") assert.equal(await toast.count(), 0, "Stale archive warning");
+    await page.waitForFunction(both => {
+      const draft = localStorage.getItem("draft:Alfa");
+      return both ? ["C\nB", "B\nC"].includes(draft) : draft === "B";
+    }, scenario === "both");
+    if (scenario === "last" || scenario === "both") assert.equal(await toast.count(), 0, "Stale archive warning");
     else assert.equal(await toast.innerText(), failure);
     await page.evaluate(() => localStorage.clear());
   }
