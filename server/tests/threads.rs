@@ -215,6 +215,28 @@ async fn a_waiting_message_can_be_taken_back_or_read_at_once() {
     assert_eq!(said(&items), "Du skrev: viktigt");
 }
 
+/// Send the interrupt in the same batch as the first message, before any HTTP polling can hide the race.
+#[test]
+fn the_deaf_agent_ignores_even_an_immediate_stop() {
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fake_claude"))
+        .env("FAKE_PACE", "25")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let user = |text| json!({"type":"user","uuid":text,"message":{"content":[{"type":"text","text":text}]}});
+    let stop = json!({"type":"control_request","request":{"subtype":"interrupt"}});
+    writeln!(child.stdin.take().unwrap(), "{}\n{stop}\n{}", user("döv"), user("B")).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let events: Vec<Value> = output.stdout.as_slice().lines().map(|line| serde_json::from_str(&line.unwrap()).unwrap()).collect();
+    assert!(events.iter().any(|e| e["command_uuid"] == "B" && e["state"] == "queued"));
+    assert!(!events.iter().any(|e| e["type"] == "result" || (e["command_uuid"] == "B" && e["state"] == "started")));
+}
+
 /// The agent hears neither the stop nor the withdrawal, so it is ended after eight seconds, in the middle of the
 /// withdrawal, and a new one gets what still waits. With `full` one of the waiting messages cannot be handed over.
 async fn taken_back_while_a_deaf_agent_is_replaced(full: bool) {
