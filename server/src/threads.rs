@@ -7,7 +7,7 @@ use crate::trust;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
 use std::time::Duration;
 use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, oneshot};
@@ -130,6 +130,8 @@ const UNSAVED_REQUEST: &str = "Styr could not save this request, so it was refus
 pub struct Threads {
     pub store: Store,
     lives: StdMutex<HashMap<String, Arc<Mutex<Live>>>>,
+    /// Shutdown has begun, for good. Set under `lives`; see `list_live` and `still_open`.
+    closing: AtomicBool,
     /// Listed but never run or modified. Retry normal recovery on the next startup after repair.
     unreadable: HashMap<String, Thread>,
     tx: broadcast::Sender<String>,
@@ -187,6 +189,7 @@ impl Threads {
         let hub = Arc::new(Self {
             store,
             lives: StdMutex::new(lives),
+            closing: AtomicBool::new(false),
             unreadable,
             tx: broadcast::channel(4096).0,
             runs: AtomicU64::new(0),
@@ -230,6 +233,23 @@ impl Threads {
             bail!(UNREADABLE);
         }
         held(&self.lives).get(id).cloned().context("Thread not found.")
+    }
+
+    /// Lists a thread, unless shutdown has begun. Under the same lock as `shut_down` takes its list, so no thread is missed.
+    fn list_live(&self, id: &str, live: &Arc<Mutex<Live>>) -> Result<()> {
+        let mut lives = held(&self.lives);
+        self.still_open()?;
+        lives.insert(id.into(), live.clone());
+        Ok(())
+    }
+
+    /// Asked with the thread locked, before anything is saved for or sent to an agent. Shutdown takes the same lock later, so
+    /// what gets through here is stopped and saved, and what comes after is turned away.
+    fn still_open(&self) -> Result<()> {
+        if self.closing.load(Ordering::SeqCst) {
+            bail!("Styr is closing. Send this again when it has started.");
+        }
+        Ok(())
     }
 
     pub async fn list(&self) -> Vec<Thread> {
@@ -408,8 +428,11 @@ impl Threads {
         let id = live.thread.id.clone();
         let live = Arc::new(Mutex::new(live));
         // Listed first: the engine's first words look it up.
-        held(&self.lives).insert(id.clone(), live.clone());
-        self.ensure(&mut *live.lock().await)?;
+        self.list_live(&id, &live)?;
+        let mut l = live.lock().await;
+        self.still_open()?;
+        self.ensure(&mut l)?;
+        drop(l);
         *held(&self.spare) = Some(id);
         Ok(())
     }
@@ -433,12 +456,12 @@ impl Threads {
             None => Arc::new(Mutex::new(self.new_live(cwd, model, mode)?)),
         };
         let mut l = live.lock().await;
+        self.list_live(&l.thread.id, &live)?;
         l.spare = false;
         l.thread.copy = copy;
         l.thread.title = title_of(title);
         l.thread.created = now();
         l.thread.updated = now();
-        held(&self.lives).insert(l.thread.id.clone(), live.clone());
         self.changed(&mut l);
         Ok(l.thread.clone())
     }
@@ -450,6 +473,7 @@ impl Threads {
         if crate::ssh::parse(&live.thread.cwd)?.is_some() {
             return Ok(());
         }
+        self.still_open()?;
         self.ensure(&mut live)
     }
 
@@ -494,6 +518,7 @@ impl Threads {
         }
         let live = self.get(id)?;
         let mut live = live.lock().await;
+        self.still_open()?;
         let body = Body::User { uuid: uuid.into(), text: text.into(), images: vec![], status: "sending".into() };
         let mut item = Item { id: 0, ts: now(), body };
         if !self.store.take_message(&live.thread.id, &mut item, &images)? {
@@ -582,6 +607,7 @@ impl Threads {
     pub async fn again(self: &Arc<Self>, id: &str, uuid: &str) -> Result<()> {
         let live = self.get(id)?;
         let mut live = live.lock().await;
+        self.still_open()?;
         let (item, body) = self.unread(id, uuid)?;
         let Body::User { text, images, .. } = body else { bail!("Message not found.") };
         let mut pictures = vec![];
@@ -912,10 +938,22 @@ impl Threads {
         live.lock().await.proc.is_some()
     }
 
+    /// Ends every engine and saves the text shown since the last periodic save. The turn stays open on disk, so the next
+    /// start tells the user it was interrupted and gives back what the agent never read. From the first moment no agent starts
+    /// and no message is accepted, also from connections that were open before.
     pub async fn shut_down(&self) {
-        let all: Vec<_> = held(&self.lives).values().cloned().collect();
+        let all: Vec<_> = {
+            let lives = held(&self.lives);
+            self.closing.store(true, Ordering::SeqCst);
+            lives.values().cloned().collect()
+        };
         for live in all {
-            self.drop_engine(&mut *live.lock().await);
+            let mut live = live.lock().await;
+            // Under the same lock, so nothing more can be shown after the save.
+            self.drop_engine(&mut live);
+            if let Some(item) = live.writing.and_then(|(id, _)| live.open.get(&id)) {
+                saved(self.store.save_item(item));
+            }
         }
     }
 
