@@ -80,7 +80,7 @@
     <div class="where">
       <h1>New thread in</h1>
       <Pick bind:this={folders} label="Choose folder" value={folder} {options} onpick={choose} search={options.length > 8} more={actions}>
-        {#snippet button()}<span class="folder"><Icon name="folder" />{folder ? base(folder) : "choose folder"}<Icon name="chevron" size={14} /></span>{/snippet}
+        {#snippet button()}<span class="folder"><Icon name="folder" /><span class="name">{folder ? base(folder) : "choose folder"}</span><Icon name="chevron" size={14} /></span>{/snippet}
       </Pick>
     </div>
     {#if editing}
@@ -120,7 +120,7 @@
     {#if folder && !editing && trusted !== false}<p title={folder}>{folder}</p>{/if}
     {#if !editing && recent.length}
       <div class="recent">
-        {#each recent as f (f)}<button onclick={() => choose(f)} title={f}><Icon name="folder" size={14} />{base(f)}</button>{/each}
+        {#each recent as f (f)}<button onclick={() => choose(f)} title={f}><Icon name="folder" size={14} /><span class="name">{base(f)}</span></button>{/each}
       </div>
     {/if}
     {#if !editing && !sshFolder(folder) && !styr.hasClaude}<p class="bad">Install Claude Code and sign in to use Styr.</p>{/if}
@@ -130,10 +130,13 @@
 <style>
   .new { height: 100%; overflow: auto; display: grid; align-content: safe center; grid-template-columns: minmax(0, 1fr); padding: 24px; }
   .inner { width: 100%; max-width: var(--column); margin: 0 auto; }
-  .where { display: flex; align-items: center; gap: 4px; margin-bottom: 20px; }
+  .where { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 20px; }
   h1 { font-size: 23px; letter-spacing: -0.5px; line-height: 32px; font-weight: 500; }
+  .where :global(.pick) { min-width: 0; }
   .where :global(.trigger) { height: 40px; color: var(--accent); }
-  .folder { display: inline-flex; align-items: center; gap: 8px; font-size: 23px; letter-spacing: -0.5px; font-weight: 500; }
+  /* The whole path is in the title and below the box. */
+  .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .folder { min-width: 0; display: inline-flex; align-items: center; gap: 8px; font-size: 23px; letter-spacing: -0.5px; font-weight: 500; }
   .folder :global(svg:last-child) { rotate: 90deg; }
   p { margin-top: 12px; padding: 0 16px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
   form { margin-bottom: 16px; }
@@ -147,7 +150,7 @@
   .trust h2 { font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
   .trust p { margin: 4px 0 12px; padding: 0; font-size: 14px; line-height: 20px; color: var(--text-2); }
   .recent { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 12px; padding: 0 4px; }
-  .recent button { border: 1px solid var(--line-strong); display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: var(--r-m); color: var(--text-2); }
+  .recent button { max-width: 100%; border: 1px solid var(--line-strong); display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: var(--r-m); color: var(--text-2); }
   .recent button:hover { background: var(--hover); color: var(--text); }
   .bad { color: var(--red); font-size: 14px; }
 </style>

@@ -185,7 +185,7 @@
   .turn { transition: transform 120ms; }
   .turn.open { transform: rotate(90deg); }
   .title i { margin-left: 8px; font-style: normal; font-weight: 400; font-size: 12px; color: var(--muted); }
-  .thread { scroll-margin-top: 48px; display: grid; grid-template-columns: minmax(0, 1fr) auto 7px; gap: 1px 8px; margin-bottom: 2px; align-items: center; width: 100%; padding: 7px 10px; border-radius: var(--r-m); }
+  .thread { scroll-margin-block: 48px 64px; display: grid; grid-template-columns: minmax(0, 1fr) auto 7px; gap: 1px 8px; margin-bottom: 2px; align-items: center; width: 100%; padding: 7px 10px; border-radius: var(--r-m); }
   .thread:focus-visible { outline-offset: -2px; }
   .title { grid-area: 1 / 1; font-weight: 450; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
   .strong .title { color: var(--text); font-weight: 520; }
