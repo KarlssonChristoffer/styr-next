@@ -1,4 +1,4 @@
-//! Text the window has already shown must survive an orderly shutdown. Fake agent, no listener.
+//! Text the window has already shown must survive an orderly shutdown, and nothing may start behind its back. Fake agent.
 use anyhow::{Context, Result, ensure};
 use std::time::Duration;
 use styrd::model::{Body, Item, State};
@@ -92,4 +92,223 @@ async fn shutdown_keeps_the_text_already_shown() -> Result<()> {
         before = Some(now);
     }
     Ok(())
+}
+
+/// Asks for everything that can start an agent or give it something to do.
+async fn all_refused(hub: &std::sync::Arc<Threads>, folder: &str, busy: &str, idle: &str, failed: &str) -> Result<()> {
+    let new = || uuid::Uuid::now_v7().to_string();
+    let answers = [
+        ("send, same thread", hub.send(busy, &new(), "late", vec![]).await),
+        ("send, another thread", hub.send(idle, &new(), "late", vec![]).await),
+        ("send again", hub.again(idle, failed).await),
+        ("warm", hub.warm(idle).await),
+        ("prepare", hub.prepare(folder, None, None).await),
+        ("create", hub.create(folder, None, None, false, "late").await.map(drop)),
+    ];
+    let accepted: Vec<_> = answers.iter().filter(|(_, answer)| answer.is_ok()).map(|(what, _)| *what).collect();
+    ensure!(accepted.is_empty(), "accepted after shutdown began: {accepted:?}");
+    for (what, answer) in answers {
+        let error = format!("{:#}", answer.unwrap_err());
+        ensure!(error.contains("Styr is closing"), "{what}: {error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn nothing_starts_once_shutdown_has_begun() -> Result<()> {
+    let fake = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_fake_claude"));
+    if std::env::var_os("STYR_CLAUDE").as_deref() != Some(fake) {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "nothing_starts_once_shutdown_has_begun", "--nocapture"])
+            .env("STYR_CLAUDE", fake)
+            .env("FAKE_PACE", "12")
+            .status()?;
+        ensure!(status.success(), "isolated shutdown test failed: {status}");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("test.db");
+    let folder = dir.path().to_string_lossy();
+    let failed = uuid::Uuid::now_v7().to_string();
+    let store = Store::open(&db)?;
+    store.trust(&folder)?;
+    let hub = Threads::new(store)?;
+    let busy = hub.create(&folder, None, None, false, "busy").await?.id;
+    let idle = hub.create(&folder, None, None, false, "idle").await?.id;
+    let body = Body::User { uuid: failed.clone(), text: "never read".into(), images: vec![], status: "failed".into() };
+    hub.store.add_item(&idle, &mut Item { id: 0, ts: 1, body })?;
+    hub.send(&busy, &uuid::Uuid::now_v7().to_string(), "lång", vec![]).await?;
+    let before = (serde_json::to_value(hub.store.items(&idle)?)?, hub.store.threads()?.len());
+
+    // Shutdown has begun but cannot finish: this holds the thread it has to save.
+    let live = hub.get(&busy)?;
+    let held = live.lock().await;
+    let closing = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.shut_down().await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!closing.is_finished());
+    let late = uuid::Uuid::now_v7().to_string();
+    let other = hub.send(&idle, &late, "late", vec![]).await;
+    // Waits for the same thread, behind the shutdown.
+    let same = tokio::spawn({
+        let (hub, busy) = (hub.clone(), busy.clone());
+        async move { hub.send(&busy, &uuid::Uuid::now_v7().to_string(), "late", vec![]).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(held);
+    closing.await?;
+    assert!(other.is_err(), "another thread accepted a message during shutdown");
+    assert!(same.await?.is_err(), "the thread being saved accepted a message");
+
+    all_refused(&hub, &folder, &busy, &idle, &failed).await?;
+    assert!(!hub.has_engine(&busy).await && !hub.has_engine(&idle).await);
+    let after = (serde_json::to_value(hub.store.items(&idle)?)?, hub.store.threads()?.len());
+    assert_eq!(after, before, "a refused request left something behind");
+    drop(hub);
+
+    // Only the closing server refuses. The next one accepts the very same message.
+    let hub = Threads::new(Store::open(&db)?)?;
+    hub.send(&idle, &late, "late", vec![]).await?;
+    assert!(hub.has_engine(&idle).await);
+    assert!(messages(&hub.read(&idle).await?.1).iter().any(|(_, text, _)| *text == "late"));
+    hub.shut_down().await;
+    Ok(())
+}
+
+/// A request whose head has arrived, on a connection the server already accepted. The body follows when told to.
+async fn half_sent(port: u16, token: &str, thread: &str) -> Result<(tokio::net::TcpStream, String)> {
+    use tokio::io::AsyncWriteExt;
+    let body = serde_json::json!({ "uuid": uuid::Uuid::now_v7().to_string(), "text": "lång" }).to_string();
+    let head = format!(
+        "POST /api/threads/{thread}/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    stream.write_all(head.as_bytes()).await?;
+    Ok((stream, body))
+}
+
+/// The whole program on a loopback port of its own: two requests that end after the last save.
+#[tokio::test]
+async fn an_accepted_connection_cannot_send_after_the_last_save() -> Result<()> {
+    use futures::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_styrd"))
+        .env("STYR_HOME", &home)
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env("STYR_PORT", "0")
+        .env("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude"))
+        .env("FAKE_PACE", "12")
+        .env_remove("STYR_DEV_ORIGIN")
+        .kill_on_drop(true)
+        .spawn()?;
+    let port: u16 = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            // Written last, so the key is there too.
+            if let Some(port) = std::fs::read_to_string(home.join("port")).ok().and_then(|p| p.parse().ok()) {
+                return port;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let token = std::fs::read_to_string(home.join("token"))?;
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let post = async |path: &str, body: serde_json::Value| -> Result<serde_json::Value> {
+        let sent = http.post(format!("http://127.0.0.1:{port}{path}")).bearer_auth(&token).json(&body).send().await?;
+        Ok(sent.error_for_status()?.json().await?)
+    };
+    let (mut window, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws")).await?;
+    window.send(Message::Text(token.clone().into())).await?;
+    window.next().await.context("no hello")??;
+
+    post("/api/trust", serde_json::json!({ "cwd": dir.path() })).await?;
+    let mut shown = std::collections::HashMap::<String, String>::new();
+    let hear = |shown: &mut std::collections::HashMap<String, String>, message: Message| -> Result<()> {
+        if let Message::Text(text) = message {
+            let message: serde_json::Value = serde_json::from_str(&text)?;
+            if message["t"] == "more" {
+                let thread = message["thread"].as_str().context("thread")?;
+                shown.entry(thread.into()).or_default().push_str(message["text"].as_str().context("text")?);
+            }
+        }
+        Ok(())
+    };
+    // The first thread has answered and rests, the second is in the middle of its text.
+    let mut ids: Vec<String> = vec![];
+    for (text, state) in [("hej", "idle"), ("lång", "working")] {
+        let uuid = uuid::Uuid::now_v7().to_string();
+        let new = serde_json::json!({ "cwd": dir.path(), "text": text, "uuid": uuid });
+        let id = post("/api/threads", new).await?["id"].as_str().context("id")?.to_string();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while shown.get(&id).is_none_or(|t| t.chars().count() < 20) || state_of(&http, port, &token, &id).await? != state {
+                hear(&mut shown, window.next().await.context("the window was closed")??)?;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        ids.push(id);
+    }
+
+    let mut late = vec![];
+    for id in &ids {
+        late.push(half_sent(port, &token, id).await?);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    post("/api/quit", serde_json::json!({})).await?;
+    // The closed listener shows that shutdown has begun. A short pause lets it save.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(100), tokio::net::TcpStream::connect(("127.0.0.1", port))).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    for (stream, body) in &mut late {
+        stream.write_all(body.as_bytes()).await.ok();
+    }
+    let mut answers = vec![];
+    for (stream, _) in &mut late {
+        let mut answer = vec![];
+        // The program can be gone before it answers. The window then keeps the message, as after any lost reply.
+        stream.read_to_end(&mut answer).await.ok();
+        answers.push(String::from_utf8_lossy(&answer).lines().next().unwrap_or("no answer").to_string());
+    }
+    while let Some(Ok(message)) = window.next().await {
+        hear(&mut shown, message)?;
+    }
+    let status = tokio::time::timeout(Duration::from_secs(10), server.wait()).await??;
+    assert!(status.success(), "{status}");
+
+    let hub = Threads::new(Store::open(&home.join("styr.db"))?)?;
+    let mut lost = vec![];
+    for id in &ids {
+        let items = hub.read(id).await?.1;
+        let (saved, seen) = (texts(&items).concat(), shown.remove(id).unwrap_or_default());
+        println!("{}: shown {}, saved {}", messages(&items)[0].1, seen.chars().count(), saved.chars().count());
+        if saved != seen {
+            lost.push(id);
+        }
+    }
+    println!("late answers: {answers:?}");
+    assert!(lost.is_empty(), "text shown before the restart is gone in {} threads", lost.len());
+    assert!(answers.iter().all(|a| !a.contains(" 200 ")), "a message was accepted after the last save: {answers:?}");
+    for (id, first) in ids.iter().zip(["hej", "lång"]) {
+        let items = hub.read(id).await?.1;
+        assert!(matches!(messages(&items)[..], [(_, text, "read")] if text == first), "a refused message was saved");
+    }
+    Ok(())
+}
+
+async fn state_of(http: &reqwest::Client, port: u16, token: &str, id: &str) -> Result<String> {
+    let state: serde_json::Value = http.get(format!("http://127.0.0.1:{port}/api/state")).bearer_auth(token).send().await?.json().await?;
+    let threads = state["threads"].as_array().context("threads")?;
+    Ok(threads.iter().find(|t| t["id"] == id).context("thread")?["state"].as_str().context("state")?.into())
 }
