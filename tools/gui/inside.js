@@ -73,10 +73,11 @@ function putBack(kept) {
     // What scrolled by itself, or put its own place back, is left alone.
     if (el && !el.scrollTop) el.scrollTop = top;
   }
-  if (!kept.field || document.activeElement?.matches("textarea, input")) return;
+  if (!kept.field) return;
   const [steps, from, to] = kept.field;
   const field = find(steps);
-  if (!field?.matches("textarea, input")) return;
+  // A thread that opens focuses its message box by itself, with the cursor last. Another field was chosen since.
+  if (!field?.matches("textarea, input") || (document.activeElement !== field && document.activeElement?.matches("textarea, input"))) return;
   field.focus({ preventScroll: true });
   field.setSelectionRange(from, to);
 }

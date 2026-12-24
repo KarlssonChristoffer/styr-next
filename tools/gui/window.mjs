@@ -1,7 +1,8 @@
 // Serves the window with live reload, and the page around it that jumps between the examples. Only `tools/gui.mjs` adds this to
 // Vite, so nothing here can end up in the program.
+import { spawnSync } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { root, trouble } from "./servers.mjs";
@@ -20,16 +21,21 @@ function around(key, actions) {
   let port = 0;
   return {
     name: "styr-gui",
+    // After the Svelte plugin, which finds out what a saved file really changed.
+    enforce: "post",
     transformIndexHtml: {
       order: "pre",
       // Before the window's own code, so what it does is ready when the window starts.
       handler: html => html.replace("<script", `<script type="module" src="/@fs/${slashes(path.join(here, "inside.js")).replace(/^\//, "")}"></script>\n    <script`),
     },
-    /** App.svelte opens the line to the server when it starts. Swapping it in place would open one more each time. */
     hotUpdate: {
       order: "post",
       handler({ file, modules }) {
-        if (this.environment.name !== "client" || path.basename(file) !== "App.svelte") return;
+        if (this.environment.name !== "client" || !file.endsWith(".svelte")) return;
+        // A file put back as it was before a mistake changes nothing. Say so anyway, or the notice about the mistake stays.
+        if (!modules.length) return void this.environment.hot.send({ type: "update", updates: [] });
+        // App.svelte opens the line to the server when it starts. Swapping it in place would open one more each time.
+        if (path.basename(file) !== "App.svelte") return;
         if (modules.every(m => m.type === "css" || m.url.includes("type=style"))) return;
         this.environment.hot.send({ type: "full-reload" });
         return [];
@@ -65,6 +71,28 @@ function around(key, actions) {
       });
     },
   };
+}
+
+/** The window as it is now, or as it was in a commit, in a folder of its own. It borrows the packages that are installed. */
+export function copyWindow(folder, commit) {
+  const app = path.join(folder, "app");
+  mkdirSync(folder, { recursive: true });
+  if (commit) {
+    // An index of its own, so nothing changes in the one the user has.
+    const env = { ...process.env, GIT_INDEX_FILE: path.join(folder, "index") };
+    const git = (...args) => {
+      const run = spawnSync("git", args, { cwd: root, env, encoding: "utf8", windowsHide: true });
+      if (run.status !== 0) throw trouble(`Could not read the window from ${commit}. ${run.stderr.trim()}`);
+    };
+    git("read-tree", commit);
+    git("checkout-index", "--all", `--prefix=${slashes(folder)}/`);
+    rmSync(path.join(folder, "index"), { force: true });
+  } else {
+    cpSync(path.join(root, "app"), app, { recursive: true, filter: from => !["node_modules", "dist"].includes(path.basename(from)) });
+  }
+  // A junction needs no special rights on Windows. Elsewhere the kind is ignored.
+  symlinkSync(realpathSync(path.join(root, "app/node_modules")), path.join(app, "node_modules"), "junction");
+  return app;
 }
 
 /**
