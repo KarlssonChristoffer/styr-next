@@ -182,7 +182,7 @@ describe("an upgrade that goes wrong", { concurrency: 4 }, () => {
       const before = await shown(server);
       await server.kill();
       const { styrd, fake } = await build(NEW);
-      for (const ms of [0, 3, 5, 7, 9, 12, 15, 20, 30]) {
+      for (const ms of [0, 2, 3, 4, 5, 6, 7, 10, 20]) {
         const cut = clone(t, place);
         const child = spawn(styrd, [], { stdio: "ignore", env: { PATH: process.env.PATH, HOME: cut.user, STYR_HOME: cut.home, STYR_PORT: "0", STYR_CLAUDE: fake } });
         const gone = new Promise(resolve => child.once("exit", resolve));

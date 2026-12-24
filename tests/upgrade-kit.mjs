@@ -1,6 +1,6 @@
 // Helper for the upgrade tests: builds the earlier versions, runs any of them on scratch data and compares what they hold.
 // Everything runs from temporary folders on loopback ports the system picks. Nothing here can reach an installed Styr.
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -36,20 +36,23 @@ const vite = path.join(root, "app/node_modules/vite/bin/vite.js");
 
 async function current() {
   if (!fs.existsSync(vite)) throw Error("Run npm ci --prefix app first.");
+  // A folder of its own, since several of these files can run at once.
+  const dist = fs.mkdtempSync(path.join(os.tmpdir(), "styr-upgrade-window-"));
+  process.once("exit", () => fs.rmSync(dist, { recursive: true, force: true }));
   await Promise.all([
     run("cargo", ["build", "--locked", "-q", "-p", "styrd", "--bins"], { cwd: root }),
-    run(process.execPath, [vite, "build"], { cwd: path.join(root, "app") }),
+    run(process.execPath, [vite, "build", "--bypass-lock", "--emptyOutDir", "--outDir", dist], { cwd: path.join(root, "app") }),
   ]);
-  return place(path.join(target, "debug"), path.join(root, "app/dist"));
+  return place(path.join(target, "debug"), dist);
 }
 
 async function earlier(version) {
   const commit = await run("git", ["rev-parse", "--verify", OLD[version] + "^{commit}"], { cwd: root })
     .then(r => r.stdout.trim(), () => { throw Error(`${version} is not here. Run git fetch --unshallow first.`); });
-  const dir = path.join(builds, commit), done = path.join(dir, "done");
-  if (!fs.existsSync(done)) {
-    fs.rmSync(dir, { recursive: true, force: true });
-    fs.mkdirSync(dir, { recursive: true });
+  const kept = path.join(builds, commit);
+  if (!fs.existsSync(path.join(kept, "done"))) {
+    fs.mkdirSync(builds, { recursive: true });
+    const dir = fs.mkdtempSync(kept + "-");
     await run("git", ["archive", "-o", path.join(dir, "source.tar"), commit], { cwd: root });
     await run("tar", ["-xf", "source.tar"], { cwd: dir });
     const env = { ...process.env, CARGO_TARGET_DIR: path.join(dir, "target"), CARGO_PROFILE_DEV_DEBUG: "0" };
@@ -57,19 +60,32 @@ async function earlier(version) {
     // The packages differ only in patch versions, so the window is built with those installed here.
     fs.symlinkSync(path.join(root, "app/node_modules"), path.join(dir, "app/node_modules"));
     await run(process.execPath, [vite, "build"], { cwd: path.join(dir, "app") });
-    fs.writeFileSync(done, "");
+    fs.writeFileSync(path.join(dir, "done"), "");
+    // Another file may have finished the same build meanwhile.
+    try { fs.renameSync(dir, kept); } catch { fs.rmSync(dir, { recursive: true, force: true }); }
   }
-  return place(path.join(dir, "target/debug"), path.join(dir, "app/dist"));
+  return place(path.join(kept, "target/debug"), path.join(kept, "app/dist"));
 }
 
 const place = (bin, dist) => ({ styrd: path.join(bin, "styrd"), fake: path.join(bin, "fake_claude"), dist });
+
+const undo = new WeakMap();
+/** Cleans up after a test, the latest first: a server stops and a disk goes before the folder they use. */
+export function cleanup(t, step) {
+  if (!undo.has(t)) {
+    const steps = [];
+    undo.set(t, steps);
+    t.after(async () => { for (const step of steps.reverse()) await step(); });
+  }
+  undo.get(t).push(step);
+}
 
 /** A scratch folder with a data folder and a project in it, removed after the test. */
 export function scratch(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "styr-upgrade-"));
   const place = { dir, home: path.join(dir, "home"), project: path.join(dir, "project"), user: path.join(dir, "user") };
   for (const made of [place.home, place.project, place.user]) fs.mkdirSync(made);
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  cleanup(t, () => fs.rmSync(dir, { recursive: true, force: true }));
   return place;
 }
 
@@ -81,6 +97,30 @@ export async function until(what, get, ms = 15000) {
     if (Date.now() > end) throw Error("Timed out: " + what);
     await sleep(15);
   }
+}
+
+/** Only true under `unshare -Ur`, where mounts are this process's own. Never mount anything on the machine itself. */
+export const ownMounts = () => process.platform === "linux" && !/^\s*0\s+0\s+4294967295/.test(fs.readFileSync("/proc/self/uid_map", "utf8"));
+
+export function mount(t, dir, ...args) {
+  if (!ownMounts()) throw Error("Run this under unshare -Urm.");
+  execFileSync("mount", args);
+  cleanup(t, () => execFileSync("umount", ["-l", dir]));
+}
+
+/** A copy of a data folder on a disk of 3 MB. `crowd` fills it but for `left` pages, `room` makes room again. */
+export function crowded(t, from, left = 0) {
+  const place = scratch(t), ballast = path.join(place.home, "ballast");
+  mount(t, place.home, "-t", "tmpfs", "-o", "size=3m", "tmpfs", place.home);
+  fs.cpSync(from.home, place.home, { recursive: true });
+  const crowd = () => {
+    const file = fs.openSync(ballast, "w");
+    let pages = 0;
+    try { for (;; pages++) fs.writeSync(file, Buffer.alloc(4096)); } catch (e) { if (e.code !== "ENOSPC") throw e; }
+    fs.closeSync(file);
+    fs.truncateSync(ballast, (pages - left) * 4096);
+  };
+  return { place, crowd, room: () => fs.rmSync(ballast) };
 }
 
 const read = file => { try { return fs.readFileSync(file, "utf8").trim(); } catch { return ""; } };
@@ -121,7 +161,7 @@ export async function start(t, version, { home, user, dir }, { env = {}, wrap = 
   };
   await until(version + " answers", () => ask("GET", "state").then(r => r.ok, () => false));
   const kill = async () => { child.kill("SIGKILL"); await gone; };
-  t.after(kill);
+  cleanup(t, kill);
   return {
     version, port: Number(port), token, ask, call, kill, said: () => said,
     quit: async () => { await call("POST", "quit", {}); return gone; },
@@ -328,7 +368,7 @@ export async function profile(t) {
     return chromium.launch({ args: ["--disable-features=LocalNetworkAccessChecks"] });
   })();
   const context = await (await browser).newContext({ viewport: { width: 1300, height: 850 } });
-  t.after(() => context.close());
+  cleanup(t, () => context.close());
   let dist;
   await context.route("http://tauri.localhost/**", route => {
     const { pathname } = new URL(route.request().url());
