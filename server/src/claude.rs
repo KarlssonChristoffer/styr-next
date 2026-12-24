@@ -298,7 +298,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         let mut stdout = BufReader::new(stdout);
         let mut line = vec![];
         let mut heard = false;
-        let (mut gone, mut told_deaf) = (false, false);
+        let (mut gone, mut asked_deaf) = (false, false);
         let (mut left, mut room) = (LEFT_OPEN, LEFT_IN_PIPE);
         loop {
             gone |= *exited.borrow();
@@ -320,10 +320,16 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
                         gone = true;
                         continue;
                     }
-                    Ok(()) = &mut heard_deaf, if !told_deaf => None,
+                    // This is also done when nothing more is written to it, and can only be asked once.
+                    heard = &mut heard_deaf, if !asked_deaf => {
+                        asked_deaf = true;
+                        if heard.is_err() {
+                            continue;
+                        }
+                        None
+                    }
                 };
                 let Some(more) = read else {
-                    told_deaf = true;
                     deaf.store(true, Ordering::SeqCst);
                     out(Out::Deaf).await;
                     continue;

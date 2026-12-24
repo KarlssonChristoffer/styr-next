@@ -12,6 +12,7 @@ use styrd::{store::Store, threads::Threads};
 /// The fake agent, except in a folder with a file named `leaves`. Then it says 400 lines at once, leaves a program behind that is in
 /// the file, with the agent's own output, and exits with an error. With a file named `closes`, it closes its input without having read
 /// anything as soon as there is one named `now`. With `reads-and-closes` it reads one message, closes its input and only then replies.
+/// With `talks-on` it does the same, tells so in a file named `closed`, and never stops talking.
 #[cfg(unix)]
 static AGENT: LazyLock<PathBuf> = LazyLock::new(|| {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("waiting-rows-agent");
@@ -41,6 +42,17 @@ elif [ -f reads-and-closes ]; then
     sleep 2.5
     printf '%s\n' '{{"type":"result","subtype":"success"}}'
     exec sleep 60
+elif [ -f talks-on ]; then
+    read -r init
+    read -r message
+    uuid=${{message#*uuid\":\"}}
+    printf '{{"type":"command_lifecycle","command_uuid":"%s","state":"started"}}\n' "${{uuid%%\"*}}"
+    exec 0<&-
+    : > closed
+    while :; do
+        printf '%s\n' '{{"type":"keep_alive"}}'
+        sleep 0.05
+    done
 fi
 exec '{}' "$@"
 "#,
@@ -503,6 +515,21 @@ async fn an_agent_that_closes_its_input_may_finish() -> Result<()> {
     styr.send("go").await?;
     let items = styr.until("the end of the turn", 10, |t, _| matches!(t.state, State::Idle | State::Failed)).await?;
     assert_eq!(turns(&items), ["done"], "it was ended in the middle of its work: {:?}", styr.thread().await?.error);
+    let message = styr.send("keep me").await?;
+    styr.until("the message is given back", 5, |t, i| t.state == State::Failed && status(i, &message) == Some("failed")).await?;
+    Ok(())
+}
+
+/// The write fails while the agent is in the middle of saying something, so there is more to read after Styr has given up on its input.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_that_talks_on_with_its_input_closed_is_ended() -> Result<()> {
+    let styr = Styr::start().await?;
+    std::fs::write(styr.at("talks-on"), "")?;
+    styr.send("go").await?;
+    while !styr.at("closed").exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let message = styr.send("keep me").await?;
     styr.until("the message is given back", 5, |t, i| t.state == State::Failed && status(i, &message) == Some("failed")).await?;
     Ok(())
