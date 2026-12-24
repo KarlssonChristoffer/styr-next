@@ -665,6 +665,10 @@ impl Threads {
         let live = self.get(id)?;
         let mut live = live.lock().await;
         let Some(&item_id) = live.asks.get(request) else { bail!("This question is closed.") };
+        if live.stopping {
+            // The stop went out first, so a yes would be kept for something that never ran. The end of the stop closes it.
+            bail!("The agent is stopping. It no longer takes an answer.");
+        }
         let Some(Body::Ask { what, input, rules, .. }) = live.open.get(&item_id).map(|i| i.body.clone()) else {
             bail!("This question is closed.")
         };
@@ -717,7 +721,7 @@ impl Threads {
             live.waited += waited;
             live.thread.state = State::Working;
             live.thread.activity = None;
-            self.doing(live, "waiting", None);
+            self.doing(live, if live.stopping { "stopping" } else { "waiting" }, None);
         } else {
             live.thread.state = State::Idle;
             self.changed(live);
