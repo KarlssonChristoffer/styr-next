@@ -27,7 +27,7 @@ Use a local test folder containing a short `README.md` you’re comfortable shar
 
 4. After the suggestion appears, close the window and reopen Styr. Select the same thread and ask “Why would that help?” You should see the suggestion and your reply together in one thread.
 
-If the first send is interrupted, check whether the thread already exists before sending again. You may need to reattach any images.
+If the first send is interrupted, send the restored message again unchanged. Styr opens the thread if it was already created. If you change the message, folder or settings, check whether the thread already exists first. You may need to reattach any images.
 
 ## Further reading
 

@@ -2,8 +2,10 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from "svelte";
   import { innerHeight, innerWidth } from "svelte/reactivity/window";
-  import { dismissIncomplete, drafts, incomplete, keep, pictures, receiveDraft, returnDraft } from "../lib/drafts.svelte";
+  import { claimDraft, dismissCopy, dismissIncomplete, draftChanged, drafts, incomplete, keep, localCopies,
+    pictures, preserveConflict, receiveDraft, returnDraft } from "../lib/drafts.svelte";
   import { styr, type Picture } from "../lib/styr.svelte";
+  import { stagePicture } from "../lib/pictureStore";
   import { base } from "../lib/words";
   import Icon from "./Icon.svelte";
 
@@ -13,7 +15,7 @@
     /** The folder `@` finds files in. */
     cwd: string;
     placeholder: string;
-    onsend: (text: string, images: Picture[]) => void | Promise<boolean>;
+    onsend: (text: string, images: Picture[], uuid?: string) => void | false | Promise<boolean>;
     ontype?: () => void;
     choices?: Snippet;
     top?: Snippet;
@@ -23,12 +25,17 @@
 
   let text = $state(untrack(() => drafts[name] ?? ""));
   let images = $state<Picture[]>(untrack(() => pictures[name] ?? []));
+  let conflict = $state(untrack(() => draftChanged(name)));
+  let copyFailed = $state(untrack(() => conflict && !preserveConflict(name)));
+  const local = $derived(localCopies[name]);
   const recovery = $derived(incomplete[name]);
   let box: HTMLTextAreaElement;
   let picker: HTMLInputElement;
   let at = $state(0);
   let closed = $state("");
   let busy = $state(false);
+  let savingFailed = $state(false);
+  let reading = $state(0);
   let over = $state(false);
 
   interface Hint {
@@ -63,7 +70,7 @@
     void styr.files(cwd, q).then((f) => old || ((files = f), (at = 0)));
     return () => (old = true);
   });
-  const cannotSend = $derived((!text.trim() && !images.length) || blocked || busy || recovery !== undefined);
+  const cannotSend = $derived((!text.trim() && !images.length) || blocked || busy || reading > 0 || conflict || !!local || recovery !== undefined);
 
   $effect(() => {
     void text;
@@ -74,9 +81,24 @@
     const lines = Math.max(1, Math.floor(height * (height < 480 ? 0.2 : 0.4) / 24));
     box.style.height = `${Math.min(box.scrollHeight, lines * 24)}px`;
   });
+  // Opening a pending first message in another window must not rewrite its creation record.
+  let opening = true;
   $effect(() => {
-    void keep(name, text, $state.snapshot(images)).then(saved => {
-      if (!saved) styr.say("Draft not saved. Check other windows and available space. Keep this window open.");
+    const value = text;
+    const attachments = $state.snapshot(images);
+    if (opening) {
+      opening = false;
+      if (name === "new") return;
+    }
+    // A transfer can clear the source while this composer is still mounted.
+    // Only track the input, never write it back in response to that clear.
+    void untrack(() => keep(name, value, attachments)).then(saved => {
+      if (value !== text || attachments.length !== images.length) return;
+      savingFailed = !saved && !!(value || attachments.length);
+      if (!saved && draftChanged(name)) {
+        conflict = true;
+        copyFailed = !preserveConflict(name);
+      }
     });
   });
 
@@ -108,12 +130,29 @@
   }
 
   async function send() {
+    conflict = draftChanged(name);
     if (cannotSend) return;
-    const [t, i] = [text.trim(), $state.snapshot(images)];
-    text = "";
-    images = [];
+    const [original, i] = [text, $state.snapshot(images)];
+    const t = original.trim();
     busy = true;
-    const ok = await onsend(t, i);
+    const outgoing: { delivery?: void | Promise<boolean> } = {};
+    function dispatch(uuid?: string) {
+      const result = onsend(t, i, uuid);
+      if (result === false) return false;
+      outgoing.delivery = result;
+      text = "";
+      images = [];
+      return true;
+    }
+    // First messages already reserve their draft in beginCreation.
+    if (name === "new") dispatch();
+    else if (!await claimDraft(name, { text: original, images: i }, () => box?.isConnected && !blocked, dispatch)) {
+      busy = false;
+      conflict = draftChanged(name);
+      if (!conflict) styr.say("Draft not sent. Check the message and available storage.");
+      return;
+    }
+    const ok = await outgoing.delivery;
     busy = false;
     // Not taken: the words come back instead of being lost.
     if (ok === false) await returnDraft(name, t, i);
@@ -147,18 +186,31 @@
   }
 
   async function add(files: Iterable<File>) {
-    for (const file of files) {
-      if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) {
-        styr.say(`${file.name} is not a supported image. Enter the file path so the agent can read it.`);
-      } else if (file.size > 5 * 1024 * 1024) styr.say(`${file.name} is larger than 5 MB`);
-      else {
-        const url = await new Promise<string>((done) => {
-          const r = new FileReader();
-          r.onload = () => done(String(r.result));
-          r.readAsDataURL(file);
-        });
-        images.push({ media: file.type, data: url.slice(url.indexOf(",") + 1) });
-      }
+    reading++;
+    try {
+      for (const file of [...files]) await attach(file);
+    } catch {
+      styr.say("Could not read the image. Attach it again.");
+    } finally {
+      reading--;
+    }
+  }
+
+  async function attach(file: File) {
+    if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) {
+      styr.say(`${file.name} is not a supported image. Enter the file path so the agent can read it.`);
+    } else if (file.size > 5 * 1024 * 1024) styr.say(`${file.name} is larger than 5 MB`);
+    else {
+      const url = await new Promise<string>((done, fail) => {
+        const r = new FileReader();
+        r.onerror = r.onabort = fail;
+        r.onload = () => done(String(r.result));
+        r.readAsDataURL(file);
+      });
+      const data = url.slice(url.indexOf(",") + 1);
+      await stagePicture(data);
+      if (!box?.isConnected) throw new Error();
+      images.push({ media: file.type, data });
     }
   }
   function drop(e: DragEvent) {
@@ -175,7 +227,12 @@
 </script>
 
 <!-- A file dropped beside the box would otherwise open in place of the whole window. -->
-<svelte:window onkeydown={stray} onpaste={strayPaste} ondragover={(e) => (e.preventDefault(), (over = true))} ondragleave={(e) => e.relatedTarget || (over = false)} ondrop={drop} />
+<svelte:window onstorage={(e) => {
+  if (e.key === null || e.key.endsWith(":" + name)) {
+    conflict = draftChanged(name);
+    if (conflict) copyFailed = !preserveConflict(name);
+  }
+}} onkeydown={stray} onpaste={strayPaste} ondragover={(e) => (e.preventDefault(), (over = true))} ondragleave={(e) => e.relatedTarget || (over = false)} ondrop={drop} />
 
 <div class={["composer", { over }]}>
   {#if commands.length}
@@ -186,6 +243,37 @@
     </div>
   {/if}
   {@render top?.()}
+  {#if savingFailed && !conflict && recovery === undefined}
+    <div class="recovery" role="alert">
+      <strong>Draft not saved</strong>
+      <p>Keep this window open. Copy your text and images before reloading or switching threads.</p>
+    </div>
+  {/if}
+  {#if conflict}
+    <div class="recovery" role="alert">
+      <strong>This draft changed in another window.</strong>
+      {#if copyFailed}
+        <p>This tab could not save your latest edits. Keep it open and copy your text and images before reloading.</p>
+      {:else}
+        <p>Sending is paused. Reload to see the saved draft and any local edits separately.</p>
+      {/if}
+    </div>
+  {/if}
+  {#if local}
+    <div class="recovery" role="alert">
+      <strong>Local edits from this tab</strong>
+      <p>Sending is paused. Copy any text or save images you want to keep. Dismiss this copy to use the draft in the message box.</p>
+      {#if local.text}<pre>{local.text}</pre>{/if}
+      {#each local.images as p, i (i)}
+        {#if /^image\/(png|jpeg|gif|webp)$/.test(p.media)}
+          <a href="data:{p.media};base64,{p.data}" download={"attachment-" + (i + 1) + "." + p.media.slice(6)}>
+            <img width="64" src="data:{p.media};base64,{p.data}" alt={"Save image " + (i + 1)} />
+          </a>
+        {/if}
+      {/each}
+      <button class="btn" onclick={() => dismissCopy(name)}>Dismiss local copy</button>
+    </div>
+  {/if}
   {#if recovery !== undefined}
     <div class="recovery" role="alert">
       <strong>Latest draft not saved</strong>

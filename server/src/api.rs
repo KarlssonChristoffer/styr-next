@@ -223,9 +223,11 @@ async fn to_the_end<T: Send + 'static>(work: impl Future<Output = anyhow::Result
 async fn create(State(app): State<App>, Json(new): Json<New>) -> Answer {
     let first = new.first;
     let pictures = images(first.images)?;
-    let begin = async move { app.threads.begin(&new.cwd, new.model, new.mode, new.copy, &first.uuid, &first.text, pictures).await };
+    let threads = app.threads.clone();
+    let uuid = first.uuid.clone();
+    let begin = async move { threads.begin(&new.cwd, new.model, new.mode, new.copy, &first.uuid, &first.text, pictures).await };
     let id = to_the_end(begin).await?;
-    Ok(Json(json!({ "id": id })))
+    receipt(&app, &id, &uuid, json!({ "id": id }))
 }
 
 #[derive(Deserialize)]
@@ -298,8 +300,11 @@ async fn read(State(app): State<App>, Path(id): Path<String>) -> Answer {
 
 async fn send(State(app): State<App>, Path(id): Path<String>, Json(m): Json<Sent>) -> Answer {
     let pictures = images(m.images)?;
-    to_the_end(async move { app.threads.send(&id, &m.uuid, &m.text, pictures).await }).await?;
-    Ok(Json(json!({})))
+    let threads = app.threads.clone();
+    let thread = id.clone();
+    let uuid = m.uuid.clone();
+    to_the_end(async move { threads.send(&thread, &m.uuid, &m.text, pictures).await }).await?;
+    receipt(&app, &id, &uuid, json!({}))
 }
 
 #[derive(Deserialize)]
@@ -333,8 +338,18 @@ struct Which {
 }
 
 async fn withdrawal_receipt(State(app): State<App>, Path(id): Path<String>, Query(w): Query<Which>) -> Answer {
-    let withdrawn = app.threads.store.was_withdrawn(&id, &w.uuid)?;
-    Ok(Json(json!({ "withdrawn": withdrawn })))
+    receipt(&app, &id, &w.uuid, json!({ "withdrawn": false }))
+}
+
+fn receipt(app: &App, id: &str, uuid: &str, mut body: Value) -> Answer {
+    let (withdrawn, replacement) = app.threads.store.resolution(id, uuid)?;
+    if withdrawn {
+        body["withdrawn"] = json!(true);
+    }
+    if let Some(latest) = replacement {
+        body["replacement"] = json!(latest);
+    }
+    Ok(Json(body))
 }
 
 async fn withdraw(State(app): State<App>, Path(id): Path<String>, Json(w): Json<Which>) -> Answer {
@@ -342,8 +357,15 @@ async fn withdraw(State(app): State<App>, Path(id): Path<String>, Json(w): Json<
     Ok(Json(json!({})))
 }
 
-async fn again(State(app): State<App>, Path(id): Path<String>, Json(w): Json<Which>) -> Answer {
-    to_the_end(async move { app.threads.again(&id, &w.uuid).await }).await?;
+#[derive(Deserialize)]
+struct Retry {
+    uuid: String,
+    #[serde(default)]
+    confirm_uncertain: bool,
+}
+
+async fn again(State(app): State<App>, Path(id): Path<String>, Json(w): Json<Retry>) -> Answer {
+    to_the_end(async move { app.threads.retry(&id, &w.uuid, w.confirm_uncertain).await }).await?;
     Ok(Json(json!({})))
 }
 

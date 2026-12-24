@@ -25,7 +25,7 @@
   const needsUpdate = $derived(!!ask && !styr.decisionIds);
   /** Asks once before putting away something that is not done. */
   let sure = $state(false);
-  const loose = $derived(ask ? "The question will go unanswered." : thread.unsent ? "One message is unsent." : "");
+  const loose = $derived(ask ? "The question will go unanswered." : thread.unsent ? "Check messages that need review before archiving." : "");
   const working = $derived(thread.state === "working" || (thread.state === "needs_you" && !ask));
   const placeholder = $derived(
     ask ? (ask.what === "question" ? "Or write your own answer" : ask.what === "plan" ? "Suggest a change" : "Give other instructions") : working ? "Guide the agent" : "Message the agent",
@@ -33,9 +33,9 @@
 
   $effect(() => composer.focus());
 
-  function send(text: string, images: Picture[]): void | Promise<boolean> {
+  function send(text: string, images: Picture[], uuid?: string): void | false | Promise<boolean> {
     if (ask && card && !images.length) return card.words(text);
-    styr.send(thread.id, text, images);
+    if (!styr.send(thread.id, text, images, uuid)) return false;
     transcript.toEnd();
   }
   function finish() {
@@ -141,6 +141,7 @@
   .back { color: var(--accent); }
   .talk { position: relative; display: flex; flex-direction: column; min-height: 0; }
   .decision { flex: none; width: min(var(--column), 100% - 48px); margin: 0 auto; max-height: 44vh; overflow-y: auto; border-radius: var(--r-l); border: 1px solid var(--line); }
+  div.decision { display: flex; flex-direction: column; }
   @media (max-height: 640px) { .decision { width: min(var(--column), 100% - 32px); } }
   .update { padding: 12px 16px; color: var(--text-2); }
   .decision + .foot :global(textarea) { max-height: 16vh; }

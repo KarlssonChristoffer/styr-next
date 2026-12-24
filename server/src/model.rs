@@ -40,6 +40,10 @@ pub struct Thread {
     /// How far that has come, while `copy` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copying: Option<crate::copy::Copying>,
+    /// Which project `cwd` was when the thread was made, while `copy` is true. See `identity.rs`. None is from a version that
+    /// did not save it, or from a file system that cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// None means what the user's own Claude Code settings say.
     pub model: Option<String>,
     pub mode: Option<String>,
@@ -67,7 +71,7 @@ pub struct Thread {
     /// compat-until: 2027-01-23. Older windows only know the flag.
     #[serde(default)]
     pub asked: bool,
-    /// Messages the agent never read, which the user has not sent again or taken back.
+    /// Messages needing review: failed or uncertain, not yet retried or taken back.
     #[serde(default)]
     pub unsent: usize,
     pub branch: Option<String>,
@@ -85,7 +89,7 @@ pub struct Item {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Body {
-    /// `status`: sending, queued (waits for the agent's next step), read, failed (the agent never read it).
+    /// `status`: sending, queued (waits for the agent's next step), read, failed (not read), uncertain (no durable confirmation after restart).
     User {
         uuid: String,
         text: String,
@@ -99,6 +103,9 @@ pub enum Body {
     /// `status`: running, ok, failed, stopped. `inside`: what a helper agent does now.
     Tool {
         tool_id: String,
+        /// Overlapping engine IDs make the outcome unknowable. Status only tracks the lifecycle in this case.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        outcome_unknown: bool,
         name: String,
         input: Value,
         output: String,
