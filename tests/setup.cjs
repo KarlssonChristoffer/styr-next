@@ -38,30 +38,35 @@ async function launch(name) {
  */
 function watchNetwork(browser) {
   if (process.platform !== "linux") return;
-  let known;
+  let pid, used = [];
   const timer = setInterval(() => {
-    if (known) {
-      if (fs.existsSync("/proc/" + known.pid)) return;
-      // With the browser gone as well, it was closed.
-      if (browser.isConnected() && fs.existsSync("/proc/" + known.parent)) console.error("WebKit's network process crashed and took the stored data with it");
+    const open = browser.contexts();
+    used = used.filter(context => open.includes(context));
+    if (pid && !fs.existsSync("/proc/" + pid)) {
+      // It also ends when no context needs it. One that had loaded a page and is still open does.
+      if (used.length && browser.isConnected()) console.error("WebKit's network process crashed and took the stored data with it");
+      pid = undefined;
     }
-    known = networkProcess(process.pid);
+    const loaded = open.filter(context => !used.includes(context) && context.pages().some(page => /^http/.test(page.url())));
+    used.push(...loaded);
+    if (loaded.length || !pid) pid = networkProcess();
   }, 200).unref();
   browser.once("disconnected", () => clearInterval(timer));
 }
 
-/** The first one that descends from this process. */
-function networkProcess(root) {
-  const parents = new Map(), found = [];
+/** The latest one that descends from this process. The one before it can still be on its way out. */
+function networkProcess() {
+  const all = new Map(), found = [];
   for (const pid of fs.readdirSync("/proc").filter(name => /^[0-9]+$/.test(name)).map(Number)) {
     try {
-      const [, name, parent] = /^[0-9]+ [(](.*)[)] . ([0-9]+)/s.exec(fs.readFileSync(`/proc/${pid}/stat`, "utf8"));
-      parents.set(pid, Number(parent));
+      const [, name, rest] = /^[0-9]+ [(](.*)[)] (.*)/s.exec(fs.readFileSync(`/proc/${pid}/stat`, "utf8"));
+      const values = rest.split(" ");
+      all.set(pid, { parent: Number(values[1]), started: Number(values[19]) });
       if (/^(WPE|WebKit)Network/.test(name)) found.push(pid);
     } catch { /* It has ended. */ }
   }
-  const pid = found.find(pid => { while (pid && pid !== root) pid = parents.get(pid); return pid; });
-  return pid && { pid, parent: parents.get(pid) };
+  const ours = pid => { while (pid && pid !== process.pid) pid = all.get(pid)?.parent; return !!pid; };
+  return found.filter(ours).sort((a, b) => all.get(b).started - all.get(a).started)[0];
 }
 
 /** Empty until styrd can be reached. It creates the file first and then writes the port, so the file alone is not enough. */
