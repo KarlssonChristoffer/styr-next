@@ -897,6 +897,12 @@ async fn finished_work_is_uncertain_whatever_the_last_words_of_ssh_look_like() -
     Ok(())
 }
 
+/// A nested SSH command can report a refusal for a different host on the same error stream.
+#[tokio::test]
+async fn a_denial_for_another_host_cannot_prove_the_agent_never_read_the_message() -> Result<()> {
+    done_but_called_refused("nested@other.invalid: Permission denied (publickey).\r\n", false).await
+}
+
 /// Ways in which a start ends before there is an agent.
 #[derive(Clone, Copy, Debug)]
 enum Ends {
