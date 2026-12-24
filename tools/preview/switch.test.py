@@ -13,14 +13,21 @@ OLD, NEW = "11111111", "22222222"
 
 class SwitchTest(unittest.TestCase):
     def exercise(self, scenario, expected_status, versions, languages=("sv", "sv"),
-                 verifiers={"verify.cjs": "sv"}, target=NEW, previous=f"ui-{OLD}", error=None):
+                 verifiers=None, target=NEW, previous=f"ui-{OLD}", error=None):
         """Verifiers name the UI language they accept. Languages are those of the old and new release."""
+        if verifiers is None:
+            verifiers = {"verify.cjs": "sv"}
         with tempfile.TemporaryDirectory(prefix="hub-styr-switch-") as home:
             root = Path(home) / ".local/share/styr-preview"
             for name, language in ((previous, languages[0]), (f"ui-{NEW}", languages[1])):
                 directory = root / name
                 directory.mkdir(parents=True)
                 (directory / "index.html").write_text(language + "\n")
+            if previous.endswith("\n"):
+                # The truncated name must also exist to expose silent normalization by readlink.
+                normal = root / previous.rstrip("\n")
+                normal.mkdir()
+                (normal / "index.html").write_text("sv\n")
             for name, language in verifiers.items():
                 if language is None:
                     (root / name).symlink_to("missing.cjs")
@@ -31,7 +38,7 @@ class SwitchTest(unittest.TestCase):
             # Only filesystem tools and our three stand-ins can be found on PATH.
             commands = Path(home) / "bin"
             commands.mkdir()
-            for name in ("ln", "mv", "readlink", "rm"):
+            for name in ("ln", "mv", "readlink", "rm", "grep"):
                 (commands / name).symlink_to(shutil.which(name))
             for name, body in {
                 "systemctl": 'test "$*" = "--user restart styr-preview" && echo "restart $(readlink current)" >> events',
@@ -51,7 +58,14 @@ test "$served" = "$expected" || exit 1
 case "$2/$SCENARIO" in
     22222222/HUP|22222222/INT|22222222/TERM) kill -s "$SCENARIO" "$PPID" ;;
     22222222/fail|*/both-fail) exit 1 ;;
+    22222222/silent) exit 0 ;;
+    22222222/wrong) set -- "$1" deadbeef ;;
 esac
+echo "chrome $2 OK"
+echo "firefox $2 OK"
+if test "$2/$SCENARIO" = 22222222/partial; then exit 0; fi
+echo "webkit $2 OK"
+if test "$2/$SCENARIO" = 22222222/late-failure; then exit 1; fi
 """,
             }.items():
                 command = commands / name
@@ -79,6 +93,8 @@ esac
                 ) if not (scenario == "timeout" and version == NEW and line.startswith("verify"))
             ])
             self.assertEqual(result.returncode, expected_status, result.stderr)
+            if scenario == "late-failure":
+                self.assertIn(f"webkit {NEW} OK", result.stdout)
             if scenario == "both-fail":
                 self.assertIn("Rollback failed", result.stderr)
                 self.assertNotIn("Restored and verified", result.stderr)
@@ -121,6 +137,15 @@ esac
 
     def test_broken_own_verifier_does_not_fall_back(self):
         self.exercise("ok", 1, [NEW, OLD], verifiers={"verify.cjs": "sv", f"verify-{NEW}.cjs": None})
+
+    def test_requires_all_three_browser_results_for_the_requested_version(self):
+        for scenario in ("silent", "partial", "wrong", "late-failure"):
+            with self.subTest(scenario=scenario):
+                self.exercise(scenario, 1, [NEW, OLD], ("sv", "en"),
+                              {"verify.cjs": "sv", f"verify-{NEW}.cjs": "en"})
+
+    def test_trailing_newline_in_current_is_rejected(self):
+        self.exercise("ok", 1, [], previous=f"ui-{OLD}\n", error="current must point to ui-")
 
     def test_invalid_new_release_is_rejected(self):
         for target in ("2222222", "222222222", "2222222g", "ABCDEF12", "../22222", f"{NEW}\n{NEW}", "-2222222"):

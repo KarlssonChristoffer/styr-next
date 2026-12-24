@@ -26,7 +26,12 @@ The small-screen toggle is for the preview only. This does not certify the deskt
    The script checks the restarted service and the exact UI version on port 18741, overriding any staging port.
    It uses verify-SHORT_SHA.cjs for the version being checked, or verify.cjs for a legacy version without its own.
    Do not overwrite an existing verify.cjs while a legacy version may be restored. Keep the previous version's verifier.
-   Both the new version and the target of current must be eight lowercase hex characters, or nothing is changed.
+   Both verifiers must exit successfully and print a separate line of the form `chrome SHORT_SHA OK` for each of
+   `chrome`, `firefox` and `webkit`, using the exact version being checked. Check these lines on manual runs too.
+   A missing result fails the switch even if Node exits successfully. A failed version-specific check never retries
+   with the legacy verifier.
+   The new version must be eight lowercase hex characters. The current link must point exactly to `ui-` followed
+   by eight lowercase hex characters. Invalid names stop the switch before it changes the link.
    If the harness or server changes, preserve their previous files and test those changes separately first.
 5. Verify the signed-out gateway shows sign-in, assets load, and the version label matches. Report the UI SHA and
    preview tooling SHA separately. If a candidate fails, keep serving the previous working build and report why.
