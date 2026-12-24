@@ -48,7 +48,7 @@ sleep 30 &
 control=$!
 for signal in TERM INT; do
     rm -f "$scratch/minute" "$scratch/rest"
-    bash tools/test-server.sh </dev/null >"$scratch/log" 2>&1 &
+    "$BASH" tools/test-server.sh </dev/null >"$scratch/log" 2>&1 &
     runner=$!
     for ((i=0; i<100; i++)); do
         if [[ -s $scratch/minute && -s $scratch/rest ]]; then break; fi

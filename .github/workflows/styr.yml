@@ -45,10 +45,10 @@ jobs:
         with: { persist-credentials: false }
       - run: cargo fmt --check -p styrd
         if: matrix.os == 'ubuntu-latest'
-      - run: bash tools/test-server-windows.test.sh
+      - run: '"$BASH" tools/test-server-windows.test.sh'
         if: matrix.os == 'windows-latest'
       - run: cargo clippy --locked -p styrd --all-targets -- -D warnings
-      - run: bash tools/test-server.sh
+      - run: '"$BASH" tools/test-server.sh'
 
   installer:
     needs: [window, server]
