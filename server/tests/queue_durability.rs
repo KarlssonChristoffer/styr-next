@@ -342,6 +342,12 @@ impl Styr {
             let saved: String = db.query_row("SELECT data FROM items WHERE id = ?1 AND thread = ?2", (id, thread), |r| r.get(0))?;
             let mut saved: Value = serde_json::from_str(&saved)?;
             saved["id"] = (*id).into();
+            // Kept as failed with a mark, for earlier versions. See to_row in server/src/store.rs.
+            if *status == "uncertain" {
+                let kept = saved.as_object_mut().context("row")?;
+                ensure!(kept.remove("uncertain") == Some(true.into()) && kept["status"] == "failed", "kept in another form: {kept:?}");
+                kept.insert("status".into(), "uncertain".into());
+            }
             ensure!(saved == **shown, "the disk says {saved}, the server {shown}");
         }
         let all = "SELECT COUNT(*) FROM items WHERE data ->> 'kind' = 'user'";

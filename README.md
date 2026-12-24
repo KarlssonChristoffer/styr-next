@@ -2,7 +2,7 @@
 
 Styr is a Windows app for working with Claude Code. Start a thread in a project folder, see what the agent is doing and respond when it needs a decision. You can close the window and pick up the same thread later.
 
-**Preview 0.3.0** · This build uses English by default.
+**Preview 0.4.0** · This build uses English by default.
 
 ## Install on Windows
 

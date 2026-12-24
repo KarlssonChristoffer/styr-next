@@ -28,7 +28,7 @@ impl Styr {
         let threads = Threads::new(Store::open(&dir.path().join("styr.db")).unwrap()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let app = api::App { threads: threads.clone(), token: TOKEN.into(), port, dev: None, quit: Default::default() };
+        let app = api::App { threads: threads.clone(), token: TOKEN.into(), new_key: false, port, dev: None, quit: Default::default() };
         let server = tokio::spawn(async move { axum::serve(listener, api::router(app)).await.unwrap() });
         let styr = Self { dir: dir.path().into(), base: format!("http://127.0.0.1:{port}"), http: reqwest::Client::new(), threads, server };
         assert_eq!(styr.post("/api/trust", json!({ "cwd": styr.dir })).await.0, 200);

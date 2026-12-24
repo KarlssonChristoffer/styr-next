@@ -14,21 +14,37 @@ fn home() -> Result<PathBuf> {
     }
 }
 
-/// The key every call shows. Made once, readable only by this user.
-fn token(dir: &Path) -> Result<String> {
+/// The key every call shows. None when there is none yet, or when a crash or a full disk has left something else in its file.
+/// One that cannot be read is not the same as none: it may be there again tomorrow, so it is never replaced.
+fn token(dir: &Path) -> Result<Option<String>> {
     let file = dir.join("token");
-    if let Ok(old) = std::fs::read_to_string(&file)
-        && old.trim().len() >= 64
-    {
-        return Ok(old.trim().into());
-    }
-    let new = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    std::io::Write::write_all(&mut open.open(&file)?, new.as_bytes())?;
-    Ok(new)
+    let kept = match std::fs::read(&file) {
+        Ok(kept) => kept,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("Styr could not read its key {}.", file.display())),
+    };
+    let key = String::from_utf8(kept).unwrap_or_default().trim().to_string();
+    Ok((key.len() >= 64 && key.bytes().all(|b| b.is_ascii_graphic())).then_some(key))
+}
+
+/// Makes a key, readable only by this user. It takes its place whole, so a crash or a full disk never leaves half of one.
+fn new_token(dir: &Path) -> Result<String> {
+    let (file, new) = (dir.join("token"), dir.join("token.new"));
+    let key = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let write = || {
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let mut to = open.open(&new)?;
+        std::io::Write::write_all(&mut to, key.as_bytes())?;
+        to.sync_all()?;
+        // Windows moves no file that is open.
+        drop(to);
+        std::fs::rename(&new, &file)
+    };
+    write().with_context(|| format!("Styr could not save its key {}.", file.display()))?;
+    Ok(key)
 }
 
 /// Everything started from here ends with this program, also when it crashes.
@@ -47,7 +63,13 @@ fn tie_children() -> Result<()> {
 /// Held as long as this server runs. The window looks at it before it gives anyone its key: a stranger can answer on the
 /// port, but not hold a file in the user's folder.
 async fn hold(dir: &Path) -> Result<std::fs::File> {
-    let file = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join("lock"))?;
+    let lock = dir.join("lock");
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock)
+        .with_context(|| format!("Styr could not open {}.", lock.display()))?;
     for _ in 0..40 {
         // A window that looks holds it for a blink.
         if file.try_lock().is_ok() {
@@ -58,24 +80,51 @@ async fn hold(dir: &Path) -> Result<std::fs::File> {
     anyhow::bail!("Another Styr server is using {}", dir.display())
 }
 
+/// Nobody looks for a server at the port any more. The file goes on as `used`, the sign that Styr has been used here: see
+/// `refuse_emptied`. One step, so a crash leaves one of them, and it needs no room on a full disk.
+fn put_away_port(dir: &Path) -> std::io::Result<()> {
+    std::fs::rename(dir.join("port"), dir.join("used"))
+}
+
+/// The window reads the reason in error.txt. When that cannot be written, it reads it from this program's output.
+fn tell(dir: &Path, why: &str, ours: bool) {
+    use std::io::Write;
+    writeln!(std::io::stdout(), "{why}").ok();
+    let note = dir.join("error.txt");
+    private::file(&note).ok();
+    if std::fs::write(&note, why).is_ok() {
+        return;
+    }
+    // With no room at all, what the earlier port took is enough. The file itself stays, as a sign that Styr has been used here.
+    let used = dir.join("used");
+    let emptied = ours && used.exists() && std::fs::File::options().write(true).truncate(true).open(&used).is_ok();
+    if !emptied || std::fs::write(&note, why).is_err() {
+        // An empty reason is worse than none.
+        std::fs::remove_file(&note).ok();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let dir = home()?;
-    private::folder(&dir, std::env::var_os("STYR_HOME").is_some())?;
-    if let Err(e) = serve(&dir).await {
-        private::file(&dir.join("error.txt")).ok();
-        std::fs::write(dir.join("error.txt"), format!("{e:#}")).ok();
-        return Err(e);
+    // Whether this server had the folder to itself.
+    let mut ours = false;
+    let served = serve(&dir, &mut ours).await;
+    if let Err(e) = &served {
+        tell(&dir, &format!("{e:#}"), ours);
     }
-    Ok(())
+    served
 }
 
-async fn serve(dir: &Path) -> Result<()> {
+async fn serve(dir: &Path, ours: &mut bool) -> Result<()> {
+    private::folder(dir, std::env::var_os("STYR_HOME").is_some())
+        .with_context(|| format!("Styr could not make its data folder {}.", dir.display()))?;
     let port: u16 = std::env::var("STYR_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7979);
     // First of all: a second server stops here, before it touches the port file and the threads of the first.
     let _held = hold(dir).await?;
+    *ours = true;
     // The port of an earlier server can belong to any program now. No window may be sent there while this one starts.
-    if let Err(e) = std::fs::remove_file(dir.join("port"))
+    if let Err(e) = put_away_port(dir)
         && e.kind() != std::io::ErrorKind::NotFound
     {
         return Err(e).context("Styr could not remove the port of the previous server.");
@@ -86,14 +135,26 @@ async fn serve(dir: &Path) -> Result<()> {
     if let Err(e) = tie_children() {
         eprintln!("styrd: {e:#}");
     }
-    let token = token(dir)?;
-    let history = dir.join("styr.db");
-    private::file(&history)?;
-    let threads = Threads::new(Store::open(&history)?)?;
+    let kept = token(dir)?;
+    let database = dir.join("styr.db");
+    let threads =
+        Threads::new(Store::open(&database)?).with_context(|| format!("Styr could not read its database {}.", database.display()))?;
+    // Last of what can stop the start, so a key is only made for a database that opens.
+    let replaced = dir.join("key-replaced");
+    let token = match kept {
+        Some(key) => key,
+        None => {
+            if !threads.list().await.is_empty() {
+                // Before the key itself. A crash in between must not make the change a silent one.
+                std::fs::write(&replaced, "").with_context(|| format!("Styr could not write {}.", replaced.display()))?;
+            }
+            new_token(dir)?
+        }
+    };
     let quit = Arc::new(tokio::sync::Notify::new());
     let dev = std::env::var("STYR_DEV_ORIGIN").ok().map(Arc::from);
-    let app = api::App { threads: threads.clone(), token: token.into(), port, dev, quit: quit.clone() };
-    std::fs::write(dir.join("port"), port.to_string())?;
+    let app = api::App { threads: threads.clone(), token: token.into(), new_key: replaced.exists(), port, dev, quit: quit.clone() };
+    std::fs::write(dir.join("port"), port.to_string()).context("Styr could not write down its port.")?;
     std::fs::remove_file(dir.join("error.txt")).ok();
     let server = axum::serve(listener, api::router(app));
     let stop = async {
@@ -102,7 +163,7 @@ async fn serve(dir: &Path) -> Result<()> {
             _ = tokio::signal::ctrl_c() => {}
         }
         // While the server still has its port: the lock is held for a while yet, and vouches for the port written here.
-        if let Err(e) = std::fs::remove_file(dir.join("port")) {
+        if let Err(e) = put_away_port(dir) {
             eprintln!("styrd: could not remove the port file: {e}");
         }
     };

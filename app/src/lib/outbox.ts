@@ -1,10 +1,11 @@
 import { sameDraft } from "./drafts.svelte";
-import { pack, unpack } from "./pictureStore";
+import { pack, stagePicture, unpack } from "./pictureStore";
 import type { Outgoing } from "./styr.svelte";
 
 // Only unconfirmed messages. On restart let the server reconcile UUIDs before offering a manual retry.
-// A window stays with one server until reload. Never touch unscoped outgoing:* records.
+// A window stays with one server until reload. Unscoped outgoing:* records come in through `takeOver` alone.
 let prefix = "";
+const UNCONFIRMED = "Check the thread before trying again";
 /** When the last message was written. Storage has no order of its own, so each record says where it belongs. */
 let last = 0;
 
@@ -67,7 +68,7 @@ export function restore(scope: string): Record<string, Outgoing[]> {
     try {
       const { thread, message, at } = unpack(localStorage[key]);
       if (typeof thread !== "string" || Object.hasOwn(Object.prototype, thread) || typeof message.uuid !== "string" || key !== prefix + (message.slot ?? message.uuid) || typeof message.text !== "string" || !Array.isArray(message.images)) continue;
-      message.error = "Check the thread before trying again";
+      message.error = UNCONFIRMED;
       // Records from before `at` was saved are older than all that have it.
       found.push({ thread, message, at: typeof at === "number" ? at : 0 });
     } catch {
@@ -80,4 +81,35 @@ export function restore(scope: string): Record<string, Outgoing[]> {
   const box: Record<string, Outgoing[]> = {};
   for (const { thread, message } of found) (box[thread] ??= []).push(message);
   return box;
+}
+
+/**
+ * Moves an unconfirmed message from a record of an earlier version or key to this server's, under the same ID, so the server
+ * still knows it if it did arrive. `still` and `moved` as for `adopt` in drafts.svelte.ts. Null when it could not be moved.
+ */
+export async function takeOver(thread: string, message: Outgoing, at: unknown, still: () => boolean, moved: () => void): Promise<Outgoing | "gone" | null> {
+  if (!prefix) return null;
+  for (const image of message.images) await stagePicture(image.data);
+  const { uuid, text, images } = message;
+  const slot = message.slot ?? uuid;
+  const key = prefix + slot;
+  try {
+    return await navigator.locks.request(key, () => {
+      if (!still()) return "gone";
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        // Saved here before the window closed. Another message under the same ID is never written over.
+        const saved = unpack(raw);
+        if (saved.thread !== thread || saved.message.uuid !== uuid || !sameDraft(saved.message, message)) return null;
+        moved();
+        return "gone";
+      }
+      const kept = { ...(message.slot ? { slot } : {}), uuid, text, images, error: null };
+      localStorage.setItem(key, pack({ thread, message: kept, ...(typeof at === "number" ? { at } : {}) }));
+      moved();
+      return { ...kept, error: UNCONFIRMED };
+    });
+  } catch {
+    return null;
+  }
 }

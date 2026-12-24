@@ -1,6 +1,7 @@
 //! Threads and what was said in them, in one SQLite file.
-use crate::model::{Body, Image, Item, Thread, unmarked};
-use anyhow::Result;
+use crate::model::{Body, Image, Item, State, Thread, unmarked};
+use anyhow::{Context, Result};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -23,14 +24,98 @@ fn held(db: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
 /// The highest number SQLite has given a row, also one that is gone.
 const HIGHEST: &str = "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'items'";
 
+/// Said about a thread whose row cannot be read. Its row and its messages stay as they are.
+const UNREADABLE_ROW: &str = "Styr cannot read what it saved about this thread, so the thread cannot be opened. Nothing in it was changed. \
+                              Restore it from a backup to continue.";
+
+/// SQLite takes a missing or empty file for a new database, and then throws away the log beside it, which can hold the latest
+/// work. The server writes `port` only once its database is there, and the file is called `used` when the server has stopped or
+/// the next one starts. SQLite writes the log. So any of them shows that there was more.
+fn refuse_emptied(path: &Path) -> Result<()> {
+    let size = |path: &Path| match std::fs::metadata(path) {
+        Ok(file) => Ok(Some(file.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("Styr could not look at {}.", path.display())),
+    };
+    let found = size(path)?;
+    if found.is_some_and(|bytes| bytes > 0) {
+        return Ok(());
+    }
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    let used = size(Path::new(&log))?.is_some_and(|bytes| bytes > 0)
+        || size(&path.with_file_name("used"))?.is_some()
+        || size(&path.with_file_name("port"))?.is_some();
+    anyhow::ensure!(
+        !used,
+        "{} is {}, but the files beside it show that Styr has been used here. Nothing was changed. Copy the whole folder first. Then \
+         put the database back from a backup, or move every file out of the folder to start over without your threads.",
+        path.display(),
+        if found.is_some() { "empty" } else { "missing" }
+    );
+    Ok(())
+}
+
+/// The row as it is kept. Earlier versions only offer to send a `failed` message again and take a status they do not know for
+/// delivered, so an uncertain one is kept as failed with a mark of its own.
+fn to_row(item: &Item) -> serde_json::Result<String> {
+    if !matches!(&item.body, Body::User { status, .. } if status == "uncertain") {
+        return serde_json::to_string(item);
+    }
+    let mut row = serde_json::to_value(item)?;
+    row["status"] = "failed".into();
+    row["uncertain"] = true.into();
+    serde_json::to_string(&row)
+}
+
+fn from_row(data: &str) -> serde_json::Result<Item> {
+    #[derive(serde::Deserialize)]
+    struct Mark {
+        #[serde(default)]
+        uncertain: bool,
+    }
+    let mut item: Item = serde_json::from_str(data)?;
+    if let Body::User { status, .. } = &mut item.body
+        && status == "failed"
+        && serde_json::from_str::<Mark>(data)?.uncertain
+    {
+        *status = "uncertain".into();
+    }
+    Ok(item)
+}
+
+/// A text value in a row that may be cut off or have another shape. A quote inside a text has a backslash before it, so the
+/// name is never found in the user's own words.
+fn salvaged(data: &str, name: &str) -> Option<String> {
+    let name = format!("\"{name}\":");
+    let value = &data[data.find(&name)? + name.len()..];
+    serde_json::Deserializer::from_str(value).into_iter::<String>().next()?.ok()
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path)?;
+        refuse_emptied(path)?;
+        // Only now, since it makes the file. The one SQLite makes could be read by everyone.
+        if path != Path::new(":memory:") {
+            crate::private::file(path).with_context(|| format!("Styr could not open its database {}.", path.display()))?;
+        }
+        Self::connect(path).with_context(|| format!("Styr could not open its database {}.", path.display()))
+    }
+
+    fn connect(path: &Path) -> Result<Self> {
+        let mut log = path.as_os_str().to_owned();
+        log.push("-wal");
+        let left = std::fs::metadata(&log).is_ok_and(|file| file.len() > 0);
+        let mut db = Connection::open(path)?;
+        // Closing puts a log from a crash into the database. Not when the start is refused: see `settle`.
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, left)?;
         let mode: String = db.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         // What is removed is also overwritten in the file. Otherwise it stays there until something else needs the room.
         db.pragma_update_and_check(None, "secure_delete", "ON", |_| Ok(()))?;
-        db.execute_batch(
+        // All of it or nothing, so a start that is refused leaves the tables as they were.
+        let all = db.transaction()?;
+        all.execute_batch(
             "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, data TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT NOT NULL, data TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS items_by_thread ON items (thread, id);
@@ -53,9 +138,10 @@ impl Store {
         )?;
         // Older servers replace the whole JSON on a rename or a read receipt. They leave other columns alone.
         let marker = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name = 'answer_unconfirmed')";
-        if !db.query_row(marker, [], |row| row.get::<_, bool>(0))? {
-            db.execute("ALTER TABLE threads ADD COLUMN answer_unconfirmed INTEGER NOT NULL DEFAULT 0", [])?;
+        if !all.query_row(marker, [], |row| row.get::<_, bool>(0))? {
+            all.execute("ALTER TABLE threads ADD COLUMN answer_unconfirmed INTEGER NOT NULL DEFAULT 0", [])?;
         }
+        all.commit()?;
         // Some file systems cannot have such a log. SQLite then keeps its old journal, where a reader makes writes fail, so
         // the search has to share the connection and its lock.
         let search = if mode == "wal" {
@@ -68,21 +154,87 @@ impl Store {
         Ok(Self { search, db: Mutex::new(db), highest: AtomicI64::new(highest) })
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
         held(&self.db)
     }
 
-    pub fn threads(&self) -> Result<Vec<Thread>> {
+    /// Everything until `settle` is kept together or not at all.
+    pub(crate) fn begin(&self) -> Result<()> {
+        Ok(self.db().execute_batch("BEGIN")?)
+    }
+
+    /// The start went well. What it changed is kept, and closing may tidy up the log again.
+    pub(crate) fn settle(&self) -> Result<()> {
         let db = self.db();
-        let mut q = db.prepare("SELECT data, answer_unconfirmed FROM threads")?;
-        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?;
-        rows.map(|row| {
-            let (data, marked) = row?;
-            let mut thread: Thread = serde_json::from_str(&data)?;
-            thread.answer_unconfirmed |= marked; // Also accept earlier JSON-only markers.
-            Ok(thread)
+        db.execute_batch("COMMIT")?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+        Ok(())
+    }
+
+    pub fn threads(&self) -> Result<Vec<Thread>> {
+        Ok(self.all_threads()?.0)
+    }
+
+    /// The threads, and those whose row cannot be read. The latter hold what is left of their name and folder, only to be shown:
+    /// never save one, since that would write over the row.
+    pub(crate) fn all_threads(&self) -> Result<(Vec<Thread>, Vec<Thread>)> {
+        let db = self.db();
+        let mut q = db.prepare("SELECT id, data, answer_unconfirmed FROM threads")?;
+        let mut rows = q.query([])?;
+        let (mut threads, mut damaged) = (vec![], vec![]);
+        while let Some(row) = rows.next()? {
+            let text = |at| -> rusqlite::Result<String> {
+                let value = row.get_ref(at)?;
+                Ok(value.as_bytes_or_null().ok().flatten().map_or_else(String::new, |bytes| String::from_utf8_lossy(bytes).into_owned()))
+            };
+            let (id, data) = (text(0)?, text(1)?);
+            let read = serde_json::from_str::<Thread>(&data).ok().filter(|thread| thread.id == id);
+            match (read, row.get::<_, bool>(2)) {
+                (Some(mut thread), Ok(marked)) => {
+                    thread.answer_unconfirmed |= marked; // Also accept earlier JSON-only markers.
+                    threads.push(thread);
+                }
+                _ => damaged.push(Self::remains(&db, id, &data)?),
+            }
+        }
+        Ok((threads, damaged))
+    }
+
+    fn remains(db: &Connection, id: String, data: &str) -> Result<Thread> {
+        let readable = "FROM items WHERE thread = ?1 AND json_valid(data)";
+        let times = format!("SELECT coalesce(min(data ->> 'ts'), 0), coalesce(max(data ->> 'ts'), 0) {readable}");
+        let (created, updated) = db.query_row(&times, [&id], |row| Ok((row.get(0)?, row.get(1)?))).unwrap_or_default();
+        let first = format!("SELECT data ->> 'text' {readable} AND data ->> 'kind' = 'user' ORDER BY id LIMIT 1");
+        let title = salvaged(data, "title")
+            .or_else(|| db.query_row(&first, [&id], |row| row.get::<_, String>(0)).ok())
+            .and_then(|text| Some(text.lines().find(|line| !line.trim().is_empty())?.trim().chars().take(70).collect()));
+        Ok(Thread {
+            title: title.unwrap_or_else(|| format!("Damaged thread {id}")),
+            cwd: salvaged(data, "cwd").unwrap_or_default(),
+            id,
+            copy: false,
+            copying: None,
+            project: None,
+            model: None,
+            mode: None,
+            model_now: None,
+            mode_now: None,
+            session: None,
+            state: State::Failed,
+            activity: None,
+            created,
+            updated,
+            archived: false,
+            unread: false,
+            wants: None,
+            error: Some(UNREADABLE_ROW.into()),
+            question: None,
+            asked: false,
+            unsent: 0,
+            answer_unconfirmed: false,
+            branch: None,
+            pr: None,
         })
-        .collect()
     }
 
     /// A background question can reach disk before the thread changes from idle to waiting.
@@ -134,7 +286,7 @@ impl Store {
         let rows = q.query_map([thread], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         rows.map(|r| {
             let (id, data) = r?;
-            let mut item: Item = serde_json::from_str(&data)?;
+            let mut item = from_row(&data)?;
             item.id = id;
             Ok(item)
         })
@@ -150,7 +302,7 @@ impl Store {
         let sql = "INSERT INTO items (id, thread, data)
                    VALUES (1 + max(?3, (SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'items')), ?1, ?2)";
         let known = self.highest.load(Ordering::SeqCst);
-        let added = db.prepare_cached(sql)?.execute(params![thread, serde_json::to_string(item)?, known])?;
+        let added = db.prepare_cached(sql)?.execute(params![thread, to_row(item)?, known])?;
         anyhow::ensure!(added == 1, "Styr could not save the item.");
         item.id = db.last_insert_rowid();
         self.highest.fetch_max(item.id, Ordering::SeqCst);
@@ -174,7 +326,7 @@ impl Store {
     fn insert_numbered(db: &Connection, thread: &str, item: &Item) -> Result<()> {
         let sql = "INSERT INTO items (id, thread, data) VALUES (?1, ?2, ?3)
                    ON CONFLICT (id) DO UPDATE SET data = excluded.data WHERE thread = excluded.thread";
-        let changed = db.prepare_cached(sql)?.execute(params![item.id, thread, serde_json::to_string(item)?])?;
+        let changed = db.prepare_cached(sql)?.execute(params![item.id, thread, to_row(item)?])?;
         anyhow::ensure!(changed == 1, "Styr could not save the item.");
         Ok(())
     }
@@ -209,8 +361,7 @@ impl Store {
     }
 
     fn update_item(db: &Connection, item: &Item) -> Result<()> {
-        let changed =
-            db.prepare_cached("UPDATE items SET data = ?2 WHERE id = ?1")?.execute(params![item.id, serde_json::to_string(item)?])?;
+        let changed = db.prepare_cached("UPDATE items SET data = ?2 WHERE id = ?1")?.execute(params![item.id, to_row(item)?])?;
         anyhow::ensure!(changed == 1, "Styr could not update the item.");
         Ok(())
     }
@@ -256,7 +407,8 @@ impl Store {
     /// `images` has to be counted here.
     pub(crate) fn tidy(&self) -> Result<()> {
         let mut db = self.db();
-        let tx = db.transaction()?;
+        // Inside the transaction of a start, if there is one.
+        let tx = db.savepoint()?;
         let upto = |what: &str| -> Result<i64> {
             Ok(tx.query_row("SELECT upto FROM tidied WHERE what = ?1", [what], |row| row.get(0)).optional()?.unwrap_or(0))
         };
@@ -364,7 +516,7 @@ impl Store {
     /// Commit the notice and thread state with it so a failed restart can safely try again.
     pub(crate) fn recover_interrupted(&self, thread: &mut Thread, closed: impl Iterator<Item = Item>, mut notice: Item) -> Result<()> {
         let mut db = self.db();
-        let tx = db.transaction()?;
+        let tx = db.savepoint()?;
         for item in closed {
             if matches!(item.body, Body::User { .. }) {
                 thread.archived = false;
@@ -391,10 +543,10 @@ impl Store {
     /// visible for review before any retry and persist the list count in the same transaction.
     pub(crate) fn recover_pending(&self, threads: &mut [Thread], interrupted: &HashSet<String>) -> Result<()> {
         let mut db = self.db();
-        let tx = db.transaction()?;
+        let tx = db.savepoint()?;
         let affected = {
             let mut update = tx.prepare(
-                "UPDATE items SET data = json_set(data, '$.status', 'uncertain')
+                "UPDATE items SET data = json_set(data, '$.status', 'failed', '$.uncertain', json('true'))
                  WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued')
                    AND thread NOT IN (SELECT value FROM json_each(?1))
                  RETURNING thread",

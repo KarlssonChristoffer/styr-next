@@ -188,7 +188,7 @@ fn keep_place(window: &tauri::Window) -> Option<()> {
     std::fs::write(file, kept.to_string()).ok()
 }
 
-fn start() -> Result<(), String> {
+fn start() -> Result<std::process::Child, String> {
     let name = if cfg!(windows) { "styrd.exe" } else { "styrd" };
     let program = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(name))).ok_or("Styr could not find its own location.")?;
     let mut cmd = std::process::Command::new(&program);
@@ -198,8 +198,22 @@ fn start() -> Result<(), String> {
         // Without a console, and in a group of its own, so it outlives this window.
         cmd.creation_flags(0x0800_0000 | 0x0000_0200);
     }
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    cmd.spawn().map(|_| ()).map_err(|e| format!("Styr could not start the server ({}). {e}", program.display()))
+    // The server only writes there why it did not start, so the pipe can close with the window.
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    cmd.spawn().map_err(|e| format!("Styr could not start the server ({}). {e}", program.display()))
+}
+
+/// Why a server that has ended did not start, in its own words. The disk can be too full for error.txt.
+fn reason(server: &mut std::process::Child, note: &Path) -> Option<String> {
+    let ended = server.try_wait().ok()??;
+    let mut said = String::new();
+    if let Some(mut out) = server.stdout.take() {
+        out.read_to_string(&mut said).ok();
+    }
+    if said.trim().is_empty() {
+        said = std::fs::read_to_string(note).unwrap_or_default();
+    }
+    Some(if said.trim().is_empty() { format!("It gave no reason ({ended}).") } else { said.trim().into() })
 }
 
 // None means another process holds the lock. A file error must not look like contention.
@@ -254,13 +268,13 @@ fn server_port(dir: &Path) -> Result<u16, String> {
     {
         return Err(format!("Styr could not clear the previous startup error. {e}"));
     }
-    start()?;
+    let mut server = start()?;
     while Instant::now() < deadline {
         std::thread::sleep(poll);
         if let Some(port) = running(dir) {
             return Ok(port);
         }
-        if let Ok(why) = std::fs::read_to_string(&note) {
+        if let Some(why) = reason(&mut server, &note) {
             return Err(format!("The Styr server did not start. {why}"));
         }
     }
