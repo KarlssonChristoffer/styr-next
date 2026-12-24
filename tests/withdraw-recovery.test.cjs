@@ -273,7 +273,7 @@ async function outbox(browser, a, other, id) {
 }
 
 // Lose history on reconnect, then fail one answer before delivery and one after acceptance.
-async function decisionFailures(a, b, api, id) {
+async function decisionFailures(a, b, api, id, nextQuestion) {
   const thread = "threads/" + id;
   const questions = async () => (await api(thread)).items.filter(i => i.kind === "ask");
   const unavailable = (route, error) => route.fulfill({
@@ -298,8 +298,7 @@ async function decisionFailures(a, b, api, id) {
   await a.evaluate(() => window.testSocket.close());
   const refresh = a.getByRole("button", { name: "Refresh history" });
   await refresh.waitFor();
-  await b.getByRole("button", { name: /^Deny command/ }).click();
-  await b.locator("main .ask").filter({ hasText: "echo SECOND" }).waitFor();
+  await nextQuestion();
   // The new item triggers one automatic reread. Wait until it has failed too.
   await a.getByText("History unavailable 2", { exact: true }).waitFor();
   assert.equal(await a.locator("main .ask").count(), 0);
@@ -329,9 +328,9 @@ async function decisionFailures(a, b, api, id) {
   await answer(/^Deny command/);
   await a.getByText("Decision unavailable: deny", { exact: true }).waitFor();
   assert.equal(accepted, 200);
-  for (const page of [a, b]) await page.getByText("second denied", { exact: true }).waitFor();
+  for (const page of [a, b]) await page.getByText("[deny]", { exact: true }).nth(1).waitFor();
   await a.reload();
-  await a.getByText("second denied", { exact: true }).waitFor();
+  await a.getByText("[deny]", { exact: true }).nth(1).waitFor();
   assert.equal(await a.locator("main .ask").count(), 0);
   assert.deepEqual(posts, [{ ...target, choice: "allow" }, { ...target, choice: "deny" }]);
   assert.deepEqual((await questions()).map(q => q.status), ["denied", "denied"]);
@@ -339,34 +338,43 @@ async function decisionFailures(a, b, api, id) {
 
 // Two real windows. The first approval reaches the server only after the second question opens.
 async function decisions(browser, { origin, token, api }, cwd, failures = false) {
-  const { id } = await api("threads", { cwd, text: "reuse request", images: [], uuid: crypto.randomUUID() });
+  const { id } = await api("threads", { cwd, text: "one id: ask echo FIRST, read", images: [], uuid: crypto.randomUUID() });
   const context = await browser.newContext();
   let release;
   const gate = new Promise(resolve => release = resolve);
   try {
     await serve(context, [origin]);
-    async function open() {
+    async function open(thread = id) {
       const page = await context.newPage();
       if (failures) await page.addInitScript(() => {
         window.WebSocket = class extends WebSocket {
           constructor(...args) { super(...args); window.testSocket = this; }
         };
       });
-      await page.addInitScript(id => localStorage.open = id, id);
+      await page.addInitScript(id => localStorage.open = id, thread);
       await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
       await page.locator("main .ask").filter({ hasText: "echo FIRST" }).waitFor();
       return page;
     }
     const [a, b] = await Promise.all([open(), open()]);
     await sleep(500);
-    if (failures) return await decisionFailures(a, b, api, id);
+    // The agent reuses its request ID only after reading a later message. A tool result alone is not a receipt.
+    async function nextQuestion() {
+      await b.getByRole("button", { name: /^Deny command/ }).click();
+      await b.getByText("[deny]", { exact: true }).waitFor();
+      const uuid = crypto.randomUUID();
+      await api("threads/" + id + "/send", { uuid, text: "one id: ask echo SECOND, read", images: [] });
+      await b.locator("main .ask").filter({ hasText: "echo SECOND" }).waitFor();
+      const { items } = await api("threads/" + id);
+      assert.equal(items.find(i => i.uuid === uuid)?.status, "read");
+    }
+    if (failures) return await decisionFailures(a, b, api, id, nextQuestion);
     await a.route("**/answer", async route => { await gate; await route.fallback(); });
     const posted = a.waitForRequest("**/answer");
-    const result = a.waitForResponse("**/answer");
     await a.getByRole("button", { name: /^Allow once/ }).click();
     await posted;
-    await b.getByRole("button", { name: /^Deny command/ }).click();
-    await b.locator("main .ask").filter({ hasText: "echo SECOND" }).waitFor();
+    await nextQuestion();
+    const result = a.waitForResponse(r => r.url().endsWith("/answer") && r.request().method() === "POST");
     release();
     assert.equal((await result).status(), 400);
     const questions = (await api("threads/" + id)).items.filter(i => i.kind === "ask");
@@ -374,7 +382,17 @@ async function decisions(browser, { origin, token, api }, cwd, failures = false)
     assert.notEqual(questions[0].request, questions[1].request);
     await sleep(500);
     await b.getByRole("button", { name: /^Deny command/ }).click();
-    await b.getByText("second denied", { exact: true }).waitFor();
+    await b.getByText("[deny]", { exact: true }).nth(1).waitFor();
+
+    // Same request ID without a later message. The agent reports the refusal, but the next question stays unavailable.
+    const unsafe = await api("threads", { cwd, text: "reuse request", images: [], uuid: crypto.randomUUID() });
+    const page = await open(unsafe.id);
+    await sleep(500);
+    await page.getByRole("button", { name: /^Deny command/ }).click();
+    await page.locator("main .error").filter({ hasText: "reused a request ID" }).waitFor();
+    assert.equal(await page.locator("main .ask").count(), 0);
+    const { items } = await api("threads/" + unsafe.id);
+    assert.deepEqual(items.filter(i => i.kind === "ask").map(q => q.status), ["denied"]);
   } finally {
     release();
     await context.close();
