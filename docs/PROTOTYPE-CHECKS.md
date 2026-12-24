@@ -1,122 +1,142 @@
-# Vad vi har provat i Styr
+# What we have tested in Styr
 <!-- för: Christoffer -->
 <!-- covers: docs/PROJECT.md, server/tests/, server/src/threads.rs, server/src/claude.rs, server/src/ssh.rs, server/src/main.rs, shell/src/main.rs, app/src/lib/, app/src/parts/, tests/, .github/workflows/styr.yml -->
 
-**Bas för protokollet är [#4, `09c2ad22`](https://github.com/KarlssonChristoffer/styr-next/pull/4) den 24 december 2026.**
-Fönstret har klarat ett prov med en riktig Styr-server och en låtsasagent. En riktig agent har klarat ett separat prov genom servern.
-Det återstår att visa att hela kedjan fungerar i det installerade Windows-fönstret och att arbetet går att återställa.
+**This record is based on [#4, `09c2ad22`](https://github.com/KarlssonChristoffer/styr-next/pull/4) from 24 December 2026.**
+The window has passed a test with a real Styr server and a fake agent. A real agent has passed a separate test through the server.
+We still need to show that the whole chain works in the installed Windows window and that work can be restored.
 
-## Vad underlaget visar
+<a name="vad-underlaget-visar"></a>
 
-- **Automatiska kontroller.** [Körningen för #4](https://github.com/KarlssonChristoffer/styr-next/actions/runs/51549502013)
-  klarade alla fem jobb, även bygget av Windows-paketet. Loggarna visar 47 godkända servertester per system på Windows, Linux och macOS
-  samt 46 apptester. Tre prov kördes inte på något av systemen. De gäller en riktig lokal agent, ett saknat fjärrprogram och en hastighetsmätning.
-  Bygget säger inget om installation på din dator.
-- **Fönstret i #4.** I Firefox, Chrome och WebKit gav sökning med Ctrl+K, nedåtpil och Enter noll svar på en öppen fråga.
-  Ett avsiktligt engångsgodkännande från skrivrutan gav exakt ett svar. Det provet använde simulerade serversvar.
-  I ett separat prov med riktig HTTP, WebSocket, `styrd`, egen SQLite-databas och `fake_claude` startades servern om på ny port.
-  Efter nästa meddelande fanns en tråd, två användarmeddelanden och två svar i varje webbläsare. Båda proven beskrivs i #4
-  och körs separat från GitHub-jobben. Tre lokala tester av utkorgen föll en gång vid tidsgränsfel och klarade omkörningen.
-- **Riktig agent i [#3, `6e377c2c`](https://github.com/KarlssonChristoffer/styr-next/pull/3).** Serverkoden är densamma som i #4.
-  På Windows mindes agenten ett ord i samma provkopia efter omstart. De två svaren tog 3 654 och 3 786 ms till färdigt svar.
-  Fyra separata Windows-tester med låtsasagent missade först ett kort verktygssteg under belastning. De klarade sedan både
-  en sekventiell och en parallell körning. [Alla fem jobb för #3 gick igenom](https://github.com/KarlssonChristoffer/styr-next/actions/runs/51547716703).
-- **SSH i #3.** Först saknades `claude` i workshop. Felet syntes och samma meddelande-id gav ingen dubblett efter omstart.
-  Efter godkänd installation och inloggning gav en riktig fjärragent två korrekta svar med samma samtals-id över en serveromstart.
-  Ett upprepat meddelande-id gav en enda post. Första HTTP-försöket misslyckades vid sändning. Omkörningen hade 35 sekunders
-  tidsgräns i stället för 8. Orsaken är okänd. Uppgiften om saknat program i [driftguiden](DRIFT.md) avser den tidigare kontrollen.
+## What the evidence shows
 
-De manuella resultaten ovan är rapporterade i #3 och #4. De upprepades inte vid dokumentgranskningen.
-`server/tests/ssh_live.rs` provar bara fallet där programmet saknas. Kör det inte mot en inloggad arbetsmiljö.
+- **Automated checks.** [The run for #4](https://github.com/KarlssonChristoffer/styr-next/actions/runs/51549502013)
+  passed all five jobs, including the Windows package build. The logs show 47 passing server tests on each of Windows, Linux and macOS,
+  plus 46 app tests. Three tests did not run on any system. They cover a real local agent, a missing remote program and a speed measurement.
+  The build says nothing about installation on your computer.
+- **The window in #4.** In Firefox, Chrome and WebKit, searching with Ctrl+K, the down arrow and Enter sent no answers to an open question.
+  A deliberate one-time approval from the message box sent exactly one answer. That test used simulated server responses.
+  A separate test with real HTTP, WebSocket, `styrd`, its own SQLite database and `fake_claude` restarted the server on a new port.
+  After the next message, each browser showed one thread, two user messages and two replies. Both tests are described in #4
+  and run separately from the GitHub jobs. Three local outbox tests failed once by exceeding their time limits and passed when rerun.
+- **Real agent in [#3, `6e377c2c`](https://github.com/KarlssonChristoffer/styr-next/pull/3).** The server code is the same as in #4.
+  On Windows, the agent remembered a word in the same test copy after a restart. The two complete replies took 3,654 and 3,786 ms.
+  Four separate Windows tests with the fake agent first missed a short tool step under load. They then passed both
+  a sequential and a parallel run. [All five jobs for #3 passed](https://github.com/KarlssonChristoffer/styr-next/actions/runs/51547716703).
+- **SSH in #3.** At first, `claude` was missing in workshop. The error was visible, and the same message ID created no duplicate after a restart.
+  After approved installation and sign-in, a real remote agent gave two correct replies with the same conversation ID across a server restart.
+  A repeated message ID created only one entry. The first HTTP attempt failed while sending. The rerun used a 35-second
+  time limit instead of 8. The cause is unknown.
 
-## Vad som återstår för målen i [PROJECT.md](PROJECT.md)
+The manual results above were reported in #3 and #4. They were not repeated during the document review.
+`server/tests/ssh_live.rs` tests only the case where the program is missing. Do not run it against a signed-in work environment.
 
-| Mål | Belägg på basen | Kvar att visa i Windows |
+<a name="vad-som-återstår-för-målen-i-projectmd"></a>
+
+## What remains for the goals in [PROJECT.md](PROJECT.md)
+
+| Goal | Evidence at the base version | Still to show on Windows |
 |---|---|---|
-| Starta en tråd | Mappgodkännande och svar i webbläsarprovet | Välja mapp och skicka genom det installerade fönstret |
-| Se vad som händer | Verktygssteg och lägen med låtsasagent | Tio kalla och tio varma starter. Mät synligt kvitto och första text var för sig enligt projektplanen |
-| Styra och stoppa | Kö, styrning, stopp och fortsättning i `server/tests/threads.rs` | Kontrollera själva arbetet efter stopp. Prova tvångsstopp separat om agenten inte svarar inom åtta sekunder |
-| Frågor och beslut | Simulerade frågor, avslag med skäl och behörighet per tråd. Fönsterprovet i #4 godkänner en gång | Verkligt nekad filändring, tillståndets räckvidd och ändrad plan före körning |
-| Se vems tur det är | Trådlista och väntetid med provdata | Flera riktiga provtrådar samtidigt och Windows-avisering |
-| Fortsätta efter omstart | Proven i #3 och #4. `server/tests/recovery.rs` återläser provtext och bild från en kopierad, stängd databas | Öppen fråga, omstart av Windows, uppgradering och återställning av hela provmiljön |
-| Från fråga till pull request | Servern känner igen en PR-adress och status | Hela flödet i ett separat provrepo |
-| SSH | Riktig fjärragent genom provserver i #3 | Beslut, stopp och anslutningsavbrott från Windows-fönstret |
-| Diktering | Ingen sådan funktion i basen | Hela flödet |
+| Start a thread | Folder approval and replies in the browser test | Choose a folder and send through the installed window |
+| See what is happening | Tool steps and states with the fake agent | Ten cold and ten warm starts. Measure visible confirmation and first text separately, following the project plan |
+| Steer and stop | Queueing, steering, stopping and resuming in `server/tests/threads.rs` | Check the work itself after stopping. Test a forced stop separately if the agent does not respond within eight seconds |
+| Questions and decisions | Simulated questions, denials with a reason and permission per thread. The window test in #4 approves once | A file change that is actually denied, the scope of the permission and a changed plan before it runs |
+| See whose turn it is | Thread list and waiting time with sample data | Several real test threads at once and Windows notifications |
+| Continue after a restart | The tests in #3 and #4. `server/tests/recovery.rs` reads test text and an image back from a copied, closed database | An open question, a Windows restart, an upgrade and restoring the whole test environment |
+| From question to pull request | The server recognizes a PR address and its status | The whole flow in a separate test repo |
+| SSH | A real remote agent through a test server in #3 | Decisions, stopping and connection loss from the Windows window |
+| Dictation | No such feature at the base version | The whole flow |
 
-## Senare utkast som inte ingår i basen
+<a name="senare-utkast-som-inte-ingår-i-basen"></a>
 
-På `09c2ad22` kan en köad text försvinna om flytten i historiken avbryts mellan borttagning och insättning.
-Ett mottaget meddelande kan också fastna efter omstart. Se [arkitekturgranskningen](architecture-review.md), fynd 1 och 2.
-Kontrollera dessa fall igen på den version som ska användas för en hel arbetsdag.
+## Changes after the base version
 
-| Separat utkast | Vad som hör till det |
+At `09c2ad22`, queued text can disappear if its move in the history is interrupted between removal and insertion.
+A received message can also get stuck after a restart. See findings 1 and 2 in the [architecture review](architecture-review.md) (in Swedish).
+Check these cases again on the version you plan to use for a full working day.
+
+The pull requests below were closed when their changes were collected in [#22](https://github.com/KarlssonChristoffer/styr-next/pull/22). These historical results do not verify the combined version.
+
+| Original pull request | What it covers |
 |---|---|
-| [#6](https://github.com/KarlssonChristoffer/styr-next/pull/6) och [#13](https://github.com/KarlssonChristoffer/styr-next/pull/13) | Lästa svar i listan, visning av beslut och tangentfokus |
-| [#9](https://github.com/KarlssonChristoffer/styr-next/pull/9) | Webbläsarprov av Neka med kvarvarande utkast och Skicka med motivering |
-| [#10](https://github.com/KarlssonChristoffer/styr-next/pull/10) och [#14](https://github.com/KarlssonChristoffer/styr-next/pull/14) | Flytt av köade meddelanden vid skrivfel och återställning av meddelanden som fastnat i Skickar |
-| [#11](https://github.com/KarlssonChristoffer/styr-next/pull/11) och [#12](https://github.com/KarlssonChristoffer/styr-next/pull/12) | Prov av obesvarad fråga efter omstart och hantering av återtagna meddelanden när arbetet stannar |
+| [#6](https://github.com/KarlssonChristoffer/styr-next/pull/6) and [#13](https://github.com/KarlssonChristoffer/styr-next/pull/13) | Read replies in the list, display of decisions and keyboard focus |
+| [#9](https://github.com/KarlssonChristoffer/styr-next/pull/9) | Browser test of **Deny** keeping the draft and **Send** denying with a reason |
+| [#10](https://github.com/KarlssonChristoffer/styr-next/pull/10) and [#14](https://github.com/KarlssonChristoffer/styr-next/pull/14) | Moving queued messages when a write fails and recovering messages stuck in **Sending** |
+| [#11](https://github.com/KarlssonChristoffer/styr-next/pull/11) and [#12](https://github.com/KarlssonChristoffer/styr-next/pull/12) | Test of an unanswered question after a restart and handling of messages taken back when work stops |
 
-## Prova på Windows utan att röra riktiga jobb
+<a name="prova-på-windows-utan-att-röra-riktiga-jobb"></a>
 
-### Förbered en separat provmiljö
+## Test on Windows without touching real work
 
-Använd en redan godkänd **virtuell Windows-dator** som bara används för prov. Där ska det finnas en granskad provversion
-med känt commit-id, en egen Windows-profil och inga verkliga jobb, delade arbetsmappar eller ordinarie Styr-data.
-Saknas den miljön, markera stegen som **inte provade**. Installera eller uppgradera inget för att följa denna sida.
+<a name="förbered-en-separat-provmiljö"></a>
 
-- Använd en ny tom Git-mapp med en tom startcommit, utan koppling till något riktigt projekt.
-  Välj en annan tom mapp för varje fristående prov. Fortsätt i samma mapp och tråd när du provar minne.
-- Be provansvarig bekräfta att den lokala lyssnaren är godkänd. Starta bara provversionen med `STYR_HOME` satt till
-  en ny privat datamapp utanför projektet och `STYR_PORT` satt till `0` så att Windows väljer en ledig port på `127.0.0.1`.
-  Använd samma datamapp vid återstart, även efter omstart av provdatorn. Variablerna ska bara gälla provprocessen.
-  `STYR_HOME` skiljer serverdata åt. Fönstrets utkast och agentens inloggning behöver också den separata profilen.
-- Riktiga prov använder Claude-planen och kräver godkänd inloggning i provmiljön. Kopiera inga nycklar eller profiler.
-  Med `STYR_CLAUDE` satt till en låtsasagent är SSH spärrat. Räkna då bara simulerade resultat.
-- Avbryt vid fel dator, oväntade trådar eller åtkomst utanför provmappen. Ändra inga nätverksinställningar.
-  Använd varken installationsprogrammet eller ett generellt avslutningskommando. När fönstret stängs fortsätter servern.
+### Prepare a separate test environment
 
-### A. Kontrollera vem som bestämmer
+Use an already approved **virtual Windows machine** reserved for testing. It must have a reviewed test version
+with a known commit ID, its own Windows profile and no real work, shared work folders or regular Styr data.
+If you do not have that environment, mark the steps **not tested**. Do not install or upgrade anything to follow this page.
 
-Välj **Fråga först** och **I mappen**. Om en regel redan tillåter en åtgärd och frågan uteblir är beslutet **inte provat**.
-Ändra inga behörighetsregler för att få fram en fråga.
+- Use a new empty Git folder with an empty initial commit and no connection to a real project.
+  Choose another empty folder for each independent test. Stay in the same folder and thread when testing memory.
+- Ask the person responsible for the test to confirm that the local listener is approved. Start only the test version, with `STYR_HOME` set to
+  a new private data folder outside the project and `STYR_PORT` set to `0` so that Windows picks a free port on `127.0.0.1`.
+  Use the same data folder when restarting, including after restarting the test machine. The variables must apply only to the test process.
+  `STYR_HOME` separates server data. The window’s drafts and the agent’s sign-in also need the separate profile.
+- Real tests use the Claude plan and need an approved sign-in in the test environment. Do not copy any keys or profiles.
+  Setting `STYR_CLAUDE` to a fake agent blocks SSH. Count those results only as simulated.
+- Stop if you see the wrong machine, unexpected threads or access outside the test folder. Do not change any network settings.
+  Do not use the installer or a general quit command. The server keeps running when you close the window.
 
-| Steg | Gör | Godkänt när |
+<a name="a-kontrollera-vem-som-bestämmer"></a>
+
+### A. Check who decides
+
+Select **Ask first** and **In this folder**. If an existing rule already allows an action and no question appears, the decision is **not tested**.
+Do not change any permission rules to make a question appear.
+
+If the agent asks to run a command, the **Deny** button reads **Deny command**.
+
+| Step | Do this | Passes when |
 |---|---|---|
-| A1 | Välj en ännu inte godkänd provmapp i **Ny tråd**. | Det går att skicka först efter att du godkänt rätt mapp. |
-| A2 | Be om enbart filen `nej.txt` och välj **Neka**. | Tråden visar avslaget och Utforskaren visar att filen saknas. |
-| A3 | Be om `ja1.txt`, välj **Tillåt en gång** och be sedan om `ja2.txt` på samma sätt. | Första filen skapas och den andra kräver ett nytt beslut. |
-| A4 | Om en föreslagen regel gäller bara provfilerna, välj **Tillåt i hela tråden**. Prova en till matchande fil och därefter en ny tråd. | Regeln gäller bara i första tråden. Den nya tråden frågar igen. Neka där. |
-| A5 | Välj **Planera först** i en ny tråd. Be om en provfil, invänd mot namnet och godkänn först den ändrade planen. | Inget skapas före **Kör planen** och bara det nya namnet används. |
+| A1 | Choose a test folder you have not yet approved in **New thread**. | You can send only after selecting **Yes, trust this folder** for the correct folder. |
+| A2 | Ask for only the file `nej.txt` and select **Deny**. | The thread shows the denial and File Explorer shows that the file does not exist. |
+| A3 | Ask for `ja1.txt`, select **Allow once**, then ask for `ja2.txt` in the same way. | The first file is created and the second needs a new decision. |
+| A4 | If a suggested rule covers only the test files, select **Allow in this thread**. Try one more matching file, then a new thread. | The rule applies only in the first thread. The new thread asks again. Deny it there. |
+| A5 | Select **Plan first** in a new thread. Ask for a test file, object to its name in the message box and approve only the changed plan. | Nothing is created before you select **Run plan**, and only the new name is used. |
 
-### B. Styr, stoppa och fortsätt
+<a name="b-styr-stoppa-och-fortsätt"></a>
 
-Be agenten köra ett enda förgrundskommando som skriver ett klockslag per sekund i en ny provfil i högst 90 sekunder.
-Kontrollera sökväg och tidsgräns innan du tillåter det en gång. Använd olika filnamn och låt varje körning ta slut före nästa.
+### B. Steer, stop and continue
 
-1. Skicka *Svara också med päron* medan filen växer. Kontrollera att tillägget köas, arbetet fortsätter och svaret innehåller ordet.
-2. Vid nästa körning, välj **Stoppa agenten** efter tio sekunder. Kontrollera både **Du stoppade** och att filen slutar växa
-   före tidsgränsen. Fråga i samma tråd vad agenten gjorde.
-3. Be agenten minnas *fikonbro*. Starta en ny körning, stäng bara provfönstret och öppna det igen efter tio sekunder.
-   Filen ska ha vuxit medan fönstret var stängt. Tråden ska finnas en gång.
-4. När provet är avslutat, starta om enbart den virtuella provdatorn. Öppna med samma provdata och fråga efter ordet.
-   Kontrollera att agenten svarar *fikonbro* och att historiken finns kvar.
-5. Be om en ny fil `sen.txt`. Med frågan obesvarad, starta om enbart provdatorn igen.
-   Det gamla beslutet ska vara stängt, filen saknas och tråden visa att arbetet avbröts.
-   Detta provar omstart med en fråga öppen. Prova återställning från säkerhetskopia separat på kopierade provdata.
+Ask the agent to run a single foreground command that writes one timestamp per second to a new test file for at most 90 seconds.
+Check the path and time limit before allowing it once. Use different file names and let each run finish before the next.
 
-### C. SSH och leverans
+1. Send *Svara också med päron* (“Also reply with päron”) while the file grows. Check that the message is queued, work continues and the reply contains the word *päron*.
+2. During the next run, select **Stop agent** after ten seconds. Check both that **You stopped the agent** appears and that the file stops growing
+   before the time limit. Ask in the same thread what the agent did.
+3. Ask the agent to remember *fikonbro*. Start a new run, close only the test window and reopen it after ten seconds.
+   The file must have grown while the window was closed. The thread must appear once.
+4. When the run has finished, restart only the virtual test machine. Open Styr with the same test data and ask for the word.
+   Check that the agent replies *fikonbro* and that the history is still there.
+5. Ask for a new file, `sen.txt`. Leave the question unanswered and restart only the test machine again.
+   The old decision must be closed, the file must not exist and the thread must show that work was interrupted.
+   This tests a restart with an open question. Test restoring from a backup separately on copied test data.
 
-- Använd bara en i förväg godkänd, isolerad SSH-provmiljö och en tom provmapp.
-  Använd bara den läsande kontrollen av startvägen i [SSH-guiden](STYR-SSH.md). Byt först ut `workshop` mot den godkända provmiljöns SSH-namn.
-  Hoppa över installation och inloggningsändringar. Använd aldrig administratörskonto eller tincan direkt.
-  Låt agenten visa datornamn, `pwd` och gren. Kontrollera adressen, upprepa A2 och B2 och granska filerna på fjärrsidan.
-  Prova minnesordet efter en omstart av den lokala provdatorn.
-- För avbrottsprovet behövs en provmiljö som kan bryta **enbart provets SSH-anslutning**. Saknas den, hoppa över steget.
-  Låt nätet och alla andra anslutningar vara. Kontrollera att inget försök startar automatiskt och att arbetet inte flyttar till datorn.
-  Öppna **Visa felet** om sammanfattningen bara säger att Claude Code stängdes. Kontrollera på fjärrsidan om jobbet fortsätter innan du skickar igen.
-- Gå tillbaka till en lokal Git-mapp på Windows för PR-provet. **Egen kopia** finns bara lokalt.
-  Prova hela vägen till ett PR-utkast bara med uttryckligt tillstånd i ett separat privat provrepo utan driftsättning eller koppling till verkliga tjänster.
-  Välj **Egen kopia**. Kontrollera att utkastet visar rätt gren och ändring och att Styr visar rätt nummer och teststatus. Gör ingen merge.
+<a name="c-ssh-och-leverans"></a>
 
-Anteckna steg, commit, miljö, **godkänt**, **underkänt** eller **inte provat** och vad du såg. Ta aldrig med nycklar,
-privata samtal eller hela loggar. Avsluta bara provmiljön när inga provjobb återstår.
+### C. SSH and delivery
+
+- Use only an isolated SSH test environment approved in advance and an empty test folder.
+  Use only the read-only startup check in the [SSH guide](STYR-SSH.md#kontrollera-startvägen-i-workshop). First replace `workshop` with the SSH name of the approved test environment.
+  Skip installation and sign-in changes. Never use an administrator account or tincan directly.
+  Ask the agent to show the machine name, `pwd` and branch. Check the address, repeat A2 and B2, and inspect the files on the remote side.
+  Test the memory word after restarting the local test machine.
+- The connection loss test needs an environment that can cut **only the test’s SSH connection**. If you do not have one, skip this step.
+  Leave the network and all other connections alone. Check that no new attempt starts automatically and that the work does not move to your computer.
+  Open **Show error** if the summary says only that Claude Code closed. Check on the remote side whether the job is still running before you send again.
+- Return to a local Git folder on Windows for the PR test. **Separate copy** is available only for local folders.
+  Test the whole path to a draft PR only with explicit permission, in a separate private test repo with no deployment or connection to real services.
+  Select **Separate copy**. Check that the draft shows the correct branch and change and that Styr shows the correct number and test status. Do not merge.
+
+Record the step, commit, environment, **passed**, **failed** or **not tested**, and what you saw. Never include keys,
+private conversations or full logs. Shut down the test environment only when no test jobs remain.
