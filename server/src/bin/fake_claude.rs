@@ -30,6 +30,7 @@ struct Fake {
 }
 
 /// Set when the agent no longer reads what it is sent, until a file named `go` is in its folder.
+/// The answers it reads after that are listed in a file named `answered`.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 struct Interrupted;
@@ -319,7 +320,13 @@ fn main() {
     let (tx, input) = channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            if tx.send(serde_json::from_str(&line).unwrap_or(Value::Null)).is_err() {
+            let read: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            if BUSY.load(Ordering::Relaxed) && read["type"] == "control_response" {
+                // What got through to it, whatever it then does with it.
+                let mut file = std::fs::File::options().create(true).append(true).open("answered").expect("a file");
+                writeln!(file, "{}", read["response"]["response"]["behavior"]).expect("a line");
+            }
+            if tx.send(read).is_err() {
                 return;
             }
             let since = std::time::Instant::now();

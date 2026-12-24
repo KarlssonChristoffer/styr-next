@@ -1,6 +1,6 @@
 //! Runs the threads. One lock per thread: everything that changes a thread happens under it, is saved, and goes to the
 //! window as a numbered message, so a window that missed one notices and reads the thread again.
-use crate::claude::{self, Out, Proc, Start};
+use crate::claude::{self, Answer, Out, Proc, Stage, Start};
 use crate::model::{Activity, Body, Image, Item, State, Thread, clip, clip_str, last_question, now, title_of};
 use crate::store::Store;
 use crate::trust;
@@ -41,7 +41,7 @@ pub struct Live {
     /// Open item IDs by engine request ID. Only Styr decision IDs go to windows.
     asks: HashMap<String, i64>,
     /// Those of them with an answer on its way to the engine.
-    answering: HashSet<i64>,
+    answering: HashMap<i64, Arc<Answer>>,
     /// Messages the engine has not finished with, by uuid.
     sent: HashMap<String, i64>,
     /// Do not forward these to a replacement engine. Only withdraw can delete them.
@@ -89,6 +89,18 @@ impl Live {
         }).min()
     }
 
+    /// Takes back every answer the engine has not got yet. One already whole in its input is left to `settle`.
+    /// True when the engine has the beginning of one, so nothing more can be said to it.
+    fn take_back_answers(&mut self) -> bool {
+        let mut torn = false;
+        self.answering.retain(|_, answer| {
+            let was = answer.take_back();
+            torn |= was == Stage::Begun;
+            was == Stage::Written
+        });
+        torn
+    }
+
     fn new(thread: Thread) -> Self {
         Self {
             thread,
@@ -99,7 +111,7 @@ impl Live {
             writing: None,
             tools: HashMap::new(),
             asks: HashMap::new(),
-            answering: HashSet::new(),
+            answering: HashMap::new(),
             sent: HashMap::new(),
             withdrawn: HashSet::new(),
             background: HashSet::new(),
@@ -635,8 +647,9 @@ impl Threads {
         let live = self.get(id)?;
         let mut live = live.lock().await;
         if live.turn.is_none() && !live.asks.is_empty() {
-            if live.asks.values().any(|item| live.answering.contains(item)) {
-                // An answer is stuck on its way and could still arrive after a no. Only ending the engine stops it.
+            if live.asks.values().any(|item| live.answering.contains_key(item)) {
+                // An answer is stuck on its way and could still arrive after a no. Ending the engine takes a moment, in which
+                // it could read again.
                 self.drop_engine(&mut live);
                 self.end_turn(&mut live, "stopped", None);
                 return Ok(());
@@ -653,6 +666,12 @@ impl Threads {
         live.stopping = true;
         live.stops += 1;
         live.read_now = read && !live.sent.is_empty();
+        // The engine reads in order, so a yes still in line would run before it hears the stop.
+        if live.take_back_answers() {
+            let waiting = self.replace_engine(&mut live);
+            tokio::spawn(self.clone().read_next(id.into(), waiting));
+            return Ok(());
+        }
         let (run, stop) = (live.run, live.stops);
         for (uuid, item) in &live.sent {
             let waits = !matches!(live.open.get(item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
@@ -672,28 +691,38 @@ impl Threads {
             if live.run != run || live.stops != stop || !live.stopping {
                 return;
             }
-            // It did not stop by itself. What the user wanted read goes to the next engine instead.
-            let read = live.read_now;
-            // Except what is being taken back. Chosen before the turn ends, which forgets that and lets `withdraw` finish.
-            let kept = live.sent.iter().filter(|(uuid, _)| !live.withdrawn.contains(*uuid));
-            let mut waiting: Vec<_> = kept.map(|(uuid, item)| (*item, uuid.clone())).collect();
-            waiting.sort_unstable();
-            hub.drop_engine(&mut live);
-            hub.end_turn(&mut live, "stopped", None);
+            // It did not stop by itself.
+            let waiting = hub.replace_engine(&mut live);
             drop(live);
-            for (_, uuid) in waiting.into_iter().filter(|_| read) {
-                // Those it did read are not found, and stay as they are.
-                hub.again(&id, &uuid).await.ok();
-            }
+            hub.read_next(id, waiting).await;
         });
         Ok(())
+    }
+
+    /// Ends an engine that cannot be stopped, and its turn. Returns what the user wanted read, for the next engine.
+    fn replace_engine(self: &Arc<Self>, live: &mut Live) -> Vec<String> {
+        let read = live.read_now;
+        // Except what is being taken back. Chosen before the turn ends, which forgets that and lets `withdraw` finish.
+        let kept = live.sent.iter().filter(|(uuid, _)| read && !live.withdrawn.contains(*uuid));
+        let mut waiting: Vec<_> = kept.map(|(uuid, item)| (*item, uuid.clone())).collect();
+        waiting.sort_unstable();
+        self.drop_engine(live);
+        self.end_turn(live, "stopped", None);
+        waiting.into_iter().map(|(_, uuid)| uuid).collect()
+    }
+
+    async fn read_next(self: Arc<Self>, id: String, waiting: Vec<String>) {
+        for uuid in waiting {
+            // Those it did read are not found, and stay as they are.
+            self.again(&id, &uuid).await.ok();
+        }
     }
 
     /// Says no to every open question, so nothing waits for an answer that will not come. `how` is `stopped` when the
     /// user stopped it, `gone` when the engine went away. An answer already on its way to a running engine is left to `settle`.
     fn refuse_asks(&self, live: &mut Live, how: &str) {
         for (request, item) in std::mem::take(&mut live.asks) {
-            if live.proc.is_some() && live.answering.contains(&item) {
+            if live.proc.is_some() && live.answering.contains_key(&item) {
                 live.asks.insert(request, item);
                 continue;
             }
@@ -708,6 +737,8 @@ impl Threads {
 
     /// Ends the engine now. What it still says is ignored.
     fn drop_engine(&self, live: &mut Live) {
+        // Retire queued decisions before the writer can resume while the process exits.
+        live.take_back_answers();
         if let Some(proc) = live.proc.take() {
             proc.kill();
         }
@@ -731,7 +762,7 @@ impl Threads {
             // The stop went out first, so a yes would be kept for something that never ran. The end of the stop closes it.
             bail!("The agent is stopping. It no longer takes an answer.");
         }
-        if live.answering.contains(&item_id) {
+        if live.answering.contains_key(&item_id) {
             bail!("Another answer is already on its way to the agent.");
         }
         let Some(mut chosen) = live.open.get(&item_id).cloned() else { bail!("This question is closed.") };
@@ -758,8 +789,8 @@ impl Threads {
         *answer = Some(given.clone());
         // Saved as chosen but still open: whatever happens next, a restart never finds a success that nobody confirmed.
         self.store.save_item(&chosen).context("Styr could not save your answer, so the agent has not got it. Try again.")?;
-        let receipt = proc.deliver(claude::answer(&engine_id, response));
-        live.answering.insert(item_id);
+        let (answer, receipt) = proc.deliver(claude::answer(&engine_id, response));
+        live.answering.insert(item_id, answer);
         // On its own, so a window that goes away cannot leave the question half answered.
         tokio::spawn(self.clone().settle(live, engine_id, item_id, status, given, receipt))
             .await
@@ -777,6 +808,7 @@ impl Threads {
         mut receipt: oneshot::Receiver<()>,
     ) -> Result<()> {
         let run = live.run;
+        let mine = live.answering.get(&item).cloned();
         let arrived = match tokio::time::timeout(ANSWER_HOLD, &mut receipt).await {
             Ok(receipt) => receipt.is_ok(),
             Err(_) => {
@@ -788,6 +820,10 @@ impl Threads {
                 arrived
             }
         };
+        if !live.answering.get(&item).zip(mine.as_ref()).is_some_and(|(now, mine)| Arc::ptr_eq(now, mine)) {
+            // A stop took it back, and the end of that stop closes the question.
+            bail!("The agent was stopped before it got your answer.");
+        }
         live.answering.remove(&item);
         if live.asks.get(&engine_id) != Some(&item) {
             bail!("The question closed before your answer counted.");
@@ -1270,7 +1306,7 @@ impl Threads {
         let Some(request) = m["request_id"].as_str() else { return };
         // An answer to this engine ID could now apply to either command. Retire the first
         // decision and refuse the ambiguous request without offering a second approval.
-        if live.asks.get(request).is_some_and(|item| live.answering.contains(item)) {
+        if live.asks.get(request).is_some_and(|item| live.answering.contains_key(item)) {
             // An answer is stuck on its way and could be read as meant for the new one. Only ending the engine stops it.
             self.drop_engine(live);
             let why = "The agent reused the ID of a question while your answer was on its way. Styr ended it so the answer cannot approve something else.";
@@ -1886,8 +1922,10 @@ mod tests {
         live.turn = Some(now());
         hub.on_ask(&mut live, &ask("first"));
         let first = live.asks["shared"];
-        live.answering.insert(first);
+        let answer = Arc::new(Answer::waiting());
+        live.answering.insert(first, answer.clone());
         hub.on_ask(&mut live, &ask("second"));
+        assert_eq!(answer.take_back(), Stage::TakenBack);
         assert_eq!((live.run, live.thread.state), (0, State::Failed), "nothing more is heard from or sent to it");
         assert!(live.asks.is_empty() && live.open.is_empty() && live.thread.wants.is_none());
         let asks: Vec<String> = hub

@@ -3,8 +3,11 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::sync::{Arc, Mutex};
+use std::task::{Poll, ready};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -30,24 +33,65 @@ pub enum Out {
     Gone(Option<i32>, String),
 }
 
+/// How far an answer has come on its way to the engine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stage {
+    Waiting,
+    /// The operating system has some of it, but not known to be all.
+    Begun,
+    Written,
+    TakenBack,
+}
+
+/// An answer on its way to the engine. The thread and the writer share it, and its lock decides which of them was first.
+pub struct Answer(Mutex<Stage>);
+
+impl Answer {
+    pub(crate) fn waiting() -> Self {
+        Self(Mutex::new(Stage::Waiting))
+    }
+
+    fn stage(&self) -> std::sync::MutexGuard<'_, Stage> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// From now on no more of it is written, unless all of it already was. Says how far it had come. After `Begun` the
+    /// engine's input ends in half a line, so nothing more can be said to it.
+    pub fn take_back(&self) -> Stage {
+        let mut stage = self.stage();
+        let was = *stage;
+        if was != Stage::Written {
+            *stage = Stage::TakenBack;
+        }
+        was
+    }
+}
+
+struct Outgoing {
+    message: Value,
+    answer: Option<(Arc<Answer>, oneshot::Sender<()>)>,
+}
+
 /// A running Claude Code. Dropping it closes its input, which ends it.
 pub struct Proc {
     pub pid: Option<u32>,
-    input: mpsc::UnboundedSender<(Value, Option<oneshot::Sender<()>>)>,
+    input: mpsc::UnboundedSender<Outgoing>,
 }
 
 impl Proc {
     pub fn send(&self, message: Value) {
         // A closed channel means it just ended; `Out::Gone` is on its way and says so.
-        self.input.send((message, None)).ok();
+        self.input.send(Outgoing { message, answer: None }).ok();
     }
 
-    /// Sends something that must not be told as sent when it was not. An error means that the engine ended or closed its
-    /// input first. A receipt means that the whole message is in its input, not that it has read it.
-    pub fn deliver(&self, message: Value) -> oneshot::Receiver<()> {
+    /// Sends an answer, which must not be told as sent when it was not and can be taken back until it is. An error means
+    /// that it was taken back, or that the engine ended or closed its input first. A receipt means that the whole message is
+    /// in its input, not that it has read it.
+    pub fn deliver(&self, message: Value) -> (Arc<Answer>, oneshot::Receiver<()>) {
         let (written, receipt) = oneshot::channel();
-        self.input.send((message, Some(written))).ok();
-        receipt
+        let answer = Arc::new(Answer::waiting());
+        self.input.send(Outgoing { message, answer: Some((answer.clone(), written)) }).ok();
+        (answer, receipt)
     }
 
     /// Ends it and everything it started.
@@ -137,7 +181,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
         if via_ssh { "SSH could not start. Check that OpenSSH is installed on this computer." } else { "Claude Code could not start." };
     let mut child = Command::from(cmd).spawn().context(failure)?;
     let pid = child.id();
-    let mut stdin = child.stdin.take().context("no stdin")?;
+    let stdin = child.stdin.take().context("no stdin")?;
     let stdout = child.stdout.take().context("no stdout")?;
     let stderr = child.stderr.take().context("no stderr")?;
 
@@ -148,23 +192,12 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
         ending.send_replace(true);
         code
     });
-    let (input, mut queue) = mpsc::unbounded_channel::<(Value, Option<oneshot::Sender<()>>)>();
+    let (input, queue) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        while let Some((message, written)) = queue.recv().await {
-            let line = format!("{message}\n");
-            let write = async { stdin.write_all(line.as_bytes()).await.is_ok() && stdin.flush().await.is_ok() };
-            let whole = tokio::select! {
-                biased;
-                _ = ended.wait_for(|ended| *ended) => false,
-                whole = write => whole,
-            };
-            if !whole {
-                // Letting go of the queue tells everyone who waits for a receipt.
-                break;
-            }
-            if let Some(written) = written {
-                written.send(()).ok();
-            }
+        tokio::select! {
+            biased;
+            _ = ended.wait_for(|ended| *ended) => {}
+            () = write_all(stdin, queue) => {}
         }
     });
     let errors = tokio::spawn(async move {
@@ -199,6 +232,63 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
     let proc = Proc { pid, input };
     proc.send(control("init", json!({ "subtype": "initialize" })));
     Ok(proc)
+}
+
+/// Writes what is sent to the engine until its input breaks. Letting go of the queue then tells everyone who waits for a
+/// receipt.
+async fn write_all(mut stdin: impl AsyncWrite + Unpin, mut queue: mpsc::UnboundedReceiver<Outgoing>) {
+    while let Some(Outgoing { message, answer }) = queue.recv().await {
+        let line = format!("{message}\n");
+        let whole = match answer {
+            None => stdin.write_all(line.as_bytes()).await.is_ok() && stdin.flush().await.is_ok(),
+            Some((answer, written)) => match write_answer(&mut stdin, line.as_bytes(), &answer).await {
+                Stage::Written => {
+                    written.send(()).ok();
+                    true
+                }
+                Stage::TakenBack => true,
+                Stage::Waiting | Stage::Begun => false,
+            },
+        };
+        if !whole {
+            break;
+        }
+    }
+}
+
+/// Writes an answer unless it is taken back first: `Written`, `TakenBack` before any of it was written, or `Begun` when it
+/// broke off. Each step is taken under the answer's lock, so nothing is written once `take_back` has returned.
+///
+/// The end of the line waits until the rest is in the engine's input. Windows writes on its own once it has been handed
+/// something, and that cannot be undone. Without its last brace, what it was handed is never a whole answer.
+async fn write_answer(stdin: &mut (impl AsyncWrite + Unpin), line: &[u8], answer: &Answer) -> Stage {
+    let (body, end) = line.split_at(line.len() - 2);
+    let mut begun = false;
+    for (mut left, last) in [(body, false), (end, true)] {
+        let step = std::future::poll_fn(|cx| {
+            let mut stage = answer.stage();
+            if *stage == Stage::TakenBack {
+                return Poll::Ready(false);
+            }
+            while !left.is_empty() {
+                match ready!(Pin::new(&mut *stdin).poll_write(cx, left)) {
+                    Ok(n) if n > 0 => left = &left[n..],
+                    _ => return Poll::Ready(false),
+                }
+                begun = true;
+                *stage = Stage::Begun;
+            }
+            let flushed = ready!(Pin::new(&mut *stdin).poll_flush(cx)).is_ok();
+            if flushed && last {
+                *stage = Stage::Written;
+            }
+            Poll::Ready(flushed)
+        });
+        if !step.await {
+            return if !begun && *answer.stage() == Stage::TakenBack { Stage::TakenBack } else { Stage::Begun };
+        }
+    }
+    Stage::Written
 }
 
 pub fn control(id: &str, request: Value) -> Value {
@@ -239,6 +329,100 @@ pub fn for_this_thread(suggestions: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An engine whose input holds `room` bytes, sent a yes and then a stop.
+    async fn answered(room: impl Fn(usize) -> usize) -> (Arc<Answer>, oneshot::Receiver<()>, tokio::io::DuplexStream) {
+        let yes = answer("ask", json!({ "behavior": "allow" }));
+        let length = yes.to_string().len() + 1;
+        let (stdin, engine) = tokio::io::duplex(room(length));
+        let (input, queue) = mpsc::unbounded_channel();
+        let proc = Proc { pid: None, input };
+        let (answer, receipt) = proc.deliver(yes);
+        proc.send(control("stop", json!({ "subtype": "interrupt" })));
+        tokio::spawn(write_all(stdin, queue));
+        (answer, receipt, engine)
+    }
+
+    async fn heard(mut engine: tokio::io::DuplexStream) -> String {
+        let mut said = String::new();
+        let all = tokio::io::AsyncReadExt::read_to_string(&mut engine, &mut said);
+        tokio::time::timeout(std::time::Duration::from_secs(10), all).await.expect("the input closes").expect("text");
+        said
+    }
+
+    /// Lets the writer come as far as it can. The runtime has one thread, and the writer never waits for anything but room.
+    async fn as_far_as_it_gets() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn half_an_answer_taken_back_is_never_a_whole_one() {
+        // From one byte, to all but the line feed.
+        for left_out in [None, Some(3), Some(2), Some(1)] {
+            let (answer, receipt, engine) = answered(|length| left_out.map_or(1, |n| length - n)).await;
+            as_far_as_it_gets().await;
+            assert_eq!(answer.take_back(), Stage::Begun);
+            let said = heard(engine).await;
+            assert!(!said.is_empty() && !said.contains("interrupt"), "nothing follows half a line");
+            if left_out != Some(1) {
+                assert!(serde_json::from_str::<Value>(&said).is_err(), "even at the end of the input: {said}");
+            }
+            assert!(receipt.await.is_err());
+        }
+    }
+
+    /// A pipe as on Windows: it takes whatever it is handed at once, writes it on its own and cannot be told to stop.
+    struct Handed(Vec<u8>);
+
+    impl AsyncWrite for Handed {
+        fn poll_write(mut self: Pin<&mut Self>, _: &mut std::task::Context<'_>, more: &[u8]) -> Poll<std::io::Result<usize>> {
+            self.0.extend_from_slice(more);
+            Poll::Ready(Ok(more.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn what_windows_was_handed_of_an_answer_is_never_a_whole_one() {
+        let line = format!("{}\n", answer("ask", json!({ "behavior": "allow" })));
+        let (mut pipe, answer) = (Handed(vec![]), Answer::waiting());
+        {
+            let mut writing = std::pin::pin!(write_answer(&mut pipe, line.as_bytes(), &answer));
+            assert!(futures::poll!(&mut writing).is_pending());
+            assert_eq!(answer.take_back(), Stage::Begun);
+            assert_eq!(futures::poll!(&mut writing), Poll::Ready(Stage::Begun));
+        }
+        assert!(!pipe.0.is_empty() && serde_json::from_slice::<Value>(&pipe.0).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_answer_taken_back_in_line_is_skipped_and_the_rest_is_said() {
+        let (answer, receipt, engine) = answered(|_| 1).await;
+        // The writer has not run yet.
+        assert_eq!(answer.take_back(), Stage::Waiting);
+        let said = heard(engine).await;
+        assert_eq!(said.lines().count(), 1);
+        assert!(said.contains("interrupt"));
+        assert!(receipt.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_written_answer_cannot_be_taken_back() {
+        let (answer, receipt, engine) = answered(|length| length).await;
+        as_far_as_it_gets().await;
+        assert_eq!(answer.take_back(), Stage::Written);
+        assert!(receipt.await.is_ok());
+        let said = heard(engine).await;
+        assert_eq!(said.lines().count(), 2);
+        assert!(said.contains("allow"));
+    }
 
     #[test]
     fn window_context_is_appended_on_start_and_resume() -> Result<()> {
