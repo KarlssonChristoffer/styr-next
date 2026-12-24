@@ -154,7 +154,7 @@
 <style>
   @media (max-width: 960px) { nav { width: 232px !important; } }
   .edge { position: absolute; top: 0; bottom: 0; right: -3px; z-index: 5; width: 6px; cursor: col-resize; touch-action: none; }
-  .edge:hover, .edge:active { background: rgb(119 186 255 / 25%); }
+  .edge:hover, .edge:active { background: color-mix(in srgb, var(--accent) 25%, transparent); }
   nav { container-type: inline-size; width: clamp(320px, 24vw, 440px); position: relative; display: flex; flex-direction: column; flex: none; padding: 0 12px; background: var(--side); border-right: 1px solid var(--line); }
   .bar, strong, .new { display: flex; align-items: center; }
   .bar { justify-content: space-between; padding: 12px 4px 12px 10px; }

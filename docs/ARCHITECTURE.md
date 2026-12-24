@@ -372,6 +372,17 @@ Every browser test reads ENGINE itself: firefox, chrome or webkit, or unset for 
 
 A new browser test or recovery mode must be added to the list in tools/browser-matrix.cjs, or to `leftOut` there with a reason. Left out are the two measurements, which need the computer to themselves, `--withdrawn-id`, which passes only against an old server, and the check of a preview that is being served. `node --test tools/browser-matrix.test.cjs` checks this and runs the command in a made-up checkout with a missing browser, crashes, a test that stalls, one that ends halfway, failed builds and Ctrl+C. The window job runs it without browsers.
 
+### Changing the window with live examples
+<!-- covers: tools/gui.mjs, tools/gui/, server/src/bin/fake_claude.rs, tools/preview/demo.js -->
+
+`node tools/gui.mjs` serves app/ through Vite together with private servers and the fake agent. See [GUI.md](GUI.md) for how it is used. Each worktree has its own port, key and data under `.styr/gui`. Server ports come from the system. Built servers are shared by the worktrees of a clone in `<git dir>/styr-gui`, under a hash of server/ and the Cargo files, so only changed server code is built. The real token and origin rules apply: each server accepts one origin, the exact address of its page. The page's own calls need another key, that exact Host and Origin. Neither key is in the page or sent anywhere else. On start it stops a server left by a crash with that server's own token, never by process ID.
+
+The examples are real threads. tools/gui/scenes.mjs sends each message to a real server, and `FAKE_SCENES` tells the fake agent what to answer with. Longer conversations are read from tools/preview/demo.js, so they exist once. "Not sent" uses the window's own outbox, and "No connection" stops a real server. Add a state there, never as a drawing. The plugin is only given to Vite by tools/gui/, so vite.config.ts and the shipped window know nothing of it, which tools/gui/gui.test.mjs checks in a real build.
+
+Vite and Svelte swap a saved component in place. A change to App.svelte beyond its style starts the page again, since it owns the connection, and so does a module such as words.ts. tools/gui/inside.js then restores thread, place, draft and cursor. It also plays light and dark by rewriting the media rules, since Chrome does not pass a frame's colour scheme on. Run `node --test tools/gui/reload.test.mjs` after a change to this or to Vite and Svelte. It prints the time from saved to visible.
+
+`node tools/gui.mjs check --before <commit>` runs the window's checks, builds it, tries the behaviour in tools/gui/behaviour.mjs against the server's own answers and `FAKE_RECEIPTS`, and photographs every example before and after. The names of the controls it uses are in one place there. It needs Playwright on NODE_PATH and Chrome or Edge. `--all` adds the browser matrix above, in Chrome. A picture that differs is not a failure. Someone has to look. Windows has not been tried yet.
+
 ### Five browser probes without a listener
 
 <!-- covers: tools/browser-probes.sh, tools/browser-probes.test.sh, tools/probe-timeout.py, tests/ -->

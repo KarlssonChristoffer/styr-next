@@ -51,13 +51,13 @@
   .reply :global(:is(ul, ol)) { padding-left: 24px; }
   .reply :global(li + li) { margin-top: 4px; }
   .reply :global(li::marker) { color: var(--muted); }
-  .reply :global(a) { color: var(--accent); text-underline-offset: 3px; text-decoration-color: rgb(119 186 255 / 40%); }
+  .reply :global(a) { color: var(--accent); text-underline-offset: 3px; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); }
   .reply :global(a) { unicode-bidi: isolate; }
   /* Where a link leads, when its text says something else, and for whoever comes to it with the keyboard. */
   .reply :global(a[data-to])::after, .reply :global(a:focus-visible:not([data-to]))::after { content: " (" attr(data-to) ")"; unicode-bidi: isolate; color: var(--muted); font-size: 0.87em; }
   .reply :global(a:focus-visible:not([data-to]))::after { content: " (" attr(title) ")"; }
   .reply :global(a:not([href], .named)) { color: inherit; text-decoration: none; }
-  .reply :global(.named) { color: var(--accent); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: rgb(119 186 255 / 40%); }
+  .reply :global(.named) { color: var(--accent); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); }
   .reply :global(:is(a, .named):hover) { text-decoration-color: currentcolor; }
   .reply :global(.named code) { color: inherit; }
   .reply :global(strong) { font-weight: 600; }

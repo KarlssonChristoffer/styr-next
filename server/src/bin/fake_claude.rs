@@ -14,6 +14,7 @@
 //! "gräns" ends the turn on the plan's limit, which opens again in two minutes. While a file named `limit` is in its folder, every turn
 //! ends that way. The file has the `rate_limit_info` to tell, or `null` to tell nothing. With `isUsingOverage` in it the turn goes on until
 //! it is stopped, and with any status but "rejected" the turn goes on as usual.
+//! `FAKE_SCENES` names a file with whole examples, for `tools/gui.mjs`; see `Fake::play`.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -52,6 +53,8 @@ struct Fake {
     n: u32,
     /// Slows everything down to a human pace, for looking at the window.
     pace: u64,
+    /// Why the example being played ends in an error.
+    error: Option<String>,
     /// Queues messages but hears neither an interrupt nor a cancel, so only a kill ends it.
     deaf: bool,
     /// This turn ends on the plan's limit.
@@ -71,7 +74,11 @@ type Step<T = ()> = Result<T, Interrupted>;
 impl Fake {
     /// Waits, and meanwhile takes in what comes: a message queues, an interrupt stops.
     fn wait(&mut self, ms: u64) -> Step {
-        let end = std::time::Instant::now() + Duration::from_millis(ms * self.pace);
+        self.wait_exactly(ms * self.pace)
+    }
+
+    fn wait_exactly(&mut self, ms: u64) -> Step {
+        let end = std::time::Instant::now() + Duration::from_millis(ms);
         loop {
             match self.input.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
                 Ok(v) => self.take(v)?,
@@ -388,8 +395,107 @@ impl Fake {
         Ok(())
     }
 
+    /// Plays an example. Its steps look like the items the window gets, so a sample conversation can be played as it is.
+    /// `status: running`, `done: false` and `hold` stay there until the user stops them or the server ends. An `ask` goes on
+    /// with `yes` or `no`. `exit` ends the agent, with `queued` as soon as a message waits.
+    fn play(&mut self, steps: &[Value]) -> Step {
+        for step in steps {
+            match step["kind"].as_str().unwrap_or_default() {
+                "thinking" => {
+                    say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}));
+                    self.wait_exactly(step["ms"].as_u64().unwrap_or(0))?;
+                }
+                "text" => self.play_text(step)?,
+                "tool" => self.play_tool(step)?,
+                "ask" => {
+                    let what = step["what"].as_str().unwrap_or_default();
+                    let tool = match what {
+                        "question" => "AskUserQuestion",
+                        "plan" => "ExitPlanMode",
+                        _ => step["tool"].as_str().unwrap_or("Bash"),
+                    };
+                    let mut more = json!({"permission_suggestions": step["rules"]});
+                    self.n += 1;
+                    let id = format!("tool-{}-{}", std::process::id(), self.n);
+                    if what == "permission" {
+                        say(
+                            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":tool,"input":step["input"]}]}}),
+                        );
+                        more["tool_use_id"] = json!(id);
+                    }
+                    let reply = self.ask(tool, step["input"].clone(), more)?;
+                    if what == "permission" {
+                        self.decided(&id, &reply);
+                    }
+                    let next = if reply["behavior"] == "allow" { "yes" } else { "no" };
+                    self.play(step[next].as_array().map_or(&[], Vec::as_slice))?;
+                }
+                "hold" => self.hold()?,
+                "exit" => {
+                    while step["queued"] == true && self.waiting.is_empty() {
+                        self.wait_exactly(20)?;
+                    }
+                    eprintln!("{}", step["error"].as_str().unwrap_or("The example ends here"));
+                    std::process::exit(3);
+                }
+                "turn" => self.error = step["error"].as_str().map(String::from),
+                // What the user said is there already.
+                "user" => {}
+                other => panic!("unknown step in an example: {other}"),
+            }
+        }
+        Ok(())
+    }
+
+    fn hold(&mut self) -> Step {
+        loop {
+            self.wait_exactly(1000)?;
+        }
+    }
+
+    /// All at once, or with `ms` between every few letters.
+    fn play_text(&mut self, step: &Value) -> Step {
+        let text = step["text"].as_str().unwrap_or_default();
+        let ms = step["ms"].as_u64().unwrap_or(0);
+        say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text","text":""}}}));
+        let letters: Vec<char> = text.chars().collect();
+        for part in letters.chunks(if ms == 0 { usize::MAX } else { 6 }) {
+            let part: String = part.iter().collect();
+            say(json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":part}}}));
+            self.wait_exactly(ms)?;
+        }
+        if step["done"] == false {
+            self.hold()?;
+        }
+        say(json!({"type":"stream_event","event":{"type":"content_block_stop"}}));
+        say(json!({"type":"assistant","message":{"model":"fake","content":[{"type":"text","text":text}]}}));
+        Ok(())
+    }
+
+    fn play_tool(&mut self, step: &Value) -> Step {
+        self.n += 1;
+        let id = format!("tool-{}-{}", std::process::id(), self.n);
+        let name = &step["name"];
+        say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":name}}}));
+        say(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":name,"input":step["input"]}]}}));
+        let done = if step["status"] == "running" { self.hold() } else { self.wait_exactly(step["ms"].as_u64().unwrap_or(0)) };
+        let mut content = vec![json!({"type":"text","text":step["output"].as_str().unwrap_or_default()})];
+        for data in step["images"].as_array().into_iter().flatten() {
+            content.push(json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}));
+        }
+        if done.is_err() {
+            content = vec![json!({"type":"text","text":"interrupted"})];
+        }
+        let failed = done.is_err() || step["status"] == "failed";
+        say(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":failed,"content":content}]}}));
+        done
+    }
+
     fn turn(&mut self, m: &Value) -> Step {
         let said = words(m);
+        if let Some(steps) = scene(&said) {
+            return self.play(&steps);
+        }
         self.limit(&said)?;
         if self.limited {
             return Ok(());
@@ -587,11 +693,21 @@ impl Fake {
             let part = "Här är ett **stycke** med `kod` och en [länk](https://example.com).\n\n- första\n- andra\n\n```ts\nconst x = items.map((i) => i.id);\n```\n\n";
             return self.text(&part.repeat(25));
         }
+        if let Some(steps) = scene("*") {
+            return self.play(&steps);
+        }
         if self.pace > 1 {
             return self.text(SAMPLE);
         }
         self.text(&format!("Du skrev: {said}"))
     }
+}
+
+/// What the file in `FAKE_SCENES` says to do for a message with exactly these words. "*" is for one nothing else reacts to.
+fn scene(said: &str) -> Option<Vec<Value>> {
+    let path = std::env::var_os("FAKE_SCENES")?;
+    let all: Value = serde_json::from_slice(&std::fs::read(path).expect("the examples")).expect("examples as JSON");
+    all[said].as_array().cloned()
 }
 
 fn words(m: &Value) -> String {
@@ -778,6 +894,7 @@ fn main() {
         cwd,
         n: 0,
         pace,
+        error: None,
         deaf: false,
         limited: false,
         #[cfg(windows)]
@@ -831,6 +948,9 @@ fn main() {
             }
             Ok(()) if failed => {
                 say(json!({"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 529 overloaded"}))
+            }
+            Ok(()) if me.error.is_some() => {
+                say(json!({"type":"result","subtype":"error_during_execution","is_error":true,"result":me.error.take()}))
             }
             Ok(()) => {
                 retry_note("done", &m);

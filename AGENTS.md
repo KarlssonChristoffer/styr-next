@@ -9,6 +9,7 @@ is next. Keep the former Hub implementation outside this repository.
 - Try it without spending anything: run `styrd` with `STYR_HOME` (a scratch folder), `STYR_PORT`, `STYR_DEV_ORIGIN=http://127.0.0.1:1430`,
   `STYR_CLAUDE=<target>/debug/fake_claude` and `FAKE_PACE=12`, then `npm run dev` in `app/` and open `/#port=…&token=<STYR_HOME/token>`.
   The words the pretend agent reacts to are listed at the top of `server/src/bin/fake_claude.rs`.
+- Change the window and see it at once: `node tools/gui.mjs`. Check a finished change: `node tools/gui.mjs check`. See `docs/GUI.md`.
 - Installer: `./build.sh`
 
 ## Layout

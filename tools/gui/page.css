@@ -1,0 +1,18 @@
+/* The page around the window. It has its own colours, so nobody takes it for a part of Styr. */
+:root { color-scheme: dark; font: 13px/20px system-ui, sans-serif; background: #0d1726; color: #dbe5f3; }
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; display: grid; grid-template-rows: auto minmax(0, 1fr); }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 10px; border-bottom: 1px solid #2b3c56; }
+button, select { font: inherit; color: inherit; height: 28px; padding: 0 10px; border: 1px solid #2b3c56; border-radius: 6px; background: #17243a; cursor: pointer; }
+select { min-width: 250px; }
+button:hover { background: #22334f; }
+fieldset { display: flex; margin: 0; padding: 0; border: 0; }
+fieldset button { border-radius: 0; margin-left: -1px; }
+fieldset button:first-child { border-radius: 6px 0 0 6px; }
+fieldset button:last-child { border-radius: 0 6px 6px 0; }
+button[aria-pressed="true"] { background: #35639f; }
+#about { flex: 1; color: #ffd48a; }
+#which { color: #8ea3c0; }
+#stage { display: grid; justify-content: center; grid-template-columns: minmax(0, 1fr); justify-items: center; }
+iframe { border: 0; width: 100%; height: 100%; }
+#stage.sized iframe { border: solid #2b3c56; border-width: 0 1px; }

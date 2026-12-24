@@ -58,6 +58,14 @@ const leftOut = {
   "tests/withdraw-recovery.test.cjs --withdrawn-id": "passes only against the old server 769e001f",
   "tests/withdraw-recovery.test.cjs --response": "measures time, so it needs the computer to itself",
   "tests/scroll-performance.test.cjs": "measures time in a release build, so it needs the computer to itself",
+  "tests/changes.test.cjs": "has its own launcher for Chrome alone; run it by hand",
+  "tests/dictation.test.cjs": "has its own launcher for Chrome alone; run it by hand",
+  "tests/limit.test.cjs": "has its own launcher for Chrome alone; run it by hand",
+  "tests/open-files.test.cjs": "has its own launcher for Chrome alone; run it by hand",
+  "tests/terminal.test.cjs": "has its own launcher for Chrome alone; run it by hand",
+  "tests/undo.test.cjs": "has its own launcher for Chrome alone; run it by hand",
+  "tests/find-in-thread.test.cjs": "times a search in 10,000 messages, so it needs the computer to itself",
+  "tests/security-window.test.cjs": "has its own launcher for Chrome alone; run it by hand",
   "tools/preview/verify.cjs": "checks a preview that is being served, from switch.sh",
 };
 

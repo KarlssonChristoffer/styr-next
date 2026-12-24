@@ -11,7 +11,7 @@
   --text-2: #d5d5d5;
   --muted: #afafaf;
   --accent: #77baff;
-  --accent-bg: rgb(119 186 255 / 15%);
+  --accent-bg: color-mix(in srgb, var(--accent) 15%, transparent);
   --green: #99d891;
   --green-bg: rgb(132 194 154 / 11%);
   --amber: #f3bc70;
@@ -48,7 +48,7 @@ textarea:focus-visible, input:focus-visible { outline: none; }
 ::highlight(found) { background: rgb(221 170 94 / 35%); }
 ::highlight(here) { background: #f3bc70; color: #191919; }
 @media (forced-colors: active) { ::highlight(here) { background: Highlight; color: HighlightText; } }
-::selection { background: rgb(119 186 255 / 32%); }
+::selection { background: color-mix(in srgb, var(--accent) 32%, transparent); }
 * { scrollbar-width: thin; scrollbar-color: rgb(238 238 238 / 18%) transparent; }
 code, pre, kbd { font-family: var(--mono); font-size: 0.92em; }
 
@@ -71,7 +71,7 @@ code, pre, kbd { font-family: var(--mono); font-size: 0.92em; }
   transition: background 120ms;
 }
 .btn:hover:not(:disabled) { background: #424242; }
-.btn.main { background: var(--text); color: #191919; }
+.btn.main { background: var(--text); color: var(--bg); }
 .btn.main:hover:not(:disabled) { background: #fff; }
 .btn.quiet { background: none; color: var(--muted); }
 .btn.quiet:hover:not(:disabled) { background: var(--hover); color: var(--text); }

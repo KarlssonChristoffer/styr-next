@@ -143,7 +143,7 @@ test("every browser test and mode is in the matrix or says why not", () => {
   const files = ["tests", "tools", "tools/preview"].flatMap(dir => fs.readdirSync(path.join(root, dir)).map(name => dir + "/" + name))
     .filter(file => /[.][cm]?js$/.test(file) && !/browser-matrix/.test(file) && /setup[.]cjs|playwright/.test(fs.readFileSync(path.join(root, file), "utf8")));
   const known = new Set([...tests.map(t => t.command), ...Object.keys(leftOut)]);
-  const helpers = ["tests/setup.cjs", "tests/delivery.test.mjs"];
+  const helpers = ["tests/setup.cjs", "tests/delivery.test.mjs", "tests/upgrade-kit.mjs"];
   const parts = [...known].map(command => command.split(" ")[0]);
   assert.deepEqual(files.filter(file => !helpers.includes(file) && !parts.includes(file)), []);
   assert.deepEqual(require("../tests/recovery-options.cjs").modes.map(mode => `tests/withdraw-recovery.test.cjs ${mode}`).filter(command => !known.has(command)), []);
