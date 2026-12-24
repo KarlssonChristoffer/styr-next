@@ -675,6 +675,36 @@ async fn a_request_that_cannot_be_saved_leaves_the_one_beside_it_alone() {
     assert!(styr.thread(&t).await["wants"].is_null());
 }
 
+#[tokio::test]
+async fn an_answer_waiting_for_the_thread_is_refused_when_shutdown_begins() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("lov").await;
+    let items = styr.until(&t, "asks", |_, i| open_ask(i).is_some()).await;
+    let request = open_ask(&items).unwrap();
+
+    // Queue the answer first. Shutdown marks the server as closing before it waits for the same lock.
+    let live = styr.threads.get(&t).unwrap();
+    let held = live.lock().await;
+    let mut answer = std::pin::pin!(styr.threads.answer(&t, &request, "allow", None, None));
+    assert!(futures::poll!(&mut answer).is_pending());
+    let mut closing = std::pin::pin!(styr.threads.shut_down());
+    assert!(futures::poll!(&mut closing).is_pending());
+    drop(held);
+    let refused = within(5, "late answer", answer).await.unwrap_err();
+    assert!(refused.to_string().starts_with("Styr is closing"));
+    within(5, "shutdown", closing).await;
+
+    // Both window versions can still have an accepted connection.
+    for route in ["answer", "v1/answer"] {
+        let path = format!("/api/threads/{t}/{route}");
+        let (status, body) = styr.post(&path, json!({ "request": request, "choice": "allow" })).await;
+        assert_eq!(status, 400);
+        assert!(body["error"].as_str().unwrap().starts_with("Styr is closing"));
+    }
+    assert_eq!(on_disk(&dir), ("open".into(), None));
+}
+
 /// The status and the choice of the only request in the thread, as they are on disk.
 fn on_disk(dir: &TempDir) -> (String, Option<String>) {
     let db = rusqlite::Connection::open(dir.path().join("styr.db")).unwrap();

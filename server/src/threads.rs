@@ -725,6 +725,7 @@ impl Threads {
         answers: Option<Value>,
     ) -> Result<()> {
         let mut live = self.get(id)?.lock_owned().await;
+        self.still_open()?;
         let Some((engine_id, item_id)) = live.decision(request) else { bail!("This question is closed.") };
         if live.stopping {
             // The stop went out first, so a yes would be kept for something that never ran. The end of the stop closes it.
