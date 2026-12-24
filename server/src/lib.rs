@@ -5,8 +5,10 @@ pub mod claude;
 pub mod copy;
 #[cfg(windows)]
 mod copy_job;
+pub mod dictation;
 mod identity;
 pub mod model;
+mod sha256;
 mod ssh;
 pub mod store;
 pub mod threads;

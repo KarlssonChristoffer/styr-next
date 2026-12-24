@@ -1,4 +1,4 @@
-import { flushSync, onMount } from "svelte";
+import { flushSync, onMount, untrack } from "svelte";
 import { Dictation, GRACE, type Turn } from "./dictation.svelte";
 import { checkpointDrafts } from "./drafts.svelte";
 import { deliver, insert } from "./spoken";
@@ -135,6 +135,10 @@ export function dictate(name: string, box: () => HTMLTextAreaElement) {
   $effect(() => {
     if (styr.listing) it.stop();
     else later();
+  });
+  // Asked at each new connection, since the server may be another one.
+  $effect(() => {
+    if (styr.link === "on" && !untrack(() => source.works)) untrack(() => source.look?.());
   });
   let left = { text: "", at: 0 };
   onMount(() => {

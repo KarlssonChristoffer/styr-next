@@ -74,6 +74,9 @@ export class Dictation {
           this.guess = "";
           this.#accept(words);
         },
+        closed: () => {
+          if (mine()) this.stop();
+        },
         done: () => {
           if (mine()) this.#end("ready");
         },

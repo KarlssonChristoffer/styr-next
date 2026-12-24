@@ -1,4 +1,5 @@
 //! The only way in. Every call shows the token, comes from this computer and, from a browser, from Styr's own window.
+use crate::dictation::{self, Dictation};
 use crate::model::{Image, Item};
 use crate::threads::{self, Threads};
 use anyhow::{Context, Result};
@@ -25,6 +26,7 @@ const MAX_IMAGE: usize = 5 * 1024 * 1024;
 #[derive(Clone)]
 pub struct App {
     pub threads: Arc<Threads>,
+    pub dictation: Arc<Dictation>,
     pub token: Arc<str>,
     pub port: u16,
     /// One more address the window may have, while Styr itself is being developed (`STYR_DEV_ORIGIN`).
@@ -55,6 +57,10 @@ pub fn router(app: App) -> Router {
         .route("/api/search", get(search))
         .route("/api/files", get(files))
         .route("/api/images/{id}", get(image))
+        .route("/api/dictation", get(dictation))
+        .route("/api/dictation/install", post(install_dictation))
+        .route("/api/dictation/remove", post(remove_dictation))
+        .route("/api/dictation/words", post(words).layer(DefaultBodyLimit::max(dictation::MOST)))
         .route("/api/quit", post(quit))
         .layer(DefaultBodyLimit::max(40 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), token_shown));
@@ -306,6 +312,26 @@ async fn files(State(app): State<App>, Query(f): Query<Find>) -> Json<Value> {
         .collect();
     found.sort_unstable();
     Json(found.into_iter().take(30).map(|(_, _, path)| path).collect())
+}
+
+async fn dictation(State(app): State<App>) -> Json<Value> {
+    Json(app.dictation.state().await)
+}
+
+/// Only from a button that says what is downloaded, how much and from where.
+async fn install_dictation(State(app): State<App>) -> Answer {
+    app.dictation.install()?;
+    Ok(Json(json!({})))
+}
+
+async fn remove_dictation(State(app): State<App>) -> Answer {
+    app.dictation.remove().await?;
+    Ok(Json(json!({})))
+}
+
+/// Sound in and words out. Neither is kept or logged.
+async fn words(State(app): State<App>, sound: axum::body::Bytes) -> Answer {
+    Ok(Json(json!({ "words": app.dictation.hear(sound).await? })))
 }
 
 async fn read(State(app): State<App>, Path(id): Path<String>) -> Answer {

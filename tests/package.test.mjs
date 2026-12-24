@@ -59,8 +59,8 @@ test("the native folder button is registered and allowed only for a local folder
   assert.match(readFileSync("app/src/parts/Thread.svelte", "utf8"), /canPickFolder && !sshFolder\(thread.cwd\)/);
 });
 
-test("no button for dictation, and no made-up speech, before there is a real source", () => {
-  assert.match(readFileSync("app/src/lib/speechSource.ts", "utf8"), /^  works: false,$/m);
+test("the window hears through the local program, and no made-up speech is shipped", () => {
+  assert.match(readFileSync("app/src/lib/speechSource.ts", "utf8"), /^export const source: SpeechSource = local;$/m);
   for (const file of globSync("{app/src/**/*.{ts,svelte},app/*.{ts,js,html},shell/**/*.{rs,json},build.sh}")) {
     assert.doesNotMatch(readFileSync(file, "utf8"), /pretend-speech/, file);
   }

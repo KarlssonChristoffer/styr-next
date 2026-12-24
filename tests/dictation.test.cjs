@@ -1,6 +1,7 @@
 // Dictation in the message box, and text that Windows' own dictation (Win+H) writes there.
 // The first part runs a window built here with the made-up source in tests/pretend-speech.ts. No microphone is opened.
-// The second part runs the ordinary window in app/dist, where nothing about dictation may show.
+// The second part runs the ordinary window in app/dist, before anything is downloaded, when no microphone may show.
+// The third runs it with a made-up program in place of whisper.cpp, and the browser's own made-up microphone, which plays a tone.
 // Uses a private loopback styrd and fake_claude, with scratch data only. Needs `cargo build -p styrd`, the built app and
 // playwright-core on NODE_PATH. CHROMIUM_EXE picks another Chromium than the installed Chrome. Give words to run only cases with them.
 const { chromium } = require("playwright-core");
@@ -500,13 +501,19 @@ const cases = {
 
 // Win+H writes through the system's text input, so the page sees text and compositions but no key presses.
 const plain = {
-  async "nothing about dictation shows without a real source"(t) {
+  async "there is no microphone before the download, and nothing is downloaded unasked"(t) {
     await t.box.fill("Kvar");
     assert.equal(await t.button.count(), 0);
     assert.equal(await t.sign.count(), 0);
     await t.page.keyboard.press("Control+d");
     assert.equal(await t.text(), "Kvar");
     assert.equal(await t.page.evaluate(() => "speech" in window), false);
+    const { state } = await t.api("dictation");
+    await t.page.keyboard.press("Control+n");
+    const get = t.page.getByRole("button", { name: /^Download dictation, \d+ MB from github.com and huggingface.co$/ });
+    if (state === "absent") await get.waitFor();
+    else assert.equal(await get.count(), 0);
+    assert.equal((await t.api("dictation")).state, state);
   },
   async "text without key presses goes in at the cursor, is saved, and can be undone"(t) {
     await t.box.click();
@@ -561,6 +568,69 @@ const plain = {
   },
 };
 
+/** A second of tone and two of silence, over and over. */
+function tone(file) {
+  const rate = 16000, sound = Buffer.alloc(44 + rate * 3 * 2);
+  sound.write("RIFF", 0); sound.writeUInt32LE(sound.length - 8, 4); sound.write("WAVEfmt ", 8); sound.writeUInt32LE(16, 16);
+  sound.writeUInt16LE(1, 20); sound.writeUInt16LE(1, 22); sound.writeUInt32LE(rate, 24); sound.writeUInt32LE(rate * 2, 28);
+  sound.writeUInt16LE(2, 32); sound.writeUInt16LE(16, 34); sound.write("data", 36); sound.writeUInt32LE(sound.length - 44, 40);
+  for (let i = 0; i < rate; i++) sound.writeInt16LE(Math.round(9000 * Math.sin(i * 0.2)), 44 + i * 2);
+  fs.writeFileSync(file, sound);
+}
+
+const local = {
+  async "speech becomes words that can be changed, and the microphone closes at once"(t) {
+    await t.page.evaluate(() => {
+      const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = async what => { const got = await ask(what); window.track = got.getTracks()[0]; return got; };
+    });
+    const hosts = new Set();
+    t.page.on("request", r => hosts.add(new URL(r.url()).hostname));
+    await t.box.click();
+    await t.button.waitFor();
+    await t.page.keyboard.press("Control+d");
+    await t.shows("Microphone on");
+    await until("the words", t.text, x => x === "Byt namn");
+    assert.equal(await t.page.evaluate(() => window.track.readyState), "live");
+    await t.page.keyboard.press("Enter");
+    assert.equal(await t.page.evaluate(() => window.track.readyState), "ended");
+    await until("the last words", () => t.page.locator(".composer .send").isEnabled());
+    await t.box.press("End");
+    await t.page.keyboard.type(" nu");
+    assert.match(await t.text(), /^Byt namn( Byt namn)* nu$/);
+    assert.deepEqual(t.acts, []);
+    assert.deepEqual([...hosts], ["127.0.0.1"], "no sound goes anywhere else");
+  },
+  async "a program that fails is said, and the words stay"(t) {
+    await t.box.fill("Kvar");
+    await t.button.waitFor();
+    fs.writeFileSync(path.join(t.data, "bad"), "");
+    await t.page.keyboard.press("Control+d");
+    await t.shows("Dictation stopped working");
+    fs.unlinkSync(path.join(t.data, "bad"));
+    assert.equal(await t.text(), "Kvar");
+  },
+  async "an unplugged microphone is said once the last words are in"(t) {
+    await t.page.evaluate(() => {
+      const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = async what => { const got = await ask(what); window.track = got.getTracks()[0]; return got; };
+    });
+    await t.box.click();
+    await t.button.waitFor();
+    await t.page.keyboard.press("Control+d");
+    await until("the words", t.text);
+    await t.page.evaluate(() => window.track.dispatchEvent(new Event("ended")));
+    await t.shows("No microphone found");
+    assert.match(await t.text(), /^Byt namn/);
+  },
+  async "refused: a microphone the user says no to is said"(t) {
+    await t.box.click();
+    await t.button.waitFor();
+    await t.page.keyboard.press("Control+d");
+    await t.shows("not allowed to use the microphone");
+  },
+};
+
 (async () => {
   const dist = path.resolve(process.env.APP_DIST || path.join(root, "app/dist"));
   assert.ok(fs.existsSync(path.join(dist, "index.html")), "Build the app first.");
@@ -568,13 +638,16 @@ const plain = {
   const servers = [];
   let browser;
   /** One styrd per window build, since it lets in one page address. */
-  async function set(name, dist, cases) {
+  async function set(name, dist, cases, own) {
     const site = await serve(dist);
     const windowOrigin = "http://127.0.0.1:" + site.address().port;
     const data = path.join(home, name);
     fs.mkdirSync(data);
+    // The made-up program, and the file that makes it fail.
+    const program = path.join(data, "whisper");
+    if (own) fs.writeFileSync(program, `#!/bin/sh\ncat > /dev/null\n[ -e '${data}/bad' ] && exit 1\necho ' Byt namn'\n`, { mode: 0o755 });
     const child = spawn(exe("styrd"), [], { stdio: "ignore", windowsHide: true, env: { ...process.env, HOME: data, USERPROFILE: data,
-      STYR_HOME: data, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: "1" } });
+      STYR_HOME: data, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: "1", ...(own ? { STYR_WHISPER: program } : {}) } });
     const exited = new Promise((resolve, reject) => { child.once("exit", resolve); child.once("error", reject); });
     exited.catch(() => {});
     const server = { site, child, exited };
@@ -591,6 +664,7 @@ const plain = {
     async function run(name) {
       const errors = [];
       const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
+      if (own && !name.startsWith("refused")) await context.grantPermissions(["microphone"]);
       try {
         const cwd = fs.mkdtempSync(path.join(data, "project-"));
         await api("trust", { cwd });
@@ -618,7 +692,7 @@ const plain = {
           return t;
         };
         const t = await window();
-        await cases[name](Object.assign(t, { api, cwd, id, title, thread, window }));
+        await cases[name](Object.assign(t, { api, data, cwd, id, title, thread, window }));
         assert.deepEqual(errors, [], "no errors in the page");
         console.log("ok  ", name);
       } catch (e) {
@@ -628,7 +702,7 @@ const plain = {
       return [];
     }
     const left = Object.keys(cases).filter(name => process.argv.slice(2).every(word => name.includes(word))), failed = [];
-    await Promise.all(Array.from({ length: 4 }, async () => { while (left.length) failed.push(...await run(left.shift())); }));
+    await Promise.all(Array.from({ length: own ? 1 : 4 }, async () => { while (left.length) failed.push(...await run(left.shift())); }));
     return failed;
   }
   let failed;
@@ -638,9 +712,13 @@ const plain = {
     }
     const pretend = path.join(home, "dist");
     await buildPretend(pretend);
-    browser = await chromium.launch(process.env.CHROMIUM_EXE ? { executablePath: process.env.CHROMIUM_EXE } : { channel: "chrome" });
+    tone(path.join(home, "tone.wav"));
+    const args = ["--use-fake-device-for-media-stream", `--use-file-for-fake-audio-capture=${path.join(home, "tone.wav")}`];
+    browser = await chromium.launch({ args, ...(process.env.CHROMIUM_EXE ? { executablePath: process.env.CHROMIUM_EXE } : { channel: "chrome" }) });
     console.log("Chrome", browser.version());
-    failed = [...await set("speech", pretend, cases), ...await set("plain", dist, plain)];
+    failed = [...await set("speech", pretend, cases), ...await set("plain", dist, plain),
+      // The made-up program is a shell script.
+      ...(process.platform === "win32" ? [] : await set("local", dist, local, true))];
   } finally {
     await browser?.close();
     for (const { site, child, exited, api } of servers) {

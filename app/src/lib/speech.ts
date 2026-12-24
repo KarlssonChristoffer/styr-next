@@ -10,6 +10,8 @@ export interface Hearing {
   guess(words: string): void;
   /** A finished phrase, never changed afterwards. */
   words(words: string): void;
+  /** The microphone closed by itself, as when it is unplugged. Words may still come, and then `done` or `fail`. */
+  closed(): void;
   /** Nothing more will come. */
   done(): void;
   fail(why: Trouble): void;
@@ -25,5 +27,7 @@ export interface Recording {
 export interface SpeechSource {
   /** It can be used on this computer, now. */
   readonly works: boolean;
+  /** Finds out whether it does. */
+  look?(): void;
   start(on: Hearing): Recording;
 }
