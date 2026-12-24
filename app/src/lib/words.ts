@@ -357,7 +357,8 @@ export const TESTS: Record<string, string> = { running: "Tests running", passed:
 
 export function status(t: Thread): string {
   if (t.state === "needs_you") return wants(t);
-  if (t.state === "failed") return cause(t.error ?? "");
+  // A turn that fails always has an error. Only a restart leaves the thread failed without one.
+  if (t.state === "failed") return t.error ? cause(t.error) : "Interrupted by a restart";
   if (t.state === "working") {
     const d = t.activity ? doing(t.activity) : { text: "Working", what: "" };
     return `${d.text} ${d.what}`.trim();

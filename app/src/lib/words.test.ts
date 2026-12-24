@@ -390,6 +390,8 @@ test("the list does not call a restart an error", () => {
   const cut = { state: "failed", error: null, unread: true, archived: false, updated: 1 } as Thread;
   expect(shelf(cut)).toBe("you");
   expect(status(cut)).not.toBe("Stopped by an error");
+  expect(status(cut)).toBe("Interrupted by a restart");
+  expect(status({ ...cut, error: "Something else" })).toBe("Stopped by an error");
 });
 
 test("paths are told from the thread's folder", () => {

@@ -85,7 +85,7 @@
   // A read receipt can move the selected row to another group. Keep the viewport on the queue.
   const follow = (t: Thread) => t.id === styr.current && !(t.id === styr.held && shelf(t) === "rest");
   const lost = (t: Thread) => styr.outbox[t.id]?.some((o) => o.error);
-  const mark = (t: Thread) => (t.archived ? "done" : t.state === "needs_you" ? "you" : t.state === "failed" ? "failed" : t.state === "working" ? "working" : t.unsent || t.question ? "you" : t.unread ? "unread" : "rest");
+  const mark = (t: Thread) => (t.archived ? "done" : t.state === "needs_you" ? "you" : t.state === "failed" ? (t.error ? "failed" : "you") : t.state === "working" ? "working" : t.unsent || t.question ? "you" : t.unread ? "unread" : "rest");
 </script>
 
 <nav aria-label="Threads" style:width={width ? width + "px" : undefined}>

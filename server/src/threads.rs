@@ -389,6 +389,10 @@ impl Threads {
                 thread.activity = None;
                 thread.wants = None;
                 thread.unread = true;
+                if interrupted.contains(&thread.id) {
+                    // An error from an earlier turn is not why this work ended.
+                    thread.error = None;
+                }
                 let answered = std::mem::take(&mut thread.answer_unconfirmed);
                 let items = match store.items(&thread.id) {
                     Ok(items) => items,
@@ -3652,6 +3656,7 @@ mod tests {
         drop(hub);
 
         let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch("UPDATE threads SET data = json_set(data, '$.error', 'from an earlier turn')")?;
         db.execute_batch(cut)?;
         assert!(Threads::new(Store::open(&path)?).is_err());
         db.execute_batch("DROP TRIGGER cut")?;
@@ -3665,6 +3670,7 @@ mod tests {
             let thread = hub.list().await.remove(0);
             assert_eq!(thread.state, State::Failed);
             assert!(thread.unread && thread.activity.is_none() && thread.wants.is_none());
+            assert_eq!(thread.error, None, "a restart is no error");
             let (_, items) = hub.read(&id).await?;
             assert_eq!(items.len(), 3);
             assert!(matches!(items[2].body, Body::Note { .. }));
