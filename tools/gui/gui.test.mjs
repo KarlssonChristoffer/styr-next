@@ -5,13 +5,14 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writ
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test, { after } from "node:test";
+import test from "node:test";
 import { scenes } from "./scenes.mjs";
 import { fingerprint, root } from "./servers.mjs";
 import { serve, shipped } from "./window.mjs";
 
 const home = mkdtempSync(path.join(tmpdir(), "styr gui Å-"));
-after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+// Vite can still write to its cache for a moment after it is closed.
+process.on("exit", () => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
 const KEY = "b".repeat(64);
 const everything = folder => readdirSync(folder, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).map(entry => path.join(entry.parentPath, entry.name));
 
