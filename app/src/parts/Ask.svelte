@@ -103,6 +103,11 @@
   }
   /** What the user wrote in the message box, taken as the answer. */
   export function words(text: string): Promise<boolean> {
+    // A digit alone may be meant for a button. Give it back rather than guess.
+    if (/^\d$/.test(text) && (!q || (text > "0" && Number(text) <= q.options.length))) {
+      styr.say(q ? "Empty the message box to choose by number, or answer in words." : "Empty the message box to choose by number, or reply in words.");
+      return Promise.resolve(false);
+    }
     return ask.what === "question" ? reply(text) : answer("deny", text);
   }
   // On a very short screen even the choices may need to scroll.
@@ -113,9 +118,21 @@
     return panel.querySelectorAll<HTMLButtonElement>(q ? ".options button" : "footer button")[mark];
   }
   function key(e: KeyboardEvent) {
-    const el = e.target;
-    if (!(el instanceof HTMLElement) || !(el.closest(".ask") || el.matches(".composer textarea"))) return;
+    if (!(e.target instanceof HTMLElement)) return;
+    let el = e.target;
     const modified = e.ctrlKey || e.altKey || e.metaKey;
+    // The digits on the buttons also count with focus elsewhere, such as after a click in the thread or in the details.
+    // Otherwise the message box would take the digit as the user's own words. Enter elsewhere never decides anything.
+    if (/^[1-9]$/.test(e.key) && !modified && !sending && (el.closest(".what") || !el.closest(".ask, input, textarea, select, dialog"))) {
+      if (document.querySelector(".pick [aria-expanded='true']")) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      focusComposer();
+      if (document.activeElement instanceof HTMLElement) el = document.activeElement;
+    }
+    if (!(el.closest(".ask") || el.matches(".composer textarea"))) return;
     const onButton = el instanceof HTMLButtonElement;
     // A held key can activate a newly revealed button. Firefox also clicks on Ctrl+Enter.
     const confirmChoice = !q && mark >= 0 && (e.key === "Enter" || (onButton && e.key === " "));
@@ -184,8 +201,10 @@
     }
     // Enter and Space activate the focused button, so move focus with the highlight.
     if (mark >= 0) {
+      const chosen = mark;
       const button = markedButton();
-      if (!q && onButton) button?.focus();
+      if (onButton) button?.focus();
+      mark = chosen;
       if (button) reveal(button);
     }
     e.preventDefault();
@@ -208,7 +227,8 @@
     </header>
     <div class="options">
       {#each q.options as o, i (o.label)}
-        <button onclick={() => choose(o.label)} disabled={sending} class={{ marked: mark === i }} aria-pressed={q.multiSelect ? picked.includes(o.label) : undefined}>
+        <button onclick={() => choose(o.label)} disabled={sending}
+          onfocus={(e) => e.currentTarget.matches(":focus-visible") && (mark = i)} onblur={() => (mark = -1)} class={{ marked: mark === i }} aria-pressed={q.multiSelect ? picked.includes(o.label) : undefined}>
           <kbd>{#if picked.includes(o.label)}<Icon name="check" size={12} />{:else}{i + 1}{/if}</kbd>
           <span><b>{o.label}</b>{#if o.description}<small>{o.description}</small>{/if}</span>
           {#if mark === i}<em>Enter to select</em>{/if}

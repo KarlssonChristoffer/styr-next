@@ -80,6 +80,43 @@ const cases = {
     await sleep(700);
     assert.ok(!Object.values(t.decisions()[0].answer?.answers ?? {}).includes("2"), "the agent got the digit, not option 2");
   },
+  "1 and Enter allows a command with focus in the thread list or the request details": async t => {
+    for (const [n, selector] of ["nav button.thread", ".ask .what"].entries()) {
+      await asks(t, "lov " + n);
+      await t.page.locator(selector).first().evaluate(el => { el.tabIndex = 0; el.focus(); });
+      await t.page.keyboard.press("1");
+      assert.match(await t.page.locator(".ask .marked").innerText(), /Allow once/);
+      assert.equal(await t.box.inputValue(), "", "the digit is a choice, not a message");
+      await t.page.keyboard.press("Enter");
+      await until("the command is allowed", () => t.decisions()[n].status === "allowed");
+      await until("the turn ends", () => t.thread().state === "idle");
+    }
+  },
+  "a digit does nothing with a menu open": async t => {
+    await asks(t, "lov");
+    await t.page.getByRole("button", { name: "Agent permissions" }).click();
+    await t.page.keyboard.press("2");
+    assert.equal(await t.page.locator(".ask .marked").count(), 0);
+    assert.equal(await t.box.inputValue(), "");
+  },
+  "a message that is only a digit does not deny a command": async t => {
+    await asks(t, "lov");
+    await t.box.fill("1");
+    await t.box.press("Enter");
+    await sleep(500);
+    assert.equal(t.decisions()[0].status, "open");
+    assert.equal(await t.box.inputValue(), "1");
+  },
+  "2 and Enter with several questions answers with option 2 when option 1 has focus": async t => {
+    await asks(t, "fråga");
+    for (let n = 0; n < 3; n++) {
+      await t.page.locator(".ask .options button").first().focus();
+      await t.page.keyboard.press("2");
+      await t.page.keyboard.press("Enter");
+      await sleep(500);
+    }
+    assert.deepEqual(Object.values(t.decisions()[0].answer.answers), ["No", "No", "No"]);
+  },
   "an answer in the user's own words survives a reload before the last question": async t => {
     await asks(t, "fråga");
     const asked = await heading(t.page);
@@ -138,7 +175,7 @@ async function run(browser, name) {
   fs.mkdirSync(cwd);
   fs.writeFileSync(agent, several, { mode: 0o700 });
   const child = spawn(styrd, [], { stdio: "ignore", env: { ...process.env, HOME: home, STYR_HOME: home, STYR_PORT: "0",
-    STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: /own words|held/.test(name) ? agent : fake, FAKE_PACE: "1" } });
+    STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: /own words|held|several/.test(name) ? agent : fake, FAKE_PACE: "1" } });
   const exited = new Promise(resolve => { child.once("exit", resolve); child.once("error", resolve); });
   let context, db, api, failed;
   try {
