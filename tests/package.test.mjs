@@ -22,6 +22,13 @@ test("one version for the window, installer and server", () => {
   assert.equal(readFileSync("Cargo.toml", "utf8").match(/^version = "([^"]+)"/m)[1], version);
 });
 
+test("the server uses futures only in its tests", () => {
+  const manifest = readFileSync("server/Cargo.toml", "utf8").replace(/\r\n/g, "\n");
+  const section = name => manifest.split(`[${name}]\n`)[1].split("\n[")[0];
+  assert.doesNotMatch(section("dependencies"), /^futures\b/m);
+  assert.match(section("dev-dependencies"), /^futures\b/m);
+});
+
 test("the native folder button is registered and allowed only for a local folder", () => {
   assert.match(readFileSync("shell/build.rs", "utf8"), /"open_folder"/);
   assert.ok(json("shell/capabilities/window.json").permissions.includes("allow-open-folder"));
