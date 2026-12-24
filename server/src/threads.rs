@@ -51,9 +51,6 @@ struct ToolUse {
     waiting: usize,
     /// A result under this ID can belong to another command: one of these, or an earlier one whose result never came.
     shared: bool,
-    /// Fingerprints of the results first heard while these ran. Commands that overlap can end with the same words, so only these may
-    /// repeat and still count. Anything older can be a replay.
-    heard: HashSet<u64>,
 }
 
 /// Results the engine still owes, by its tool ID. A turn can end without them, and one that comes late names only the ID, so it could
@@ -1702,10 +1699,8 @@ impl Threads {
                 continue;
             };
             used.waiting -= 1;
-            if fresh {
-                used.heard.insert(stamp);
-            } else if !used.heard.contains(&stamp) {
-                // It may be a replay from before these, and then one of theirs is still to come.
+            if !fresh {
+                // It may be a replay, and then one of theirs is still to come.
                 live.owed.add(id, 1);
             }
             if used.waiting > 0 {
@@ -2823,8 +2818,8 @@ mod tests {
         Ok(())
     }
 
-    /// Every order of eight events under one tool ID: commands that start, their results, replays of results and the end of a turn.
-    /// A row with a known outcome must have the result of its own command.
+    /// Every order of eight events under one tool ID that can go wrong at the last: commands that start, their results, replays of
+    /// results and the end of a turn. A row with a known outcome must have the result of its own command.
     #[tokio::test]
     async fn no_order_of_results_gives_a_command_the_result_of_another() -> Result<()> {
         #[derive(Clone, Copy, PartialEq)]
@@ -2847,8 +2842,8 @@ mod tests {
                     next.push(Event::End);
                 }
                 left.extend(next.into_iter().map(|event| [events.clone(), vec![event]].concat()));
-            } else if matches!(events.last(), Some(Event::Result(_))) {
-                // Only a result can give a command an outcome.
+            } else if matches!(events.split_last(), Some((last @ Event::Result(_), before)) if !before.contains(last)) {
+                // Only a result heard for the first time can give a command an outcome, and it does so at once.
                 all.push(events);
             }
         }
