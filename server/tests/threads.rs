@@ -1269,7 +1269,11 @@ async fn a_thread_in_a_copy_of_its_own_stays_in_the_same_copy() {
     let styr = Styr::start(&dir).await;
     let (_, made) = styr.post("/api/threads", json!({ "cwd": styr.dir, "text": "hej", "uuid": id(), "copy": true })).await;
     assert!(made["error"].is_string(), "a folder without git has no copies");
-    std::fs::create_dir_all(styr.dir.join(".git/refs/heads/main")).unwrap();
+    for args in
+        [&["init", "--quiet"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "--allow-empty", "-m", "one"]]
+    {
+        assert!(std::process::Command::new("git").args(args).current_dir(&styr.dir).status().unwrap().success());
+    }
     let (_, made) = styr.post("/api/threads", json!({ "cwd": styr.dir, "text": "hej", "uuid": id(), "copy": true })).await;
     let t = made["id"].as_str().unwrap().to_string();
     styr.done(&t).await;

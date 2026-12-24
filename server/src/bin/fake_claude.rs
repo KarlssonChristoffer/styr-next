@@ -291,14 +291,46 @@ fn words(m: &Value) -> String {
     m["message"]["content"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(" ")
 }
 
-/// Its folder, or with `--worktree` a new one inside it, as the real one makes.
-fn cwd() -> String {
+/// Its folder, or with `--worktree` a working copy inside it on a branch of its own, made by Git as the real one does. A name
+/// that is there already is opened again. `FAKE_COPY` makes it get no further than that; see `stuck`.
+fn cwd(input: &Receiver<Value>) -> String {
     let mut dir = std::env::current_dir().unwrap_or_default();
-    if std::env::args().any(|a| a == "--worktree") {
-        dir = dir.join(".claude").join("worktrees").join(format!("kopia-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).ok();
+    let mut args = std::env::args().skip_while(|a| a != "--worktree");
+    if args.next().is_none() {
+        return dir.to_string_lossy().into();
     }
+    let name = args.next().filter(|a| !a.starts_with('-')).unwrap_or_else(|| format!("kopia-{}", std::process::id()));
+    let how = std::env::var("FAKE_COPY").unwrap_or_default();
+    if how == "none" {
+        stuck(input, false);
+    }
+    let copy = dir.join(".claude").join("worktrees").join(&name);
+    if !copy.exists() {
+        let mut git = std::process::Command::new("git");
+        git.args(["worktree", "add", "--quiet", "-b", &format!("worktree-{name}")]);
+        if how == "partial" {
+            git.arg("--no-checkout");
+        }
+        let made = git.arg(&copy).stdout(std::process::Stdio::null()).status().expect("git");
+        assert!(made.success(), "git worktree add: {made}");
+    }
+    if !how.is_empty() {
+        std::fs::write(dir.join("stuck"), "").expect("a file");
+        stuck(input, how == "outlive");
+    }
+    dir = copy;
     dir.to_string_lossy().into()
+}
+
+/// Says nothing more until it is stopped or its input closes. One that outlives its server goes on until there is a file named
+/// `go` in its folder.
+fn stuck(input: &Receiver<Value>, outlive: bool) -> ! {
+    while input.recv().is_ok_and(|v| v["request"]["subtype"] != "interrupt") {}
+    let since = std::time::Instant::now();
+    while outlive && !std::path::Path::new("go").exists() && since.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::process::exit(0)
 }
 
 fn main() {
@@ -340,12 +372,13 @@ fn main() {
         }
     });
     let pace = std::env::var("FAKE_PACE").ok().and_then(|p| p.parse().ok()).unwrap_or(1);
+    let cwd = cwd(&input);
     let mut me = Fake {
         input,
         waiting: VecDeque::new(),
         session: resumed.unwrap_or_else(|| format!("fake-{}", std::process::id())),
         mode: after("--permission-mode").unwrap_or_else(|| "auto".into()),
-        cwd: cwd(),
+        cwd,
         n: 0,
         pace,
         deaf: false,

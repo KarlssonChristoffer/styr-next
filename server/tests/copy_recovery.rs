@@ -1,0 +1,340 @@
+//! A thread in a separate copy, when its agent goes away before it has told where the copy is. The whole program, with a fake
+//! agent and real Git, on a loopback port and a data folder of its own.
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+struct Styr {
+    process: tokio::process::Child,
+    http: reqwest::Client,
+    port: u16,
+    token: String,
+}
+
+impl Styr {
+    /// `how` far the agent gets with a copy; see `FAKE_COPY` in the fake agent. Empty is all the way.
+    async fn start(dir: &Path, how: &str) -> Result<Self> {
+        let home = dir.join("home");
+        // The one before this may have been killed and left its port behind.
+        std::fs::remove_file(home.join("port")).ok();
+        let process = tokio::process::Command::new(env!("CARGO_BIN_EXE_styrd"))
+            .env("STYR_HOME", &home)
+            .env("HOME", dir)
+            .env("USERPROFILE", dir)
+            .env("STYR_PORT", "0")
+            .env("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude"))
+            .env("FAKE_COPY", how)
+            .env_remove("STYR_DEV_ORIGIN")
+            .kill_on_drop(true)
+            .spawn()?;
+        let port = until("the server", async || std::fs::read_to_string(home.join("port")).ok().and_then(|p| p.parse().ok())).await?;
+        let token = std::fs::read_to_string(home.join("token"))?;
+        let styr = Self { process, http: reqwest::Client::builder().no_proxy().build()?, port, token };
+        styr.post("/api/trust", json!({ "cwd": project(dir) })).await?;
+        Ok(styr)
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Result<Value> {
+        let to = format!("http://127.0.0.1:{}{path}", self.port);
+        let answer = self.http.post(to).bearer_auth(&self.token).json(&body).send().await?;
+        let (status, body) = (answer.status(), answer.json().await?);
+        ensure!(status.is_success(), "{path}: {status} {body}");
+        Ok(body)
+    }
+
+    async fn get(&self, path: &str) -> Result<Value> {
+        let to = format!("http://127.0.0.1:{}{path}", self.port);
+        Ok(self.http.get(to).bearer_auth(&self.token).send().await?.error_for_status()?.json().await?)
+    }
+
+    async fn begin(&self, dir: &Path) -> Result<String> {
+        let new = json!({ "cwd": project(dir), "text": "hej", "uuid": uuid::Uuid::new_v4().to_string(), "copy": true });
+        Ok(self.post("/api/threads", new).await?["id"].as_str().context("id")?.into())
+    }
+
+    async fn thread(&self) -> Result<Value> {
+        let threads = self.get("/api/state").await?["threads"].clone();
+        ensure!(threads.as_array().is_some_and(|t| t.len() == 1), "not one thread: {threads}");
+        Ok(threads[0].clone())
+    }
+
+    /// The only message there is, with its UUID and status.
+    async fn message(&self, id: &str) -> Result<(String, String)> {
+        let items = self.get(&format!("/api/threads/{id}")).await?["items"].clone();
+        let users: Vec<_> = items.as_array().context("items")?.iter().filter(|i| i["kind"] == "user").collect();
+        ensure!(users.len() == 1, "{} messages instead of one", users.len());
+        Ok((users[0]["uuid"].as_str().context("uuid")?.into(), users[0]["status"].as_str().context("status")?.into()))
+    }
+
+    /// The user sends the only message again.
+    async fn again(&self, id: &str) -> Result<()> {
+        let (uuid, status) = self.message(id).await?;
+        ensure!(status == "failed", "nothing may be sent by itself, but the message is {status}");
+        self.post(&format!("/api/threads/{id}/again"), json!({ "uuid": uuid })).await?;
+        Ok(())
+    }
+
+    async fn done(&self, id: &str) -> Result<()> {
+        until("the answer", async || {
+            let thread = self.thread().await.ok()?;
+            (thread["state"] == "idle" && self.message(id).await.ok()?.1 == "read").then_some(())
+        })
+        .await
+    }
+
+    /// Sending again starts nothing, says why and keeps the message.
+    async fn refused(&self, id: &str, why: &str) -> Result<()> {
+        self.again(id).await?;
+        let thread = self.thread().await?;
+        let error = thread["error"].as_str().unwrap_or_default();
+        ensure!(error.contains(why), "{why:?} is not why: {thread}");
+        ensure!(thread["state"] == "failed" && thread["unsent"] == 1, "{thread}");
+        ensure!(self.message(id).await?.1 == "failed");
+        Ok(())
+    }
+
+    async fn quit(mut self) -> Result<()> {
+        self.post("/api/quit", json!({})).await?;
+        let status = tokio::time::timeout(Duration::from_secs(20), self.process.wait()).await??;
+        ensure!(status.success(), "{status}");
+        Ok(())
+    }
+}
+
+async fn until<T>(what: &str, ready: impl AsyncFn() -> Option<T>) -> Result<T> {
+    let wait = async {
+        loop {
+            if let Some(found) = ready().await {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait).await.with_context(|| format!("waited too long for {what}"))
+}
+
+fn project(dir: &Path) -> PathBuf {
+    dir.join("project")
+}
+
+fn git(at: &Path, args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(at).output()?;
+    ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    Ok(String::from_utf8(out.stdout)?.trim().into())
+}
+
+/// A project with one commit.
+fn new_project() -> Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir(project(dir.path()))?;
+    git(&project(dir.path()), &["init", "--quiet"])?;
+    std::fs::write(project(dir.path()).join("a.txt"), "a")?;
+    git(&project(dir.path()), &["add", "a.txt"])?;
+    git(&project(dir.path()), &["commit", "--quiet", "-m", "one"])?;
+    Ok(dir)
+}
+
+/// What Git knows of as copies.
+fn copies(dir: &Path) -> Result<Vec<PathBuf>> {
+    let list = git(&project(dir), &["worktree", "list", "--porcelain"])?;
+    Ok(list.lines().filter_map(|l| l.strip_prefix("worktree ")).skip(1).map(PathBuf::from).collect())
+}
+
+/// A new thread whose agent got as far as `how` with its copy before the server closed.
+async fn interrupted(dir: &Path, how: &str) -> Result<String> {
+    let styr = Styr::start(dir, how).await?;
+    let id = styr.begin(dir).await?;
+    if how != "none" {
+        stuck(dir).await?;
+    }
+    styr.quit().await?;
+    Ok(id)
+}
+
+async fn stuck(dir: &Path) -> Result<()> {
+    until("the copy", async || project(dir).join("stuck").exists().then_some(())).await
+}
+
+fn same(a: &Path, b: &str) -> Result<bool> {
+    Ok(a.canonicalize()? == Path::new(b).canonicalize()?)
+}
+
+/// The thread works in the only copy there is.
+async fn in_only_copy(styr: &Styr, dir: &Path) -> Result<PathBuf> {
+    let copies = copies(dir)?;
+    ensure!(copies.len() == 1, "{} copies instead of one: {copies:?}", copies.len());
+    let thread = styr.thread().await?;
+    ensure!(same(&copies[0], thread["cwd"].as_str().context("cwd")?)?, "not in its copy: {thread}");
+    Ok(copies[0].clone())
+}
+
+#[tokio::test]
+async fn sending_again_after_a_shutdown_goes_on_in_the_same_copy() -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let id = interrupted(dir, "held").await?;
+    // Work of any kind that was left there.
+    let copy = copies(dir)?.remove(0);
+    std::fs::write(copy.join("b.txt"), "committed")?;
+    git(&copy, &["add", "b.txt"])?;
+    git(&copy, &["commit", "--quiet", "-m", "two"])?;
+    std::fs::write(copy.join("a.txt"), "changed")?;
+    std::fs::write(copy.join("c.txt"), "new")?;
+    let before = (git(&copy, &["rev-parse", "HEAD"])?, git(&copy, &["status", "--porcelain"])?);
+
+    let styr = Styr::start(dir, "").await?;
+    assert_eq!(styr.message(&id).await?.1, "failed", "only the user sends it again");
+    styr.again(&id).await?;
+    styr.done(&id).await?;
+    assert_eq!(in_only_copy(&styr, dir).await?, copy);
+    assert_eq!((git(&copy, &["rev-parse", "HEAD"])?, git(&copy, &["status", "--porcelain"])?), before);
+    assert_eq!(std::fs::read_to_string(copy.join("a.txt"))?, "changed");
+    let items = styr.get(&format!("/api/threads/{id}")).await?["items"].to_string();
+    assert!(items.contains("continues in the separate copy"), "the user is told: {items}");
+    styr.quit().await
+}
+
+#[tokio::test]
+async fn typing_after_each_restart_makes_no_more_copies() -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let id = interrupted(dir, "held").await?;
+    for _ in 0..2 {
+        std::fs::remove_file(project(dir).join("stuck")).ok();
+        let styr = Styr::start(dir, "held").await?;
+        styr.post(&format!("/api/threads/{id}/warm"), json!({})).await?;
+        if copies(dir)?.len() > 1 || styr.thread().await?["copy"] == true {
+            stuck(dir).await?;
+        }
+        assert_eq!(styr.message(&id).await?.1, "failed", "typing sends nothing");
+        styr.quit().await?;
+    }
+    assert_eq!(copies(dir)?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sending_again_after_a_stop_goes_on_in_the_same_copy() -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let styr = Styr::start(dir, "held").await?;
+    let id = styr.begin(dir).await?;
+    stuck(dir).await?;
+    std::fs::remove_file(project(dir).join("stuck"))?;
+    styr.post(&format!("/api/threads/{id}/stop"), json!({})).await?;
+    until("the stop", async || (styr.message(&id).await.ok()?.1 == "failed").then_some(())).await?;
+    styr.again(&id).await?;
+    until("the next agent", async || (project(dir).join("stuck").exists() || styr.thread().await.ok()?["state"] == "idle").then_some(()))
+        .await?;
+    in_only_copy(&styr, dir).await?;
+    styr.done(&id).await?;
+    styr.quit().await
+}
+
+#[tokio::test]
+async fn a_copy_that_was_never_made_is_made_once() -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let id = interrupted(dir, "none").await?;
+    assert!(copies(dir)?.is_empty());
+    let styr = Styr::start(dir, "").await?;
+    styr.again(&id).await?;
+    styr.done(&id).await?;
+    in_only_copy(&styr, dir).await?;
+    styr.quit().await
+}
+
+/// Windows ends every agent together with the server.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_copy_with_an_agent_still_in_it_is_left_alone() -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let mut styr = Styr::start(dir, "outlive").await?;
+    let id = styr.begin(dir).await?;
+    stuck(dir).await?;
+    styr.process.kill().await?;
+
+    let styr = Styr::start(dir, "").await?;
+    styr.refused(&id, "may still be running").await?;
+    assert_eq!(copies(dir)?.len(), 1);
+    // When it has ended, the user can go on.
+    std::fs::write(project(dir).join("go"), "")?;
+    styr.again(&id).await?;
+    styr.done(&id).await?;
+    in_only_copy(&styr, dir).await?;
+    styr.quit().await
+}
+
+#[tokio::test]
+async fn a_half_made_copy_is_left_as_it_is() -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let id = interrupted(dir, "partial").await?;
+    let styr = Styr::start(dir, "").await?;
+    for _ in 0..2 {
+        styr.refused(&id, "not finished").await?;
+    }
+    let copies = copies(dir)?;
+    assert_eq!(copies.len(), 1);
+    assert_eq!(std::fs::read_dir(&copies[0])?.count(), 1, "only its .git, as it was left");
+    styr.quit().await
+}
+
+/// Anything in the place of the copy that is not surely the thread's own stops it, and is not touched.
+#[tokio::test]
+async fn a_folder_or_branch_that_is_not_surely_its_own_is_left_alone() -> Result<()> {
+    for what in ["folder", "branch", "other project", "other branch", "removed"] {
+        let dir = new_project()?;
+        let dir = dir.path();
+        let at = project(dir);
+        let id = interrupted(dir, if ["other branch", "removed"].contains(&what) { "held" } else { "none" }).await?;
+        let name = format!("styr-{id}");
+        let place = at.join(".claude").join("worktrees").join(&name);
+        match what {
+            "folder" => std::fs::create_dir_all(&place)?,
+            "branch" => drop(git(&at, &["branch", &format!("worktree-{name}")])?),
+            "other project" => {
+                std::fs::create_dir_all(&place)?;
+                git(&place, &["init", "--quiet"])?;
+            }
+            "other branch" => drop(git(&copies(dir)?[0], &["switch", "--quiet", "-c", "mine"])?),
+            _ => std::fs::remove_dir_all(&copies(dir)?[0])?,
+        }
+        if place.exists() {
+            std::fs::write(place.join("mine.txt"), "mine")?;
+        }
+        let before = (git(&at, &["for-each-ref"])?, copies(dir)?);
+        let styr = Styr::start(dir, "").await?;
+        styr.refused(&id, "cannot be sure").await.context(what)?;
+        assert_eq!((git(&at, &["for-each-ref"])?, copies(dir)?), before, "{what}");
+        if place.exists() {
+            assert_eq!(std::fs::read_to_string(place.join("mine.txt"))?, "mine", "{what}");
+        }
+        assert!(same(&at, styr.thread().await?["cwd"].as_str().context("cwd")?)?, "{what}");
+        styr.quit().await?;
+    }
+    Ok(())
+}
+
+/// Before copies had names of their own, nothing told which one a thread had, or whether its agent was gone.
+#[tokio::test]
+async fn a_start_without_a_trace_is_not_made_again() -> Result<()> {
+    for trace in [None, Some("starting")] {
+        let dir = new_project()?;
+        let dir = dir.path();
+        let id = interrupted(dir, "none").await?;
+        let db = rusqlite::Connection::open(dir.join("home/styr.db"))?;
+        let data: String = db.query_row("SELECT data FROM threads", [], |r| r.get(0))?;
+        let mut thread: Value = serde_json::from_str(&data)?;
+        thread["copying"] = json!(trace);
+        db.execute("UPDATE threads SET data = ?1", [thread.to_string()])?;
+        drop(db);
+        let styr = Styr::start(dir, "").await?;
+        styr.refused(&id, "cannot be sure").await.with_context(|| format!("{trace:?}"))?;
+        assert!(copies(dir)?.is_empty());
+        styr.quit().await?;
+    }
+    Ok(())
+}
