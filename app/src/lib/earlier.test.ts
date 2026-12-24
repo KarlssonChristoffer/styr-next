@@ -139,7 +139,7 @@ test("a choice about the text leaves what waits for the server's word in the thr
   const before = await open();
   await before.d.keep("a", "Nyare");
   localStorage.setItem(`thread-draft:${LOST}:a`, draft("Äldre", { pending: [message("w", "Tas tillbaka")] }));
-  const { d, e } = await open();
+  const { d, e } = await open(true);
   expect(d.hasWithdrawals("a")).toBe(false);
   expect(await e.decide("a", e.found.a[0], false)).toBe(true);
   expect([d.drafts.a, d.hasWithdrawals("a", "w")]).toEqual(["Nyare", true]);
@@ -148,7 +148,7 @@ test("a choice about the text leaves what waits for the server's word in the thr
 test("a draft that was already put in line under the lost key is not there twice", async () => {
   localStorage.setItem(`thread-draft:${LOST}:a`, draft("Skickat\n", { revision: "u" }));
   localStorage.setItem(`server-outgoing:${LOST}:u`, JSON.stringify({ thread: "a", at: 5, message: message("u", "Skickat") }));
-  const { d, box } = await open();
+  const { d, box } = await open(true);
   expect([d.drafts.a, box.a.length]).toEqual([undefined, 1]);
 });
 
@@ -162,9 +162,17 @@ test("another server's records are left alone, unless this one has lost its key"
   expect([lost.d.drafts.new, lost.e.found.new.map(f => f.text), JSON.stringify(localStorage)]).toEqual([undefined, ["Någon annans", "Någon annans tråd"], before]);
 });
 
+test("a copy of the database with a key of its own takes nothing from the server it was copied from", async () => {
+  localStorage.setItem(`thread-draft:${LIVE}:a`, draft("Originalets utkast"));
+  localStorage.setItem(`server-outgoing:${LIVE}:u`, JSON.stringify({ thread: "b", at: 5, message: message("u", "Originalets meddelande") }));
+  const before = JSON.stringify(localStorage);
+  const { d, e, box } = await open();
+  expect([d.drafts.a, box, e.found, JSON.stringify(localStorage)]).toEqual([undefined, {}, {}, before]);
+});
+
 test("a picture that is gone is told, and the draft is not taken for whole", async () => {
   localStorage.setItem(`thread-draft:${LOST}:a`, JSON.stringify({ text: "Med bild", images: [{ media: "image/png", data: { picture: "0f" } }], pending: [] }));
-  const { d, e } = await open();
+  const { d, e } = await open(true);
   expect([d.drafts.a, e.found.a]).toMatchObject([undefined, [{ text: "Med bild", missing: true }]]);
   expect(Object.keys(localStorage).some(k => k.includes(LOST))).toBe(true);
 });

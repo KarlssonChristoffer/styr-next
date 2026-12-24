@@ -93,6 +93,8 @@ export async function recover(scope: string, has: (thread: string) => boolean, n
     scopes.set(other, [...(scopes.get(other) ?? []), [key, raw]]);
   }
   for (const [other, records] of scopes) {
+    // Also when it knows the same threads. A copy of the database with a key of its own does, and the original is still in use.
+    if (other && !newKey) continue;
     if (other) await borrowPictures(other, records.map(([, raw]) => raw));
     const olds = records.flatMap(([key, raw]) => {
       try {
@@ -102,9 +104,8 @@ export async function recover(scope: string, has: (thread: string) => boolean, n
         return [];
       }
     }).filter(old => !Object.hasOwn(Object.prototype, old.id));
-    // A key that saved something for one of these threads was this server's, and so is all under it.
+    // A lost key that saved something for one of these threads was this server's, and so is all under it.
     const ours = !!other && olds.some(old => has(old.id));
-    if (other && !ours && !newKey) continue;
     // The window can close after a message was put in line and before its draft was cleared.
     const sent = new Map(olds.flatMap(old => old.kind === "sent" ? [[old.message.uuid, old.message] as const] : []));
     for (const old of olds) {
