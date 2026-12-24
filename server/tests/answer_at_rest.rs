@@ -363,47 +363,82 @@ async fn an_unread_answer_survives_server_quit_as_unconfirmed() -> Result<()> {
     Ok(())
 }
 
-/// SQLite refuses the marker from the answer until just before the server quits, or once as a control. The agent never reads the
-/// answer. It may be told as unconfirmed or as gone after a restart, but never as allowed without a word.
-async fn marker_refused_while_the_answer_is_settled(once: bool) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Refusal {
+    Once,
+    Always,
+    Ignore,
+    AllThreadWrites,
+}
+
+/// The agent cannot read the answer until released. A later message it reads proves delivery of the answer too.
+async fn marker_refused_while_the_answer_is_settled(fault: Refusal, read: bool) -> Result<()> {
     let mut styr = Styr::begin("kvar busy").await?;
     let asked = styr.until("the question", |v| v.state == "needs_you" && v.of("turn").len() == 1).await?;
     styr.mode("plan").await?;
     let sql = rusqlite::Connection::open(styr.dir.path().join("home").join("styr.db"))?;
-    // FAIL keeps the count even though it refuses the update.
+    let once = fault == Refusal::Once;
+    let blocked = fault == Refusal::AllThreadWrites;
+    let reject = if fault == Refusal::Ignore { "IGNORE" } else { "FAIL, 'marker refused'" };
     sql.execute_batch(&format!(
         "CREATE TABLE refused(n INTEGER);
-         CREATE TRIGGER reject_marker BEFORE UPDATE ON threads WHEN NEW.answer_unconfirmed = 1
+         CREATE TRIGGER reject_marker BEFORE UPDATE ON threads WHEN ({blocked} OR NEW.answer_unconfirmed = 1)
          AND (NOT {once} OR NOT EXISTS (SELECT 1 FROM refused))
-         BEGIN INSERT INTO refused VALUES (1); SELECT RAISE(FAIL, 'marker refused'); END;"
+         BEGIN INSERT INTO refused VALUES (1); SELECT RAISE({reject}); END;"
     ))?;
-    // Whether this succeeds is up to Styr. What it says after the restart is not.
-    styr.answer(&asked, "allow").await.ok();
+    let choice = if blocked || read { "deny" } else { "allow" };
+    let reply = styr.answer(&asked, choice).await;
     let refused: i64 = sql.query_row("SELECT count(*) FROM refused", [], |row| row.get(0))?;
-    ensure!(refused > 0, "the marker was never refused");
+    assert!(if once { refused == 1 } else { refused >= 2 }, "{fault:?}: {refused} refusals");
     sql.execute_batch("DROP TRIGGER reject_marker")?;
-    for _ in 0..2 {
-        styr.restart(false).await?;
-        let back = styr.view().await?;
-        assert_eq!((styr.read("start")?, styr.read("allow")?), (1, 0));
-        ensure!(
-            back.doubts() == 1 || back.asks() == [("gone", "allow")],
-            "once: {once}, unread answer after restart: {:?}, {} warnings",
-            back.asks(),
-            back.doubts()
-        );
+    drop(sql);
+    if blocked {
+        assert!(reply.unwrap_err().to_string().contains("could not confirm delivery"));
+        assert_eq!(styr.view().await?.asks(), [("gone", choice)]);
+    } else {
+        reply?;
     }
-    Ok(())
+    if read {
+        std::fs::write(styr.at("go"), "")?;
+        styr.send("vidare").await?;
+        styr.until("the later message", |v| v.state == "idle" && v.of("turn").len() == 2).await?;
+        assert_eq!((styr.read(choice)?, styr.read("vidare")?), (1, 1));
+    }
+    styr.restart(false).await?;
+    let back = styr.view().await?;
+    assert_eq!((styr.read("start")?, styr.read(choice)?), (1, usize::from(read)));
+    assert_eq!(back.asks(), [(if blocked { "gone" } else { name(choice) }, choice)]);
+    assert_eq!(back.doubts(), usize::from(!read && !blocked), "{fault:?}");
+    if read {
+        assert_eq!(back.state, "idle");
+    }
+    // A second restart keeps the same history and a new message never repeats the answer.
+    styr.goes_on(false, 1).await
 }
 
 #[tokio::test]
 async fn a_marker_refused_once_is_saved_with_the_answer() -> Result<()> {
-    marker_refused_while_the_answer_is_settled(true).await
+    marker_refused_while_the_answer_is_settled(Refusal::Once, false).await
 }
 
 #[tokio::test]
 async fn a_marker_refused_before_shutdown_does_not_hide_an_unread_answer() -> Result<()> {
-    marker_refused_while_the_answer_is_settled(false).await
+    marker_refused_while_the_answer_is_settled(Refusal::Always, false).await
+}
+
+#[tokio::test]
+async fn a_marker_update_that_changes_no_row_is_not_a_success() -> Result<()> {
+    marker_refused_while_the_answer_is_settled(Refusal::Ignore, false).await
+}
+
+#[tokio::test]
+async fn a_marker_refused_in_both_forms_keeps_the_attempt_as_unconfirmed() -> Result<()> {
+    marker_refused_while_the_answer_is_settled(Refusal::AllThreadWrites, false).await
+}
+
+#[tokio::test]
+async fn a_later_receipt_clears_the_fallback_marker() -> Result<()> {
+    marker_refused_while_the_answer_is_settled(Refusal::Always, true).await
 }
 
 #[tokio::test]
