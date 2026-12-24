@@ -1,4 +1,4 @@
-import { checkpoint, openPictures, pack, stagePicture, unpack } from "./pictureStore";
+import { checkpoint, forgetCheckpoint, MissingPicture, openPictures, pack, stagePicture, unpack } from "./pictureStore";
 import type { Picture } from "./styr.svelte";
 import type { Item } from "./types";
 
@@ -38,12 +38,12 @@ function update(id: string, { text, images }: Content) {
 }
 
 // A conflict copy stays in this tab, outside the sendable draft and the outbox.
-export const localCopies = $state<Record<string, Content>>({});
+export const localCopies = $state<Record<string, Content & { missing?: boolean }>>({});
 const copyKey = (id: string) => prefix + "copy:" + id;
 
 export function dismissCopy(id: string) {
   try {
-    sessionStorage.removeItem(copyKey(id));
+    forgetCheckpoint(copyKey(id));
     delete localCopies[id];
   } catch {
     // Leave the copy visible if the browser refuses to remove it.
@@ -69,7 +69,7 @@ export function preserveConflict(id: string, leaving = false) {
       if (pack(draft) === pack({ text, images })) return true;
     }
     if (localCopies[id]) return false;
-    sessionStorage.setItem(copyKey(id), checkpoint(draft));
+    checkpoint(copyKey(id), draft);
     return true;
   } catch {
     return false;
@@ -108,7 +108,7 @@ export function dismissIncomplete(id: string) {
   try {
     const key = prefix + id;
     const raw = sessionStorage.getItem(key);
-    if (raw && JSON.parse(raw).incomplete) sessionStorage.removeItem(key);
+    if (raw) forgetCheckpoint(key);
   } catch {
     // The session store may be unavailable.
   }
@@ -141,9 +141,9 @@ export function checkpointDrafts() {
         images.length === saved.length && images.every((image, i) => image === i)) continue;
       const revision = base?.revision ?? null;
       try {
-        sessionStorage.setItem(key, checkpoint({ revision, text: draft.text, images }));
+        checkpoint(key, { revision, text: draft.text, images });
       } catch {
-        if (images.length) sessionStorage.setItem(key, JSON.stringify({ revision, text: draft.text, incomplete: true }));
+        if (images.length) checkpoint(key, { revision, text: draft.text, incomplete: true });
       }
     } catch {
       // Storage can be full or unavailable. Never evict another draft.
@@ -206,7 +206,7 @@ function resumeEdits() {
         incomplete[id] = text;
         continue;
       }
-      sessionStorage.removeItem(key);
+      forgetCheckpoint(key);
       const base = stored.get(id);
       if (revision !== (base?.revision ?? null)) continue;
       const saved: Picture[] = base ? unpack(base.raw).images : [];
@@ -217,8 +217,16 @@ function resumeEdits() {
         markEdit(id, "styrImages", false);
         edits.set(id, draft);
       }
-    } catch {
-      // Ignore a malformed checkpoint and retain the shared draft.
+    } catch (error) {
+      if (error instanceof MissingPicture) {
+        const { text } = JSON.parse(sessionStorage.getItem(key)!);
+        if (typeof text !== "string") continue;
+        if (id.startsWith("copy:")) {
+          const thread = id.slice(5);
+          if (thread && !Object.hasOwn(Object.prototype, thread)) localCopies[thread] = { text, images: [], missing: true };
+        } else incomplete[id] = text;
+      }
+      // Never replace a shared draft with an incomplete checkpoint.
     }
   }
   for (const [id, draft] of edits) {
@@ -235,7 +243,7 @@ export async function openDrafts(token: string) {
   for (const key of Object.keys(localStorage)) {
     if (!key.startsWith(prefix)) continue;
     const id = key.slice(prefix.length);
-    if (!id || Object.hasOwn(Object.prototype, id)) continue;
+    if (!id || id.startsWith("picture-pin:") || Object.hasOwn(Object.prototype, id)) continue;
     try {
       const raw = localStorage.getItem(key);
       if (!raw) continue;

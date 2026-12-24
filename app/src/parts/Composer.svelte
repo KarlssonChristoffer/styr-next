@@ -262,7 +262,11 @@
   {#if local}
     <div class="recovery" role="alert">
       <strong>Local edits from this tab</strong>
-      <p>Sending is paused. Copy any text or save images you want to keep. Dismiss this copy to use the draft in the message box.</p>
+      {#if local.missing}
+        <p>An image is unavailable. Sending is paused. Copy your text and reload to try again before dismissing this copy.</p>
+      {:else}
+        <p>Sending is paused. Copy any text or save images you want to keep. Dismiss this copy to use the draft in the message box.</p>
+      {/if}
       {#if local.text}<pre>{local.text}</pre>{/if}
       {#each local.images as p, i (i)}
         {#if /^image\/(png|jpeg|gif|webp)$/.test(p.media)}
