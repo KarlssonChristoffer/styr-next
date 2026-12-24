@@ -14,7 +14,7 @@ async function denials(page) {
    ["Skicka", {request:"test",choice:"deny",message:reason}, ""],
  ]) {
    await page.reload();
-   await page.getByText("Granska backupjobbet",{exact:true}).click();
+   await page.locator("nav button.thread").filter({hasText:"Granska backupjobbet"}).click();
    await page.locator("main .ask").waitFor();
    // The permission card ignores accidental input for its first 400 ms.
    await page.waitForTimeout(450);
