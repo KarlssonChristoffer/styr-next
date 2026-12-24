@@ -43,6 +43,8 @@ Det här repot innehåller bara nya Styr. Gamla Hub ligger kvar i det publika re
 
 ## Första arbetsveckan
 
+[Så samordnar vi arbetet och lämnar över till nästa session](SAMORDNING.md).
+
 1. Börja med en lokal provuppgift från fråga till PR. Neka en åtgärd och kontrollera att den inte utförs. Prova sedan omstart och ett avbrott. Vänta med 1.0 tills installation, återställning och hela kedjan med en riktig agent har fungerat.
 2. Ha en verklig agent aktiv under arbetspasset. När du behöver byta till terminalen, anteckna exakt vad du försökte göra, vad du såg och vad du förväntade dig. Lämna inga privata konversationer i ett ärende.
 3. Mät tio lika frågor vid kall start och tio i en öppen tråd på samma dator, modell och mapp. Skilj tiden till synlig bekräftelse från tiden till agentens första text. Anteckna median och långsammaste försök. Jämför med samma uppgift direkt i Claude Code. Äldre siffror ovan kommer från olika frågor.
