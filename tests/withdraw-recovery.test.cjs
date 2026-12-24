@@ -266,10 +266,16 @@ async function outbox(browser, a, other, id) {
   const sent = await copies(a);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].text, privateText);
-  const image = await fetch(a.origin + "/api/images/" + sent[0].images[0], { headers: { authorization: "Bearer " + a.token } });
-  assert.equal(image.status, 200);
-  assert.equal(Buffer.from(await image.arrayBuffer()).toString("base64"), b);
+  await checkPicture(a, sent[0], b);
   await context.close();
+}
+
+async function checkPicture(server, message, expected) {
+  assert.equal(message.images.length, 1);
+  const image = await fetch(server.origin + "/api/images/" + message.images[0], { headers: { authorization: "Bearer " + server.token } });
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get("content-type"), "image/gif");
+  assert.equal(Buffer.from(await image.arrayBuffer()).toString("base64"), expected);
 }
 
 // Lose history on reconnect, then fail one answer before delivery and one after acceptance.
@@ -399,7 +405,10 @@ async function compareServers(home, a, cwd) {
 }
 
 // The server takes the first message, but its answer never arrives. Then the window is reloaded, or both start again.
-async function firstMessage(browser, home, cwd, { restart = false, change }) {
+async function firstMessage(browser, home, cwd, { restart = false, change, withdraw = false }) {
+  // "egen tur" queues the first message until another client takes it back.
+  const text = withdraw ? "egen tur" : "first message";
+  let original;
   const context = await browser.newContext();
   const posts = [];
   let lose = true;
@@ -407,7 +416,9 @@ async function firstMessage(browser, home, cwd, { restart = false, change }) {
     if (route.request().method() !== "POST") return route.fallback();
     posts.push(route.request().postDataJSON());
     if (!lose) return route.continue();
-    assert.equal((await route.fetch()).status(), 200);
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    original = (await response.json()).id;
     await route.abort();
   };
   const open = async (page, { origin, token }) => {
@@ -415,9 +426,14 @@ async function firstMessage(browser, home, cwd, { restart = false, change }) {
     await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
     await page.locator("main .composer textarea").waitFor();
   };
-  const messages = async api => {
-    const all = await Promise.all((await api("state")).threads.map(t => api("threads/" + t.id)));
-    return all.flatMap(t => t.items.filter(i => i.kind === "user"));
+  const messages = async (server, id) => (await server.api("threads/" + id)).items.filter(i => i.kind === "user");
+  const checkMessage = async (server, id, uuid, expected) => {
+    const sent = await messages(server, id);
+    assert.equal(sent.length, 1);
+    assert.ok(uuid);
+    assert.equal(sent[0].uuid, uuid);
+    assert.equal(sent[0].text, expected);
+    await checkPicture(server, sent[0], b);
   };
   const answered = async (api, count) => {
     for (let i = 0; i < 200; i++) {
@@ -431,22 +447,33 @@ async function firstMessage(browser, home, cwd, { restart = false, change }) {
   page.setDefaultTimeout(9000);
   const box = page.locator("main .composer textarea");
   const picture = page.locator("main .composer img");
+  let extra = 0;
+  page.on("request", r => {
+    if (r.method() === "POST" && /\/(send|again)$/.test(r.url())) extra++;
+  });
   const first = async server => {
     await server.api("trust", { cwd });
     await serve(context, [server.origin]);
     await context.route("**/api/threads", record);
     await page.addInitScript(cwd => { localStorage.folder ??= cwd; }, cwd);
     await open(page, server);
-    await box.fill("first message");
+    await box.fill(text);
     await page.locator("main .composer input[type=file]").setInputFiles({ name: "b.gif", mimeType: "image/gif", buffer: Buffer.from(b, "base64") });
     await picture.waitFor();
     await page.locator("main button.send:enabled").click();
     await page.locator("nav .toast").filter({ hasText: "not responding" }).waitFor();
-    await answered(server.api, 1);
+    await checkMessage(server, original, posts[0].uuid, text);
+    if (withdraw) {
+      const thread = "threads/" + original;
+      const { uuid } = posts[0];
+      await server.api(thread + "/withdraw", { uuid });
+      assert.equal((await messages(server, original)).length, 0);
+    } else await answered(server.api, 1);
   };
   const again = async server => {
-    await open(page, server);
-    await page.waitForFunction(() => document.querySelector("main .composer textarea")?.value === "first message");
+    if (restart) await open(page, server);
+    else await page.reload();
+    await page.waitForFunction(value => document.querySelector("main .composer textarea")?.value === value, text);
     assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + b);
     await page.locator("main button.send:enabled").waitFor();
     await sleep(300);
@@ -454,13 +481,28 @@ async function firstMessage(browser, home, cwd, { restart = false, change }) {
     lose = false;
     if (change) await box.fill(change);
     await page.locator("main button.send:enabled").click();
-    await page.locator("main .row.mine").getByText(change ?? "first message", { exact: true }).waitFor();
-    await answered(server.api, change ? 2 : 1);
-    assert.equal(posts.length, 2);
-    assert.equal(posts[0].uuid === posts[1].uuid, !change);
-    const sent = await messages(server.api);
-    assert.deepEqual(sent.map(i => i.text).sort(), change ? [change, "first message"].sort() : ["first message"]);
-    assert(sent.every(i => i.images.length === 1));
+    if (withdraw) {
+      await page.locator("nav .toast").filter({ hasText: "already took this message back" }).waitFor();
+      await page.locator("main button.send:enabled").waitFor();
+      assert.equal(await box.inputValue(), text);
+      assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + b);
+      assert.equal(posts.length, 2);
+      assert.equal(posts[1].uuid, posts[0].uuid);
+      assert.equal((await messages(server, original)).length, 0);
+      await page.locator("main button.send").click();
+    }
+    await page.locator("main .row.mine").getByText(change ?? text, { exact: true }).waitFor();
+    assert.equal(posts.length, withdraw ? 3 : 2);
+    const fresh = !!change || withdraw;
+    const current = await page.evaluate(() => localStorage.open);
+    assert.equal(posts[0].uuid === posts.at(-1).uuid, !fresh, "Only an unchanged retry keeps its message ID");
+    assert.equal(current === original, !fresh);
+    if (!withdraw) await answered(server.api, change ? 2 : 1);
+    assert.equal((await server.api("state")).threads.length, fresh ? 2 : 1);
+    await checkMessage(server, current, posts.at(-1).uuid, change ?? text);
+    if (change) await checkMessage(server, original, posts[0].uuid, text);
+    if (withdraw) assert.equal((await messages(server, original)).length, 0);
+    assert.equal(extra, 0, "No automatic send or retry");
     await page.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("thread-draft:")));
   };
   try {
@@ -517,7 +559,7 @@ async function runEngine(name, engine) {
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
         if (process.argv.includes("--first")) {
-          for (const [what, how] of Object.entries({ reload: {}, restart: { restart: true }, edited: { change: "edited message" }, "edited after restart": { restart: true, change: "edited message" } })) {
+          for (const [what, how] of Object.entries({ reload: {}, withdrawn: { withdraw: true }, restart: { restart: true }, edited: { change: "edited message" }, "edited after restart": { restart: true, change: "edited message" } })) {
             const own = path.join(home, what.replaceAll(" ", "-"));
             fs.mkdirSync(own);
             await firstMessage(browser, own, cwd, how);
