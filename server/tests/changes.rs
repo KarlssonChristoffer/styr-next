@@ -60,7 +60,14 @@ impl Styr {
     async fn open(&mut self) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let app = api::App { threads: self.threads.clone(), token: TOKEN.into(), port, dev: None, quit: Default::default() };
+        let app = api::App {
+            threads: self.threads.clone(),
+            dictation: styrd::dictation::Dictation::new(self._home.path()),
+            token: TOKEN.into(),
+            port,
+            dev: None,
+            quit: Default::default(),
+        };
         tokio::spawn(async move { axum::serve(listener, api::router(app)).await.unwrap() });
         self.base = format!("http://127.0.0.1:{port}");
     }

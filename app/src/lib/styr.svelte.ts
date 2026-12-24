@@ -220,11 +220,13 @@ class Styr {
     return fetch(`http://127.0.0.1:${server.port}${path}`, { ...init, headers: { authorization: `Bearer ${server.token}`, ...init.headers } });
   }
 
+  /** `body` goes as JSON, except sound, which goes as it is. */
   async call(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
+    const sound = body instanceof Int16Array ? (body as Int16Array<ArrayBuffer>) : undefined;
     const r = await this.#fetch(path, {
       method,
-      headers: body ? { "content-type": "application/json" } : {},
-      body: body ? JSON.stringify(body) : undefined,
+      headers: body && !sound ? { "content-type": "application/json" } : {},
+      body: sound ?? (body ? JSON.stringify(body) : undefined),
       signal,
     }).catch(() => {
       throw new Error(AWAY);

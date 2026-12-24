@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use styrd::{api, private, store::Store, threads::Threads};
+use styrd::{api, dictation::Dictation, private, store::Store, threads::Threads};
 
 /// `STYR_HOME`, else `.styr` in the user's folder.
 fn home() -> Result<PathBuf> {
@@ -86,7 +86,7 @@ async fn serve(dir: &Path) -> Result<()> {
     let threads = Threads::new(Store::open(&history)?)?;
     let quit = Arc::new(tokio::sync::Notify::new());
     let dev = std::env::var("STYR_DEV_ORIGIN").ok().map(Arc::from);
-    let app = api::App { threads: threads.clone(), token: token.into(), port, dev, quit: quit.clone() };
+    let app = api::App { threads: threads.clone(), dictation: Dictation::new(dir), token: token.into(), port, dev, quit: quit.clone() };
     std::fs::write(dir.join("port"), port.to_string())?;
     std::fs::remove_file(dir.join("error.txt")).ok();
     let server = axum::serve(listener, api::router(app));

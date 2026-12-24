@@ -7,6 +7,7 @@
   import { ago, base, SEPARATE_COPY, sshFolder } from "../lib/words";
   import Choices from "./Choices.svelte";
   import Composer from "./Composer.svelte";
+  import DictationSetup from "./DictationSetup.svelte";
   import Earlier from "./Earlier.svelte";
   import Icon from "./Icon.svelte";
   import Pick from "./Pick.svelte";
@@ -145,6 +146,7 @@
       </div>
     {/if}
     {#if !editing && !sshFolder(folder) && !styr.hasClaude}<p class="bad">Install Claude Code and sign in to use Styr.</p>{/if}
+    {#if !editing}<DictationSetup />{/if}
   </div>
 </div>
 
