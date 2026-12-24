@@ -1,4 +1,5 @@
-import { checkpoint, forgetCheckpoint, MissingPicture, openPictures, pack, stagePicture, unpack } from "./pictureStore";
+import { expandCopy } from "./pictureCopy";
+import { checkpoint, MissingPicture, openPictures, pack, preparePictures, protect, stagePicture, unpack } from "./pictureStore";
 import type { Picture } from "./styr.svelte";
 import type { Item } from "./types";
 
@@ -16,6 +17,8 @@ let prefix = "";
 let creating: Content | undefined;
 let attempt: Attempt | undefined;
 const unsaved = new Set<string>();
+// Only the checkpoint restored into the editable box can be retired by a save.
+const resumed = new Map<string, string>();
 // A successful write can still lose a race with a different browser process.
 const edited = new Set<string>();
 const stored = new Map<string, { raw: string; revision: string }>();
@@ -39,19 +42,38 @@ function update(id: string, { text, images }: Content) {
 
 // A conflict copy stays in this tab, outside the sendable draft and the outbox.
 export const unavailable = $state<Record<string, string>>({});
-type Recovery = Content & { missing?: boolean };
+/** `unprotected`: another tab may remove the pictures once this one is closed. */
+type Recovery = Content & { missing?: boolean; unprotected?: boolean };
 export const localCopies = $state<Record<string, Recovery>>({});
 export const interrupted = $state<Record<string, Recovery>>({});
 const copyKey = (id: string) => prefix + "copy:" + id;
 
 export function dismissCopy(id: string, fromEdit = false) {
   try {
-    forgetCheckpoint(fromEdit ? prefix + id : copyKey(id));
+    sessionStorage.removeItem(fromEdit ? prefix + id : copyKey(id));
     delete (fromEdit ? interrupted : localCopies)[id];
   } catch {
     // Leave the copy visible if the browser refuses to remove it.
   }
 }
+
+/** Try again to protect the pictures in visible copies. Without `all`, only those that still carry the warning. */
+export function protectCopies(all = false) {
+  for (const [copies, keyOf] of [[localCopies, copyKey], [interrupted, (id: string) => prefix + id]] as const) {
+    for (const [id, copy] of Object.entries(copies)) {
+      if (!all && !copy.unprotected) continue;
+      try {
+        if (protect(sessionStorage.getItem(keyOf(id)) ?? "")) delete copy.unprotected;
+        else copy.unprotected = true;
+      } catch {
+        copy.unprotected = true;
+      }
+    }
+  }
+}
+
+/** An edit that has not reached the shared draft, for example because storage is full. */
+export const isUnsaved = (id: string) => unsaved.has(id);
 
 export function sameDraft(a: Content, b: Content) {
   return a.text === b.text && a.images.length === b.images.length &&
@@ -62,6 +84,8 @@ export function preserveConflict(id: string, leaving = false) {
   const first = leaving && id === "new" && creating;
   const draft = first ? prepend(first, current(id)) : current(id);
   const base = stored.get(id);
+  // A conflict known before the first keystroke gives time to pack.
+  preparePictures(draft.images);
   // A stale but unedited display may already have been sent in another window.
   if (!draft.text && !draft.images.length) return true;
   try {
@@ -72,7 +96,14 @@ export function preserveConflict(id: string, leaving = false) {
       if (pack(draft) === pack({ text, images })) return true;
     }
     if (localCopies[id]) return false;
-    checkpoint(copyKey(id), draft);
+    try {
+      if (checkpoint(copyKey(id), draft) === false) return false;
+    } catch (error) {
+      // Keep the text separate from an earlier incomplete edit. Never offer
+      // this as a complete draft when the pictures could not be saved.
+      if (leaving && draft.images.length) checkpoint(copyKey(id), { text: draft.text, incomplete: true });
+      throw error;
+    }
     return true;
   } catch {
     return false;
@@ -111,7 +142,7 @@ export function dismissIncomplete(id: string) {
   try {
     const key = prefix + id;
     const raw = sessionStorage.getItem(key);
-    if (raw && JSON.parse(raw).incomplete) forgetCheckpoint(key);
+    if (raw && JSON.parse(raw).incomplete) sessionStorage.removeItem(key);
   } catch {
     // The session store may be unavailable.
   }
@@ -156,6 +187,8 @@ export function checkpointDrafts() {
       // Storage can be full or unavailable. Never evict another draft.
     }
   }
+  // Room may have returned, or a pin been removed, since these were shown.
+  protectCopies(true);
 }
 
 function takeClears() {
@@ -178,7 +211,7 @@ function takeClears() {
   return edits;
 }
 
-function resumeEdits() {
+async function resumeEdits() {
   const edits = takeClears();
   // pagehide is too late to update history. A matching marker without a
   // completed checkpoint means the tab could not save the image edit.
@@ -209,10 +242,14 @@ function resumeEdits() {
       const { revision, text, images, incomplete: partial } = unpack(raw, true);
       if (typeof text !== "string") continue;
       if (partial) {
-        incomplete[id] = text;
+        if (copy) localCopies[id] = { text, missing: true, images: [] };
+        else incomplete[id] = text;
         continue;
       }
       if (!Array.isArray(images)) continue;
+      await expandCopy(images);
+      // An edit about to be saved needs a shared copy that fits the draft.
+      if (!copy) for (const image of images) if (typeof image?.data === "string") await stagePicture(image.data);
       const base = stored.get(id);
       // An index can only address a picture in the exact revision it came from.
       const stale = !copy && (revision !== (base?.revision ?? null) || draftChanged(id));
@@ -223,7 +260,7 @@ function resumeEdits() {
       const missing = available.length !== images.length;
       if (copy || stale || missing) {
         if (!copy && !text && !images.length) {
-          forgetCheckpoint(key);
+          sessionStorage.removeItem(key);
           continue;
         }
         const copies = copy ? localCopies : interrupted;
@@ -236,14 +273,8 @@ function resumeEdits() {
       delete incomplete[id];
       markEdit(id, "styrImages", false);
       edits.delete(id);
-      void keep(id, text, available).then(saved => {
-        if (!saved) return;
-        try {
-          if (sessionStorage.getItem(key) === raw) forgetCheckpoint(key);
-        } catch {
-          // A repeated startup can offer the copy again.
-        }
-      });
+      resumed.set(id, raw);
+      void keep(id, text, available);
     } catch {
       // Ignore damaged data without discarding the original record.
     }
@@ -251,6 +282,8 @@ function resumeEdits() {
   for (const [id, draft] of edits) {
     if (localStorage.getItem(prefix + id) === (stored.get(id)?.raw ?? null)) void keep(id, draft.text, draft.images);
   }
+  // A warning shown before the reload must still be there after it.
+  protectCopies(true);
 }
 
 // Use a stable identifier across port changes. Unscoped legacy keys have no proven owner.
@@ -286,7 +319,7 @@ export async function openDrafts(token: string) {
       // A damaged record must not prevent other threads opening or be silently overwritten.
     }
   }
-  resumeEdits();
+  await resumeEdits();
   return scope;
 }
 
@@ -343,6 +376,16 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
     edited.delete(id);
   }
   unsaved.delete(id);
+  const checkpoint = resumed.get(id);
+  if (checkpoint !== undefined) {
+    const key = prefix + id;
+    try {
+      if (sessionStorage.getItem(key) === checkpoint) sessionStorage.removeItem(key);
+      resumed.delete(id);
+    } catch {
+      // Keep the comparison for another save if session storage is blocked.
+    }
+  }
   if (!Object.hasOwn(incomplete, id)) markEdit(id, "styrImages", false);
   if (waiting.length) pending.set(id, waiting);
   else pending.delete(id);
@@ -395,7 +438,10 @@ export function retireSent(id: string, uuid: string, sent: Content) {
 }
 
 export function keep(id: string, text: string, images: Picture[] = []) {
-  if (!sameDraft(current(id), { text, images })) edited.add(id);
+  if (!sameDraft(current(id), { text, images })) {
+    edited.add(id);
+    preparePictures(images);
+  }
   const previous = pictures[id] ?? [];
   if (images.some((image, i) => image.data !== previous[i]?.data || image.media !== previous[i]?.media)) markEdit(id, "styrImages");
   update(id, { text, images });

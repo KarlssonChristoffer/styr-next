@@ -1,7 +1,8 @@
-body #app{height:calc(100% - 44px)}
-#demo{height:44px;background:#202020;border-bottom:1px solid #363636;color:#d6d5d3;display:flex;align-items:center;gap:12px;padding:0 14px;font:13px system-ui}
+body{display:grid;grid-template-rows:auto minmax(0,1fr);grid-template-columns:minmax(0,1fr)}
+#demo{min-height:44px;container-type:inline-size;flex-wrap:wrap;justify-content:space-between;background:#202020;border-bottom:1px solid #363636;color:#d6d5d3;display:flex;align-items:center;gap:12px;padding:0 14px;font:13px system-ui}
 #demo button{color:#f2f1ef;padding:6px;border-radius:6px;background:#363636}
-#demo #reset{margin-left:auto}
+#demo>div{flex:1 0 min(13em,100%);display:flex;align-items:center;justify-content:space-between;column-gap:8px}
+#reset-note{margin:0}
 #switch{display:none}
 @media(max-width:760px){
  #switch{display:block}
@@ -12,15 +13,30 @@ body #app{height:calc(100% - 44px)}
  .show-list nav .edge{display:none}
 }
 @media(max-height:390px) and (orientation:landscape){
- #app .talk:has(+ .decision) .inner{padding-bottom:5px}
+ /* Keep the conversation visible above a one-line command. Longer requests can still scroll. */
+ #app .decision .what:has(.details>pre:only-child){min-height:28px}
+ /* Reserve the same space before and after the jump button appears. */
+ #app .talk:has(+ .decision) .inner{padding-bottom:5px;padding-right:48px}
+ #app .talk:has(+ .decision) .to-end{left:auto;right:10px;bottom:4px;translate:none;width:32px;justify-content:center;padding:0;gap:0;font-size:0}
  #app .talk:has(+ .decision) .author{line-height:18px;margin-bottom:0}
 }
 @media(max-height:360px) and (orientation:landscape){
  /* Leave a scrollable conversation above the command on short phones. */
- #demo{height:36px}
- body #app{height:calc(100% - 36px)}
+ #demo{min-height:36px}
+ #app .decision{max-height:36vh}
  #app main>header{padding-block:2px}
  #app .names{display:flex;align-items:center;gap:12px}
  #app .decision :is(header,footer){padding-block:4px}
  #app .foot{padding-bottom:4px}
 }
+
+@media(max-width:600px){
+ #demo>div{flex-direction:column;text-align:center;line-height:1.2;padding-block:.15em}
+}
+@container(max-width:23em){
+ #demo>div{order:1;flex-basis:100%}
+}
+
+/* Let the sample banner scroll away before an open question hides the conversation. */
+body:has(.decision){overflow-y:auto}
+#app .talk:has(+ .decision){min-height:40px}

@@ -2,8 +2,8 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from "svelte";
   import { innerHeight, innerWidth } from "svelte/reactivity/window";
-  import { claimDraft, dismissCopy, dismissIncomplete, draftChanged, drafts, incomplete, keep, localCopies, interrupted, unavailable,
-    pictures, preserveConflict, receiveDraft, returnDraft } from "../lib/drafts.svelte";
+  import { claimDraft, dismissCopy, dismissIncomplete, draftChanged, drafts, incomplete, keep, localCopies, interrupted, isUnsaved, unavailable,
+    pictures, preserveConflict, protectCopies, receiveDraft, returnDraft } from "../lib/drafts.svelte";
   import { styr, type Picture } from "../lib/styr.svelte";
   import { stagePicture } from "../lib/pictureStore";
   import { base } from "../lib/words";
@@ -83,17 +83,11 @@
     box.style.height = `${Math.min(box.scrollHeight, lines * 24)}px`;
   });
   // Opening a pending first message in another window must not rewrite its creation record.
+  // An edit this tab could not save is different: try again, and keep the warning if that fails.
   let opening = true;
-  $effect(() => {
-    const value = text;
-    const attachments = $state.snapshot(images);
-    if (opening) {
-      opening = false;
-      if (name === "new") return;
-    }
-    // A transfer can clear the source while this composer is still mounted.
-    // Only track the input, never write it back in response to that clear.
-    void untrack(() => keep(name, value, attachments)).then(saved => {
+  function save(value: string, attachments: Picture[]) {
+    void keep(name, value, attachments).then(saved => {
+      protectCopies();
       if (value !== text || attachments.length !== images.length) return;
       savingFailed = !saved && !!(value || attachments.length);
       if (!saved && draftChanged(name)) {
@@ -101,6 +95,23 @@
         copyFailed = !preserveConflict(name);
       }
     });
+  }
+  /** Another window may have made room, or an older one removed a pin. */
+  function retry(removed = false) {
+    protectCopies(removed);
+    if (conflict && copyFailed) copyFailed = !preserveConflict(name);
+    else if (savingFailed && !conflict) save(text, $state.snapshot(images));
+  }
+  $effect(() => {
+    const value = text;
+    const attachments = $state.snapshot(images);
+    if (opening) {
+      opening = false;
+      if (name === "new" && !untrack(() => isUnsaved(name))) return;
+    }
+    // A transfer can clear the source while this composer is still mounted.
+    // Only track the input, never write it back in response to that clear.
+    untrack(() => save(value, attachments));
   });
 
   export function focus() {
@@ -233,7 +244,8 @@
     conflict = draftChanged(name);
     if (conflict) copyFailed = !preserveConflict(name);
   }
-}} onkeydown={stray} onpaste={strayPaste} ondragover={(e) => (e.preventDefault(), (over = true))} ondragleave={(e) => e.relatedTarget || (over = false)} ondrop={drop} />
+  if (e.newValue === null) retry(true);
+}} onfocus={() => retry()} onkeydown={stray} onpaste={strayPaste} ondragover={(e) => (e.preventDefault(), (over = true))} ondragleave={(e) => e.relatedTarget || (over = false)} ondrop={drop} />
 
 <div class={["composer", { over }]}>
   {#if commands.length}
@@ -274,6 +286,9 @@
         <p>An image is unavailable. Sending is paused. Copy your text and reload to try again before dismissing this copy.</p>
       {:else}
         <p>Sending is paused. Copy any text or save images you want to keep. Dismiss this copy to use the draft in the message box.</p>
+      {/if}
+      {#if local.unprotected}
+        <p><strong>Images not protected.</strong> Storage is full. Keep this tab open and save the images, or free up space.</p>
       {/if}
       {#if local.text}<pre>{local.text}</pre>{/if}
       {#each local.images as p, i (i)}

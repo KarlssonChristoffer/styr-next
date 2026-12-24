@@ -1,8 +1,52 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
 
 const workflow = readFileSync(new URL("../.github/workflows/styr.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+
+// Run in workshop by tools/browser-probes.sh.
+const probes = ["window", "read-thread", "approval-style", "take-back", "reply-redraw"];
+
+// Not run by the window job. A new script in tests/, or a new test in tools/, belongs in its commands or here with a reason.
+const elsewhere = {
+  "tests/deny-reflow.test.cjs": "opt-in: browsers",
+  "tests/duplicate-picture.cjs": "opt-in: prepared preview and full Chromium with extension support",
+  "tests/outbox-withdrawn.test.cjs": "opt-in: browsers and a private server",
+  "tests/probe-result.cjs": "helper: browser probes",
+  "tests/queued-group.test.cjs": "opt-in: browsers and a built window",
+  "tests/reading-jump.test.cjs": "opt-in: browsers and a built window",
+  "tests/recovery-options.cjs": "helper: withdraw-recovery",
+  "tests/response.cjs": "helper: withdraw-recovery --response",
+  "tests/scroll-frames.test.cjs": "opt-in: controls for scroll-performance, needs a browser",
+  "tests/scroll-performance.test.cjs": "opt-in: measurement with a browser and a private server",
+  "tests/sqlite-upgrade.test.sh": "opt-in: builds older versions from the full history",
+  "tests/withdraw-recovery.test.cjs": "opt-in: browsers and a private server",
+  "tools/preview/decisions.test.cjs": "opt-in: browsers and a prepared preview",
+  "tools/preview/reset.test.cjs": "opt-in: browsers and a prepared preview",
+  "tools/test-server-windows.test.sh": "server job: Windows only",
+};
+
+// Scripts only, hidden ones too. Read the folders, not Git, so this also works in a source archive.
+function scriptsIn(folder) {
+  return readdirSync(folder, { withFileTypes: true }).flatMap(entry => {
+    if (["node_modules", "dist"].includes(entry.name)) return [];
+    const file = folder + "/" + entry.name;
+    if (entry.isDirectory()) return scriptsIn(file);
+    return /[.](?:[cm]?[jt]sx?|sh|py|ps1)$/.test(file) ? [file] : [];
+  });
+}
+
+// Dots as in x.test.cjs, or Python's own test_x.py and x_test.py.
+const isTest = file => /[.](?:test|spec)[.]|(?:^|\/)(?:test_[^/]+|[^/]+_test)[.]py$/.test(file);
+
+// Only an unconditional step with one plain command counts. bash and python3 run their first file, node --test runs all.
+function filesRunBy(step) {
+  const command = step.match(/^run: (?:node --test((?: +[\w.][\w./-]*)+)|(?:bash|python3) +([\w.][\w./-]*))(?:\s+#.*)?$/);
+  return (command?.[1] ?? command?.[2] ?? "").split(" ").filter(Boolean).map(file => path.posix.normalize(file));
+}
 
 // Check whole steps so an extra condition or error override cannot hide below a required command.
 function requiredJob(name) {
@@ -38,21 +82,69 @@ test("the window job checks the whole app and delivery workflow", () => {
   ]) assert.ok(steps.includes("run: " + command), "Missing or optional command: " + command);
 });
 
+test("every script test runs in the window job or says why not", () => {
+  const run = requiredJob("window").steps.flatMap(filesRunBy);
+  const known = new Set([...run, ...probes.map(name => `tests/${name}.test.cjs`), ...Object.keys(elsewhere)]);
+  const files = [...scriptsIn("tests"), ...scriptsIn("tools").filter(isTest)];
+  assert.deepEqual(files.filter(file => !known.has(file)), [], "Run these in the window job, or give the reason in elsewhere");
+  assert.deepEqual(Object.keys(elsewhere).filter(file => !files.includes(file)), [], "Remove missing files from elsewhere");
+});
+
+test("only files a step really runs count, however the path is written", () => {
+  for (const [command, ...files] of [
+    ["node --test tests/a.test.mjs ./tests/b.test.cjs", "tests/a.test.mjs", "tests/b.test.cjs"],
+    ["bash ./tools/a.test.sh # tests/b.test.cjs", "tools/a.test.sh"],
+    ["python3 tools/test_a.py", "tools/test_a.py"],
+    ["bash tools/unrelated.sh tests/a.test.cjs"],
+    ["node --test tests/a.test.mjs || echo tests/b.test.cjs"],
+    ["bash tools/a.test.sh\n        if: false"],
+  ]) assert.deepEqual(filesRunBy("run: " + command), files, command);
+});
+
+test("Python test names count as tests, but runners do not", () => {
+  const names = ["tools/a.test.sh", "tools/test_a.py", "tools/preview/a_test.py", "tools/test-server.sh", "tools/probe-timeout.py"];
+  assert.deepEqual(names.filter(isTest), names.slice(0, 3));
+});
+
+test("hidden scripts are found and documents are not", t => {
+  const folder = mkdtempSync(path.join(tmpdir(), "styr-delivery-"));
+  t.after(() => rmSync(folder, { recursive: true }));
+  mkdirSync(folder + "/.sub");
+  for (const name of ["README.md", ".a.test.cjs", ".sub/b.test.sh"]) writeFileSync(folder + "/" + name, "");
+  assert.deepEqual(scriptsIn(folder).sort(), [folder + "/.a.test.cjs", folder + "/.sub/b.test.sh"]);
+});
+
+const vitest = "app/node_modules/vitest/vitest.mjs";
+// CI must never skip this. Elsewhere it needs the installed packages.
+test("npm test finds every app test", { skip: !existsSync(vitest) && !process.env.CI && "First run npm ci --prefix app" }, () => {
+  // Ask Vitest, since its configuration can come from several files.
+  const app = realpathSync("app");
+  const listed = execFileSync(process.execPath, [realpathSync(vitest), "list", "--filesOnly", "--json"], { cwd: app, encoding: "utf8" });
+  const found = new Set(JSON.parse(listed).map(({ file }) => "app/" + path.relative(app, file).replaceAll("\\", "/")));
+  const files = scriptsIn("app").filter(file => /[.](?:test|spec)(?:[.]svelte)?[.][cm]?[jt]sx?$/.test(file));
+  assert.ok(files.length, "No app tests");
+  assert.deepEqual(files.filter(file => !found.has(file)), [], "npm test does not run these");
+});
+
 test("both server platforms require Clippy and the full locked suite, with formatting on Linux", () => {
   const { settings, steps } = requiredJob("server");
   assert.match(settings, /^    runs-on: \$\{\{ matrix\.os \}\}$/m);
   assert.ok(steps.includes("run: cargo fmt --check -p styrd\n        if: matrix.os == 'ubuntu-latest'"));
   assert.ok(steps.includes("run: cargo clippy --locked -p styrd --all-targets -- -D warnings"));
-  assert.ok(steps.includes("run: bash tools/test-server-windows.test.sh\n        if: matrix.os == 'windows-latest'"));
-  assert.ok(steps.includes("run: bash tools/test-server.sh"));
+  assert.ok(steps.includes(`run: '"$BASH" tools/test-server-windows.test.sh'\n        if: matrix.os == 'windows-latest'`));
+  assert.ok(steps.includes(`run: '"$BASH" tools/test-server.sh'`));
+});
+
+test("the Windows cancellation probe keeps the Git Bash selected by Actions", () => {
+  const probe = readFileSync("tools/test-server-windows.test.sh", "utf8");
+  assert.ok(probe.split(/\r?\n/).includes('    "$BASH" tools/test-server.sh </dev/null >"$scratch/log" 2>&1 &'));
 });
 
 test("the workshop runner requests all five committed probes", () => {
   const runner = readFileSync("tools/browser-probes.sh", "utf8");
-  const names = ["window", "read-thread", "approval-style", "take-back", "reply-redraw"];
-  assert.ok(runner.includes('node --input-type=module - "$1" "$scratch" ' + names.join(" ")));
+  assert.ok(runner.includes('node --input-type=module - "$1" "$scratch" ' + probes.join(" ")));
   for (const file of ["tools/probe-timeout.py", "tests/probe-result.cjs"]) assert.ok(readFileSync(file, "utf8").length);
-  for (const name of names) assert.ok(readFileSync("tests/" + name + ".test.cjs", "utf8").includes("probe-result.cjs"));
+  for (const name of probes) assert.ok(readFileSync("tests/" + name + ".test.cjs", "utf8").includes("probe-result.cjs"));
 });
 
 test("Windows packaging waits only for the window and both server matrix jobs", () => {
@@ -78,7 +170,7 @@ test("the installer requires shell, startup and shutdown tests before upload", (
   const { settings, steps } = requiredJob("installer");
   assert.match(settings, /^    runs-on: windows-latest$/m);
   assert.ok(steps.includes("run: npm ci --prefix app"));
-  const build = steps.indexOf("run: bash build.sh");
+  const build = steps.indexOf(`run: '"$BASH" build.sh'`);
   const shellTest = steps.indexOf("run: cargo test --release --locked -p styr --features tauri/custom-protocol");
   const lifecycle = steps.indexOf(`run: |
           set -euo pipefail
