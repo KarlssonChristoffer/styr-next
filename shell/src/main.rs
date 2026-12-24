@@ -496,6 +496,34 @@ mod quit_tests {
     }
 
     #[test]
+    fn a_new_owner_can_reuse_a_port_after_an_observed_unlock() {
+        let server = Server::new("reuse", Some(1));
+        let replacement: RefCell<Option<std::thread::JoinHandle<std::fs::File>>> = RefCell::new(None);
+        let stopped = stop_server(&server.dir, Duration::from_secs(3), &|_, _, path, _| {
+            if path == "/health" {
+                return Some(STYR.into());
+            }
+            if let Some(worker) = replacement.take() {
+                drop(worker.join().unwrap());
+            } else {
+                let startup = try_guard(&server.dir.join("startup.lock")).unwrap().unwrap();
+                server.let_go();
+                let lock = server.dir.join("lock");
+                replacement.replace(Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let owner = std::fs::File::options().write(true).open(lock).unwrap();
+                    owner.lock().unwrap();
+                    drop(startup);
+                    owner
+                })));
+            }
+            Some(DONE.into())
+        });
+        assert_eq!(stopped, Ok(()));
+        assert!(replacement.into_inner().is_none());
+    }
+
+    #[test]
     fn an_unidentified_replacement_never_receives_the_key() {
         let server = Server::new("unknown", Some(1));
         let stopped = server.stop(|port, path| match (port, path) {
