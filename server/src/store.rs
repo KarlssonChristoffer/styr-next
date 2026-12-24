@@ -80,13 +80,22 @@ impl Store {
     }
 
     fn insert_item(db: &Connection, thread: &str, item: &mut Item) -> Result<()> {
-        db.prepare_cached("INSERT INTO items (thread, data) VALUES (?1, ?2)")?.execute(params![thread, serde_json::to_string(item)?])?;
+        let added = db
+            .prepare_cached("INSERT INTO items (thread, data) VALUES (?1, ?2)")?
+            .execute(params![thread, serde_json::to_string(item)?])?;
+        anyhow::ensure!(added == 1, "Raden kunde inte sparas");
         item.id = db.last_insert_rowid();
         Ok(())
     }
 
     pub fn save_item(&self, item: &Item) -> Result<()> {
-        self.db().prepare_cached("UPDATE items SET data = ?2 WHERE id = ?1")?.execute(params![item.id, serde_json::to_string(item)?])?;
+        Self::update_item(&self.db(), item)
+    }
+
+    fn update_item(db: &Connection, item: &Item) -> Result<()> {
+        let changed =
+            db.prepare_cached("UPDATE items SET data = ?2 WHERE id = ?1")?.execute(params![item.id, serde_json::to_string(item)?])?;
+        anyhow::ensure!(changed == 1, "Raden kunde inte uppdateras");
         Ok(())
     }
 
@@ -126,18 +135,45 @@ impl Store {
         Ok(found)
     }
 
+    /// Closing the last question removes the signal that an idle thread needs recovery.
+    /// Commit the notice and thread state with it so a failed restart can safely try again.
+    pub(crate) fn recover_interrupted(&self, thread: &mut Thread, closed: impl Iterator<Item = Item>, mut notice: Item) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for item in closed {
+            if matches!(item.body, Body::User { .. }) {
+                thread.archived = false;
+            }
+            Self::update_item(&tx, &item)?;
+        }
+        Self::insert_item(&tx, &thread.id, &mut notice)?;
+        thread.unsent = Self::count_unsent(&tx, &thread.id)?;
+        Self::update_thread(&tx, thread)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn update_thread(db: &Connection, thread: &Thread) -> Result<()> {
+        let changed = db.execute("UPDATE threads SET data = ?2 WHERE id = ?1", params![thread.id, serde_json::to_string(thread)?])?;
+        anyhow::ensure!(changed == 1, "Tråden kunde inte uppdateras");
+        Ok(())
+    }
+
     /// A receipt can outlive the process even if the thread was still idle. Make those messages
     /// available for manual retry and persist the list count in the same transaction.
-    pub(crate) fn recover_pending(&self, threads: &mut [Thread]) -> Result<()> {
+    pub(crate) fn recover_pending(&self, threads: &mut [Thread], interrupted: &HashSet<String>) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let affected = {
             let mut update = tx.prepare(
                 "UPDATE items SET data = json_set(data, '$.status', 'failed')
                  WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued')
+                   AND thread NOT IN (SELECT value FROM json_each(?1))
                  RETURNING thread",
             )?;
-            update.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?
+            update
+                .query_map([serde_json::to_string(interrupted)?], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?
         };
         // A crash can also separate a failed insert or a withdrawal from its count.
         // Read the failed-message index once. A missing entry means zero, even after the last failure was withdrawn.
@@ -151,7 +187,8 @@ impl Store {
                 .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize)))?
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?
         };
-        for thread in threads {
+        // Interrupted histories must be decoded in full before any of their rows change.
+        for thread in threads.iter_mut().filter(|t| !interrupted.contains(&t.id)) {
             let unsent = counts.get(&thread.id).copied().unwrap_or_default();
             if affected.contains(&thread.id) {
                 thread.archived = false;
@@ -159,7 +196,7 @@ impl Store {
                 continue;
             }
             thread.unsent = unsent;
-            tx.execute("UPDATE threads SET data = ?2 WHERE id = ?1", params![thread.id, serde_json::to_string(thread)?])?;
+            Self::update_thread(&tx, thread)?;
         }
         tx.commit()?;
         Ok(())

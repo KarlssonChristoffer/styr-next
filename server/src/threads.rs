@@ -138,12 +138,12 @@ impl Threads {
         let mut lives = HashMap::new();
         let mut unreadable = HashMap::new();
         let mut threads = store.threads()?;
-        store.recover_pending(&mut threads)?;
-        let open_questions = store.threads_with_open_questions()?;
+        let mut interrupted = store.threads_with_open_questions()?;
+        interrupted.extend(threads.iter().filter(|t| matches!(t.state, State::Working | State::NeedsYou)).map(|t| t.id.clone()));
+        store.recover_pending(&mut threads, &interrupted)?;
         for mut thread in threads {
             // No engine survives the server, so whatever ran was cut off.
-            let cut = matches!(thread.state, State::Working | State::NeedsYou) || open_questions.contains(&thread.id);
-            if cut {
+            if interrupted.contains(&thread.id) {
                 thread.state = State::Failed;
                 thread.activity = None;
                 thread.wants = None;
@@ -158,15 +158,9 @@ impl Threads {
                     }
                     Err(error) => return Err(error),
                 };
-                for mut item in items {
-                    if close(&mut item.body, "gone") {
-                        store.save_item(&item)?;
-                    }
-                }
+                let closed = items.into_iter().filter_map(|mut item| close(&mut item.body, "gone").then_some(item));
                 let text = "Styr startade om mitt i arbetet. Skriv \"fortsätt\" så tar agenten vid där den var.".to_string();
-                store.add_item(&thread.id, &mut Item { id: 0, ts: now(), body: Body::Note { text } })?;
-                thread.unsent = store.unsent(&thread.id)?;
-                store.save_thread(&thread)?;
+                store.recover_interrupted(&mut thread, closed, Item { id: 0, ts: now(), body: Body::Note { text } })?;
             }
             lives.insert(thread.id.clone(), Arc::new(Mutex::new(Live::new(thread))));
         }
