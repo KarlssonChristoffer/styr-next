@@ -102,8 +102,9 @@ On Linux each probe has 120 seconds for its three browsers. A timeout returns 12
 supervisor adopts and reaps this probe's descendants, including detached browsers, after success, failure or timeout.
 An outer supervisor without a time limit does the same for the package install, the build and the verifier.
 TERM, INT or HUP to the runner stops the current step, reaps its descendants, removes the temporary directory and
-returns 143, 130 or 129. A signal to a probe's supervisor fails the run the same way. More than 1 MiB of output from one probe
-also fails the run. SIGKILL cannot be handled: if it hits the runner, the supervisors still stop their
+returns 143, 130 or 129. A signal to a probe's supervisor fails the run the same way. More than 1 MiB on stdout from a single
+probe fails the run. Only stdout counts as evidence. The runner passes stderr through for diagnostics and ignores
+any result markers there. SIGKILL cannot be handled: if it hits the runner, the supervisors still stop their
 descendants, but the temporary directory remains and must be checked and removed by hand.
 The verifier checks HEAD before and after the probes. It starts each process itself and requires a successful exit
 and exactly one `PROBE_OK <probe> <engine> <sha> <run-id>` per expected pair. Its own list requires five probes
