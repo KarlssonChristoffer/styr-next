@@ -153,6 +153,8 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  console.log(name, "HTML parses for", WORDS, "words after 30 blocks", words);
  assert.deepEqual(await page.evaluate(()=>[...window.touched]), [String(writing)], "a word changes no other row");
  assert(words>=WORDS && words<=WORDS*2, `${words} parses for ${WORDS} words, so finished blocks were read again`);
+ // The browser goes through a whole paint layer when text in it changes. Without one of its own per group, that is every row.
+ assert.deepEqual(await view.locator(".page").evaluateAll(all=>[...new Set(all.map(el=>getComputedStyle(el).isolation))]), ["isolate"], "each group is painted by itself");
  assert.deepEqual(errors, []);
  } finally { await browser.close(); }
  require("./probe-result.cjs")("reply-redraw", name);

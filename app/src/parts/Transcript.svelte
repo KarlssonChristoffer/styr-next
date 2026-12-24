@@ -469,6 +469,8 @@
   .loading { padding: 32px; text-align: center; color: var(--muted); animation: late 0.4s 0.3s both; }
   @keyframes late { from { opacity: 0; } }
   .older { display: flex; justify-content: center; padding-bottom: 16px; }
+  /* A paint layer of its own. A new word makes the browser go through every row in its layer. */
+  .page { isolation: isolate; }
   .row { margin-top: 20px; }
   .author { display: none; }
   .page[data-last="user"] + .page > .answer:first-child .author,
