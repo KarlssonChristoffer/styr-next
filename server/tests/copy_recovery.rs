@@ -165,8 +165,21 @@ async fn stuck(dir: &Path) -> Result<()> {
     until("the copy", async || project(dir).join("stuck").exists().then_some(())).await
 }
 
-fn same(a: &Path, b: &str) -> Result<bool> {
-    Ok(a.canonicalize()? == Path::new(b).canonicalize()?)
+// Git expands Windows short names such as RUNNER~1 even when the test folder keeps them.
+fn same(a: &Path, b: impl AsRef<Path>) -> Result<bool> {
+    Ok(a.canonicalize()? == b.as_ref().canonicalize()?)
+}
+
+#[test]
+fn copies_with_the_same_name_in_different_projects_are_distinct() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join("first/copy");
+    let other = dir.path().join("other/copy");
+    std::fs::create_dir_all(&first)?;
+    std::fs::create_dir_all(&other)?;
+    assert!(same(&first, first.join("../copy"))?);
+    assert!(!same(&first, &other)?);
+    Ok(())
 }
 
 /// The thread works in the only copy there is.
@@ -196,7 +209,7 @@ async fn sending_again_after_a_shutdown_goes_on_in_the_same_copy() -> Result<()>
     assert_eq!(styr.message(&id).await?.1, "failed", "only the user sends it again");
     styr.again(&id).await?;
     styr.done(&id).await?;
-    assert_eq!(in_only_copy(&styr, dir).await?, copy);
+    assert!(same(&in_only_copy(&styr, dir).await?, &copy)?);
     assert_eq!((git(&copy, &["rev-parse", "HEAD"])?, git(&copy, &["status", "--porcelain"])?), before);
     assert_eq!(std::fs::read_to_string(copy.join("a.txt"))?, "changed");
     let items = styr.get(&format!("/api/threads/{id}")).await?["items"].to_string();
@@ -287,7 +300,7 @@ async fn a_worker_can_outlive_its_agent_without_sharing_the_copy() -> Result<()>
     refused?;
     styr.again(&id).await?;
     styr.done(&id).await?;
-    assert_eq!(in_only_copy(&styr, dir).await?, copy);
+    assert!(same(&in_only_copy(&styr, dir).await?, &copy)?);
     assert_eq!(std::fs::read_to_string(copy.join("finished"))?, "work saved");
     styr.quit().await
 }
@@ -303,7 +316,7 @@ async fn the_worker_ends_with_the_server_and_the_copy_can_resume() -> Result<()>
     let restarted = Styr::start(dir, "").await?;
     restarted.again(&id).await?;
     restarted.done(&id).await?;
-    assert_eq!(in_only_copy(&restarted, dir).await?, copy);
+    assert!(same(&in_only_copy(&restarted, dir).await?, &copy)?);
     restarted.quit().await
 }
 
