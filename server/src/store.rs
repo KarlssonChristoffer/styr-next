@@ -1,17 +1,26 @@
 //! Threads and what was said in them, in one SQLite file.
 use crate::model::{Body, Image, Item, Thread, unmarked};
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-pub struct Store(Mutex<Connection>);
+pub struct Store {
+    /// Only for `search`, which reads the whole history. Beside a write-ahead log a reader and a writer never wait for each
+    /// other. It is declared first to be closed first: only a connection that can write puts the log away as it closes.
+    search: Option<Mutex<Connection>>,
+    db: Mutex<Connection>,
+}
+
+fn held(db: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+    db.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        let mode: String = db.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -38,11 +47,19 @@ impl Store {
         if !db.query_row(marker, [], |row| row.get::<_, bool>(0))? {
             db.execute("ALTER TABLE threads ADD COLUMN answer_unconfirmed INTEGER NOT NULL DEFAULT 0", [])?;
         }
-        Ok(Self(Mutex::new(db)))
+        // Some file systems cannot have such a log. SQLite then keeps its old journal, where a reader makes writes fail, so
+        // the search has to share the connection and its lock.
+        let search = if mode == "wal" {
+            let only_read = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+            Some(Mutex::new(Connection::open_with_flags(path, only_read)?))
+        } else {
+            None
+        };
+        Ok(Self { search, db: Mutex::new(db) })
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        held(&self.db)
     }
 
     pub fn threads(&self) -> Result<Vec<Thread>> {
@@ -186,14 +203,21 @@ impl Store {
     /// The newest text in each thread that holds these words, given in small letters, as (thread, text). The window shows a
     /// reply without its marks and a message as it was written. Either form of a reply counts, so its source is found too.
     pub fn search(&self, words: &str) -> Result<Vec<(String, String)>> {
-        let db = self.db();
+        self.search_while(words, || true)
+    }
+
+    /// Like `search`, but asks before each text if anyone still waits for the answer, and gives up when nobody does.
+    pub(crate) fn search_while(&self, words: &str, mut wanted: impl FnMut() -> bool) -> Result<Vec<(String, String)>> {
+        let db = held(self.search.as_ref().unwrap_or(&self.db));
         // Compared here and not by SQLite, which only knows that A and a are the same letter, not Å and å.
         let mut q =
             db.prepare_cached("SELECT thread, data ->> 'text', data ->> 'kind' = 'text' FROM items WHERE json_valid(data) AND data ->> 'kind' IN ('user', 'text') AND typeof(data ->> 'text') = 'text' ORDER BY id DESC")?;
         let mut rows = q.query([])?;
         let mut found = vec![];
         let mut seen = HashSet::new();
-        while let Some(row) = rows.next()? {
+        loop {
+            anyhow::ensure!(wanted(), "Nobody waits for this search any more.");
+            let Some(row) = rows.next()? else { break };
             let (thread, text, reply): (String, String, bool) = (row.get(0)?, row.get(1)?, row.get(2)?);
             if seen.contains(&thread) {
                 continue;
@@ -438,6 +462,107 @@ mod tests {
     const SIZES: [usize; 4] = [100, 1_000, 10_000, 50_000];
     const READS: usize = 30;
     const WRITES: usize = 500;
+
+    fn said(text: &str) -> Item {
+        Item { id: 0, ts: 1, body: Body::Text { text: text.into(), done: true } }
+    }
+
+    fn asked(uuid: &str) -> Item {
+        Item { id: 0, ts: 1, body: Body::User { uuid: uuid.into(), text: "Find me".into(), images: vec![], status: "sending".into() } }
+    }
+
+    /// The search stands still halfway through its reading until every kind of write is done. The long wait only passes when
+    /// a write is stuck behind it, so the speed of the computer does not matter.
+    #[test]
+    fn a_search_held_open_does_not_hold_up_a_save() -> Result<()> {
+        use std::sync::mpsc::channel;
+        let folder = tempfile::tempdir()?;
+        let store = &Store::open(&folder.path().join("test.db"))?;
+        let mut kept = said("**Find** me");
+        store.add_item("one", &mut kept)?;
+        let mut gone = said("Nothing");
+        store.add_item("two", &mut gone)?;
+        let (reading, begun) = channel();
+        let (go_on, held) = channel::<()>();
+        let (saved, done) = channel();
+        std::thread::scope(|all| -> Result<()> {
+            let search = all.spawn(move || {
+                let mut asked = 0;
+                store.search_while("find me", || {
+                    asked += 1;
+                    // One text has been read by now, so SQLite is in the middle of the table.
+                    if asked == 2 {
+                        reading.send(()).unwrap();
+                        held.recv().ok();
+                    }
+                    true
+                })
+            });
+            begun.recv()?;
+            all.spawn(move || {
+                let write = || -> Result<()> {
+                    assert!(store.take_message("three", &mut asked("new"), &[])?);
+                    store.save_item(&kept)?;
+                    store.move_last("one", &kept)?;
+                    store.delete_item(gone.id)
+                };
+                saved.send(write()).ok();
+            });
+            let write = done.recv_timeout(std::time::Duration::from_secs(10));
+            go_on.send(())?;
+            let found = search.join().unwrap()?;
+            write.expect("a save waited for the search")?;
+            assert_eq!(found, [("one".to_string(), "Find me".to_string())], "it reads what was there when it began");
+            Ok(())
+        })?;
+        // The next one sees what was saved meanwhile, newest first.
+        assert_eq!(store.search("find me")?, [("one".into(), "Find me".into()), ("three".into(), "Find me".into())]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_nobody_waits_for_stops_and_the_next_one_works() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("test.db"))?;
+        for thread in ["one", "two", "three"] {
+            store.add_item(thread, &mut said("Find me"))?;
+        }
+        let mut asked = 0;
+        let left = store.search_while("find me", || {
+            asked += 1;
+            asked < 2
+        });
+        assert!(left.is_err());
+        assert_eq!(asked, 2, "it went on reading");
+        assert_eq!(store.search("find me")?.len(), 3);
+        Ok(())
+    }
+
+    /// A backup copies the files of a closed Styr. Everything should then be in the one file, also after a search.
+    #[test]
+    fn closing_after_a_search_leaves_one_file() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("test.db");
+        let store = Store::open(&path)?;
+        store.add_item("one", &mut said("Find me"))?;
+        assert_eq!(store.search("find me")?.len(), 1);
+        drop(store);
+        let left: Vec<_> = std::fs::read_dir(folder.path())?.map(|f| f.unwrap().file_name()).collect();
+        assert_eq!(left, ["test.db"]);
+        // Windows refuses this while anyone has the file open.
+        std::fs::rename(&path, folder.path().join("moved.db"))?;
+        Ok(())
+    }
+
+    /// A database in memory cannot have a write-ahead log either, and a second connection to it would find it empty.
+    #[test]
+    fn without_a_write_ahead_log_the_search_shares_the_connection() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        assert!(store.search.is_none());
+        store.add_item("one", &mut said("Find me"))?;
+        assert_eq!(store.search("find me")?.len(), 1);
+        Ok(())
+    }
 
     /// A made-up turn of ten items: one message, six tool calls, two answers and the end of the turn.
     fn item(n: usize) -> Item {
