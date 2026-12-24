@@ -307,3 +307,71 @@ async fn plan_mode_chosen_at_rest_follows_to_the_terminal() -> Result<()> {
     }
     Ok(())
 }
+
+/// Says that a terminal has the conversation, and has no answer the next time it is asked.
+const OPEN_THEN_SILENT: &str = r#"#!/bin/sh
+dir=${FAKE_AGENTS%/*}
+if [ "$1" = agents ] && [ -e "$dir/unsteady" ]; then
+  [ -e "$dir/asked" ] && exit 1
+  : > "$dir/asked"
+fi
+exec '{fake}' "$@"
+"#;
+
+/// The first answer is about another process than Styr's own. That the second is missing does not close the terminal.
+#[tokio::test]
+async fn a_terminal_known_to_be_open_stays_open_when_the_next_answer_is_missing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project)?;
+    let styr = Styr::start_with(dir.path(), &stand_in(dir.path(), OPEN_THEN_SILENT)?).await?;
+    let (thread, session) = talked(&styr, &project, "one").await?;
+    assert_eq!(styr.post(&format!("/api/threads/{thread}/terminal"), json!({})).await?.0, 200);
+    assert_eq!(say(&styr, &thread, "two").await?.0, 200);
+    styr.rested(&thread).await?;
+    styr.open_elsewhere(Some(&session))?;
+    std::fs::write(dir.path().join("unsteady"), "")?;
+    let message = json!({ "text": "three", "uuid": id(), "closed": true });
+    let (status, answer) = styr.post(&format!("/api/threads/{thread}/send"), message).await?;
+    assert_eq!(status, 400, "the user's word overruled a terminal that was told as open: {answer}");
+    Ok(())
+}
+
+/// The same without the mark, where nobody even said that it was closed.
+#[tokio::test]
+async fn new_words_and_an_open_terminal_are_not_forgotten_when_the_next_answer_is_missing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project)?;
+    let styr = Styr::start_with(dir.path(), &stand_in(dir.path(), OPEN_THEN_SILENT)?).await?;
+    let (thread, session) = talked(&styr, &project, "one").await?;
+    write(dir.path(), &project, &session, &entry("user", &project, &later(), "typed in the terminal"))?;
+    styr.open_elsewhere(Some(&session))?;
+    std::fs::write(dir.path().join("unsteady"), "")?;
+    let (status, answer) = say(&styr, &thread, "two").await?;
+    assert_eq!(status, 400, "Styr went on beside a terminal it had been told of: {answer}");
+    Ok(())
+}
+
+/// Typing starts an agent, but it has said nothing, so the conversation still ends in the mode that was taken back.
+#[tokio::test]
+async fn a_mode_taken_back_is_not_restored_because_an_agent_was_warmed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project)?;
+    let styr = Styr::start(dir.path()).await?;
+    styr.trust(&project).await?;
+    let first = json!({ "cwd": project, "text": "one", "uuid": id(), "mode": "acceptEdits" });
+    let (_, new) = styr.post("/api/threads", first).await?;
+    let thread = new["id"].as_str().context("id")?;
+    styr.rested(thread).await?;
+    let change = format!("http://127.0.0.1:{}/api/threads/{thread}", styr.port);
+    let changed = styr.http.patch(change).bearer_auth(&styr.token).json(&json!({ "mode": null })).send().await?;
+    assert!(changed.status().is_success());
+    assert_eq!(styr.post(&format!("/api/threads/{thread}/warm"), json!({})).await?.0, 200);
+    let (_, given) = styr.post(&format!("/api/threads/{thread}/terminal"), json!({})).await?;
+    for one in given["commands"].as_array().context("commands")? {
+        assert!(one["command"].to_string().contains("--permission-mode"), "the terminal can go back to accepting edits: {one}");
+    }
+    Ok(())
+}
