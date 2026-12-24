@@ -1,6 +1,6 @@
 <!-- What has been said and done in a thread. Follows the end while the user is there, and stays put when they read. -->
 <script lang="ts">
-  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { styr } from "../lib/styr.svelte";
   import type { Item, Thread, ToolItem, UserItem } from "../lib/types";
   import { keepsList } from "../lib/steps";
@@ -17,7 +17,8 @@
 
   type Row = { key: number; item: Exclude<Item, ToolItem> } | { key: number; tools: ToolItem[] };
   /** How many rows a long thread shows before asking for more. */
-  let most = $state(120);
+  const place = untrack(() => styr.places.get(thread.id));
+  let most = $state(place?.most ?? 120);
   const decided = $derived(decisions(items ?? []));
   const waited = $derived(waits(items ?? []));
   // Whole updates replace the item. Keep the same keyed row for every untouched item
@@ -37,7 +38,9 @@
   const history = $derived.by(() => {
     const all: Row[] = [];
     // Messages the agent has not read yet stay last, whatever it does meanwhile.
-    const waiting: Row[] = [];
+    const pending: Row[] = [];
+    let waiting = 0;
+    let lastQueued: Row | undefined;
     for (const item of items ?? []) {
       const last = all.at(-1);
       if (item.kind === "tool" && keepsList(item)) continue;
@@ -48,21 +51,78 @@
       else {
         const row = single(item);
         if (row.blank) continue;
-        if (item.kind === "user" && item.status === "queued") waiting.push(row);
-        else all.push(row);
+        if (item.kind === "user" && (item.status === "sending" || item.status === "queued")) {
+          pending.push(row);
+          if (item.status === "queued") {
+            waiting++;
+            lastQueued = row;
+          }
+        } else all.push(row);
       }
     }
-    return { rows: all.concat(waiting), waiting: waiting.length };
+    return { rows: all.concat(pending), waiting, lastQueued, pendingCount: pending.length };
   });
-  const { rows, waiting } = $derived(history);
+  const { rows, waiting, lastQueued, pendingCount } = $derived(history);
   const shown = $derived(rows.slice(-most));
+
+  // Group by persistent item ID, not visible position. Revealing an answered
+  // question must not remount later rows. Sending and queued messages share
+  // one group so an acknowledgement keeps the same element.
+  const groups = $derived.by(() => {
+    const result: { page: number | "queue"; start: number; rows: Row[] }[] = [];
+    const queueStart = shown.length - pendingCount;
+    for (const [index, row] of shown.entries()) {
+      const page = index >= queueStart ? "queue" : Math.floor((row.key - 1) / 128);
+      const last = result.at(-1);
+      if (last?.page === page) last.rows.push(row);
+      else result.push({ page, start: index, rows: [row] });
+    }
+    return result;
+  });
+
+  // Tell CSS about adjacent rows without a :has() search through another group.
+  function kind(row: Row | undefined) {
+    return row && ("tools" in row ? "tools" : row.item.kind);
+  }
 
   let view: HTMLDivElement;
   let inner = $state<HTMLDivElement>();
   let end = $state(true);
+  // Once the reader scrolls up, appending rows must not evict rows above them.
+  // Keep the same number hidden, using any room left from Show earlier first.
+  let previousCount = 0;
+  $effect.pre(() => {
+    const count = rows.length;
+    if (!previousCount && count && place) {
+      const first = rows.findIndex(row => row.key === place.first);
+      if (first >= 0) most = Math.max(most, count - first);
+    }
+    if (previousCount && !end && count > previousCount && count > most) {
+      most = count - Math.max(0, previousCount - most);
+    }
+    previousCount = count;
+  });
   let top = 0;
+  // Some engines round scrollTop to whole pixels. Carry the remaining
+  // fraction through image loads and visits until the reader moves.
+  let fraction = 0;
+  function align(target: number) {
+    view.scrollTop = Math.round(target);
+    top = view.scrollTop;
+    fraction = Math.abs(target - top) < 1 ? target - top : 0;
+  }
+  // A missing picture may temporarily shorten the thread and clamp scrollTop.
+  // Keep the saved row until the reader moves, even at that temporary end.
+  let restoring: HTMLElement | undefined;
+  let followRequested = false;
+  function restore(anchor: HTMLElement) {
+    if (place) align(view.scrollTop + anchor.getBoundingClientRect().top - view.getBoundingClientRect().top - place.offset);
+  }
   function scrolled() {
     if (!view) return;
+    if (restoring && top === view.scrollTop) return;
+    restoring = undefined;
+    if (top !== view.scrollTop) fraction = 0;
     // Only the user moving up leaves the end; the view changing size under them does not.
     if (view.scrollHeight - view.scrollTop - view.clientHeight < 48) end = true;
     else if (view.scrollTop < top - 1) end = false;
@@ -74,6 +134,9 @@
     view.scrollTo({ top: edge ? 0 : view.scrollTop + pages * (view.clientHeight - 80), behavior: "instant" });
   }
   export function toEnd(smooth = false) {
+    restoring = undefined;
+    followRequested = !inner;
+    styr.places.delete(thread.id);
     end = true;
     view?.scrollTo({ top: view.scrollHeight, behavior: smooth ? "smooth" : "instant" });
   }
@@ -85,17 +148,41 @@
     watch.observe(view);
     return () => watch.disconnect();
   });
+  // Images arrive after the row is mounted. Compensate only for size changes
+  // above the current reading position, never by restoring an old scrollTop.
+  function watchPictures(row: HTMLElement) {
+    let previous: DOMRectReadOnly | undefined;
+    const watch = new ResizeObserver(([{ contentRect }]) => {
+      const before = previous;
+      previous = contentRect;
+      if (end || !row.isConnected) return;
+      if (restoring?.isConnected && top === view.scrollTop) return restore(restoring);
+      if (!before || before.width !== contentRect.width) return;
+      const delta = contentRect.height - before.height;
+      if (delta && row.getBoundingClientRect().top + before.height <= view.getBoundingClientRect().top) {
+        align(view.scrollTop + delta + (top === view.scrollTop ? fraction : 0));
+      }
+    });
+    watch.observe(row);
+    return () => watch.disconnect();
+  }
   // Opens where there is something to read: at the start of an answer nobody has seen, else where the user left it.
   $effect(() => {
     if (!inner) return;
     untrack(() => {
       const id = thread.id;
-      const place = styr.places.get(id);
-      if (styr.seek) return;
-      const mine = [...inner!.querySelectorAll<HTMLElement>(".row.mine")].at(-1);
-      if (styr.fresh === id && mine) view.scrollTop = mine.offsetTop - view.offsetTop - 24;
-      else if (place !== undefined) view.scrollTop = place;
-      else return;
+      if (styr.seek || followRequested) return;
+      const mine = styr.fresh === id && [...inner!.querySelectorAll<HTMLElement>(".row.mine")].at(-1);
+      if (mine) view.scrollTop = mine.offsetTop - view.offsetTop - 24;
+      else if (place) {
+        const anchor = inner!.querySelector<HTMLElement>(`[data-key="${place.key}"]`);
+        if (anchor) {
+          restoring = anchor;
+          end = false;
+          return restore(anchor);
+        }
+        align(place.top);
+      } else return;
       top = view.scrollTop;
       end = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
     });
@@ -115,6 +202,7 @@
   function seek(words: string) {
     const at = rows.findLastIndex((r) => "item" in r && "text" in r.item && r.item.text.toLowerCase().includes(words));
     if (at < 0) return;
+    restoring = undefined;
     most = Math.max(most, rows.length - at + 10);
     void tick().then(() => {
       const row = inner?.querySelector<HTMLElement>(`[data-key="${rows[at].key}"]`);
@@ -132,6 +220,7 @@
       const box = (hits[0] ?? row).getBoundingClientRect();
       end = false;
       view.scrollTop += box.top - view.getBoundingClientRect().top - view.clientHeight / 3;
+      fraction = 0;
       top = view.scrollTop;
       end = view.scrollHeight - top - view.clientHeight < 48;
       // Older browsers have no highlights; the place is still right.
@@ -139,8 +228,36 @@
       setTimeout(() => CSS.highlights?.delete("hit"), 4000);
     });
   }
-  onDestroy(() => (end || !items ? styr.places.delete(thread.id) : styr.places.set(thread.id, top)));
+  // Only measure on departure. A pixel count alone includes images that
+  // may still be loading when the same thread is opened again.
+  function rememberPlace() {
+    if (!inner || !shown.length) return;
+    // The scroll event waits for the next frame, so a move just before leaving may not have arrived.
+    scrolled();
+    // Missing pictures may hold the row off its place. Until the reader moves, the saved place still stands.
+    if (restoring?.isConnected) return;
+    if (end) {
+      styr.places.delete(thread.id);
+      return;
+    }
+    const edge = view.getBoundingClientRect().top;
+    const nodes = inner.querySelectorAll<HTMLElement>(".page > .row");
+    let low = 0, high = nodes.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (nodes[mid].getBoundingClientRect().bottom <= edge) low = mid + 1;
+      else high = mid;
+    }
+    const anchor = nodes[low] ?? nodes[nodes.length - 1];
+    if (!anchor) return;
+    styr.places.set(thread.id, {
+      first: Number(nodes[0].dataset.key), key: Number(anchor.dataset.key),
+      offset: anchor.getBoundingClientRect().top - edge - (top === view.scrollTop ? fraction : 0),
+      top: view.scrollTop, most,
+    });
+  }
   async function older() {
+    restoring = undefined;
     const before = view.scrollHeight - view.scrollTop;
     most += 200;
     await tick();
@@ -150,7 +267,11 @@
   let now = $state(Date.now());
   onMount(() => {
     const beat = setInterval(() => (now = Date.now()), 30_000);
-    return () => clearInterval(beat);
+    styr.rememberPlace = rememberPlace;
+    return () => {
+      clearInterval(beat);
+      if (styr.rememberPlace === rememberPlace) styr.rememberPlace = undefined;
+    };
   });
   let copied = $state(0);
   async function copy(row: number) {
@@ -175,49 +296,54 @@
     {#if !styr.historyIssue[thread.id]}<p class="loading">Loading thread</p>{/if}
   {:else}
     <div class="inner" bind:this={inner}>
-      {#if rows.length > shown.length}<button class="btn quiet older" onclick={older}>Show earlier messages</button>{/if}
-      {#each shown as row, i (row.key)}
-        {#if "tools" in row}
-          <div class="row tools"><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
-        {:else if row.item.kind === "user"}
-          {const m = $derived(row.item)}
-          <div class="row mine" data-key={row.key}>
-            {#if receipts[m.status]}
-              <Mine text={m.text} images={m.images}>{#snippet receipt()}
-                {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
-                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
-                {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
-                {#if m.status === "uncertain" && reviewing === m}
-                  <button onclick={() => reviewing = null}>Cancel retry</button>
-                  <button onclick={() => { reviewing = null; void styr.again(thread.id, m.uuid, true); }}>Send again anyway</button>
+      {#if rows.length > shown.length}<div class="older"><button class="btn quiet" onclick={older}>Show earlier messages</button></div>{/if}
+      {#each groups as group (group.page)}
+        <div class="page" data-last={kind(group.rows.at(-1))} data-next={kind(shown[group.start + group.rows.length])}>
+          {#each group.rows as row, offset (row.key)}
+            {const i = $derived(group.start + offset)}
+            {#if "tools" in row}
+              <div class="row tools" data-key={row.key} {@attach row.tools.some(t => t.images?.length) && watchPictures}><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
+            {:else if row.item.kind === "user"}
+              {const m = $derived(row.item)}
+              <div class="row mine" data-key={row.key} {@attach m.images?.length && watchPictures}>
+                {#if receipts[m.status]}
+                  <Mine text={m.text} images={m.images}>{#snippet receipt()}
+                    {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === lastQueued}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
+                    {#if m.status === "queued" && row === lastQueued}<button onclick={() => styr.stop(thread.id, true)} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
+                    {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
+                    {#if m.status === "uncertain" && reviewing === m}
+                      <button onclick={() => reviewing = null}>Cancel retry</button>
+                      <button onclick={() => { reviewing = null; void styr.again(thread.id, m.uuid, true); }}>Send again anyway</button>
+                    {:else}
+                      {#if m.status === "uncertain"}<button onclick={() => reviewing = m}>Review retry</button>{/if}
+                      {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>{m.status === "uncertain" ? "Move to draft" : "Take back"}</button>{/if}
+                    {/if}{/snippet}</Mine>
+                {:else}<Mine text={m.text} images={m.images} />{/if}
+              </div>
+            {:else if row.item.kind === "text"}
+              <div class="row answer" data-key={row.key}>
+                {const next = $derived(shown[i + 1])}
+                {#if next && "item" in next && next.item.kind === "turn" && next.item.result === "done"}
+                  <div class="result"><Icon name="check" />Result</div>
                 {:else}
-                  {#if m.status === "uncertain"}<button onclick={() => reviewing = m}>Review retry</button>{/if}
-                  {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>{m.status === "uncertain" ? "Move to draft" : "Take back"}</button>{/if}
-                {/if}{/snippet}</Mine>
-            {:else}<Mine text={m.text} images={m.images} />{/if}
-          </div>
-        {:else if row.item.kind === "text"}
-          <div class="row answer" data-key={row.key}>
-            {const next = $derived(shown[i + 1])}
-            {#if next && "item" in next && next.item.kind === "turn" && next.item.result === "done"}
-              <div class="result"><Icon name="check" />Result</div>
+                  <div class="author">Agent</div>
+                {/if}
+                <Reply text={row.item.text} done={row.item.done} /></div>
+            {:else if row.item.kind === "ask"}
+              <div class="row" data-key={row.key}><Answered ask={row.item} alone={!decided.told.has(row.item.id)} /></div>
+            {:else if row.item.kind === "note"}
+              <p class="row note" data-key={row.key}>{row.item.text}</p>
             {:else}
-              <div class="author">Agent</div>
+              {const t = $derived(row.item)}
+              <div class="row turn" data-key={row.key}>
+                {#if t.error}<div class="error">{#if plain(t.error)}<p>{plain(t.error)}</p><details><summary>Show error</summary>{t.error}</details>{:else}<p>{t.error}</p>{/if}</div>{/if}
+                <span>{t.result === "done" ? "Done" : t.result === "stopped" ? "You stopped the agent" : t.result === "interrupted" ? "Stopped to read your message" : "Interrupted"}{t.ms > 1000 && t.result !== "interrupted" ? ` after ${took(t.ms)}` : ""}</span><span>·</span><span>{ago(t.ts, now)}</span>
+                {#if t.result === "done"}<button onclick={() => copy(rows.indexOf(row))} aria-label="Copy reply" title="Copy reply"><Icon name={copied === row.key ? "check" : "copy"} size={14} /></button>{/if}
+                {#if t.result === "failed" && i === shown.length - 1}<button class="again" onclick={() => styr.send(thread.id, GO_ON, [])}>Try again</button>{/if}
+              </div>
             {/if}
-            <Reply text={row.item.text} done={row.item.done} /></div>
-        {:else if row.item.kind === "ask"}
-          <div class="row"><Answered ask={row.item} alone={!decided.told.has(row.item.id)} /></div>
-        {:else if row.item.kind === "note"}
-          <p class="row note">{row.item.text}</p>
-        {:else}
-          {const t = $derived(row.item)}
-          <div class="row turn">
-            {#if t.error}<div class="error">{#if plain(t.error)}<p>{plain(t.error)}</p><details><summary>Show error</summary>{t.error}</details>{:else}<p>{t.error}</p>{/if}</div>{/if}
-            <span>{t.result === "done" ? "Done" : t.result === "stopped" ? "You stopped the agent" : t.result === "interrupted" ? "Stopped to read your message" : "Interrupted"}{t.ms > 1000 && t.result !== "interrupted" ? ` after ${took(t.ms)}` : ""}</span><span>·</span><span>{ago(t.ts, now)}</span>
-            {#if t.result === "done"}<button onclick={() => copy(rows.indexOf(row))} aria-label="Copy reply" title="Copy reply"><Icon name={copied === row.key ? "check" : "copy"} size={14} /></button>{/if}
-            {#if t.result === "failed" && i === shown.length - 1}<button class="again" onclick={() => styr.send(thread.id, GO_ON, [])}>Try again</button>{/if}
-          </div>
-        {/if}
+          {/each}
+        </div>
       {/each}
       {#each out as o (o.uuid)}
         <div class="row mine">
@@ -244,20 +370,25 @@
 
 <style>
   .view { min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: auto; }
-  .inner { display: flex; flex-direction: column; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 24px 24px 20px; }
+  .inner { max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 24px 24px 20px; }
   .loading { padding: 32px; text-align: center; color: var(--muted); animation: late 0.4s 0.3s both; }
   @keyframes late { from { opacity: 0; } }
-  .older { display: flex; margin: 0 auto 16px; }
+  .older { display: flex; justify-content: center; padding-bottom: 16px; }
   .row { margin-top: 20px; }
   .author { display: none; }
-  .mine + .answer .author, .answer:first-child .author { display: block; font-size: 13px; font-weight: 500; color: var(--muted); margin-bottom: 4px; }
-  .row:first-child { margin-top: 0; }
+  .page[data-last="user"] + .page > .answer:first-child .author,
+  .mine + .answer .author, .page:first-child > .answer:first-child .author { display: block; font-size: 13px; font-weight: 500; color: var(--muted); margin-bottom: 4px; }
+  .page:first-child > .row:first-child, .inner > .row:first-child { margin-top: 0; }
   .tools { margin-top: 8px; }
+  .page[data-last="tools"] + .row,
+  .page[data-last="tools"] + .page > .row:first-child,
   .tools + .row { margin-top: 20px; }
+  .page[data-next="tools"] > .answer:last-child,
   .answer:has(+ .tools) { color: var(--text-2); }
   .result { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; color: var(--text-2); font-size: 14px; font-weight: 550; }
   .result :global(svg) { color: var(--green); }
   .result::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+  .page[data-last="user"] + .page > .answer:first-child .result,
   .mine + .answer .result { display: none; }
   .mine { margin-top: 32px; }
   .mine button { color: var(--text-2); font-weight: 500; background: var(--surface); padding: 4px 8px; border-radius: var(--r-s); }

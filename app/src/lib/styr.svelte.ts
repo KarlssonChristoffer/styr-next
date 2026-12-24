@@ -58,7 +58,8 @@ class Styr {
   /** Set while a thread is opened to read an answer nobody has seen, so it opens at its start. */
   fresh: string | null = null;
   /** Where the user was in each thread they left; nothing means at the end. */
-  places = new Map<string, number>();
+  places = new Map<string, { first: number; key: number; offset: number; top: number; most: number }>();
+  rememberPlace?: () => void;
   /** Words to go to in the thread that opens, after a search. */
   seek = $state("");
   toast = $state<{ text: string; undo?: () => void; archiveQueue?: { thread: string; withdrawn: string[] } } | null>(null);
@@ -395,10 +396,16 @@ class Styr {
 
   // ---- What the user does ----
 
+  #select(id: string | null) {
+    // Capture the position while the old transcript is still in the document.
+    if (this.current !== id) this.rememberPlace?.();
+    this.current = id;
+  }
+
   open(id: string | null) {
     this.held = id && shelf(this.threads[id]) === "you" ? id : null;
     this.fresh = id && this.threads[id].unread && this.threads[id].state !== "needs_you" ? id : null;
-    this.current = id;
+    this.#select(id);
     localStorage.open = id ?? "";
     if (id && !this.talks[id]) void this.#read(id);
   }
@@ -462,7 +469,7 @@ class Styr {
       if (transfer === "separate") this.say("Your next draft was saved separately under New thread.");
       if (transfer === "unsaved") this.say("Message sent. Check New thread and keep this window open. The draft could not be saved.");
       this.fresh = null;
-      this.current = id;
+      this.#select(id);
       // A reconnect may have left that read behind or dropped its history. A read that failed is not repeated.
       if (!this.talks[id]) void this.#read(id);
       try {
