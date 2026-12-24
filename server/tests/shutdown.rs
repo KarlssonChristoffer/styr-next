@@ -202,6 +202,14 @@ async fn a_failed_shutdown_marker_does_not_hide_an_unconfirmed_answer() -> Resul
     answer_during_shutdown("allow", false, true, Marker::FailAlways).await
 }
 
+#[tokio::test]
+async fn an_unwritable_thread_keeps_the_attempt_without_claiming_delivery() -> Result<()> {
+    if !in_answer_process("an_unwritable_thread_keeps_the_attempt_without_claiming_delivery")? {
+        return Ok(());
+    }
+    answer_during_shutdown("deny", true, true, Marker::NoThreadWrites).await
+}
+
 fn in_answer_process(test: &str) -> Result<bool> {
     let fake = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_fake_claude"));
     if std::env::var_os("STYR_CLAUDE").as_deref() != Some(fake) || std::env::var("FAKE_RECEIPTS").as_deref() != Ok("receipts") {
@@ -224,6 +232,7 @@ enum Marker {
     Normal,
     FailOnce,
     FailAlways,
+    NoThreadWrites,
 }
 
 async fn answer_during_shutdown(choice: &'static str, active: bool, complete: bool, marker: Marker) -> Result<()> {
@@ -295,15 +304,16 @@ async fn answer_during_shutdown(choice: &'static str, active: bool, complete: bo
         })
         .await?;
     }
-    // FAIL preserves the trigger's counter even when it rejects the update. Only marker writes fail.
+    // FAIL preserves the trigger's counter even when it rejects the update. The last case also rejects a marker saved in the thread JSON.
     let fault = if matches!(marker, Marker::Normal) {
         None
     } else {
         let sql = rusqlite::Connection::open(&db)?;
         let once = matches!(marker, Marker::FailOnce);
+        let all = matches!(marker, Marker::NoThreadWrites);
         sql.execute_batch(&format!(
             "CREATE TABLE refused(n INTEGER);
-             CREATE TRIGGER reject_marker BEFORE UPDATE ON threads WHEN NEW.answer_unconfirmed = 1
+             CREATE TRIGGER reject_marker BEFORE UPDATE ON threads WHEN ({all} OR NEW.answer_unconfirmed = 1)
              AND (NOT {once} OR NOT EXISTS (SELECT 1 FROM refused))
              BEGIN INSERT INTO refused VALUES (1); SELECT RAISE(FAIL, 'marker refused'); END;"
         ))?;
@@ -311,16 +321,25 @@ async fn answer_during_shutdown(choice: &'static str, active: bool, complete: bo
     };
     drop(held);
     closing.await;
-    assert_eq!(tokio::time::timeout(soon, answer).await??.is_ok(), complete);
+    let confirmed_write = complete && !matches!(marker, Marker::NoThreadWrites);
+    let response = tokio::time::timeout(soon, answer).await??;
+    assert_eq!(response.is_ok(), confirmed_write, "{marker:?}");
+    if matches!(marker, Marker::NoThreadWrites) {
+        assert!(response.unwrap_err().to_string().contains("could not confirm delivery"));
+    }
     drop((live, hub));
     if let Some(sql) = fault {
         let count = sql.query_row("SELECT count(*) FROM refused", [], |row| row.get::<_, i64>(0))?;
-        assert!(count > 0, "{marker:?} did not reject a marker");
+        if matches!(marker, Marker::FailOnce) {
+            assert_eq!(count, 1);
+        } else {
+            assert!(count >= 2, "{marker:?} rejected only {count} writes");
+        }
         sql.execute_batch("DROP TRIGGER reject_marker")?;
     }
     let read = receipts()?;
     assert_eq!(read.lines().filter(|line| line.ends_with(choice)).count(), usize::from(complete));
-    let status = match (complete, choice) {
+    let status = match (confirmed_write, choice) {
         (false, _) => "gone",
         (true, "allow") => "allowed",
         _ => "denied",
@@ -337,7 +356,11 @@ async fn answer_during_shutdown(choice: &'static str, active: bool, complete: bo
             })
             .collect();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].contains("cannot tell if it got your answer"), complete, "{choice}, active={active}, {marker:?}: {notes:?}");
+        assert_eq!(
+            notes[0].contains("cannot tell if it got your answer"),
+            confirmed_write,
+            "{choice}, active={active}, {marker:?}: {notes:?}"
+        );
         assert_eq!(back.list().await[0].state, State::Failed);
         assert!(back.answer(&id, &request, choice, None, None).await.is_err());
         assert!(!back.has_engine(&id).await);
