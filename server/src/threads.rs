@@ -9,6 +9,7 @@ use crate::trust;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
 use std::time::Duration;
@@ -90,6 +91,8 @@ pub struct Live {
     writing: Option<(i64, i64)>,
     /// By the engine's tool ID. Rows have an ID of their own, since the engine can use one again.
     tools: HashMap<String, ToolUse>,
+    /// Fingerprints only. The same engine can replay output across turns, even after a later use of the ID.
+    results: HashSet<u64>,
     /// Open item IDs by engine request ID. Only Styr decision IDs go to windows.
     asks: HashMap<String, i64>,
     /// Those of them with an answer on its way to the engine.
@@ -260,6 +263,7 @@ impl Live {
             open: HashMap::new(),
             writing: None,
             tools: HashMap::new(),
+            results: HashSet::new(),
             asks: HashMap::new(),
             answering: HashMap::new(),
             replies: HashMap::new(),
@@ -823,6 +827,7 @@ impl Threads {
             live.copy_job = Some(job.clone());
         }
         live.proc = Some(proc);
+        live.results.clear();
         live.replies.clear();
         live.tool_requests.clear();
         live.after_reply.clear();
@@ -1637,6 +1642,10 @@ impl Threads {
             if !live.tools.get(id).is_some_and(|u| u.shared) {
                 live.has_result(id, block["is_error"] == true, &said);
             }
+            // The engine gives no occurrence number. Even a genuine repeat is indistinguishable
+            // from an old result. A collision or a full set must only hide an outcome, never prove one.
+            let stamp = live.results.hasher().hash_one((id, block["is_error"] == true, &said));
+            let fresh = live.results.len() < 65_536 && live.results.insert(stamp);
             let Some(used) = live.tools.get_mut(id) else { continue };
             used.waiting -= 1;
             if used.waiting > 0 {
@@ -1653,6 +1662,15 @@ impl Threads {
                 continue;
             }
             let Some(&item) = used.rows.first() else { continue };
+            if !fresh {
+                self.edit(live, item, false, |b| {
+                    if let Body::Tool { outcome_unknown, .. } = b {
+                        *outcome_unknown = true;
+                    }
+                    close(b, "gone");
+                });
+                continue;
+            }
             let mut pictures = vec![];
             for part in block["content"].as_array().into_iter().flatten().filter(|p| p["type"] == "image") {
                 match self.keep_picture(&part["source"]) {

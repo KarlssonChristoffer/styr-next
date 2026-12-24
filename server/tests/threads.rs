@@ -1008,6 +1008,49 @@ fn assert_unattributed(items: &[Value], commands: [&str; 2]) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replayed_tool_result_cannot_succeed_for_the_next_command() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("shared tool: +FIRST;-passed;+SECOND;-passed;@next;!failed").await;
+    let check = |items: &[Value]| {
+        assert_eq!(tool_rows(items)[0], ("FIRST", "ok", "passed"));
+        let second = of(items, "tool")[1];
+        assert_eq!(second["outcome_unknown"], true, "a replay cannot prove the second command succeeded");
+        assert_ne!(second["status"], "ok");
+        assert_ne!(second["output"], "passed");
+    };
+    let before = styr
+        .until(&t, "second result", |_, items| {
+            of(items, "tool").get(1).is_some_and(|r| r["status"] != "running" || r["outcome_unknown"] == true)
+        })
+        .await;
+    check(&before);
+    std::fs::write(dir.path().join("next"), "").unwrap();
+    check(&styr.done(&t).await);
+    styr.server.abort();
+    styr.threads.shut_down().await;
+    check(&Styr::start(&dir).await.items(&t).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replayed_tool_result_is_scoped_to_the_engine_not_the_turn() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("shared tool: +FIRST;-one;+SECOND;-two").await;
+    assert_eq!(tool_rows(&styr.done(&t).await), [("FIRST", "ok", "one"), ("SECOND", "ok", "two")]);
+    styr.send(&t, "shared tool: +THIRD;-one;!three").await;
+    let items = styr.until(&t, "second turn", |_, i| of(i, "turn").len() == 2).await;
+    assert_eq!(of(&items, "tool")[2]["outcome_unknown"], true);
+
+    styr.server.abort();
+    styr.threads.shut_down().await;
+    let styr = Styr::start(&dir).await;
+    styr.send(&t, "shared tool: +FOURTH;-one").await;
+    let items = styr.until(&t, "third turn", |_, i| of(i, "turn").len() == 3).await;
+    assert_eq!(tool_rows(&items)[3], ("FOURTH", "ok", "one"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overlapping_tool_ids_never_give_a_result_to_the_wrong_command() {
     for (second, results) in [
         ("SECOND", ["-RESULT", "!RESULT"]),
