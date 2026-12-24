@@ -24,6 +24,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS open_questions ON items (thread)
                  WHERE json_valid(data) AND data ->> 'kind' = 'ask' AND data ->> 'status' = 'open';
              CREATE TABLE IF NOT EXISTS sent (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS withdrawn (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY AUTOINCREMENT, media TEXT NOT NULL, bytes BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS trusted (folder TEXT PRIMARY KEY);
              PRAGMA user_version = 1;",
@@ -97,6 +98,22 @@ impl Store {
             db.prepare_cached("UPDATE items SET data = ?2 WHERE id = ?1")?.execute(params![item.id, serde_json::to_string(item)?])?;
         anyhow::ensure!(changed == 1, "Raden kunde inte uppdateras");
         Ok(())
+    }
+
+    // A retry also removes the old UUID. Only an actual withdrawal earns this receipt.
+    pub(crate) fn withdraw_message(&self, thread: &str, uuid: &str, id: i64) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let removed = tx.execute("DELETE FROM items WHERE thread = ?1 AND id = ?2", params![thread, id])?;
+        anyhow::ensure!(removed == 1, "Meddelandet togs inte bort");
+        tx.execute("INSERT INTO withdrawn (uuid, thread) VALUES (?1, ?2)", params![uuid, thread])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn was_withdrawn(&self, thread: &str, uuid: &str) -> Result<bool> {
+        let query = "SELECT EXISTS(SELECT 1 FROM withdrawn WHERE uuid = ?1 AND thread = ?2)";
+        Ok(self.db().query_row(query, params![uuid, thread], |row| row.get(0))?)
     }
 
     pub fn delete_item(&self, id: i64) -> Result<()> {

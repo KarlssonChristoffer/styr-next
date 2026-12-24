@@ -2,7 +2,7 @@ import { forgetSaved, remember, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
-import { drafts, keep, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals } from "./drafts.svelte";
+import { drafts, pictures, keep, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals } from "./drafts.svelte";
 import { byNeed, shelf, TESTS, wants } from "./words";
 
 export interface Picture {
@@ -21,6 +21,8 @@ const AWAY = "Styrs server svarar inte just nu";
 // The server supplies error text only. Never dismiss a different archive error.
 const WAITING_TO_ARCHIVE = "Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.";
 type InThread = Extract<News, { thread: string }>;
+
+class Rejected extends Error {}
 
 class Styr {
   threads = $state<Record<string, Thread>>({});
@@ -130,7 +132,7 @@ class Styr {
       throw new Error(AWAY);
     });
     const said = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(said.error ?? `Styr svarade ${r.status}`);
+    if (!r.ok) throw new Rejected(said.error ?? `Styr svarade ${r.status}`);
     return said;
   }
 
@@ -233,10 +235,7 @@ class Styr {
     this.#loading.set(id, waiting);
     try {
       const talk: Talk = await this.call("GET", `/api/threads/${id}`);
-      if (!Array.isArray(talk.items) || !Number.isInteger(talk.rev)) throw new Error("Incomplete thread history.");
-      if (hasWithdrawals(id) && !reconcileWithdrawals(id, talk.items, this.#withdrawing)) {
-        this.say("Could not restore a saved message. Free some space and reopen Styr.");
-      }
+      if (hasWithdrawals(id) && (!Array.isArray(talk.items) || !Number.isInteger(talk.rev))) throw new Error("Incomplete thread history.");
       for (const news of waiting) {
         if (take(talk, news) !== "gap") continue;
         if (!retryGap) throw new Error("Tråden är inte synkroniserad. Öppna fönstret igen.");
@@ -245,11 +244,25 @@ class Styr {
       }
       this.talks[id] = talk;
       this.#arrived(id, talk.items);
+      if (hasWithdrawals(id)) void this.#recover(id, talk.items);
     } catch (e) {
       if (this.link === "on") this.say((e as Error).message);
     } finally {
       this.#loading.delete(id);
       if (this.#refresh.delete(id)) await this.#read(id, false);
+    }
+  }
+
+  async #recover(id: string, items: Item[]) {
+    try {
+      const ok = await reconcileWithdrawals(id, items, async uuid => {
+        const receipt = await this.call("GET", `/api/threads/${id}/withdraw?${new URLSearchParams({ uuid })}`);
+        if (typeof receipt.withdrawn !== "boolean") throw new Error("Missing withdrawal receipt.");
+        return receipt.withdrawn;
+      });
+      if (!ok) this.say("Could not restore a saved message. Free some space and reopen Styr.");
+    } catch {
+      this.say("Could not verify the withdrawal. The saved copy will be checked on reconnect.");
     }
   }
 
@@ -301,8 +314,8 @@ class Styr {
       await this.#read(id);
       this.held = id;
       // What was written while the thread was being made belongs in it.
-      keep(id, drafts.new ?? "");
-      keep("new", "");
+      if (keep(id, drafts.new ?? "", pictures.new)) keep("new", "");
+      else this.say("Could not save your draft. Keep this window open.");
       this.fresh = null;
       this.current = id;
       localStorage.open = id;
@@ -360,8 +373,11 @@ class Styr {
         this.say("Could not save a copy. The message is still in the thread.");
         return;
       }
-      if (!(await this.#ask("POST", `/api/threads/${id}/withdraw`, { uuid }))) {
-        this.#withdrawing.delete(uuid);
+      try {
+        await this.call("POST", `/api/threads/${id}/withdraw`, { uuid });
+      } catch (e) {
+        this.say((e as Error).message);
+        if (e instanceof Rejected) settleWithdrawal(id, uuid, false);
         if (this.#loading.has(id)) this.#refresh.add(id);
         else await this.#read(id);
         return;

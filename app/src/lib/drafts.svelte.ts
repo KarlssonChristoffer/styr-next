@@ -70,9 +70,13 @@ export function keep(id: string, text: string, images: Picture[] = []) {
   update(id, content);
   if (id !== "new" && prefix && !save(id, content, pending.get(id) ?? [])) return false;
   // The new-thread composer has no server thread yet. Retire legacy text after a successful scoped write.
-  if (id === "new" && text) localStorage.setItem(PREFIX + id, text);
-  else localStorage.removeItem(PREFIX + id);
-  return true;
+  try {
+    if (id === "new" && text) localStorage.setItem(PREFIX + id, text);
+    else localStorage.removeItem(PREFIX + id);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function prepareWithdrawal(id: string, entry: Withdrawal) {
@@ -104,12 +108,16 @@ export function settleWithdrawal(id: string, uuid: string, removed: boolean) {
   return true;
 }
 
-export function reconcileWithdrawals(id: string, items: Item[], active: Set<string>) {
-  for (const { uuid } of pending.get(id) ?? []) {
-    if (active.has(uuid)) continue;
+export async function reconcileWithdrawals(id: string, items: Item[], receipt: (uuid: string) => Promise<boolean>) {
+  for (const entry of pending.get(id) ?? []) {
+    const { uuid } = entry;
     const item = items.find(i => i.kind === "user" && i.uuid === uuid);
-    if (item?.kind === "user" && (item.status === "queued" || item.status === "sending")) continue;
-    if (!settleWithdrawal(id, uuid, !item)) return false;
+    // Cancellation briefly shows "failed" before the DELETE commits. Keep the copy until
+    // we see a read, a definitive rejection, or a receipt for the missing UUID.
+    if (item?.kind === "user" && item.status !== "read") continue;
+    const removed = !item && await receipt(uuid);
+    if (!pending.get(id)?.includes(entry)) continue;
+    if (!settleWithdrawal(id, uuid, removed)) return false;
   }
   return true;
 }

@@ -12,7 +12,7 @@ test("a failed row during cancellation is not a final withdrawal result", async 
   const b = { uuid: "b", text: "B", images: [{ media: "image/png", data: "Yg==" }] };
   d.keep("a", "C");
   expect(d.prepareWithdrawal("a", b)).toBe(true);
-  d.reconcileWithdrawals("a", [{ ...b, id: 1, ts: 1, images: [2], kind: "user", status: "failed" }], new Set());
+  await d.reconcileWithdrawals("a", [{ ...b, id: 1, ts: 1, images: [2], kind: "user", status: "failed" }], async () => { throw new Error("still in history"); });
   expect(d.hasWithdrawals("a")).toBe(true);
   expect(d.drafts.a).toBe("C");
   vi.unstubAllGlobals();
