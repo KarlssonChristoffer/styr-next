@@ -1,4 +1,4 @@
-// A whole-item update must redraw the reply it is about and leave the other replies alone.
+// A whole-item update must redraw the reply it is about and leave the other replies alone. A new word may only redraw its own block.
 // Counts HTML parses, not time, so the result does not depend on how fast the computer is.
 const {chromium, firefox, webkit} = require("playwright-core");
 const assert = require("node:assert/strict");
@@ -139,6 +139,22 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await page.waitForFunction(()=>!CSS.highlights || CSS.highlights.get("hit")?.size);
  const hit = await row(213).boundingBox(), area = await view.boundingBox();
  assert(hit.y>=area.y && hit.y<area.y+area.height, "the matching reply is in view");
+ // One more word may only cost its own block, however much is written before it.
+ const writing = 328, before30 = Array.from({length:30}, (_, i)=>`Block **${i}**`).join("\n\n");
+ await parsed({t:"item",item:text(writing, before30+"\n\nNow",false)}, ()=>row(writing).filter({hasText:"Now"}).waitFor());
+ await page.evaluate(()=>{
+   window.touched = new Set();
+   new MutationObserver(all=>{ for (const {target} of all) window.touched.add((target.closest?.("[data-key]") ?? target.parentElement?.closest("[data-key]"))?.dataset.key); })
+     .observe(document.querySelector("main .view .inner"), {subtree:true,childList:true,characterData:true,attributes:true});
+ });
+ const WORDS = 10;
+ let words = 0;
+ for (let i=0; i<WORDS; i++) words += await parsed({t:"more",id:writing,text:` word${i}`}, ()=>row(writing).filter({hasText:`word${i}`}).waitFor());
+ console.log(name, "HTML parses for", WORDS, "words after 30 blocks", words);
+ assert.deepEqual(await page.evaluate(()=>[...window.touched]), [String(writing)], "a word changes no other row");
+ assert(words>=WORDS && words<=WORDS*2, `${words} parses for ${WORDS} words, so finished blocks were read again`);
+ // The browser goes through a whole paint layer when text in it changes. Without one of its own per group, that is every row.
+ assert.deepEqual(await view.locator(".page").evaluateAll(all=>[...new Set(all.map(el=>getComputedStyle(el).isolation))]), ["isolate"], "each group is painted by itself");
  assert.deepEqual(errors, []);
  } finally { await browser.close(); }
  require("./probe-result.cjs")("reply-redraw", name);
