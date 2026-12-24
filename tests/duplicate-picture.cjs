@@ -350,6 +350,22 @@ async function run(order, dir, crowded) {
       assert.deepEqual(left, kept(2));
       return;
     }
+    if (order === "older-tab") {
+      // The previous build removes its own pin on dismissal. A tab it left open
+      // can do that while a duplicate already runs this build.
+      const own = await original.evaluate(() => Object.keys(localStorage).filter(k => k.includes(":picture-pin:")));
+      const twin = await duplicate(original);
+      await verify(twin, bytes);
+      await dismiss(original);
+      await original.evaluate(keys => keys.forEach(k => localStorage.removeItem(k)), own);
+      await original.close();
+      await twin.goto(origin + "/away");
+      await collect();
+      await twin.goBack();
+      await verify(twin, bytes);
+      console.log("older tab dismissed, exact bytes");
+      return;
+    }
     if (["address", "address-clone", "later", "live", "three"].includes(order)) {
       let last = original;
       if (order === "live") {
@@ -442,7 +458,7 @@ async function run(order, dir, crowded) {
 }
 
 const orders = ["fresh", "clone-only", "original-only", "original-first", "clone-first", "reset",
-  "address", "address-clone", "later", "live", "running", "running-two", "three", "cycles", "interrupted", "opened", "growth"];
+  "address", "address-clone", "later", "live", "older-tab", "running", "running-two", "three", "cycles", "interrupted", "opened", "growth"];
 // Optional filters let independent cases run in separate processes.
 const [wanted, room] = process.argv.slice(2);
 if ((wanted && !orders.includes(wanted)) || (room && !["normal", "crowded"].includes(room))) {
