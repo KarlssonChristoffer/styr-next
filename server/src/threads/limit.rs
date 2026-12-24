@@ -436,4 +436,97 @@ mod tests {
         assert_eq!(live.due(late), Some(at), "the user's choice still holds");
         Ok(())
     }
+
+    /// A thread that waits for a limit, with its agent still running.
+    async fn waiting() -> Result<(Arc<Threads>, Arc<tokio::sync::Mutex<Live>>, i64, impl Send)> {
+        let (hub, handle, id, line) = working().await?;
+        let at = (now() / 1000 + 60) * 1000;
+        {
+            let mut live = handle.lock().await;
+            hub.on_line(&mut live, &event(&json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": at / 1000 })));
+            hub.on_line(&mut live, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": "limit" }));
+        }
+        hub.wait_for_limit(&id, true, Some(at)).await?;
+        Ok((hub, handle, at, line))
+    }
+
+    /// The week is used up and paid usage has begun. Claude Code says so only when it changes, so not again when Styr goes on.
+    #[tokio::test]
+    async fn paid_usage_told_during_the_wait_is_not_forgotten() -> Result<()> {
+        let (hub, handle, at, _line) = waiting().await?;
+        let week = at / 1000 + 5 * 86_400;
+        let paid = json!({ "status": "allowed", "rateLimitType": "seven_day", "isUsingOverage": true, "resetsAt": week });
+        {
+            // Something left in the background takes a turn of its own.
+            let mut live = handle.lock().await;
+            hub.on_line(&mut live, &json!({ "type": "system", "subtype": "init" }));
+            hub.on_line(&mut live, &event(&paid));
+            hub.on_line(&mut live, &json!({ "type": "result", "subtype": "success" }));
+        }
+        assert_eq!(hub.carry_on(at + HOUR).await, None, "Styr had been told that usage is paid until later than this");
+        Ok(())
+    }
+
+    /// The limits are the account's, so what another thread was told counts too.
+    #[tokio::test]
+    async fn paid_usage_told_in_another_thread_is_not_forgotten() -> Result<()> {
+        let (hub, _handle, at, _line) = waiting().await?;
+        let folder = tempfile::tempdir()?;
+        let cwd = folder.path().to_string_lossy().to_string();
+        hub.trust(&cwd)?;
+        let other = hub.get(&hub.create(&cwd, None, None, false, "other").await?.id)?;
+        let week = at / 1000 + 5 * 86_400;
+        let paid = json!({ "status": "allowed", "rateLimitType": "seven_day", "isUsingOverage": true, "resetsAt": week });
+        hub.on_line(&mut *other.lock().await, &event(&paid));
+        assert_eq!(hub.carry_on(at + HOUR).await, None, "Styr had been told that usage is paid until later than this");
+        Ok(())
+    }
+
+    /// A reply can end with a question. "Continue where you left off." would be taken as the answer.
+    #[tokio::test]
+    async fn a_question_at_the_end_of_a_reply_is_left_to_the_user() -> Result<()> {
+        let (hub, handle, at, _line) = waiting().await?;
+        {
+            let mut live = handle.lock().await;
+            hub.on_line(&mut live, &json!({ "type": "system", "subtype": "init" }));
+            for said in [
+                json!({ "type": "content_block_start", "content_block": { "type": "text" } }),
+                json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "Done. Should I delete the old table?" } }),
+                json!({ "type": "content_block_stop" }),
+            ] {
+                hub.on_line(&mut live, &json!({ "type": "stream_event", "event": said }));
+            }
+            hub.on_line(&mut live, &json!({ "type": "result", "subtype": "success" }));
+            assert!(live.thread.question.is_some(), "the window shows it as a question");
+        }
+        assert_eq!(hub.carry_on(at + HOUR).await, None, "Styr answered it");
+        Ok(())
+    }
+
+    /// The limit said no, then opened, and the turn ended on something else.
+    #[tokio::test]
+    async fn a_no_that_was_taken_back_did_not_end_the_turn() -> Result<()> {
+        let (hub, handle, ..) = working().await?;
+        let mut live = handle.lock().await;
+        let at = now() / 1000 + 60;
+        hub.on_line(&mut live, &event(&json!({ "status": "rejected", "resetsAt": at })));
+        hub.on_line(&mut live, &event(&json!({ "status": "allowed", "resetsAt": at })));
+        hub.on_line(&mut live, &json!({ "type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["Crashed"] }));
+        assert_eq!(live.thread.limit, None);
+        Ok(())
+    }
+
+    /// The last word was a warning about the week. The session limit that stopped the turn opens at another time.
+    #[tokio::test]
+    async fn the_time_of_another_limit_is_not_used() -> Result<()> {
+        let (hub, handle, ..) = working().await?;
+        let mut live = handle.lock().await;
+        let week = now() / 1000 + 5 * 86_400;
+        hub.on_line(&mut live, &event(&json!({ "status": "allowed_warning", "rateLimitType": "seven_day", "resetsAt": week })));
+        hub.on_line(&mut live, &json!({ "type": "assistant", "error": "rate_limit", "message": { "content": [] } }));
+        let said = "You've hit your session limit · resets 3:45pm";
+        hub.on_line(&mut live, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": said }));
+        assert_eq!(live.thread.limit.as_ref().context("limit")?.at, None);
+        Ok(())
+    }
 }
