@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, ready};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -20,6 +20,14 @@ pub const MODES: [&str; 4] = ["default", "acceptEdits", "plan", "auto"];
 const LEFT_OPEN: Duration = Duration::from_secs(2);
 /// More than any pipe holds. What comes after this much was written when the agent had already exited.
 const LEFT_IN_PIPE: usize = 2 * 1024 * 1024;
+/// The longest line Styr takes in. It says again what it was sent, and one message can have 40 MB of pictures.
+const LONGEST: usize = 64 * 1024 * 1024;
+/// The same for everything but what it was sent and what its tools gave back. A model cannot write a tenth of this at once.
+const LONGEST_SAID: usize = 8 * 1024 * 1024;
+/// How many values a long line may have. Each takes far more memory here than in the line.
+const MOST_VALUES: usize = 500_000;
+/// How much of the end of its error output is looked at.
+const LAST_ERRORS: usize = 16 * 1024;
 /// How long an agent that closed its input gets to exit by itself.
 const CLOSED_INPUT: Duration = Duration::from_secs(1);
 
@@ -37,12 +45,81 @@ pub struct Start<'a> {
 }
 
 pub enum Out {
-    Line(Value),
+    /// With how long it was.
+    Line(Value, usize),
+    /// It said more than Styr can take in, so nothing after this is heard. It has to be ended, with this as the reason.
+    TooMuch(&'static str),
     /// It has closed its input and goes on. What it had not read by then is lost, and it hears nothing more.
     Deaf,
-    /// It ended, with its exit code, the last it wrote about errors, and whether that proves which messages it read.
-    Gone(Option<i32>, String, bool),
+    /// It ended, with its exit code, why, and whether that proves which messages it read.
+    Gone(Option<i32>, Why, bool),
 }
+
+/// Why it ended, as far as Styr can tell. What a program writes about its errors can hold keys and private paths, and a thread is
+/// kept and copied with backups. So its words go no further than this file, and only Styr's own are told.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Why {
+    /// It wrote nothing about it.
+    Silent,
+    /// It wrote something Styr does not know.
+    Unknown,
+    Known(&'static str),
+}
+
+/// Its memory of the talk is gone.
+pub const NO_CONVERSATION: &str = "Claude Code can no longer find this conversation.";
+pub(crate) const CLOSED: &str = "it closed its input, so your messages could not reach it.";
+
+/// Errors a user can do something about, by words in them. The window knows some of the words here too, and says what to do.
+const KNOWN: [(&[&str], &str); 4] = [
+    (&["No conversation found"], NO_CONVERSATION),
+    (&["Invalid API key", "/login"], "Claude Code is not signed in. Run claude in a terminal and log in there."),
+    (&["unknown option"], "This version of Claude Code does not know an option that Styr uses. Update Claude Code and try again."),
+    (&["ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"], "Claude Code had no network connection."),
+];
+
+impl Why {
+    /// What its error output says.
+    pub(crate) fn of(errors: &str) -> Self {
+        if errors.trim().is_empty() {
+            return Self::Silent;
+        }
+        let known = KNOWN.iter().find(|(words, _)| words.iter().any(|word| errors.contains(word)));
+        known.map_or(Self::Unknown, |(_, why)| Self::Known(why))
+    }
+
+    /// For the user, when it ended with this code.
+    pub(crate) fn told(self, code: Option<i32>) -> String {
+        let code = code.map_or("unknown".into(), |c| c.to_string());
+        match self {
+            Self::Known(why) => why.into(),
+            Self::Silent => format!("exit code {code}"),
+            Self::Unknown => format!("exit code {code}. {NOT_KEPT}"),
+        }
+    }
+}
+
+/// What to tell instead of an error an older version saved with what the agent wrote in it. Nothing when it is Styr's own words.
+pub(crate) fn without_its_words(error: &str) -> Option<String> {
+    const REMOVED: &str = "Styr no longer keeps what it wrote about the error, since that can hold private details.";
+    let (what, why) = error.split_once(": ")?;
+    if !["Claude Code exited unexpectedly", "Claude Code did not start", "Claude Code stängdes oväntat"].contains(&what) {
+        return None;
+    }
+    let code = why.strip_prefix("exit code ").map(|rest| rest.strip_suffix(NOT_KEPT).map_or(rest, |code| code.trim_end_matches(". ")));
+    let own = code.is_some_and(|code| code == "unknown" || code.parse::<i32>().is_ok())
+        || [REMOVED, CLOSED].contains(&why)
+        || crate::ssh::REASONS.contains(&why)
+        || KNOWN.iter().any(|(_, known)| *known == why);
+    if own {
+        return None;
+    }
+    let told = if let Why::Known(known) = Why::of(why) { known } else { REMOVED };
+    Some(format!("{what}: {told}"))
+}
+
+const NOT_KEPT: &str = "Styr does not keep what it wrote about the error, since that can hold private details. To see it, run claude in a \
+                        terminal in the same folder.";
 
 /// How far an answer has come on its way to the engine.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -284,15 +361,12 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         }
     });
     let errors = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        let mut last = std::collections::VecDeque::new();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if last.len() == 12 {
-                last.pop_front();
-            }
-            last.push_back(line);
+        let (mut stderr, mut some, mut last) = (stderr, vec![0; 8192], vec![]);
+        while let Ok(n @ 1..) = stderr.read(&mut some).await {
+            last.extend_from_slice(&some[..n]);
+            last.drain(..last.len().saturating_sub(LAST_ERRORS));
         }
-        last.into_iter().collect::<Vec<_>>().join("\n")
+        String::from_utf8_lossy(&last).into_owned()
     });
     tokio::spawn(async move {
         let mut stdout = BufReader::new(stdout);
@@ -303,7 +377,8 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         loop {
             gone |= *exited.borrow();
             // What is read of a line stays in `line` when reading it is cut off.
-            let read = stdout.read_until(b'\n', &mut line);
+            let mut some = (&mut stdout).take((LONGEST + 1).saturating_sub(line.len()) as u64);
+            let read = some.read_until(b'\n', &mut line);
             let more = if gone {
                 // All it wrote is in the pipe by now, and that is there to read at once. Only what others write can keep us waiting.
                 let since = Instant::now();
@@ -338,11 +413,14 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
             };
             if !line.is_empty() {
                 heard = true;
-                let said = serde_json::from_str(&String::from_utf8_lossy(&line));
-                line.clear();
-                // Anything that is not JSON is a stray print from a hook or a plugin.
-                if let Ok(value) = said {
-                    out(Out::Line(value)).await;
+                // A new one each time, so a thread does not keep the room its longest line took.
+                match understood(&std::mem::take(&mut line)) {
+                    Ok(Some((value, length))) => out(Out::Line(value, length)).await,
+                    Ok(None) => {}
+                    Err(why) => {
+                        out(Out::TooMuch(why)).await;
+                        break;
+                    }
                 }
             }
             if !more {
@@ -352,16 +430,14 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         let code = exit.await.ok().flatten();
         // Something it left running can hold the error pipe open.
         let said = tokio::time::timeout(left.min(Duration::from_secs(1)), errors).await;
-        let mut said = said.ok().and_then(Result::ok).unwrap_or_default();
-        if deaf.load(Ordering::SeqCst) && said.trim().is_empty() {
-            said = "it closed its input, so your messages could not reach it.".into();
-        }
+        let said = said.ok().and_then(Result::ok).unwrap_or_default();
         let certain = launch.as_ref().is_none_or(|launch| launch.never_started(code, &said, heard));
-        let reason = match launch {
-            Some(launch) => launch.reason(code, said),
-            None => said,
+        let why = match launch {
+            _ if deaf.load(Ordering::SeqCst) && said.trim().is_empty() => Why::Known(CLOSED),
+            Some(launch) => launch.reason(code, &said),
+            None => Why::of(&said),
         };
-        out(Out::Gone(code, reason, certain)).await;
+        out(Out::Gone(code, why, certain)).await;
         // A tool it left running would be ended by its next print if nobody held the other end. The error pipe is read on too.
         tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await.ok();
     });
@@ -373,6 +449,39 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
     };
     proc.send(control("init", json!({ "subtype": "initialize" })));
     Ok(proc)
+}
+
+/// What a line says and how long it is, or nothing when it is a stray print from a hook or a plugin. An error is why the agent
+/// cannot go on: to skip what cannot be read could leave it waiting for an answer to a question nobody saw.
+fn understood(line: &[u8]) -> Result<Option<(Value, usize)>, &'static str> {
+    const TOO_LONG: &str = "The agent sent more at once than Styr can take in, so Styr stopped the agent.";
+    if line.len() > LONGEST || line.len() > 1024 * 1024 && values(line) > MOST_VALUES {
+        return Err(TOO_LONG);
+    }
+    match serde_json::from_str::<Value>(&String::from_utf8_lossy(line)) {
+        Ok(value) if line.len() > LONGEST_SAID && value["type"] != "user" => Err(TOO_LONG),
+        Ok(value) => Ok(Some((value, line.len()))),
+        // JSON that the library will not go into. It has no other name for the first of these.
+        Err(e) if e.to_string().starts_with("recursion limit exceeded") || e.is_data() => {
+            Err("The agent sent something nested too deeply for Styr to read, so Styr stopped the agent.")
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// About how many values a line of JSON has.
+fn values(line: &[u8]) -> usize {
+    let (mut count, mut text, mut escaped) = (0, false, false);
+    for b in line {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if text => escaped = true,
+            b'"' => text = !text,
+            b',' | b'[' | b'{' if !text => count += 1,
+            _ => {}
+        }
+    }
+    count
 }
 
 /// Done when nobody can read the engine's input any more. Windows only tells when something is written to it.
@@ -596,6 +705,46 @@ mod tests {
         let said = heard(engine).await;
         assert_eq!(said.lines().count(), 2);
         assert!(said.contains("allow"));
+    }
+
+    #[test]
+    fn a_line_is_read_skipped_or_too_much() {
+        let read = |line: &str| understood(line.as_bytes()).map(|said| said.map(|(value, _)| value));
+        assert_eq!(read("{\"type\":\"result\"}\n"), Ok(Some(json!({ "type": "result" }))));
+        for stray in ["npm warn", "{not json}", "\n", "{\"type\":"] {
+            assert_eq!(read(stray), Ok(None));
+        }
+        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(read(&deep(100)).is_ok_and(|said| said.is_some()) && read(&deep(1000)).is_err());
+        let long = |kind: &str| read(&json!({ "type": kind, "text": "x,".repeat(LONGEST_SAID / 2) }).to_string());
+        assert!(long("user").is_ok_and(|said| said.is_some()), "pictures the user sent come back");
+        assert!(long("assistant").is_err());
+        assert_eq!(values(br#"{"a":["1,2\",[3",4],"b":{}}"#), 5);
+    }
+
+    #[test]
+    fn only_words_styr_knows_are_told_and_kept() {
+        for (errors, told) in [
+            ("", "exit code 1"),
+            ("Error: marker /login", "log in"),
+            ("connect ECONNREFUSED marker", "network"),
+            ("marker", "exit code 1. Styr does not keep"),
+        ] {
+            let why = Why::of(errors).told(Some(1));
+            assert!(why.contains(told) && !why.contains("marker"), "{why}");
+            let saved = format!("Claude Code exited unexpectedly: {why}");
+            assert!(saved.len() < 300, "the list would cut it");
+            assert_eq!(without_its_words(&saved), None, "a new error is taken for an old one");
+        }
+        for own in crate::ssh::REASONS.iter().chain([&CLOSED, &"exit code unknown"]) {
+            assert_eq!(without_its_words(&format!("Claude Code did not start: {own}")), None);
+        }
+        for old in ["exit code 1 marker", "marker", "exit code marker", "marker\nERR: No conversation found"] {
+            let told = without_its_words(&format!("Claude Code exited unexpectedly: {old}")).expect("not Styr's own");
+            assert!(!told.contains("marker"));
+            assert_eq!(without_its_words(&told), None);
+        }
+        assert_eq!(without_its_words("API Error: 529"), None);
     }
 
     #[test]

@@ -7,6 +7,8 @@ pub mod copy;
 mod copy_job;
 mod identity;
 pub mod model;
+pub mod private;
+mod repository;
 mod ssh;
 pub mod store;
 pub mod threads;

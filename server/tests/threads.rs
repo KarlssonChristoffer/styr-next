@@ -2309,7 +2309,7 @@ async fn a_crash_and_an_error_are_told_and_the_thread_still_works() {
     let styr = Styr::start(&dir).await;
     let t = styr.begin("krasch").await;
     let items = styr.until(&t, "failed", |t, _| t["state"] == "failed").await;
-    assert!(items.last().unwrap()["error"].as_str().unwrap().contains("Claude Code exited unexpectedly: fake crash"));
+    assert!(items.last().unwrap()["error"].as_str().unwrap().contains("Claude Code exited unexpectedly: exit code 3."));
     styr.send(&t, "ett fel").await;
     let items = styr.until(&t, "failed again", |t, i| t["state"] == "failed" && of(i, "turn").len() == 2).await;
     assert!(items.last().unwrap()["error"].as_str().unwrap().contains("529"));

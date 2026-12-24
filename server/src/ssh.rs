@@ -1,4 +1,5 @@
 //! SSH destinations are stored verbatim in cwd. Only the local SSH client reads connection settings.
+use crate::claude::Why;
 use anyhow::{Result, ensure};
 use std::process::Command;
 
@@ -121,31 +122,33 @@ impl Launch {
         !heard && self.missing(code, stderr).is_some()
     }
 
-    pub(crate) fn reason(&self, code: Option<i32>, stderr: String) -> String {
-        match self.missing(code, &stderr) {
-            Some(Missing::Agent) => {
-                "The remote computer cannot find claude. Check that the SSH user has Claude Code in ~/.local/bin or on PATH.".into()
-            }
-            Some(Missing::Folder) => "The remote folder is missing or cannot be opened. Check the path.".into(),
+    pub(crate) fn reason(&self, code: Option<i32>, stderr: &str) -> Why {
+        match self.missing(code, stderr) {
+            Some(Missing::Agent) => Why::Known(NO_AGENT),
+            Some(Missing::Folder) => Why::Known(NO_FOLDER),
             None => reason(code, stderr),
         }
     }
 }
 
-fn reason(code: Option<i32>, stderr: String) -> String {
+const NO_AGENT: &str = "The remote computer cannot find claude. Check that the SSH user has Claude Code in ~/.local/bin or on PATH.";
+const NO_FOLDER: &str = "The remote folder is missing or cannot be opened. Check the path.";
+const CANNOT_RUN: &str = "The remote computer could not run Claude Code. Check the installation and file permissions.";
+const HOST_KEY: &str = "SSH could not verify the remote computer. Check the host key in your terminal, and whether the job is already \
+                        running there.";
+const DENIED: &str = "SSH denied access. Check the username and SSH key in your settings, and whether the job is already running there.";
+const LOST: &str = "SSH failed or disconnected. Check whether the job is already running on the remote computer before you try again.";
+
+/// Every reason of Styr's own for how `ssh` ended.
+pub(crate) const REASONS: [&str; 6] = [NO_AGENT, NO_FOLDER, CANNOT_RUN, HOST_KEY, DENIED, LOST];
+
+fn reason(code: Option<i32>, stderr: &str) -> Why {
     match code {
-        Some(126 | 127) => "The remote computer could not run Claude Code. Check the installation and file permissions.".into(),
-        Some(255) if stderr.contains("Host key verification failed") => {
-            "SSH could not verify the remote computer. Check the host key in your terminal, and whether the job is already running there."
-                .into()
-        }
-        Some(255) if stderr.contains("Permission denied") => {
-            "SSH denied access. Check the username and SSH key in your settings, and whether the job is already running there.".into()
-        }
-        Some(255) => {
-            "SSH failed or disconnected. Check whether the job is already running on the remote computer before you try again.".into()
-        }
-        _ => stderr,
+        Some(126 | 127) => Why::Known(CANNOT_RUN),
+        Some(255) if stderr.contains("Host key verification failed") => Why::Known(HOST_KEY),
+        Some(255) if stderr.contains("Permission denied") => Why::Known(DENIED),
+        Some(255) => Why::Known(LOST),
+        _ => Why::of(stderr),
     }
 }
 
@@ -198,16 +201,18 @@ mod tests {
 
     #[test]
     fn failures_explain_what_to_check() {
-        assert_eq!(reason(Some(124), "timeout".into()), "timeout");
         let launch = Launch("this".into());
-        assert!(launch.reason(Some(124), launch.word(Missing::Agent)).contains("cannot find claude"));
-        assert!(reason(Some(255), String::new()).contains("already running"));
-        assert!(launch.reason(Some(125), launch.word(Missing::Folder)).contains("folder"));
-        assert_eq!(launch.reason(Some(125), "from a wrapper".into()), "from a wrapper");
-        assert!(reason(Some(127), String::new()).contains("Claude Code"));
-        assert!(reason(Some(255), "Permission denied".into()).contains("SSH key"));
-        assert!(reason(Some(255), "Host key verification failed".into()).contains("host key"));
-        assert_eq!(reason(Some(1), "No conversation found".into()), "No conversation found");
+        let told = |code: i32, stderr: &str| launch.reason(Some(code), stderr).told(Some(code));
+        assert!(told(124, &launch.word(Missing::Agent)).contains("cannot find claude"));
+        assert!(told(125, &launch.word(Missing::Folder)).contains("folder"));
+        assert!(told(255, "").contains("already running"));
+        assert!(told(127, "").contains("Claude Code"));
+        assert!(told(255, "Permission denied").contains("SSH key"));
+        assert!(told(255, "Host key verification failed").contains("host key"));
+        assert!(told(1, "No conversation found").contains("conversation"));
+        for code in [1, 124, 125, 255] {
+            assert!(!told(code, "from a wrapper").contains("wrapper"), "words that are not Styr's own are told");
+        }
     }
 
     #[test]
@@ -241,7 +246,7 @@ mod tests {
         let launch = Launch("this".into());
         for (code, word) in [(124, "styr-ssh-missing-claude"), (125, "styr-ssh-missing-folder")] {
             assert!(!launch.never_started(Some(code), word, false), "{word} with {code}");
-            assert_eq!(launch.reason(Some(code), word.into()), word, "the user is not told what nobody knows");
+            assert_eq!(launch.reason(Some(code), word), Why::Unknown, "the user is not told what nobody knows");
         }
     }
 
