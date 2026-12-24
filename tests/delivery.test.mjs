@@ -47,8 +47,8 @@ test("both server platforms require Clippy and the full locked suite, with forma
 test("the workshop runner requests all five committed probes", () => {
   const runner = readFileSync("tools/browser-probes.sh", "utf8");
   const names = ["window", "read-thread", "approval-style", "take-back", "reply-redraw"];
-  assert.ok(runner.includes('node "$scratch/tools/verify-probes.mjs" "$1" "$scratch" ' + names.join(" ")));
-  for (const file of ["tools/verify-probes.mjs", "tests/probe-result.cjs"]) assert.ok(readFileSync(file, "utf8").length);
+  assert.ok(runner.includes('node --input-type=module - "$1" "$scratch" ' + names.join(" ")));
+  for (const file of ["tools/probe-timeout.py", "tests/probe-result.cjs"]) assert.ok(readFileSync(file, "utf8").length);
   for (const name of names) assert.ok(readFileSync("tests/" + name + ".test.cjs", "utf8").includes("probe-result.cjs"));
 });
 

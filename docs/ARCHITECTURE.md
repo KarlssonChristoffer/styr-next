@@ -91,12 +91,15 @@ To run the same-port test locally with permission for loopback, prepare the debu
 
 ### Five browser probes without a listener
 
-<!-- covers: tools/browser-probes.sh, tools/browser-probes.test.sh, tools/verify-probes.mjs, tests/ -->
+<!-- covers: tools/browser-probes.sh, tools/browser-probes.test.sh, tools/probe-timeout.py, tests/ -->
 In an isolated workshop checkout, run `bash tools/browser-probes.sh <full-commit-sha>` with the reviewed SHA.
-The script requires that exact HEAD, exports the committed app, tests and verifier into a private temporary directory,
+The script requires that exact HEAD, exports the committed app, tests and timeout supervisor into a private temporary directory,
 builds offline with the locked packages in workshop's npm cache and uses workshop's existing Playwright installation.
 Uncommitted edits are excluded. No server build, port or GitHub Actions job is involved.
 A SHA mismatch exits with code 2. A missing package or failed probe stops the run. The temporary directory is removed on exit.
+The verifier is internal to the shell script. It only accepts the reviewed SHA and creates its own export.
+On Linux each probe has 120 seconds for its three browsers. A timeout returns 124. A private Python 3
+supervisor adopts and reaps this probe's descendants, including detached browsers, before cleanup.
 The verifier checks HEAD before and after the probes. It starts each process itself and requires a successful exit
 and exactly one `PROBE_OK <probe> <engine> <sha> <run-id>` per expected pair. Its own list requires five probes
 and three engines, even if the shell omits a probe. Each invocation gets a fresh run ID. Output from an earlier
@@ -104,7 +107,7 @@ run of the same commit cannot complete the current one. Record the final line an
 Only a complete run with all 15 results and exit code 0 counts.
 
 Run `bash tools/browser-probes.test.sh` to exercise wrong commits, replayed output, omitted probes, missing
-or duplicate engines and early or late failures using local fixtures. The window job runs this offline self-test with synthetic results, without Playwright or browsers. The delivery tests also check each CI checkout,
+or duplicate engines, a changed HEAD, a timeout with a detached child and early or late failures using local fixtures. The window job runs this offline self-test with synthetic results, without Playwright or browsers. The delivery tests also check each CI checkout,
 the full app and server commands and the workshop invocation. CI does not run the browsers.
 
 All five probes intercept HTTP and WebSocket traffic. Real-server withdrawal recovery and the two-server
