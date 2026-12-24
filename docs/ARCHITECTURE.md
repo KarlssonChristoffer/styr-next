@@ -105,7 +105,7 @@ All five probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebK
 
 - `window` covers SSH selection, draft recovery, withdrawal across thread switches, layout, search and permission decisions.
 - `read-thread` checks the unread list, scroll position, navigation to the next question and live completion.
-- `approval-style` checks permission controls, keyboard focus and status placement at three widths. The decision panel reserves room for its heading and controls. Commands and permission rules scroll together. Focus the details to scroll with arrows, Page Up/Down or Home/End. On short screens the panel scrolls to the selected action. If it disappears again, the first confirmation key reveals it. See `tools/preview/decisions.test.cjs` for two and three actions.
+- `approval-style` checks permission controls, keyboard focus and status placement at three widths. The decision panel reserves room for its heading and controls. Commands and permission rules scroll together. Focus the details to scroll with arrows, Page Up/Down or Home/End. On short screens the panel scrolls to the selected action. If it disappears again, the first confirmation key reveals it. Release Enter or Space and press again to decide. Key repeats and Ctrl, Alt or Meta shortcuts on the buttons cannot confirm a permission. See `tools/preview/decisions.test.cjs` for two and three actions.
 - `deny-reflow` narrows the permission controls a pixel at a time and checks that focus never moves or resizes a button, then presses Deny where it only just wraps. It covers two and three buttons.
 - `take-back` checks competing notices and two confirmed withdrawals before the corresponding WebSocket removals.
 

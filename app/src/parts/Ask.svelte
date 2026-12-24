@@ -115,7 +115,16 @@
   function key(e: KeyboardEvent) {
     const el = e.target;
     if (!(el instanceof HTMLElement) || !(el.closest(".ask") || el.matches(".composer textarea"))) return;
-    if (e.ctrlKey || e.altKey || e.metaKey || sending || ((el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) && el.value)) return;
+    const modified = e.ctrlKey || e.altKey || e.metaKey;
+    const onButton = el instanceof HTMLButtonElement;
+    // A held key can activate a newly revealed button. Firefox also clicks on Ctrl+Enter.
+    const confirmChoice = !q && mark >= 0 && (e.key === "Enter" || (onButton && e.key === " "));
+    if (confirmChoice && (e.repeat || (onButton && modified))) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    if (modified || sending || ((el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) && el.value)) return;
     if (el.closest(".what")) {
       // Keep navigation inside the details independent of decision shortcuts.
       if (el.classList.contains("what")) {
@@ -134,11 +143,11 @@
       e.preventDefault();
       e.stopPropagation();
       [mark, typed, picked] = [-1, "", []];
-      if (el instanceof HTMLButtonElement) focusComposer();
+      if (onButton) focusComposer();
       return;
     }
     // Scrolling or resizing can hide the selection again before confirmation.
-    if (!q && mark >= 0 && (e.key === "Enter" || (e.key === " " && el instanceof HTMLButtonElement))) {
+    if (confirmChoice) {
       const button = markedButton();
       const bounds = panel.closest(".decision")?.getBoundingClientRect();
       const rect = button?.getBoundingClientRect();
@@ -152,11 +161,11 @@
     const n = q ? q.options.length : acts.length;
     if (Number(e.key) >= 1 && Number(e.key) <= n) {
       mark = Number(e.key) - 1;
-      if (!(el instanceof HTMLButtonElement)) typed += e.key;
+      if (!onButton) typed += e.key;
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       mark = mark < 0 ? (e.key === "ArrowDown" ? 0 : n - 1) : (mark + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
       typed = "";
-    } else if (e.key === "Enter" && !(el instanceof HTMLButtonElement)) {
+    } else if (e.key === "Enter" && !onButton) {
       if (mark >= 0 && !q) acts[mark].run();
       else if (mark >= 0) choose(q.options[mark].label);
       else if (picked.length) reply(picked.join(", "));
@@ -164,7 +173,7 @@
       typed = "";
       if (q?.multiSelect) mark = -1;
     } else {
-      if (!q && el instanceof HTMLButtonElement) return;
+      if (!q && onButton) return;
       // "2 of them should be blue": the digit was the start of an answer in the user's own words.
       if (typed && e.key.length === 1) type(typed);
       if (e.key.length === 1 || e.key === "Backspace") {
@@ -176,7 +185,7 @@
     // Enter and Space activate the focused button, so move focus with the highlight.
     if (mark >= 0) {
       const button = markedButton();
-      if (!q && el instanceof HTMLButtonElement) button?.focus();
+      if (!q && onButton) button?.focus();
       if (button) reveal(button);
     }
     e.preventDefault();
