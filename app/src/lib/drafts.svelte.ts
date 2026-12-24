@@ -37,7 +37,8 @@ function prepend(message: Content, draft: Content): Content {
 // Use a stable identifier across port changes. Unscoped legacy keys have no proven owner.
 export async function openDrafts(token: string) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
-  prefix = "thread-draft:" + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("") + ":";
+  const scope = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+  prefix = "thread-draft:" + scope + ":";
   for (const key of Object.keys(localStorage)) {
     if (!key.startsWith(prefix)) continue;
     const id = key.slice(prefix.length);
@@ -56,6 +57,7 @@ export async function openDrafts(token: string) {
       // A damaged record must not prevent other threads opening or be silently overwritten.
     }
   }
+  return scope;
 }
 
 // Serialize competing windows and compare the entire last observed record under the lock.

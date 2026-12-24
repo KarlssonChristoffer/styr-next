@@ -1,6 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { styr } from "./styr.svelte";
 import { openDrafts } from "./drafts.svelte";
+import { restore } from "./outbox";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -15,11 +16,12 @@ test("the first message in a thread shows at once and is sent", async () => {
 });
 
 test("a message that did not get through stays, says why, and can be sent again as the same message", async () => {
+  restore("fixture");
   vi.stubGlobal("fetch", answer(false, { error: "trasigt" }));
   styr.send("b", "hej", []);
   await vi.waitFor(() => expect(styr.outbox.b[0].error).toBe("trasigt"));
   const { uuid } = styr.outbox.b[0];
-  const saved = "outgoing:" + uuid;
+  const saved = "server-outgoing:fixture:" + uuid;
   expect(JSON.parse(localStorage.getItem(saved)!).message.text).toBe("hej");
   const again = answer(true);
   vi.stubGlobal("fetch", again);
@@ -55,6 +57,7 @@ test("an unacknowledged text survives window reload with its original id and is 
     setItem(key: string, value: string) { Object.assign(this, { [key]: value }); },
     removeItem(key: string) { Reflect.deleteProperty(this, key); },
   });
+  restore("fixture");
   const fetch = answer(false, { error: "offline" });
   vi.stubGlobal("fetch", fetch);
   styr.send("reload", "behåll mig", []);
@@ -62,11 +65,13 @@ test("an unacknowledged text survives window reload with its original id and is 
   await vi.waitFor(() => expect(styr.outbox.reload[0].error).toBe("offline"));
   vi.resetModules();
   const next = (await import("./styr.svelte")).styr;
+  expect(next.outbox).toEqual({});
+  next.outbox = (await import("./outbox")).restore("fixture");
   expect(next.outbox.reload?.[0]).toMatchObject({ uuid, text: "behåll mig" });
   expect(fetch).toHaveBeenCalledOnce();
   next.forget("reload", uuid);
   vi.resetModules();
-  expect((await import("./styr.svelte")).styr.outbox.reload).toBeUndefined();
+  expect((await import("./outbox")).restore("fixture").reload).toBeUndefined();
 });
 
 test("the first text remains recoverable until thread creation is confirmed", async () => {
