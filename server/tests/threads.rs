@@ -243,8 +243,27 @@ fn the_deaf_agent_ignores_even_an_immediate_stop() {
     assert!(!events.iter().any(|e| e["type"] == "result" || (e["command_uuid"] == "B" && e["state"] == "started")));
 }
 
+/// Fails with what it waited for, instead of hanging.
+async fn within<T>(seconds: u64, what: &str, wait: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(seconds), wait).await.unwrap_or_else(|_| panic!("never within {seconds} s: {what}"))
+}
+
+/// Waits until `count` have the thread in hand: the server's list, the test, and everyone who works on it or is in line for
+/// its lock. On a runtime with one thread, whoever has taken it is also in line before the test gets to look.
+async fn in_hand<T>(live: &Arc<T>, count: usize, who: &str) {
+    let all = async {
+        while Arc::strong_count(live) != count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    within(30, who, all).await;
+}
+
 /// The agent hears neither the stop nor the withdrawal, so it is ended after eight seconds, in the middle of the
 /// withdrawal, and a new one gets what still waits. With `full` one of the waiting messages cannot be handed over.
+///
+/// The withdrawal gives up after a number of looks, and each look needs the thread's lock. The lock is fair, so the test
+/// decides the order by holding it, however slow the computer is. That needs a runtime with one thread, see `in_hand`.
 async fn taken_back_while_a_deaf_agent_is_replaced(full: bool) {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
@@ -263,13 +282,30 @@ async fn taken_back_while_a_deaf_agent_is_replaced(full: bool) {
         )
         .unwrap();
     }
-    let since = std::time::Instant::now();
-    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await.0, 200);
-    tokio::time::sleep(Duration::from_millis(6500)).await;
-    let (status, body) =
-        styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": message_uuid(&items, "ångrat", "queued") })).await;
+    let live = styr.threads.get(&t).unwrap();
+    let held = live.lock().await;
+    in_hand(&live, 2, "only the list and the test have the thread").await;
+    let stop = async { styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await };
+    let withdrawal = async {
+        in_hand(&live, 3, "the stop is in line").await;
+        styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": message_uuid(&items, "ångrat", "queued") })).await
+    };
+    let replacement = async {
+        in_hand(&live, 4, "the withdrawal is in line behind the stop").await;
+        let since = std::time::Instant::now();
+        drop(held);
+        // Behind both: the stop has started its clock, and the withdrawal has said what it takes back.
+        let held = live.lock().await;
+        // Kept from looking, the withdrawal cannot give up before the replacement is next in line.
+        in_hand(&live, 4, "the deaf agent is to be replaced").await;
+        assert!(since.elapsed() >= Duration::from_secs(8), "the agent must be replaced during the withdrawal");
+        drop(held);
+    };
+    let ((stopped, _), (status, body), ()) =
+        within(60, "the stop and the withdrawal are answered", async { tokio::join!(stop, withdrawal, replacement) }).await;
+    assert_eq!(stopped, 200);
     assert_eq!(status, 200, "{body}");
-    assert!(since.elapsed() >= Duration::from_secs(8), "the agent must be replaced during the withdrawal");
+    assert!(!styr.items(&t).await.iter().any(|i| i["text"] == "ångrat"), "it is gone when the server says so, not later");
 
     let settled = |i: &[Value]| of(i, "user").iter().all(|u| u["status"] == "read" || u["status"] == "failed");
     let items = styr
@@ -285,14 +321,14 @@ async fn taken_back_while_a_deaf_agent_is_replaced(full: bool) {
     assert_eq!(styr.thread(&t).await["unsent"], i32::from(full));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn a_message_taken_back_never_reaches_the_next_agent() {
-    taken_back_while_a_deaf_agent_is_replaced(false).await;
+    within(120, "the whole replacement", taken_back_while_a_deaf_agent_is_replaced(false)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn a_message_the_next_agent_cannot_get_is_kept() {
-    taken_back_while_a_deaf_agent_is_replaced(true).await;
+    within(120, "the whole replacement", taken_back_while_a_deaf_agent_is_replaced(true)).await;
 }
 
 /// The withdrawal gives up before the deaf agent is replaced. The message is still not passed on: it is kept, and can
