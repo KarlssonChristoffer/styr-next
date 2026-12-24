@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { duringTest } from "./test-window";
 import type { Picture } from "./styr.svelte";
 
 const gif = { media: "image/gif", data: "Yw==" };
@@ -50,9 +51,9 @@ afterEach(() => vi.unstubAllGlobals());
 /** A window opened anew: only what was stored is left. */
 async function boot() {
   vi.resetModules();
-  const drafts = await import("./drafts.svelte");
-  await drafts.openDrafts("test-server");
-  const { styr } = await import("./styr.svelte");
+  const drafts = await duringTest(import("./drafts.svelte"));
+  await duringTest(drafts.openDrafts("test-server"));
+  const { styr } = await duringTest(import("./styr.svelte"));
   const send = ({ cwd, text, images, model, mode, copy }: Request) => styr.create(cwd, text, images, model, mode, copy);
   /** As the composer does it: what was not taken comes back. */
   async function submit(change: Partial<Request> = {}) {
