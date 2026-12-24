@@ -1,0 +1,68 @@
+// Exercise the built window with delayed withdrawals and competing notices, without opening a port.
+const { chromium, firefox, webkit } = require("playwright-core");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const warning = "Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.";
+
+async function probe(page, name) {
+  page.setDefaultTimeout(4000);
+  const threads = ["Alfa", "Beta"].map(id => ({
+    id, title: id, cwd: "/tmp/example", state: "idle", created: 1, updated: 1,
+  }));
+  const message = { kind: "user", uuid: "b", id: 1, text: "B", images: [], ts: 1, status: "queued" };
+  let release, blocked, failure, second;
+  await page.routeWebSocket("**/ws", ws => ws.onMessage(() => ws.send(JSON.stringify({ t: "hello" }))));
+  await page.route("**/*", async route => {
+    const req = route.request(), url = new URL(req.url()), p = url.pathname;
+    if (url.origin !== "http://127.0.0.1:1430") return route.abort();
+    if (p === "/api/state") return route.fulfill({ json: { threads, folders: [], claude: true } });
+    if (req.method() === "PATCH") return route.fulfill({ status: 400, json: { error: failure } });
+    if (p.endsWith("/withdraw")) {
+      await blocked;
+      return route.fulfill({ json: {} });
+    }
+    if (p.endsWith("/Alfa") || p.endsWith("/Beta")) {
+      const items = second ? [message, { ...message, uuid: "c", id: 2, text: "C" }] : [message];
+      return route.fulfill({ json: { rev: 1, items } });
+    }
+    if (p.startsWith("/api/")) return route.fulfill({ json: {} });
+    return route.fulfill({ path: path.join("app/dist", p === "/" ? "index.html" : p) });
+  });
+
+  const open = id => page.locator("nav .thread").filter({ hasText: id }).click();
+  const toast = page.locator("nav .toast");
+  async function refuse(text) {
+    failure = text;
+    await page.getByRole("button", { name: "Arkivera", exact: true }).click();
+    await toast.filter({ hasText: text }).waitFor();
+  }
+  for (const scenario of ["last", "another pending", "other thread", "new error"]) {
+    second = scenario === "another pending";
+    blocked = new Promise(resolve => release = resolve);
+    await page.goto("about:blank");
+    await page.goto("http://127.0.0.1:1430/#port=1430&token=fixture");
+    await open(scenario === "other thread" ? "Beta" : "Alfa");
+    await refuse(warning);
+    if (scenario === "other thread") await open("Alfa");
+    const action = page.locator("main .row.mine").first().getByRole("button", { name: "Ta tillbaka", exact: true });
+    assert.equal(await action.count(), 1, "Missing Ta tillbaka action");
+    const requested = page.waitForRequest("**/Alfa/withdraw");
+    await action.click();
+    await requested;
+    if (scenario === "new error") await refuse("Annat fel");
+    release();
+    await page.waitForFunction(() => localStorage.getItem("draft:Alfa") === "B");
+    if (scenario === "last") assert.equal(await toast.count(), 0, "Stale archive warning");
+    else assert.equal(await toast.innerText(), failure);
+    await page.evaluate(() => localStorage.clear());
+  }
+  console.log(name, "take back, last queued item and unrelated errors passed");
+}
+
+(async () => {
+  for (const [name, engine] of Object.entries({ firefox, chrome: chromium, webkit })) {
+    const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+    try { await probe(await browser.newPage(), name); }
+    finally { await browser.close(); }
+  }
+})();
