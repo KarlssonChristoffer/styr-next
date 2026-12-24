@@ -14,7 +14,7 @@ async fn until(threads: &Threads, ok: impl Fn(&Thread, &[Item]) -> bool) -> Resu
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    anyhow::bail!("never happened: {:?}", threads.list().await)
+    anyhow::bail!("timed out waiting for the expected thread state")
 }
 
 /// The one permission asked in the thread, as (request, status).
@@ -33,8 +33,13 @@ async fn refused(threads: &Threads, thread: &str, request: &str) {
 
 #[test]
 fn an_unanswered_permission_cannot_be_answered_after_a_restart() -> Result<()> {
-    // Before the runtime, while this is the only thread.
-    unsafe { std::env::set_var("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude")) };
+    // Re-run this dedicated test binary with a private environment. The test harness itself can have other threads.
+    let fake = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_fake_claude"));
+    if std::env::var_os("STYR_CLAUDE").as_deref() != Some(fake) || std::env::var("FAKE_PACE").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe()?).env("STYR_CLAUDE", fake).env("FAKE_PACE", "1").status()?;
+        anyhow::ensure!(status.success(), "isolated restart test failed: {status}");
+        return Ok(());
+    }
     tokio::runtime::Runtime::new()?.block_on(async {
         let dir = tempfile::tempdir()?;
         let db = dir.path().join("styr.db");
@@ -47,6 +52,7 @@ fn an_unanswered_permission_cannot_be_answered_after_a_restart() -> Result<()> {
         let (waiting, items) = until(&before, |t, i| t.state == State::NeedsYou && ask(i).is_some()).await?;
         let (request, status) = ask(&items).context("no permission")?;
         assert_eq!(status, "open");
+        assert!(waiting.session.as_ref().is_some_and(|id| !id.is_empty()), "missing session before restart");
         let request = request.to_string();
         before.shut_down().await;
         drop(before);
