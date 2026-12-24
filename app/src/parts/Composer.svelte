@@ -6,12 +6,12 @@
     pictures, preserveConflict, protectCopies, receiveDraft, returnDraft } from "../lib/drafts.svelte";
   import { styr, type Picture } from "../lib/styr.svelte";
   import { stagePicture } from "../lib/pictureStore";
-  import { Dictation } from "../lib/dictation.svelte";
+  import { dictate } from "../lib/dictate.svelte";
   import { source } from "../lib/speechSource";
   import { base } from "../lib/words";
-  import Dictate from "./Dictate.svelte";
   import Icon from "./Icon.svelte";
   import Microphone from "./Microphone.svelte";
+  import MicrophoneSign from "./MicrophoneSign.svelte";
 
   let { name, cwd, placeholder, onsend, ontype, choices, top, blocked = false, sendLabel = "Send" }: {
     /** Which draft this is: a thread's id, or "new". */
@@ -75,7 +75,7 @@
     void styr.files(cwd, q).then((f) => old || ((files = f), (at = 0)));
     return () => (old = true);
   });
-  const dictation = source && new Dictation(source);
+  const dictation = source && dictate(source, untrack(() => name), () => box);
   const cannotSend = $derived(!!dictation?.busy || (!text.trim() && !images.length) || blocked || busy || reading > 0 || missing !== undefined || conflict || copies.some(Boolean) || recovery !== undefined);
 
   $effect(() => {
@@ -327,7 +327,7 @@
       {/each}
     </div>
   {/if}
-  {#if dictation}<Dictate {dictation} {name} box={() => box} />{/if}
+  {#if dictation}<MicrophoneSign {dictation} />{/if}
   <textarea bind:this={box} bind:value={text} {placeholder} aria-label="Message" rows="1" onkeydown={key} onpaste={paste} oninput={() => ((at = 0), (caret = box.selectionStart), ontype?.())} onselect={(e) => (caret = e.currentTarget.selectionStart)} onclick={() => (caret = box.selectionStart)}></textarea>
   <div class="row">
     {@render choices?.()}

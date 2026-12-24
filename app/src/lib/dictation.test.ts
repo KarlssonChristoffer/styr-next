@@ -106,6 +106,21 @@ test("words that cannot be placed yet wait in order and hold back sending", () =
   expect(d.busy).toBe(false);
 });
 
+test("the button stops, a double click keeps the last words, and one more press drops them", () => {
+  const { d, log, heard } = setup();
+  const focus = vi.fn();
+  d.press(1, focus);
+  expect(focus).toHaveBeenCalledOnce();
+  heard[0].listening();
+  d.press(1, focus);
+  d.press(2, focus);
+  expect([d.phase, ...log]).toEqual(["working", "start", "stop"]);
+  d.press(1, focus);
+  expect([d.phase, ...log]).toEqual(["ready", "start", "stop", "cancel"]);
+  d.press(0, focus);
+  expect(focus).toHaveBeenCalledOnce();
+});
+
 test.each([
   ["", "Hej", "", "Hej"],
   ["Byt", "namn", "", " namn"],

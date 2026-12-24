@@ -1,6 +1,6 @@
 # Dictation
 <!-- för: Christoffer -->
-<!-- covers: app/src/lib/speech.ts, app/src/lib/speechSource.ts, app/src/lib/dictation.svelte.ts, app/src/lib/spoken.ts, app/src/parts/Dictate.svelte, app/src/parts/Microphone.svelte, tests/dictation.test.cjs, tests/pretend-speech.ts -->
+<!-- covers: app/src/lib/speech.ts, app/src/lib/speechSource.ts, app/src/lib/dictation.svelte.ts, app/src/lib/spoken.ts, app/src/lib/dictate.svelte.ts, app/src/parts/MicrophoneSign.svelte, app/src/parts/Microphone.svelte, tests/dictation.test.cjs, tests/pretend-speech.ts -->
 
 The message box is ready for speech, but nothing in Styr can hear yet. There is no button until you have chosen how.
 

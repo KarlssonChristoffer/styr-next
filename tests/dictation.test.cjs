@@ -55,12 +55,12 @@ function handle(page, acts) {
   const t = {
     page, acts,
     box: page.locator("main .composer textarea"),
-    sign: page.locator(".dictation strong"),
-    button: page.locator(".composer .row button[aria-pressed]"),
+    sign: page.locator(".composer [role=status]"),
+    button: page.locator(".composer button[aria-pressed]"),
     text: () => t.box.inputValue(),
     log: () => page.evaluate(() => window.speech.log),
     say: (what, ...args) => page.evaluate(([what, args]) => window.speech.on[what](...args), [what, args]),
-    shows: words => page.locator(".dictation strong", { hasText: words }).waitFor(),
+    shows: words => page.locator(".composer [role=status]", { hasText: words }).waitFor(),
     caret: at => t.box.evaluate((el, at) => { el.focus(); el.setSelectionRange(at, at); }, at),
     async listen() {
       await page.keyboard.press("Control+d");
@@ -354,7 +354,7 @@ const plain = {
   async "nothing about dictation shows without a real source"(t) {
     await t.box.fill("Kvar");
     assert.equal(await t.button.count(), 0);
-    assert.equal(await t.page.locator(".dictation").count(), 0);
+    assert.equal(await t.sign.count(), 0);
     await t.page.keyboard.press("Control+d");
     assert.equal(await t.text(), "Kvar");
     assert.equal(await t.page.evaluate(() => "speech" in window), false);

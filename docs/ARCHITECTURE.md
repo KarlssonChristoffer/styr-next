@@ -144,8 +144,10 @@ To run the same-port test locally with permission for loopback, prepare the debu
 
 ## Dictation
 
-<!-- covers: app/src/lib/speech.ts, app/src/lib/speechSource.ts, app/src/lib/dictation.svelte.ts, app/src/lib/spoken.ts, app/src/parts/Dictate.svelte, app/src/parts/Microphone.svelte, app/src/parts/Composer.svelte, tests/dictation.test.cjs, tests/pretend-speech.ts, tests/package.test.mjs -->
+<!-- covers: app/src/lib/speech.ts, app/src/lib/speechSource.ts, app/src/lib/dictation.svelte.ts, app/src/lib/spoken.ts, app/src/lib/dictate.svelte.ts, app/src/parts/MicrophoneSign.svelte, app/src/parts/Microphone.svelte, app/src/parts/Composer.svelte, tests/dictation.test.cjs, tests/pretend-speech.ts, tests/package.test.mjs -->
 [DICTATION.md](DICTATION.md) compares the ways to hear speech and has the test plan for a real PC. No way is chosen, so `speechSource.ts` exports `null`, and then the composer has no button, key handler or sign. A package test fails if it exports anything else or if shipped code names the made-up source. Change that test together with the real source.
+
+`Microphone.svelte` and `MicrophoneSign.svelte` only show the state and pass on a press, so either can be replaced alone. `dictate.svelte.ts` has the key, focus and lifetime rules, `dictation.svelte.ts` the states and `spoken.ts` the insertion.
 
 A `SpeechSource` gives words and never sound. `stop` and `cancel` must close the microphone before they return. After `stop` the last words and `done` may still come. After `cancel` nothing counts. `Dictation` numbers each recording, so a late reply cannot reach the next one.
 

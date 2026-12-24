@@ -73,6 +73,18 @@ export class Dictation {
     this.#end("ready", true);
   }
 
+  /** The button. `clicks` is how many the mouse has made in a row, and 0 from the keyboard. */
+  press(clicks: number, focus: () => void) {
+    if (this.on) this.stop();
+    else if (this.phase !== "working") {
+      // With the mouse, the words go where the user now looks. With the keyboard, the same key has to stop it.
+      if (clicks) focus();
+      this.start();
+    }
+    // The second half of a double click meant to stop must not throw the words away.
+    else if (clicks < 2) this.cancel();
+  }
+
   flush() {
     while (this.waiting.length && this.place(this.waiting[0])) this.waiting.shift();
   }
