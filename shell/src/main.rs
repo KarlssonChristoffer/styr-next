@@ -450,6 +450,52 @@ mod quit_tests {
     }
 
     #[test]
+    fn startup_counts_as_busy_before_the_server_holds_its_lock() {
+        let server = Server::new("launching", None);
+        server.let_go();
+        let startup = try_guard(&server.dir.join("startup.lock")).unwrap().unwrap();
+        assert!(server.stop(|_, _| None).is_err(), "reported success during startup");
+        drop(startup);
+        assert!(server.stop(|_, _| None).is_ok());
+    }
+
+    #[test]
+    fn a_replacement_on_a_new_port_is_checked_after_a_confirmed_stop() {
+        let server = Server::new("handover", Some(1));
+        let stopped = server.stop(|port, path| match (port, path) {
+            (1, "/api/quit") => {
+                // Both lock transitions happen between polls.
+                server.let_go();
+                server.hold();
+                server.write_port(2);
+                Some(DONE)
+            }
+            (2, "/api/quit") => {
+                server.let_go();
+                Some(DONE)
+            }
+            _ => Some(STYR),
+        });
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(server.told_to_stop(), [1, 2]);
+    }
+
+    #[test]
+    fn an_unidentified_replacement_never_receives_the_key() {
+        let server = Server::new("unknown", Some(1));
+        let stopped = server.stop(|port, path| match (port, path) {
+            (1, "/api/quit") => {
+                server.write_port(2);
+                Some(DONE)
+            }
+            (2, "/health") => Some("HTTP/1.1 200 OK\r\n\r\n{\"name\":\"styr\"}"),
+            _ => Some(STYR),
+        });
+        assert!(stopped.is_err());
+        assert_eq!(server.told_to_stop(), [1]);
+    }
+
+    #[test]
     fn a_running_server_is_asked_once_and_waited_for() {
         let server = Server::new("running", Some(1));
         let stopped = server.stop(|_, path| {

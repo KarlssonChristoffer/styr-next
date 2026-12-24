@@ -86,7 +86,7 @@ fn check_startup() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let healthy = running(&home()) == Some(port);
-    quit(&home());
+    quit(&home()).expect("stop the private server");
     assert!(healthy, "there must be a working server");
     assert!(a && b, "both windows must find the same server (first={a}, second={b})");
 }
