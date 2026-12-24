@@ -85,19 +85,13 @@ Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The or
 
 ### Four browser probes without a listener
 
-From the same clean checkout, run `npm ci --prefix app` and `npm run build --prefix app`. From the repository root,
-pack the built window and tests together with `tar -cf probes.tar app/dist tests`. Copy `probes.tar` into a fresh private
-temporary directory in workshop. In that directory, use the existing Playwright installation and run the entire block
-in a separate shell. A missing file or failed probe must fail the run.
-
-```sh
-tar -xf probes.tar || exit 1
-export NODE_PATH=/usr/local/lib/node_modules/@playwright/cli/node_modules
-for probe in tests/window.test.cjs tests/read-thread.test.cjs tests/approval-style.test.cjs tests/take-back.test.cjs
-do
-    node "$probe" || exit 1
-done
-```
+<!-- covers: tools/browser-probes.sh, tools/browser-probes.test.sh, tests/ -->
+In an isolated workshop checkout, run `bash tools/browser-probes.sh <full-commit-sha>` with the reviewed SHA.
+The script requires that exact HEAD, exports the committed app and tests into a private temporary directory,
+builds offline with the locked packages in workshop's npm cache and uses workshop's existing Playwright installation.
+Uncommitted edits are excluded. No server build, port or GitHub Actions job is involved.
+A SHA mismatch exits with code 2. A missing package or failed probe stops the run. The temporary directory is removed on exit.
+Run `bash tools/browser-probes.test.sh` to check the mismatch and a deliberately failing first probe in a scratch repository.
 
 All four probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebKit. Check all three results per file.
 
@@ -107,8 +101,7 @@ All four probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebK
 - `take-back` checks competing notices and two confirmed withdrawals before the corresponding WebSocket removals.
 
 Set `SHOTS` to a temporary file prefix for Chrome screenshots of the window fixtures and approval views in all three engines.
-Remove the archive and temporary
-copies after checking the results. These probes cannot certify native behavior, connectivity or authentication.
+These probes cannot certify native behavior, connectivity or authentication.
 
 ## Folder approval and agent checks
 <!-- covers: server/src/copy.rs, server/src/copy_job.rs, server/tests/copy_recovery.rs, server/src/threads.rs, server/src/bin/fake_claude.rs, server/src/trust.rs, server/src/ssh.rs, server/tests/live.rs, server/tests/threads.rs, shell/build.rs, shell/capabilities/window.json -->
