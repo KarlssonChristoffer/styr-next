@@ -1,6 +1,6 @@
 // Validate the full invocation before starting any server or browser.
 const modes = ["--withdrawn-id", "--replacement", "--outbox", "--tab-pictures", "--large",
-  "--revision", "--close", "--drafts", "--first", "--response", "--decisions"];
+  "--revision", "--close", "--drafts", "--first", "--response", "--decisions", "--narrow"];
 
 module.exports = function select(args, { ENGINE, ROUNDS }) {
   if (args.length > 1 || (args.length && !modes.includes(args[0]))) return null;

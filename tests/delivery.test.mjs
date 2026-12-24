@@ -16,6 +16,7 @@ const elsewhere = {
   "tests/deny-reflow.test.cjs": "opt-in: browsers",
   "tests/duplicate-picture.cjs": "opt-in: prepared preview and full Chromium with extension support",
   "tests/interrupt-focus.test.cjs": "opt-in: a browser, a built window and a private server",
+  "tests/narrow-window.test.cjs": "opt-in: withdraw-recovery --narrow",
   "tests/outbox-withdrawn.test.cjs": "opt-in: browsers and a private server",
   "tests/probe-result.cjs": "helper: browser probes",
   "tests/queued-group.test.cjs": "opt-in: browsers and a built window",
