@@ -42,20 +42,27 @@ function publish(pin: string, ids: string) {
 // has held a reference, it may have been duplicated, and the duplicate may not
 // have run any script yet. Nothing reveals that, so a pin is never removed.
 // Each names only pictures that had none, so repeats add nothing.
+// Earlier builds do remove their pins, and a tab left open across an update
+// still can. Collection respects every pin, but this build relies only on
+// those with its own mark, which no earlier build can own.
 const pinned = new Set<string>();
+const permanent = new Set<string>();
+const mark = "keep:";
 const references = (raw: string) => [...raw.matchAll(/"picture":"([0-9a-f-]+)"/g)].map(m => m[1]);
 // A reference beside its own packed bytes needs no pin.
-const unprotected = (raw: string) => [...raw.matchAll(/"picture":"([0-9a-f-]+)"}/g)].map(m => m[1]).filter(id => !pinned.has(id));
+const unprotected = (raw: string) => [...raw.matchAll(/"picture":"([0-9a-f-]+)"}/g)].map(m => m[1]).filter(id => !permanent.has(id));
 
 function pin(raw: string) {
   const ids = [...new Set(unprotected(raw))];
   if (!ids.length) return;
-  publish(pinPrefix + crypto.randomUUID(), JSON.stringify(ids));
-  for (const id of ids) pinned.add(id);
+  publish(pinPrefix + mark + crypto.randomUUID(), JSON.stringify(ids));
+  for (const id of ids) permanent.add(id);
 }
 
 function readPins() {
   let valid = true;
+  // Read again what is really stored, in case something else removed it.
+  permanent.clear();
   for (const key of Object.keys(localStorage)) {
     if (!key.startsWith(pinPrefix)) continue;
     try {
@@ -63,12 +70,27 @@ function readPins() {
       // Earlier versions also wrote an object while a tab was away.
       const ids = Array.isArray(value) ? value : value?.ids;
       if (!Array.isArray(ids) || !ids.every(id => typeof id === "string")) throw new Error("Invalid picture pin");
-      for (const id of ids) pinned.add(id);
+      for (const id of ids) {
+        pinned.add(id);
+        if (key.startsWith(pinPrefix + mark)) permanent.add(id);
+      }
     } catch {
       valid = false;
     }
   }
   return valid;
+}
+
+/** Whether every picture a checkpoint only refers to has a permanent pin in storage. Adds the pin if there is room. */
+export function protect(raw: string) {
+  if (!references(raw).length) return true;
+  try {
+    readPins();
+    pin(raw);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function checkpoint(key: string, value: object) {
@@ -146,9 +168,9 @@ export async function openPictures(scope: string) {
   let collect = true;
   try {
     collect = readPins();
-    // Checkpoints written while a pin could not be saved.
+    // Checkpoints written while a pin could not be saved, or by an earlier build.
     for (const key of Object.keys(sessionStorage)) {
-      if (key.startsWith("thread-draft:" + scope + ":")) pin(sessionStorage.getItem(key) ?? "");
+      if (key.startsWith("thread-draft:" + scope + ":") && !protect(sessionStorage.getItem(key) ?? "")) collect = false;
     }
   } catch {
     // Lack of space to register a pin must not prevent reading saved pictures.

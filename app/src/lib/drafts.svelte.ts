@@ -1,5 +1,5 @@
 import { expandCopy } from "./pictureCopy";
-import { checkpoint, MissingPicture, openPictures, pack, preparePictures, stagePicture, unpack } from "./pictureStore";
+import { checkpoint, MissingPicture, openPictures, pack, preparePictures, protect, stagePicture, unpack } from "./pictureStore";
 import type { Picture } from "./styr.svelte";
 import type { Item } from "./types";
 
@@ -42,7 +42,8 @@ function update(id: string, { text, images }: Content) {
 
 // A conflict copy stays in this tab, outside the sendable draft and the outbox.
 export const unavailable = $state<Record<string, string>>({});
-type Recovery = Content & { missing?: boolean };
+/** `unprotected`: another tab may remove the pictures once this one is closed. */
+type Recovery = Content & { missing?: boolean; unprotected?: boolean };
 export const localCopies = $state<Record<string, Recovery>>({});
 export const interrupted = $state<Record<string, Recovery>>({});
 const copyKey = (id: string) => prefix + "copy:" + id;
@@ -55,6 +56,24 @@ export function dismissCopy(id: string, fromEdit = false) {
     // Leave the copy visible if the browser refuses to remove it.
   }
 }
+
+/** Try again to protect the pictures in visible copies. Without `all`, only those that still carry the warning. */
+export function protectCopies(all = false) {
+  for (const [copies, keyOf] of [[localCopies, copyKey], [interrupted, (id: string) => prefix + id]] as const) {
+    for (const [id, copy] of Object.entries(copies)) {
+      if (!all && !copy.unprotected) continue;
+      try {
+        if (protect(sessionStorage.getItem(keyOf(id)) ?? "")) delete copy.unprotected;
+        else copy.unprotected = true;
+      } catch {
+        copy.unprotected = true;
+      }
+    }
+  }
+}
+
+/** An edit that has not reached the shared draft, for example because storage is full. */
+export const isUnsaved = (id: string) => unsaved.has(id);
 
 export function sameDraft(a: Content, b: Content) {
   return a.text === b.text && a.images.length === b.images.length &&
@@ -168,6 +187,8 @@ export function checkpointDrafts() {
       // Storage can be full or unavailable. Never evict another draft.
     }
   }
+  // Room may have returned, or a pin been removed, since these were shown.
+  protectCopies(true);
 }
 
 function takeClears() {
@@ -261,6 +282,8 @@ async function resumeEdits() {
   for (const [id, draft] of edits) {
     if (localStorage.getItem(prefix + id) === (stored.get(id)?.raw ?? null)) void keep(id, draft.text, draft.images);
   }
+  // A warning shown before the reload must still be there after it.
+  protectCopies(true);
 }
 
 // Use a stable identifier across port changes. Unscoped legacy keys have no proven owner.

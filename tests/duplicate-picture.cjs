@@ -435,7 +435,7 @@ async function run(order, dir, crowded) {
       bytes = [attachment(), attachment()];
       await attach(original, bytes);
       await original.getByText(/could not save your latest edits/).waitFor();
-      const warning = original.locator(".recovery").filter({ hasText: "not protected" });
+      const warning = original.locator(".recovery").filter({ hasText: "Images not protected" });
       for (let i = 0; i < 2; i++) {
         await original.reload();
         await verify(original, bytes);
