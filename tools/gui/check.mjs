@@ -157,7 +157,8 @@ export default async function check(args) {
 
     const older = copyWindow(path.join(home, "older"), before);
     const looks = hasLight(app) || hasLight(older) ? ["dark", "light"] : ["dark"];
-    const shoot = (when, from, wanted) => photograph({ browser, app: from, home: path.join(home, when), programs, wanted, folder: path.join(out, when), looks });
+    // The window shows where its projects are, so the two paths must look alike in the pictures.
+    const shoot = (when, from, wanted) => photograph({ browser, app: from, home: path.join(home, when === "before" ? "1" : "2"), programs, wanted, folder: path.join(out, when), looks });
     console.log("\nThe built window with a real server and the pretend agent:");
     const window = await shipped({ app, outDir: path.join(home, "dist"), wanted: 15_300 });
     const act = behaviour({ browser, programs, home: path.join(home, "behaviour"), origin: window.origin, pictures: path.join(out, "failed"), say: line => stopped || console.log(line) });
@@ -174,9 +175,11 @@ export default async function check(args) {
       const list = pictures[1].value;
       const names = looks.flatMap(look => SIZES.flatMap(([size]) => list.map(({ id }) => `${id}-${size}-${look}.png`)));
       const differ = await differences(browser, out, names);
+      const different = names.filter(n => differ[n] >= 0.15);
       const page = path.join(out, "index.html");
       writeFileSync(page, comparison(list, looks, differ, `Before is ${before.slice(0, 10)}. After is ${git("branch", "--show-current") || git("rev-parse", "--short", "HEAD")} as it is now. The same examples from a real server with the pretend agent.`));
-      console.log(`\nok      ${names.length} pairs of pictures, ${names.filter(n => differ[n] >= 0.15).length} changed. Open ${page}`);
+      console.log(`\nok      ${names.length} pairs of pictures, ${different.length} changed. Open ${page}`);
+      if (different.length) console.log(`        Changed: ${different.map(n => n.replace(".png", "")).join(", ")}`);
     }
 
     if (options.all) {

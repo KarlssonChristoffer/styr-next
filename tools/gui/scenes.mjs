@@ -204,17 +204,17 @@ export function gallery({ programs, home, origin }) {
   // Nobody watches these being written, so their agents are done at once.
   const quick = path.join(home, "scenes-quick.json");
   writeFileSync(quick, JSON.stringify({ ...steps, "*": [text("That is done, and the tests pass.")] }));
-  const make = name => server({ programs, home: path.join(home, name), origin, scenes: name === "many" ? quick : file });
+  const make = name => server({ programs, home: path.join(home, name), origin, ...(name === "many" ? { scenes: quick, env: { FAKE_PACE: "0" } } : { scenes: file }) });
   const servers = { main: make("main"), empty: make("empty"), many: make("many"), offline: make("offline") };
   const ids = {};
   const ready = {};
 
   async function until(on, id, state) {
-    for (let i = 0; i < 400; i++) {
+    for (const end = Date.now() + 10_000; Date.now() < end;) {
       const { threads } = await on.api("GET", "state");
       const thread = threads.find(t => t.id === id);
       if (thread.state === state || (thread.state === "working" && thread.activity?.phase === state)) return thread;
-      await sleep(25);
+      await sleep(5);
     }
     throw trouble(`An example never became "${state}".`);
   }
@@ -245,17 +245,13 @@ export function gallery({ programs, home, origin }) {
 
   async function fill(on) {
     const folders = ["web-shop", "customer-portal", "warehouse", "invoices"];
-    for (let i = 0; i < 48; i += 8) {
-      await Promise.all(Array.from({ length: 8 }, async (_, k) => {
-        const n = i + k;
-        const words = n % 12 === 5 ? "Prepare the launch." : n % 12 === 7 ? "Build the staging version." : `${VERBS[n % 8]} ${THINGS[n % 7]}.`;
-        const id = await thread(on, { text: words, folder: folders[n % 4] });
-        if (n % 12 !== 5 && n % 12 !== 7) {
-          await until(on, id, "idle");
-          await on.api("PATCH", `threads/${id}`, n % 9 ? { seen: true } : {});
-        }
-        if (n > 40) await on.api("PATCH", `threads/${id}`, { archived: true }).catch(() => {});
-      }));
+    // One is finished before the next begins, so the list has the same order every time.
+    for (let n = 0; n < 48; n++) {
+      const kept = n % 12 === 5 ? "Prepare the launch." : n % 12 === 7 ? "Build the staging version." : "";
+      const id = await thread(on, { text: kept || `${VERBS[n % 8]} ${THINGS[n % 7]}.`, folder: folders[n % 4] });
+      await until(on, id, kept.startsWith("Prepare") ? "needs_you" : kept ? "tool" : "idle");
+      // The last ones are archived, and a few of the others have not been read.
+      if (!kept && (n > 40 || n % 9)) await on.api("PATCH", `threads/${id}`, n > 40 ? { archived: true } : { seen: true });
     }
   }
 

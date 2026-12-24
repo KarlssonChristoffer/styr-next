@@ -47,7 +47,7 @@
   .reply :global(:is(ul, ol)) { padding-left: 24px; }
   .reply :global(li + li) { margin-top: 4px; }
   .reply :global(li::marker) { color: var(--muted); }
-  .reply :global(a) { color: var(--accent); text-underline-offset: 3px; text-decoration-color: rgb(119 186 255 / 40%); }
+  .reply :global(a) { color: var(--accent); text-underline-offset: 3px; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); }
   .reply :global(strong) { font-weight: 600; }
   .reply :global(:not(pre) > code) { padding: 1px 4px; border-radius: 4px; background: var(--surface); }
   .reply :global(pre) { position: relative; margin: 0; padding: 12px 16px; border-radius: var(--r-m); background: var(--side); font-size: max(13px, 0.86em); line-height: 1.55; overflow-x: auto; }
