@@ -1376,7 +1376,9 @@ async function closedAfterEnter(browser, { origin, token, api }, cwd, scenario) 
       if (offered) await box(page).press("Enter");
       if (scenario === "closed") assert.equal(offered, "", "The outbox already has this message");
       const retry = page.getByRole("button", { name: "Try again", exact: true });
-      if (scenario === "closed" || scenario === "edited") await retry.click();
+      if (scenario === "closed") await retry.click();
+      // With the keyboard, since the reply to the newer message moves the button. A mouse press can end beside it.
+      else if (scenario === "edited") await retry.press("Enter");
       else if (scenario === "real" && !offered && await retry.count()) await retry.click({ timeout: 1000 }).catch(() => {});
       const expected = scenario === "edited" ? ["newer edit", "shared"] : ["shared"];
       for (let i = 0; i < 80 && (await sent()).length < expected.length; i++) await sleep(25);
