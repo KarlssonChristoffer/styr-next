@@ -15,7 +15,9 @@ body{display:grid;grid-template-rows:auto minmax(0,1fr);grid-template-columns:mi
 @media(max-height:390px) and (orientation:landscape){
  /* Keep the conversation visible above a one-line command. Longer requests can still scroll. */
  #app .decision .what:has(.details>pre:only-child){min-height:28px}
- #app .talk:has(+ .decision) .inner{padding-bottom:5px}
+ /* Reserve the same space before and after the jump button appears. */
+ #app .talk:has(+ .decision) .inner{padding-bottom:5px;padding-right:48px}
+ #app .talk:has(+ .decision) .to-end{left:auto;right:10px;bottom:4px;translate:none;width:32px;justify-content:center;padding:0;gap:0;font-size:0}
  #app .talk:has(+ .decision) .author{line-height:18px;margin-bottom:0}
 }
 @media(max-height:360px) and (orientation:landscape){

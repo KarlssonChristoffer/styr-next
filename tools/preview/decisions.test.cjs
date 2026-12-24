@@ -6,6 +6,38 @@ const origin = "http://127.0.0.1:1430";
 
 const enlarged = [{ zoom: "1.25" }, { fontSize: "24px" }];
 
+async function jumpWheel(page, failures) {
+  const view = page.locator("main .view");
+  const jump = page.getByRole("button", { name: "Jump to bottom" });
+  const position = () => view.evaluate(el => [el.scrollTop, el.scrollHeight - el.clientHeight, window.scrollY]);
+  for (const action of ["click", "Enter", "Control+End"]) {
+    await view.evaluate(el => { el.scrollTop = 0; });
+    await jump.hover();
+    // Start a new wheel gesture over the button, not over the banner.
+    await page.waitForTimeout(500);
+    const [, end, outer] = await position();
+    await page.mouse.wheel(0, 8);
+    await page.waitForTimeout(250);
+    const [down, , after] = await position();
+    if (down <= 0 || down >= end || after !== outer) {
+      failures.push({ action, down, end, outer, after });
+      return;
+    }
+    await page.mouse.wheel(0, -4);
+    await page.waitForTimeout(250);
+    const [up, , back] = await position();
+    assert(up > 0 && up < down && back === outer, "Reverse wheel stays in the conversation");
+    await jump.focus();
+    assert.equal((await position())[0], up, "Focus preserves the chosen reading position");
+    if (action === "click") await jump.click();
+    else await page.keyboard.press(action);
+    await page.waitForFunction(() => {
+      const el = document.querySelector("main .view");
+      return Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop) < 2;
+    }, null, { timeout: 2500 });
+  }
+}
+
 async function zoomedQuestion(page) {
   const failures = [];
   for (const style of enlarged) {
@@ -33,6 +65,7 @@ async function zoomedQuestion(page) {
     await page.mouse.wheel(0, 400);
     await page.waitForFunction(() => document.querySelector(".composer textarea").getBoundingClientRect().bottom <= innerHeight + 1,
       null, { timeout: 2500 });
+    await jumpWheel(page, failures);
   }
   await page.locator("#demo").evaluate(el => el.removeAttribute("style"));
   assert.deepEqual(failures, [], "Open question at 320x300: " + JSON.stringify(failures));
