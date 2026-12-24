@@ -27,6 +27,18 @@ async function until(what, get) {
 }
 
 const cases = {
+  "the command is asked for once": [{ width: 1200, height: 800 }, 0, async t => {
+    const { page, box } = t;
+    let asked = 0;
+    page.on("request", r => { if (r.method() === "POST" && r.url().endsWith("/terminal")) asked++; });
+    await box.fill("Begin here");
+    await box.press("Enter");
+    await page.locator("main .row.turn").waitFor();
+    await page.getByRole("button", { name: "Continue in a terminal" }).click();
+    await page.getByRole("button", { name: /^Copy for/ }).first().waitFor();
+    await sleep(1500);
+    assert.equal(asked, 1, "each one lets go of the agent, saves the thread and tells every window");
+  }],
   "a conversation goes on with the keyboard only, and is then in Styr": [{ width: 1200, height: 800 }, 3, async t => {
     const { page, box } = t;
     const open = page.getByRole("button", { name: carryOn });
