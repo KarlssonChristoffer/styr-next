@@ -1,6 +1,7 @@
 //! Starts Claude Code and speaks its `stream-json` with it. Everything Styr knows about that format is here and in
 //! `threads::Live::on_line`.
 use anyhow::{Context, Result};
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -458,15 +459,49 @@ fn understood(line: &[u8]) -> Result<Option<(Value, usize)>, &'static str> {
     if line.len() > LONGEST || line.len() > 1024 * 1024 && values(line) > MOST_VALUES {
         return Err(TOO_LONG);
     }
-    match serde_json::from_str::<Value>(&String::from_utf8_lossy(line)) {
+    let text = String::from_utf8_lossy(line);
+    let mut read = serde_json::from_str::<Value>(&text);
+    // Text cut in the middle of a character is JSON all the same, and Claude Code does cut text.
+    let json = read.is_ok() || serde_json::from_str::<IgnoredAny>(&text).is_ok();
+    if json && read.is_err() {
+        read = serde_json::from_str(&without_half_characters(&text));
+    }
+    match read {
         Ok(value) if line.len() > LONGEST_SAID && value["type"] != "user" => Err(TOO_LONG),
         Ok(value) => Ok(Some((value, line.len()))),
         // JSON that the library will not go into. It has no other name for the first of these.
         Err(e) if e.to_string().starts_with("recursion limit exceeded") || e.is_data() => {
             Err("The agent sent something nested too deeply for Styr to read, so Styr stopped the agent.")
         }
+        Err(_) if json => Err("The agent sent something that Styr could not read, so Styr stopped the agent."),
         Err(_) => Ok(None),
     }
+}
+
+/// JSON writes a character outside the first 65,536 as two halves. Half of one stands for nothing, and the library refuses the
+/// whole line for it. It becomes the usual sign for a character that is missing, as for bytes that are not text.
+fn without_half_characters(json: &str) -> String {
+    let unit = |at: usize| {
+        let digits = json.get(at..at + 6)?.strip_prefix("\\u")?;
+        u16::from_str_radix(digits, 16).ok()
+    };
+    let (mut whole, mut from, mut at) = (String::with_capacity(json.len()), 0, 0);
+    while let Some(next) = json[at..].find('\\') {
+        at += next;
+        at += match (unit(at), unit(at + 6)) {
+            (Some(0xd800..=0xdbff), Some(0xdc00..=0xdfff)) => 12,
+            (Some(0xd800..=0xdfff), _) => {
+                whole.push_str(&json[from..at]);
+                whole.push_str("\\ufffd");
+                from = at + 6;
+                6
+            }
+            // The one after it is escaped, so it begins nothing of its own.
+            _ => 2,
+        };
+    }
+    whole.push_str(&json[from..]);
+    whole
 }
 
 /// About how many values a line of JSON has.

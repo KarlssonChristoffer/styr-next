@@ -1,77 +1,76 @@
 # Så samordnar vi Styr
 <!-- för: Christoffer -->
 
-Du kan följa arbetet från mobilen i en enda Claude Code-chatt. Skriv vad du vill ändra eller svara på en öppen fråga.
-Samordnaren väljer nästa uppgift, följer upp den och samlar resultaten här i chatten. Det här beskriver hur vi utvecklar Styr.
-Samordningen flyttade dit från Codex den 24 december 2026. Tills vidare görs allt arbete med Claude.
+Du följer och styr arbetet i ett Claude-projekt, även från mobilen. Projektets samordnare tar emot det du skriver och startar en tråd
+per uppgift. Resultat och frågor kommer i tråden. Det här beskriver hur vi utvecklar Styr, inte vad Styr gör.
+
+Tills vidare byggs Styr bara med Claude. Det begränsar inte vilka agenter Styr ska fungera med, se [projektmålen](PROJECT.md#any-agent-any-harness).
+
+Claude-projektets instruktioner och dina senaste besked går före det här dokumentet. Säger de emot varandra ska dokumentet rättas.
 
 ## När jag tittar in
 
-Rapporten börjar med vad du kan prova och vad som behöver ditt beslut. Sedan kommer vad som pågår, vad som är
-blockerat och vem som tar nästa steg. Varje beslut får en rekommendation med skäl. Ett uteblivet svar lämnar
-beslutet öppet. Under tiden går andra, oberoende uppgifter vidare.
+Rapporten börjar med vad du kan prova och vad som behöver ditt beslut. Sedan kommer vad som har ändrats, vad som är bevisat och
+på vilken commit, vad som inte är provat och vem som tar nästa steg. Varje beslut får en rekommendation med skäl.
+Tystnad är aldrig ett ja. Ett uteblivet svar lämnar beslutet öppet.
 
 ## Så väljer vi arbete
 
-1. Läs senaste beskedet från dig, [projektmålen](PROJECT.md) och de öppna ändringsförslagen. Håll isär gamla Styr och styr-next.
-   Homelab och devkit anger hur vi arbetar. De ingår inte i kön med produktändringar.
-2. Jämför pågående Claude Code-sessioner lokalt och i molnet, workshop och GitHub. Anteckna uppgift, ansvarig,
-   länk, startversion, gren, berörda filer och nästa kontroll i chatten. Skriv okänd när en session inte går att nå.
-3. Prioritera förlorat arbete, felaktiga godkännanden, hängningar och hinder för en fungerande Windows-prototyp. Följ sedan
-   projektmålen i ordning. Kontrollera att en äldre rapport fortfarande gäller i den senaste samlade versionen.
-4. Håll ett meningsfullt Claude Code-uppdrag igång när det finns ledigt arbete. Ge nästa agent en avgränsad uppgift,
-   egen arbetskopia och gren, ett förväntat resultat och ett sätt att bevisa det. Sonnet tar tydliga uppgifter,
-   Opus tar analys och granskning. En person eller agent ansvarar för att föra ihop ändringar i samma filer.
-5. Vid avbrott, kontrollera först om jobbet lever och om något redan har sparats. Skicka aldrig om ett osäkert jobb
-   på chans. Välj en annan uppgift om den första väntar. När kön är tom, redovisa det och invänta nya behov.
+1. Läs senaste beskedet från dig, [projektmålen](PROJECT.md) och de öppna grenarna. Håll isär gamla Styr och styr-next.
+   Homelab och devkit anger hur vi arbetar. De och Countersign ändras inte som en del av Styr.
+2. Börja bara på det du har sagt ja till. Det behöver inte alltid vara något igång. När det du godkänt är klart redovisar
+   samordnaren läget och väntar på dig.
+3. Fungerande backend, data och säkerhet går före utseende och nya funktioner. Kontrollera att en äldre rapport fortfarande gäller
+   i den senaste samlade versionen.
+4. En tråd har en uppgift och en gren. Uppdraget anger startcommit, vad som ska bevisas och vad som inte får röras.
+   Sonnet tar tydliga uppgifter, Opus tar analys och granskning. En tråd ansvarar för att föra ihop ändringar i samma filer.
+5. Vid avbrott, kontrollera först om jobbet lever och om något redan har sparats. Skicka aldrig om ett osäkert jobb på chans.
+
+Det finns ingen schemalagd kontroll, så uppföljningen kan dröja. Den som lovar att följa upp något senare ska först ha provat att väckningen fungerar.
+En startad tråd är inte ett levererat resultat.
 
 ## Var vi kör
 
-- Windows och den installerade appen provas på PC. Följ [driftreglerna](DRIFT.md).
-- Arbete som skickas till tincan går via workshop med en egen appsession över SSH per uppgift.
-  Prova först att Claude verkligen startar över vanlig SSH i rätt projekt enligt [startkontrollen](STYR-SSH.md). Använd aldrig en administratörsprofil.
-- Claude Code i molnet passar för isolerade uppgifter i styr-next. Spara länken vid start. Läs slutrapporten
-  i Claude-appen och jämför med GitHub. En skapad session bevisar bara att uppdraget tagits emot.
-- En schemalagd kontroll hör till samordnarens chatt. Utan den kan uppföljningen dröja.
+- Claude i molnet passar för isolerade uppgifter i styr-next. Det som inte är pushat kan försvinna.
+- Windows och den installerade appen provas på en PC. Följ [driftreglerna](DRIFT.md). Ett prov i Chrome på Linux visar inte att
+  Windowsappen fungerar.
+- Arbete på en annan dator går över vanlig SSH enligt [startkontrollen](STYR-SSH.md). Använd aldrig en administratörsprofil.
 
 ## När något är klart
 
-Följ [projektreglerna](../AGENTS.md) och [testbeskrivningen](ARCHITECTURE.md). Skriv ett prov som visar felet först.
-Arbeta i isolerade testmiljöer. Spara fungerande steg på grenen. Kontrollera slutkoder, devkit-regler och dokumentation.
-Skilj mellan vad agenten rapporterat, vad som verifierats på samma version och vad som återstår.
-En simulering visar bara det som simulerades. Prova användarflödet på riktigt och ange hur du själv kan upprepa det.
+Följ [projektreglerna](../AGENTS.md) och [testbeskrivningen](ARCHITECTURE.md). Klart betyder kört på riktigt, med ett test som
+var rött före rättningen. Arbeta i isolerade testmiljöer och pusha fungerande steg på grenen. Kontrollera slutkoder, devkit-regler
+och dokumentation. Skilj mellan vad agenten rapporterat, vad som verifierats på samma commit och vad som återstår.
+En simulering visar bara det som simulerades. Ange hur du själv kan upprepa provet.
 
-En annan agent granskar ändringen. Låt förslaget stå som utkast tills granskning och kontroller är klara.
-För styr-next kräver main ditt ja och en annan person eller agent än författaren som slår ihop ändringen.
-Håll antalet beroenden så lågt som möjligt. Fråga innan ett nytt paket läggs till.
+Någon annan än författaren granskar den exakta commiten. Ändras den behövs en ny granskning. Nya tester som visar ett
+säkerhetsfel hålls utanför det publika repot tills rättningen är pushad, oavsett vem som skriver dem.
 
-## Vem fattar beslut när du är borta?
+- **Integrationsgrenen** får flyttas fram utan att fråga dig, när commiten är granskad och alla fem jobb är gröna, även macOS.
+  Bara framåt, aldrig med force-push.
+- **`main`** kräver dessutom ditt ja för just den commiten och att någon annan än författaren slår ihop ändringen.
+  Ändras commiten behövs ett nytt ja.
 
-Den som startar en session ansvarar för leveransen, inklusive granskning, rättningar, tester och kontroll av byggpaketet
-på rätt version. Samordnaren följer upp alla startade Claude Code-sessioner. När en agent blir klar eller behöver hjälp ska den
-meddela samordnaren direkt om verktyget tillåter det. Samordnaren kontrollerar även avslutade och blockerade uppdrag.
-En schemalagd kontroll är reservvägen om en signal saknas. Starta nästa relevanta jobb när det föregående är bedömt.
+Radera inga grenar utan ditt ja.
 
-Samordnaren avgör hur vi genomför isolerade tester och återställbara ändringar inne i arbetsmiljön.
-Det inkluderar lokala testportar och den godkända förhandsvisningen bakom befintlig inloggning.
-Behåll den senast granskade versionen med godkänd pipeline och webbläsarprov. Använd bara exempeldata där.
-Flytta aldrig en riktig agentserver eller privata trådar till webbsidan.
+## Vad du alltid får frågan om
 
-Skriv upp frågor för Christoffer i chatten när beslutet gäller själva produkten, en ny kostnad, ett nytt beroende,
-inloggning, utökad åtkomst eller ingrepp på värddatorn. Beskriv vad det gäller, vem som påverkas och vad vi rekommenderar.
-Övriga uppgifter går vidare. Reglerna för installation och godkännande av ändringar på main gäller fortfarande.
-Administratörsjobb går via Countersign och review med separat administratörskonto enligt driftreglerna.
-Skriv aldrig ut nycklar eller hela agentloggar.
+- Produktval, nya beroenden och kostnader.
+- Inloggning, bredare åtkomst och ingrepp på värddatorn.
+- Sammanslagning till `main`, publicering, installation och byte av förhandsvisningen.
 
-Skriv **pausa** i samordnarens chatt för att stoppa nya uppdrag och schemat. Pågående jobb lämnas i fred.
+Frågan säger vad det gäller, vem som påverkas och vad vi rekommenderar. Arbete du redan godkänt och som inte beror på svaret går vidare.
+
+Samordnaren avgör själv hur isolerade tester och återställbara ändringar görs inne i arbetsmiljön, även lokala testportar.
+Förhandsvisningen ligger bakom inloggning och har bara exempeldata. Flytta aldrig en riktig agentserver eller privata trådar dit.
+Administratörsjobb går via Countersign enligt [driftreglerna](DRIFT.md). Skriv aldrig ut nycklar eller hela agentloggar.
+Lägg inget privat i det här repot. Det är publikt.
+
+Skriv **pausa** till samordnaren för att stoppa nya uppdrag. Pågående jobb lämnas i fred.
 Använd befintlig kvot. Starta inte betald extraanvändning. Vid kvotstopp väntar vi på återställning.
-Godkänn aldrig automatiskt. Alla jobb inklusive macOS, oberoende granskning och ditt ja ska gälla samma
-commit innan den går till main. Om den ändras behövs en ny kontroll och ett nytt ja.
 
-## Om en ny chatt tar över
+## Om en ny samordnare tar över
 
-Bekräfta först att den förra samordnaren och dess schema har stannat. Läs bara tills det är säkert.
-Börja med den senaste rapporten i samordnarens chatt och öppna beslut. Om chatten saknas, utgå från projektets
-öppna ändringsförslag på GitHub och jämför med agenternas pågående jobb. Varje överlämning ska ange
-ansvarig tråd, länk, gren, exakt version, provresultat och nästa steg. Läs om aktuella grenar och sessioner före nästa uppdrag.
-En gammal rapport är en ledtråd. Bekräfta dagens läge innan du markerar något klart eller startar om arbete.
+Det får bara finnas en samordnare. Bekräfta att den förra har slutat och att du har godkänt bytet. Läs bara tills dess.
+Varje överlämning anger ansvarig tråd, gren, exakt commit, provresultat och nästa steg. Den ligger utanför det här repot.
+En gammal rapport är en ledtråd. Bekräfta läget mot GitHub innan något markeras som klart eller startas om.
