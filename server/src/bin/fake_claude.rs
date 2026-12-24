@@ -37,7 +37,7 @@ struct Fake {
 }
 
 /// Set when the agent no longer reads what it is sent, until a file named `go` is in its folder. One named `die`
-/// ends it instead.
+/// ends it instead, with the exit code in it or 3.
 /// The answers it reads after that are listed in a file named `answered`.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -467,6 +467,14 @@ fn words(m: &Value) -> String {
     m["message"]["content"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(" ")
 }
 
+/// With `FAKE_RECEIPTS`, every start, decision and message is listed in that file as it is read, after the process ID.
+fn receipt(what: &str) {
+    let Some(path) = std::env::var_os("FAKE_RECEIPTS") else { return };
+    let mut file = std::fs::File::options().create(true).append(true).open(path).expect("a file");
+    // One write, so two agents never share a line.
+    file.write_all(format!("{} {what}\n", std::process::id()).as_bytes()).expect("a line");
+}
+
 /// Its folder, or with `--worktree` a working copy inside it on a branch of its own, made by Git as the real one does. A name
 /// that is there already is opened again. `FAKE_COPY` makes it get no further than that; see `stuck`.
 fn cwd(input: &Receiver<Value>) -> String {
@@ -566,9 +574,15 @@ fn main() {
         std::process::exit(1);
     }
     let (tx, input) = channel();
+    receipt("start");
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             let read: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            match read["type"].as_str() {
+                Some("control_response") => receipt(read["response"]["response"]["behavior"].as_str().unwrap_or("error")),
+                Some("user") => receipt(&words(&read)),
+                _ => {}
+            }
             if BUSY.load(Ordering::Relaxed) && read["type"] == "control_response" {
                 // What got through to it, whatever it then does with it.
                 let mut file = std::fs::File::options().create(true).append(true).open("answered").expect("a file");
@@ -589,7 +603,8 @@ fn main() {
                 }
                 std::thread::sleep(Duration::from_millis(20));
                 if std::path::Path::new("die").exists() {
-                    std::process::exit(3);
+                    let code = std::fs::read_to_string("die").ok().and_then(|code| code.trim().parse().ok());
+                    std::process::exit(code.unwrap_or(3));
                 }
                 if since.elapsed() > Duration::from_secs(60) {
                     // The test that wanted this is gone.
