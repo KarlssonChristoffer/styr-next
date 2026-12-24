@@ -4,7 +4,7 @@
   import { drafts } from "../lib/drafts.svelte";
   import { styr } from "../lib/styr.svelte";
   import type { Thread } from "../lib/types";
-  import { byNeed, limit, project, shelf, status, when } from "../lib/words";
+  import { byNeed, limit, project, shelf, status, TESTS, when } from "../lib/words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
 
@@ -109,7 +109,7 @@
               <span class="project"><Mark state={mark(t)} /><span>{project(t.cwd)}</span></span>
               <span class="title">{t.title}{#if twins.has(t.title) && when(t.created, now) !== when(t.updated, now)}<i>{when(t.created, now)}</i>{/if}</span>
               <time>{when(t.state === "working" && t.activity ? t.activity.since : t.updated, now)}</time>
-              <span class={["meta", { roomy: t.state === "needs_you" }]}>{#if lines[t.id] && !named(t)}{lines[t.id]}{:else}{#if lost(t)}<span class="you">Meddelandet kom inte fram</span>{:else if status(t)}<span class={[mark(t), { ask: !t.archived && t.state === "idle" && !!t.question }]}>{status(t)}</span>{/if}{#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Eget utkast</span>{/if}{/if}</span>
+              <span class={["meta", { roomy: t.state === "needs_you" }]}>{#if lines[t.id] && !named(t)}{lines[t.id]}{:else}{#if lost(t)}<span class="you">Meddelandet kom inte fram</span>{:else if status(t)}<span class={[mark(t), { passed: t.pr?.checks === "passed" && status(t) === TESTS.passed, ask: !t.archived && t.state === "idle" && !!t.question }]}>{status(t)}</span>{/if}{#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Osänt utkast</span>{/if}{/if}</span>
             </button>
           {/each}
         {/if}
@@ -132,20 +132,20 @@
   .bar { justify-content: space-between; padding: 18px 6px; }
   strong { gap: 10px; font-size: 21px; letter-spacing: -0.7px; }
   .new { gap: 6px; padding: 9px 12px; border-radius: var(--r-m); background: var(--raised); font-weight: 550; }
-  .project { min-width: 0; gap: 8px; color: var(--muted); font-size: 12px; font-weight: 500; }
+  .project { min-width: 0; gap: 8px; color: var(--muted); font-size: 14px; font-weight: 500; }
   .project span { color: var(--text-2); font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .search:focus-within { border-color: var(--accent); }
   .search kbd { font-size: 11px; }
   .thread.waiting { background: rgb(243 188 112 / 6%); }
   .thread.waiting.here { background: var(--amber-bg); box-shadow: inset 3px 0 var(--amber); }
   .new:hover { background: var(--hover); }
-  .thread:hover { background: rgb(255 255 255 / 4%); }
+  .thread:hover .title { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
   .new.here, .thread.here, .thread.at { background: var(--accent-bg); box-shadow: inset 3px 0 var(--accent); }
   .search { border: 1px solid var(--line); border-radius: var(--r-m); background: var(--surface); display: flex; align-items: center; gap: 12px; height: 36px; padding: 0 12px; color: var(--muted); }
   .search input { flex: 1; min-width: 0; background: none; border: 0; color: var(--text); }
   .search input::placeholder { color: var(--muted); }
   .scroll { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 16px; }
-  .head { display: flex; align-items: center; gap: 6px; padding: 21px 10px 9px; font-size: 13px; line-height: 16px; font-weight: 500; color: var(--muted); }
+  .head { display: flex; align-items: center; gap: 6px; padding: 16px 12px 8px; font-size: 13px; line-height: 16px; font-weight: 500; color: var(--muted); }
   /* A heading stays in sight, at the edge its threads are beyond. */
   h2.head { position: sticky; top: 0; bottom: 0; z-index: 1; background: var(--side); }
   @media (max-height: 640px) { h2.head { position: static; } }
@@ -166,6 +166,7 @@
   .meta .working { color: var(--accent); }
   .meta .you { color: var(--amber); }
   .meta .ask, .draft { color: var(--text-2); }
+  .meta .passed { color: var(--green); }
   .meta .failed { color: var(--red); }
   time { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .toast { display: flex; align-items: baseline; gap: 12px; margin: 8px 0 12px; padding: 10px 12px; border-radius: var(--r-m); background: var(--raised); border: 1px solid var(--line-strong); }
@@ -173,4 +174,11 @@
   .toast button { color: var(--accent); font-weight: 500; }
   .limit { border-top: 1px solid var(--line); font-size: 12px; line-height: 16px; }
   p { padding: 12px; color: var(--muted); }
+  @media (max-height: 640px) {
+    .bar { padding: 8px 4px; }
+    .new { padding: 4px 8px; }
+    .head { padding: 8px 8px 4px; }
+    .thread { padding: 4px 8px; gap: 0 4px; margin: 0; }
+    .title, .project, .meta { font-size: 13px; line-height: 16px; }
+  }
 </style>

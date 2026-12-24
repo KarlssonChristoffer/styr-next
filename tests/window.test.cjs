@@ -68,6 +68,9 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  assert.equal(await box.inputValue(), "Avbrutet");
  await page.getByText("Litar du på example.invalid · test?",{exact:true}).waitFor();
  assert.equal(await page.getByText("ssh://example.invalid/tmp/test",{exact:true}).count(),1);
+ await page.getByRole("button",{name:"Välj en annan mapp"}).click();
+ await page.getByRole("listbox").waitFor();
+ await page.keyboard.press("Escape");
  await page.getByRole("button",{name:"Ja, jag litar på den"}).click();
  await box.fill("Första");
  const sent=page.waitForRequest("**/api/threads");
@@ -108,6 +111,9 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await page.keyboard.press("Control+j");
  await page.locator("main .ask").waitFor();
  await capture("ask");
+ const explanation = await page.locator("main .answer").last().boundingBox();
+ const decision = await page.locator("main .ask").boundingBox();
+ assert(decision.y - explanation.y - explanation.height < 100,"Keep the explanation by the decision");
  assert((await page.locator("main .ask").innerText()).includes("studio · drift"),"Project at decision");
  assert(start.y < 200,"Short conversation starts near the thread header");
  assert.equal(await page.locator("nav [aria-current=true] .project").innerText(),"studio · drift");

@@ -26,7 +26,8 @@
   let trigger: HTMLButtonElement;
   const shown = $derived(options.filter((o) => `${o.name} ${o.about ?? ""}`.toLowerCase().includes(query.toLowerCase())));
 
-  function show() {
+  export function show() {
+    trigger.focus();
     open = !open;
     query = "";
     at = Math.max(0, options.findIndex((o) => o.value === value));

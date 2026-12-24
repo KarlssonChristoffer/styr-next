@@ -167,7 +167,7 @@
             {#if receipts[m.status]}
               <Mine text={m.text} images={m.images}>{#snippet receipt()}
                 {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} meddelanden läses` : "Läses"} så fort agenten är klar med steget</span>{/if}
-                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Låt agenten läsa nu</button>{/if}
+                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Avbryt steget och läs nu</button>{/if}
                 {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Skicka nu</button>{/if}
                 {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>Ta bort</button>{/if}{/snippet}</Mine>
             {:else}<Mine text={m.text} images={m.images} />{/if}
@@ -209,8 +209,8 @@
 {#if !end}<button class="to-end" onclick={() => toEnd(true)} aria-label="Till slutet" title="Till slutet (Ctrl+End)"><Icon name="down" />{thread.state === "working" ? "Skriver mer" : thread.unread ? "Klart, till slutet" : "Till slutet"}</button>{/if}
 
 <style>
-  .view { height: 100%; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable both-edges; }
-  .inner { display: flex; flex-direction: column; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 32px 24px; }
+  .view { min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable both-edges; }
+  .inner { display: flex; flex-direction: column; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 24px 24px 20px; }
   .loading { padding: 32px; text-align: center; color: var(--muted); animation: late 0.4s 0.3s both; }
   @keyframes late { from { opacity: 0; } }
   .older { display: flex; margin: 0 auto 16px; }
@@ -219,7 +219,9 @@
   .mine + .answer .author, .answer:first-child .author { display: block; font-size: 13px; font-weight: 600; color: var(--accent); margin-bottom: 6px; }
   .row:first-child { margin-top: 0; }
   .tools { margin-top: 8px; }
-  .tools + .row { margin-top: 12px; }
+  .tools + .row { margin-top: 20px; }
+  .answer:has(~ .answer):has(+ .tools) { color: var(--text-2); }
+  .answer:has(+ .turn) { padding-top: 16px; border-top: 1px solid var(--line); }
   .mine { margin-top: 32px; }
   .mine button { color: var(--text-2); font-weight: 500; }
   .mine button:hover { color: var(--text); }

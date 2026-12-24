@@ -9,6 +9,7 @@
   import Pick from "./Pick.svelte";
 
   let composer: Composer;
+  let folders: Pick<string>;
   let editing = $state(false);
   let address = $state("");
   const focus = (el: HTMLInputElement) => el.focus();
@@ -78,7 +79,7 @@
   <div class="inner">
     <div class="where">
       <h1>Ny tråd i</h1>
-      <Pick label="Välj mapp" value={folder} {options} onpick={choose} search={options.length > 8} more={actions}>
+      <Pick bind:this={folders} label="Välj mapp" value={folder} {options} onpick={choose} search={options.length > 8} more={actions}>
         {#snippet button()}<span class="folder"><Icon name="folder" />{folder ? base(folder) : "välj mapp"}<Icon name="chevron" size={14} /></span>{/snippet}
       </Pick>
     </div>
@@ -102,7 +103,8 @@
             <p>{folder}</p>
             <p>En mapp kan ha egna inställningar för Claude Code, och de kan starta program så fort en agent startar där. Säg ja till dina egna projekt. Har du hämtat mappen från någon annan, titta i den först.</p>
             <button class="btn main" onclick={trust}>Ja, jag litar på den</button>
-            <small>Godkänn mappen för att kunna skicka.</small>
+            <button class="btn quiet" onclick={() => folders.show()}>Välj en annan mapp</button>
+            <small>Du kan skicka när du har valt en mapp du litar på.</small>
           </div>
         {/if}
       {/snippet}
@@ -126,7 +128,7 @@
 </div>
 
 <style>
-  .new { height: 100%; display: grid; align-content: center; padding: 24px 24px 12vh; }
+  .new { height: 100%; overflow: auto; display: grid; align-content: safe center; grid-template-columns: minmax(0, 1fr); padding: 24px; }
   .inner { width: 100%; max-width: var(--column); margin: 0 auto; }
   .where { display: flex; align-items: center; gap: 4px; margin-bottom: 20px; }
   h1 { font-size: 23px; letter-spacing: -0.5px; line-height: 32px; font-weight: 500; }
@@ -141,7 +143,7 @@
   input:focus { border-color: var(--accent); }
   small { color: var(--muted); overflow-wrap: anywhere; }
   .trust { padding: 16px; border-bottom: 1px solid var(--line); }
-  .trust small { display: inline-block; padding: 4px 8px; }
+  .trust small { display: block; margin-top: 8px; }
   .trust h2 { font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
   .trust p { margin: 4px 0 12px; padding: 0; font-size: 14px; line-height: 20px; color: var(--text-2); }
   .recent { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 12px; padding: 0 4px; }
