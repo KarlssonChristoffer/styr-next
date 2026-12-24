@@ -450,6 +450,15 @@ impl Styr {
         self.until("the answer", |v| v.thread["state"] == "idle").await
     }
 
+    /// Sending it again without a yes to a possible duplicate is refused, and changes nothing.
+    async fn needs_a_yes(&self, uuid: &str) -> Result<()> {
+        let before = self.view().await?;
+        let why = self.tell("again", json!({ "uuid": uuid })).await.err().context("sent again without a yes")?.to_string();
+        ensure!(why.contains("400") && why.contains("Delivery uncertain"), "{why}");
+        ensure!(self.view().await?.items == before.items, "a refused retry changed something");
+        Ok(())
+    }
+
     /// Nothing the user can choose gets an old decision through.
     async fn stale(&self, request: &str) -> Result<()> {
         for route in ["answer", "v1/answer"] {
@@ -524,12 +533,13 @@ async fn follow_up(read_there: bool) -> Result<Value> {
     link.cut()?;
 
     let lost = styr.lost(&lab).await?;
-    assert_eq!(lost.messages(), [("långsamt", "read"), ("nästa", "failed")]);
+    assert_eq!(lost.messages(), [("långsamt", "read"), ("nästa", "uncertain")]);
     assert_eq!(lost.thread["unsent"], 1);
     let told = lost.told();
 
     // Only the user sends it again, once, and as a message of its own.
-    styr.tell("again", json!({ "uuid": old })).await?;
+    styr.needs_a_yes(&old).await?;
+    styr.tell("again", json!({ "uuid": old, "confirm_uncertain": true })).await?;
     let second = lab.accept(2, usize::MAX).await?;
     goes_on_in(&second, &queued.thread["session"])?;
     let done = styr.idle().await?;
@@ -573,7 +583,7 @@ async fn text_that_never_arrived_is_kept_until_the_user_gets_it_through() -> Res
     link.styr_wrote("the message", |v| v["uuid"] == first.as_str()).await?;
     assert_eq!(styr.view().await?.messages(), [("hej", "read"), (TEXT, "sending")], "it is not read until the agent says so");
     link.cut()?;
-    let kept = [("hej", "read"), (TEXT, "failed")];
+    let kept = [("hej", "read"), (TEXT, "uncertain")];
     let lost = styr.lost(&lab).await?;
     assert_eq!((lost.messages(), &lost.thread["unsent"]), (kept.to_vec(), &json!(1)));
     assert_eq!(link.messages(), ["hej"]);
@@ -584,7 +594,8 @@ async fn text_that_never_arrived_is_kept_until_the_user_gets_it_through() -> Res
     assert_eq!((same.told(), &same.items), (lost.told(), &lost.items));
     styr.rests().await?;
 
-    styr.tell("again", json!({ "uuid": first })).await?;
+    styr.needs_a_yes(&first).await?;
+    styr.tell("again", json!({ "uuid": first, "confirm_uncertain": true })).await?;
     lab.lose(2, "rad ett").await?;
     let lost = styr.until("the second lost connection", |v| v.lost() && v.of("turn").len() == 3).await?;
     styr.waits_for_the_user(&lab).await?;
@@ -594,7 +605,9 @@ async fn text_that_never_arrived_is_kept_until_the_user_gets_it_through() -> Res
     styr.rests().await?;
     let back = styr.view().await?;
     assert_eq!((back.messages(), &back.thread["unsent"]), (kept.to_vec(), &json!(1)));
-    styr.tell("again", json!({ "uuid": back.uuid(TEXT)? })).await?;
+    let again = back.uuid(TEXT)?;
+    styr.needs_a_yes(&again).await?;
+    styr.tell("again", json!({ "uuid": again, "confirm_uncertain": true })).await?;
     let link = lab.accept(3, usize::MAX).await?;
     goes_on_in(&link, &session)?;
     let done = styr.idle().await?;
@@ -773,5 +786,38 @@ async fn restart_while_writing(killed: bool) -> Result<()> {
 #[tokio::test]
 async fn a_restart_in_the_middle_of_an_answer_goes_on_in_the_same_conversation() -> Result<()> {
     tokio::try_join!(restart_while_writing(false), restart_while_writing(true))?;
+    Ok(())
+}
+
+/// The connection goes silent without ending, so Styr ends its own `ssh` when the agent does not stop. That says no more about what
+/// was read there than a cut does. Not even "Send now" may then send it again by itself.
+async fn stop_in_silence(read: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, "långsamt").await?;
+    let link = lab.accept(1, usize::MAX).await?;
+    styr.until("the tool", |v| !v.of("tool").is_empty()).await?;
+    styr.send("nästa").await?;
+    let queued = styr.until("the queue", |v| v.messages() == [("långsamt", "read"), ("nästa", "queued")]).await?;
+    let uuid = queued.uuid("nästa")?;
+    link.wire.down.store(false, SeqCst);
+    std::fs::write(lab.at("Åsa's project/go"), "")?;
+    link.agent_said("that it read the follow-up", |v| v["command_uuid"] == uuid.as_str() && v["state"] == "completed").await?;
+    link.wire.up.store(false, SeqCst);
+
+    styr.tell("stop", json!({ "read": read })).await?;
+    let kept = [("långsamt", "read"), ("nästa", "uncertain")];
+    let stopped = styr.until("the end of the silent agent", |v| v.thread["state"] != "working").await?;
+    assert_eq!((stopped.messages(), &stopped.thread["unsent"]), (kept.to_vec(), &json!(1)));
+    link.client_ended().await?;
+    styr.waits_for_the_user(&lab).await?;
+    styr.needs_a_yes(&uuid).await?;
+    assert_eq!(lab.links(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_while_the_connection_is_silent_sends_nothing_again_without_a_yes() -> Result<()> {
+    tokio::try_join!(stop_in_silence(false), stop_in_silence(true))?;
     Ok(())
 }
