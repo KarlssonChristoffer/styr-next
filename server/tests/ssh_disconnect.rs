@@ -22,7 +22,8 @@ use tokio::process::{Child, Command};
 /// The local `ssh` program. Each connection gets a folder with what Styr wrote (`up`) and what it may read (`down`), and lasts until
 /// there is a file named `cut`, Styr closes its input, the folder goes away or five minutes have passed. With a file named `lingers`
 /// in the lab a closed input does not end it while the test lives, as when the agent over there does not leave. Git is never there.
-/// With a file named `fails` in the lab it never connects: it says what is there and ends with the code in `code`.
+/// What is in `cut` is the last it says about errors. With a file named `fails` in the lab it only says what is there. With one named
+/// `runs` it is the shell over there itself, for a command that ends before there is an agent.
 /// It ends its own process group, so it first checks that it leads one, as every agent Styr starts does.
 const SSH: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
@@ -30,7 +31,8 @@ while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
 [ "$#" -eq 3 ] && [ "$2" = stand-in.invalid ] || exit 64
 case $3 in *"exec 'claude'"*) ;; *) exit 1 ;; esac
 [ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ] || exit 65
-[ ! -e "$LAB/fails" ] || { cat "$LAB/fails" >&2; exit "$(cat "$LAB/code")"; }
+[ ! -e "$LAB/fails" ] || { cat "$LAB/fails" >&2; exit 255; }
+[ ! -e "$LAB/runs" ] || HOME=$LAB/remote-home exec /bin/sh -c "$3"
 n=1
 until mkdir "$LAB/link-$n" 2>/dev/null; do n=$((n + 1)); [ "$n" -lt 10 ] || exit 66; done
 link=$LAB/link-$n
@@ -51,6 +53,7 @@ done
 trap '' TERM
 kill -TERM 0
 wait
+[ ! -e "$link/cut" ] || cat "$link/cut" >&2
 exit 255
 "#;
 
@@ -114,7 +117,7 @@ impl Lab {
     }
 
     /// Lets connection `n` through and runs what it asks for, in a shell as `sshd` does. Everything passes in both directions, but
-    /// only the first `pieces` of text from the agent. The rest is held back.
+    /// only the first `pieces` of text from the agent. The rest is held back. With none, nothing at all comes from there.
     async fn accept(&self, n: usize, pieces: usize) -> Result<Link> {
         let dir = self.dialled(n).await?;
         let command = std::fs::read_to_string(dir.join("command"))?;
@@ -132,7 +135,7 @@ impl Lab {
             .spawn()?;
         let wire = Arc::new(Wire {
             up: true.into(),
-            down: true.into(),
+            down: (pieces > 0).into(),
             pieces: pieces.into(),
             cut: false.into(),
             held: Mutex::default(),
@@ -232,7 +235,14 @@ struct Link {
 
 impl Link {
     fn cut(&self) -> Result<()> {
-        std::fs::write(self.dir.join("cut"), "")?;
+        self.cut_saying("")
+    }
+
+    /// `why` is the last there is on `ssh`'s error output. Programs over there write to it too.
+    fn cut_saying(&self, why: &str) -> Result<()> {
+        // Whole at once, since the stand-in looks for it all the time.
+        std::fs::write(self.dir.join("cutting"), why)?;
+        std::fs::rename(self.dir.join("cutting"), self.dir.join("cut"))?;
         self.wire.cut.store(true, SeqCst);
         Ok(())
     }
@@ -838,20 +848,146 @@ async fn a_stop_while_the_connection_is_silent_sends_nothing_again_without_a_yes
     Ok(())
 }
 
-/// `ssh` ends with `code` before anything is sent, saying `why`. Sending it again then needs no yes, also after a restart.
-async fn never_sent(code: i32, why: &str) -> Result<()> {
+/// What `ssh` says when it never got in. A program over there can say the same, so the words prove nothing.
+const REFUSALS: [&str; 5] = [
+    "ssh: connect to host stand-in.invalid port 22: Connection refused\r\n",
+    "ssh: Could not resolve hostname stand-in.invalid: Name or service not known\r\n",
+    "Welcome\ndev@stand-in.invalid: Permission denied (publickey,password).\r\n",
+    "Host key verification failed.\r\n",
+    "styr-ssh-missing-claude\n",
+];
+
+/// The agent did the work, nothing of it got here, and the last words look like a connection that never was.
+async fn done_but_called_refused(why: &str, killed: bool) -> Result<()> {
     let lab = Lab::new()?;
-    std::fs::write(lab.at("code"), code.to_string())?;
-    std::fs::write(lab.at("fails"), why)?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, "hej").await?;
+    let first = lab.accept(1, 0).await?;
+    first.agent_said("the end of its turn", |v| v["type"] == "result" && v["is_error"] == false).await?;
+    first.cut_saying(why)?;
+    let failed = styr.until("the lost connection", |v| v.thread["state"] == "failed").await?;
+    assert_eq!((failed.messages(), &failed.thread["unsent"]), (vec![("hej", "uncertain")], &json!(1)), "{why}");
+    let said = failed.thread["error"].as_str().context("no error")?;
+    ensure!(said.contains("already running"), "the user is not told to check: {said}");
+    let old = failed.uuid("hej")?;
+    styr.needs_a_yes(&old).await?;
+
+    let styr = styr.restart(&lab, killed).await?;
+    styr.waits_for_the_user(&lab).await?;
+    assert_eq!(styr.view().await?.items, failed.items);
+    styr.needs_a_yes(&old).await?;
+    styr.tell("again", json!({ "uuid": old, "confirm_uncertain": true })).await?;
+    let second = lab.accept(2, usize::MAX).await?;
+    let done = styr.idle().await?;
+    assert_eq!((first.messages(), second.messages()), (vec!["hej".to_string()], vec!["hej".to_string()]));
+    assert_eq!((done.messages(), &done.thread["unsent"], lab.links()), (vec![("hej", "read")], &json!(0), 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn finished_work_is_uncertain_whatever_the_last_words_of_ssh_look_like() -> Result<()> {
+    let [refused, unknown, denied, key, ours] = REFUSALS;
+    tokio::try_join!(
+        done_but_called_refused(refused, false),
+        done_but_called_refused(unknown, true),
+        done_but_called_refused(denied, false),
+        done_but_called_refused(key, true),
+        done_but_called_refused(ours, false),
+    )?;
+    Ok(())
+}
+
+/// Ways in which a start ends before there is an agent.
+#[derive(Clone, Copy, Debug)]
+enum Ends {
+    /// Styr has only the words of `ssh` for it.
+    Refused,
+    /// Styr's own command says so, over there.
+    NoFolder,
+    NoAgent,
+    /// There is no `ssh` to start.
+    NoSsh,
+}
+
+impl Ends {
+    /// Makes every start end so, or none.
+    fn set(self, lab: &Lab, on: bool) -> Result<()> {
+        let file = |name: &str| if on { std::fs::write(lab.at(name), REFUSALS[0]) } else { std::fs::remove_file(lab.at(name)) };
+        let away = |name: &str| {
+            let (here, there) = (lab.at(name), lab.at("away"));
+            if on { std::fs::rename(here, there) } else { std::fs::rename(there, here) }
+        };
+        match self {
+            Ends::Refused => file("fails")?,
+            Ends::NoFolder => (file("runs")?, away("Åsa's project")?).1,
+            Ends::NoAgent => (file("runs")?, away("remote-home/.local/bin/claude")?).1,
+            Ends::NoSsh => away("bin/ssh")?,
+        }
+        Ok(())
+    }
+}
+
+/// A message that may have been read is sent again with a yes, and that never gets there. The first time is as uncertain as before.
+async fn yes_that_never_arrived(ends: Ends, killed: bool) -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, "hej").await?;
+    let first = lab.accept(1, 0).await?;
+    first.agent_said("the end of its turn", |v| v["type"] == "result" && v["is_error"] == false).await?;
+    first.cut()?;
+    let mut uuid = styr.lost(&lab).await?.uuid("hej")?;
+
+    ends.set(&lab, true)?;
+    let mut styr = styr;
+    // The second time from a server that has only what was saved.
+    for turns in [2, 3] {
+        styr.tell("again", json!({ "uuid": uuid, "confirm_uncertain": true })).await?;
+        let failed = styr.until("the failed start", |v| v.thread["state"] == "failed" && v.of("turn").len() == turns).await?;
+        assert_eq!((failed.messages(), &failed.thread["unsent"]), (vec![("hej", "uncertain")], &json!(1)), "{ends:?}");
+        uuid = failed.uuid("hej")?;
+        styr.needs_a_yes(&uuid).await?;
+        styr = styr.restart(&lab, killed).await?;
+        styr.waits_for_the_user(&lab).await?;
+        assert_eq!(styr.view().await?.items, failed.items, "{ends:?}");
+        styr.needs_a_yes(&uuid).await?;
+    }
+
+    ends.set(&lab, false)?;
+    let yes = || styr.tell("again", json!({ "uuid": uuid, "confirm_uncertain": true }));
+    let (one, other) = tokio::join!(yes(), yes());
+    assert_eq!(usize::from(one.is_ok()) + usize::from(other.is_ok()), 1, "{one:?} {other:?}");
+    let second = lab.accept(2, usize::MAX).await?;
+    let done = styr.idle().await?;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!((second.messages(), lab.links()), (vec!["hej".to_string()], 2));
+    assert_eq!((done.messages(), &done.thread["unsent"]), (vec![("hej", "read")], &json!(0)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_yes_that_never_arrived_leaves_the_message_as_uncertain_as_before() -> Result<()> {
+    tokio::try_join!(
+        yes_that_never_arrived(Ends::Refused, false),
+        yes_that_never_arrived(Ends::NoFolder, true),
+        yes_that_never_arrived(Ends::NoAgent, false),
+        yes_that_never_arrived(Ends::NoSsh, true),
+    )?;
+    Ok(())
+}
+
+/// Sending it again needs no yes, also after a restart.
+async fn never_sent(ends: Ends) -> Result<()> {
+    let lab = Lab::new()?;
+    ends.set(&lab, true)?;
     let styr = Styr::start(&lab).await?;
     styr.begin(&lab, "hej").await?;
     let failed = styr.until("the failed start", |v| v.thread["state"] == "failed").await?;
-    assert_eq!((failed.messages(), &failed.thread["unsent"]), (vec![("hej", "failed")], &json!(1)), "{why}");
+    assert_eq!((failed.messages(), &failed.thread["unsent"]), (vec![("hej", "failed")], &json!(1)), "{ends:?}");
     styr.waits_for_the_user(&lab).await?;
     let styr = styr.restart(&lab, false).await?;
     assert_eq!(styr.view().await?.items, failed.items);
 
-    std::fs::remove_file(lab.at("fails"))?;
+    ends.set(&lab, false)?;
     styr.tell("again", json!({ "uuid": failed.uuid("hej")? })).await?;
     let link = lab.accept(1, usize::MAX).await?;
     let done = styr.idle().await?;
@@ -861,13 +997,7 @@ async fn never_sent(code: i32, why: &str) -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_message_that_was_clearly_never_sent_can_be_sent_again_at_once() -> Result<()> {
-    tokio::try_join!(
-        never_sent(255, "ssh: connect to host stand-in.invalid port 22: Connection refused\r\n"),
-        never_sent(255, "ssh: Could not resolve hostname stand-in.invalid: Name or service not known\r\n"),
-        never_sent(255, "Welcome\ndev@stand-in.invalid: Permission denied (publickey,password).\r\n"),
-        never_sent(255, "No ED25519 host key is known for stand-in.invalid.\r\nHost key verification failed.\r\n"),
-        never_sent(125, "sh: 1: cd: can't cd to it\n"),
-    )?;
+async fn a_message_that_was_provably_never_sent_can_be_sent_again_at_once() -> Result<()> {
+    tokio::try_join!(never_sent(Ends::NoFolder), never_sent(Ends::NoAgent), never_sent(Ends::NoSsh))?;
     Ok(())
 }
