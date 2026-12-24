@@ -3,6 +3,7 @@ import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
 import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft, settleAnswers } from "./drafts.svelte";
+import { brief } from "./limit";
 import { byNeed, shelf, TESTS, wants } from "./words";
 
 export interface Picture {
@@ -282,8 +283,12 @@ class Styr {
     if (t.id === this.current && before && shelf(before) === "working") this.held = t.id;
     const tests = t.pr?.checks;
     if (before?.pr && before.pr.state !== "MERGED" && before.pr.checks !== tests && (tests === "passed" || tests === "failed")) void native.notify(t.title, TESTS[tests]).catch(() => {});
+    // Sent by hand before that time, it is no news.
+    if (before?.limit?.wait && !t.limit && t.state === "working" && Date.now() >= (before.limit.at ?? Infinity)) {
+      void native.notify(t.title, "The usage limit opened. Styr continued this thread.").catch(() => {});
+    }
     if (before && shelf(before) === "working" && shelf(t) === "you") {
-      const body = t.state === "needs_you" ? wants(t) : t.state === "failed" ? "Stopped by an error" : "New reply";
+      const body = t.state === "needs_you" ? wants(t) : t.limit ? brief(t.limit) : t.state === "failed" ? "Stopped by an error" : "New reply";
       void native.notify(t.title, body).catch(() => {});
     }
   }
@@ -642,6 +647,8 @@ class Styr {
     }
     return true;
   }
+  /** Continue when the usage limit opens, or no longer. `at` is the time the user saw. */
+  waitForLimit = (id: string, wait: boolean, at: number | null) => this.#ask("POST", `/api/threads/${id}/limit`, { wait, at });
   again = (id: string, uuid: string, confirmUncertain = false) =>
     this.#ask("POST", `/api/threads/${id}/again`, confirmUncertain ? { uuid, confirm_uncertain: true } : { uuid });
   answer(id: string, body: { request: string; choice: string; message?: string; answers?: Record<string, string> }) {

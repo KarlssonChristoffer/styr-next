@@ -3,6 +3,9 @@ import { duringTest } from "./test-window";
 import { styr } from "./styr.svelte";
 import { openDrafts } from "./drafts.svelte";
 import { restore } from "./outbox";
+import * as native from "./native";
+
+vi.mock("./native", async (original) => ({ ...(await original<typeof native>()), notify: vi.fn(async () => {}) }));
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -160,4 +163,25 @@ test("a window never sends decisions to a server without decision IDs", async ()
   styr.decisionIds = true;
   expect(await styr.answer("a", { request: "old", choice: "allow" })).toBe(true);
   expect(fetch.mock.calls.map((call) => (call as unknown as [string])[0]).join()).toContain("/api/threads/a/v1/answer");
+});
+
+test("the user is told when the limit opens and the thread goes on, and not when it was sent by hand before that", async () => {
+  vi.stubGlobal("fetch", answer(true, { threads: [], folders: [], limit: null, claude: true, rev: 0, items: [] }));
+  await styr.load();
+  const limit = (at: number, wait: boolean) => ({ at, which: "five_hour", paid: false, wait, rounds: 0, held: [] });
+  const heard = (over: object) => {
+    vi.mocked(native.notify).mockClear();
+    styr.hear({ t: "thread", thread: "l", rev: 1, data: { id: "l", title: "l", state: "working", archived: false, unread: false, updated: 1, ...over } as any });
+    return vi.mocked(native.notify).mock.calls.map((c) => c[1]);
+  };
+  const [past, ahead] = [Date.now() - 1000, Date.now() + 60_000];
+  heard({});
+  expect(heard({ state: "failed", error: "x", limit: limit(ahead, false) })).toEqual([expect.stringMatching(/^Limit opens /)]);
+  expect(heard({ state: "failed", error: "x", limit: limit(ahead, true) })).toEqual([]);
+  expect(heard({})).toEqual([]);
+  heard({ state: "failed", error: "x", limit: limit(past, true) });
+  expect(heard({})).toEqual(["The usage limit opened. Styr continued this thread."]);
+  expect(heard({})).toEqual([]);
+  // The limit stopped it again, and Styr waits for the new time as before.
+  expect(heard({ state: "failed", error: "x", limit: limit(ahead, true) })).toEqual([]);
 });

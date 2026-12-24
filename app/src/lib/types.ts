@@ -8,6 +8,20 @@ export interface Activity {
   tool?: Json;
 }
 
+/** The plan's usage limit stopped the last turn. */
+export interface Limit {
+  /** When it opens, in milliseconds. Null when Claude Code did not say. */
+  at: number | null;
+  which: string | null;
+  /** Continuing would use paid extra usage. */
+  paid: boolean;
+  /** The user chose that Styr continues when it opens. */
+  wait: boolean;
+  rounds: number;
+  /** Messages written meanwhile, by uuid. They are sent then. */
+  held: string[];
+}
+
 export interface Thread {
   id: string;
   title: string;
@@ -30,6 +44,7 @@ export interface Thread {
   question?: string | null;
   /** Messages the agent never read. */
   unsent?: number;
+  limit?: Limit | null;
   branch: string | null;
   /** Only `url` until GitHub has been asked. */
   pr: { url: string; number?: number; title?: string; state?: string; isDraft?: boolean; checks?: "running" | "passed" | "failed" | null } | null;

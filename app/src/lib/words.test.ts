@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import type { AskItem, Item, Thread, ToolItem } from "./types";
 import * as words from "./words";
-import { inCopy, outcome, project, answered, byNeed, inside, leave, limit, plain, rule, status, shelf, sum, took, tool, unmarked, when } from "./words";
+import { inCopy, outcome, project, answered, byNeed, inside, leave, plain, rule, status, shelf, sum, took, tool, unmarked, when } from "./words";
 
 const ran = (name: string, input: object) => ({ kind: "tool", name, input, status: "ok" }) as unknown as ToolItem;
 
@@ -418,15 +418,6 @@ test("errors are told in plain words", () => {
     expect(plain(msg)).toContain("closed unexpectedly");
   }
   expect(plain("något helt okänt")).toBe("");
-});
-
-test("the limit is told only when it matters", () => {
-  const noon = new Date(2026, 11, 24, 12).getTime();
-  const at = noon / 1000 + 3600;
-  expect(limit(null)).toBe("");
-  expect(limit({ status: "allowed", utilization: 0.4, resetsAt: at, rateLimitType: "five_hour" }, noon)).toBe("");
-  expect(limit({ status: "allowed_warning", utilization: 0.8, resetsAt: at, rateLimitType: "five_hour" }, noon)).toBe("80% of your 5-hour Claude limit used. Resets at 13:00.");
-  expect(limit({ status: "rejected", resetsAt: at, rateLimitType: "seven_day" }, noon)).toBe("You reached your weekly Claude limit. Resets at 13:00.");
 });
 
 test("times", () => {
