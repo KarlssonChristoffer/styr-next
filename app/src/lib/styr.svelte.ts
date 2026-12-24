@@ -238,10 +238,16 @@ class Styr {
     if (this.#loading.has(id)) return;
     const waiting: InThread[] = [];
     this.#loading.set(id, waiting);
+    let dropped = false;
     try {
       const talk: Talk = await this.call("GET", `/api/threads/${id}`);
       if (hasWithdrawals(id) && (!Array.isArray(talk.items) || !Number.isInteger(talk.rev))) throw new Error("Incomplete thread history.");
+      // The server answers under the thread's lock. `take` below can stop between a move's drop and its item.
+      const snapshot = hasWithdrawals(id) ? [...talk.items] : null;
       for (const news of waiting) {
+        if (snapshot && news.t === "drop" && news.rev > talk.rev) {
+          dropped ||= talk.items.some((i) => i.id === news.id && i.kind === "user" && hasWithdrawals(id, i.uuid));
+        }
         if (take(talk, news) !== "gap") continue;
         if (!retryGap) throw new Error("Thread out of sync. Reopen the window.");
         this.#refresh.add(id);
@@ -249,12 +255,14 @@ class Styr {
       }
       this.talks[id] = talk;
       this.#arrived(id, talk.items);
-      if (hasWithdrawals(id)) void this.#recover(id, talk.items);
+      if (snapshot) void this.#recover(id, snapshot);
     } catch (e) {
       if (this.link === "on") this.say((e as Error).message);
     } finally {
       this.#loading.delete(id);
       if (this.#refresh.delete(id)) await this.#read(id, false);
+      // Only a new drop of a saved message, after the snapshot, asks for another one.
+      else if (dropped) await this.#read(id, retryGap);
     }
   }
 

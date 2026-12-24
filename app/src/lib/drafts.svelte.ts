@@ -125,14 +125,15 @@ export function prepareWithdrawal(id: string, entry: Withdrawal) {
   return write(id, waiting => save(id, current(id), [...waiting.filter(w => w.uuid !== entry.uuid), entry]));
 }
 
-export function hasWithdrawals(id: string) {
-  return pending.has(id);
+export function hasWithdrawals(id: string, uuid?: string) {
+  return uuid === undefined ? pending.has(id) : !!pending.get(id)?.some(w => w.uuid === uuid);
 }
 
-export function settleWithdrawal(id: string, uuid: string, removed: boolean) {
+/** With `expected`, only that saved copy is settled. A newer one of the same message can come before the lock is granted. */
+export function settleWithdrawal(id: string, uuid: string, removed: boolean, expected?: Withdrawal) {
   return write(id, waiting => {
     const entry = waiting.find(w => w.uuid === uuid);
-    if (!entry) return true;
+    if (!entry || (expected && entry !== expected)) return true;
     const draft = removed ? prepend(entry, current(id)) : current(id);
     save(id, draft, waiting.filter(w => w.uuid !== uuid));
     if (removed) {
@@ -143,6 +144,7 @@ export function settleWithdrawal(id: string, uuid: string, removed: boolean) {
   });
 }
 
+/** `items` must be one whole answer from the server. With news applied it can show half a move, where the message is missing. */
 export async function reconcileWithdrawals(id: string, items: Item[], receipt: (uuid: string) => Promise<boolean>, active?: Set<string>) {
   for (const entry of pending.get(id) ?? []) {
     const { uuid } = entry;
@@ -153,7 +155,7 @@ export async function reconcileWithdrawals(id: string, items: Item[], receipt: (
     if (item?.kind === "user" && item.status !== "read") continue;
     const removed = !item && await receipt(uuid);
     if (!pending.get(id)?.includes(entry)) continue;
-    if (!await settleWithdrawal(id, uuid, removed)) return false;
+    if (!await settleWithdrawal(id, uuid, removed, entry)) return false;
   }
   return true;
 }
