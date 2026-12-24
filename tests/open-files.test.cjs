@@ -243,18 +243,27 @@ const cases = {
   "a small file never makes the window stand still": async t => {
     // Marks that are opened and never closed.
     t.write("marks.md", "*a_".repeat(6000));
-    await t.say("See marks.md");
+    // Code that takes long to colour.
+    t.write("code.md", "```java\n" + "a".repeat(18000) + "\n```\n");
+    t.write("lines.md", "- " + "=\n".repeat(49000));
+    await t.say("See marks.md and code.md and lines.md");
     await link(t, "marks.md").waitFor();
     await t.page.evaluate(() => {
       window.longest = 0;
       let last = performance.now();
       setInterval(() => { const now = performance.now(); window.longest = Math.max(window.longest, now - last); last = now; }, 20);
     });
-    await link(t, "marks.md").click();
-    await view(t).locator(".page, .text").first().waitFor({ timeout: 40000 });
-    await sleep(100);
-    const longest = await t.page.evaluate(() => window.longest);
-    assert.ok(longest < 1000, `18 kB held up the window for ${Math.round(longest)} ms`);
+    for (const name of ["marks.md", "code.md", "lines.md"]) {
+      await t.page.evaluate(() => { window.longest = 0; });
+      await link(t, name).click();
+      await view(t).locator(".page, .text").first().waitFor({ timeout: 40000 });
+      await sleep(100);
+      const longest = await t.page.evaluate(() => window.longest);
+      assert.ok(longest < 1000, `${name} held up the window for ${Math.round(longest)} ms`);
+      await t.page.keyboard.press("Escape");
+      await view(t).waitFor({ state: "hidden" });
+      await sleep(500);
+    }
   },
   "a file that cannot be drawn as a page is still shown": async t => {
     t.write("deep.md", ">".repeat(5000) + " the end\n");

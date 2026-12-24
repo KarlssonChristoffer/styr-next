@@ -4,12 +4,15 @@ import { Lexer, Marked, Tokenizer } from "marked";
 
 /** How much may still be searched for the ends of marks in the block being drawn. */
 let left = 0;
+/** When to give up on the block being drawn. Ordinary text of 100,000 characters takes a tenth of this. */
+let until = 0;
+const LONGEST = 500;
 
 /** Marks that nothing closes each search the rest of their text, which takes seconds when there are thousands. After a while
  * the rest of them are shown as they are written. */
 function within<T extends { raw: string }>(find: () => T | undefined, src: string, before: string): T | undefined {
   // These begin nothing, so nothing is searched: a mark before a space, and the one in snake_case.
-  const idle = /^[*_~]+(?:\s|$)/.test(src) || (src[0] === "_" && /[\p{L}\p{N}]/u.test(before));
+  const idle = /^(?:\*+|_+|~+)(?:\s|$)/.test(src) || (src[0] === "_" && /[\p{L}\p{N}]/u.test(before));
   if (idle) return find();
   if (left <= 0) return undefined;
   const found = find();
@@ -23,6 +26,11 @@ const marked = new Marked({
   ...HOW,
   async: false,
   tokenizer: {
+    // Asked first at every place in a text, so it is where whatever takes too long can be stopped.
+    escape(src) {
+      if (performance.now() > until) throw new Error("This takes too long to draw.");
+      return usual.escape.call(this, src);
+    },
     emStrong(src, masked, before = "") {
       return /^[*_]/.test(src) ? within(() => usual.emStrong.call(this, src, masked, before), src, before) : undefined;
     },
@@ -38,10 +46,11 @@ const DEEP = /^(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])(?=[ \t]))){100}/m;
 /** The block as HTML, not yet safe. What cannot be drawn is shown as it is written. */
 export function draw(block: string): string {
   left = 100 * block.length;
+  until = performance.now() + LONGEST;
   try {
     if (!DEEP.test(block)) return marked.parse(block) as string;
   } catch {
-    // Too much inside each other.
+    // Too much inside each other, or too slow.
   }
   return `<pre><code>${block.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</code></pre>`;
 }

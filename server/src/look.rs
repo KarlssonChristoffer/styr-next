@@ -249,11 +249,13 @@ impl Folder {
         let (held, path) = self.find(&asked.name)?;
         let about = held.metadata()?;
         let inside = |path: &Path| path.strip_prefix(&self.real).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-        let hidden = |path: &Path| !asked.secret && may_be_secret(&inside(path));
+        // The whole path, since the thread can be in a folder of keys itself. Also what it was asked for as: a link says what it is for.
+        let hidden = |path: &Path| may_be_secret(&path.to_string_lossy().replace('\\', "/"));
+        let ask = |held: &File| -> Got<bool> { Ok(hidden(Path::new(&asked.name)) || hidden(&path) || hidden(&place(held)?)) };
         if asked.facts {
             return Ok(self.facts(&path, &about, "facts", inside(&path)));
         }
-        if hidden(&path) || hidden(&place(&held)?) {
+        if !asked.secret && ask(&held)? {
             return Ok(self.facts(&path, &about, "secret", inside(&path)));
         }
         let mut file = to_read(&held)?;

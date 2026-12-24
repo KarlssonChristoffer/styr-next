@@ -164,6 +164,9 @@ async fn a_file_that_may_hold_secrets_is_not_read_before_the_user_says_so() -> R
     {
         std::os::unix::fs::symlink(".env", styr.project.join("notes.txt"))?;
         assert_eq!(styr.open("notes.txt").await?.1["kind"], "secret", "another name for it changes nothing");
+        styr.write("shared", "KEY=hidden\n")?;
+        std::os::unix::fs::symlink("shared", styr.project.join("prod.env"))?;
+        assert_eq!(styr.open("prod.env").await?.1["kind"], "secret", "nor does a link with such a name to an ordinary one");
     }
     Ok(())
 }
@@ -496,6 +499,19 @@ async fn common_files_with_keys_are_not_read_before_the_user_says_so() -> Result
         }
     }
     assert_eq!(shown, [""; 0], "shown without asking");
+    Ok(())
+}
+
+/// The thread can be in such a folder itself, and then the names in it say nothing.
+#[tokio::test]
+async fn a_thread_in_a_folder_of_keys_is_asked_about_too() -> Result<()> {
+    let mut styr = Styr::start().await?;
+    let folder = styr.project.join(".docker");
+    std::fs::create_dir(&folder)?;
+    std::fs::write(folder.join("config.json"), "KEY=hidden\n")?;
+    styr.id = styr.thread(&folder.to_string_lossy()).await?;
+    let (_, config) = styr.open("config.json").await?;
+    assert_eq!((&config["kind"], &config["path"], config.get("text")), (&json!("secret"), &json!("config.json"), None));
     Ok(())
 }
 

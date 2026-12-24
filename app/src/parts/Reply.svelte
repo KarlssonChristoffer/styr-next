@@ -4,7 +4,8 @@
   import { blocks, html, settled } from "../lib/markdown";
   import { openUrl } from "../lib/native";
 
-  let { text, done = true }: { text: string; done?: boolean } = $props();
+  /** `colour` is for an agent's code. Colouring cannot be stopped, and a file can be made to take minutes. */
+  let { text, done = true, colour = true }: { text: string; done?: boolean; colour?: boolean } = $props();
   // A replacement item can carry the same text and state. These stop an unchanged reply from being drawn again.
   const said = $derived(text);
   const ended = $derived(done);
@@ -33,7 +34,7 @@
 <div class={["reply", { writing: !done }]} onclick={click} {@attach ended && links(said)}>
   {#each parts as part, i (i)}
     <!-- eslint-disable-next-line svelte/no-at-html-tags -- html() has made it safe -->
-    <div class="block">{@html html(ended || i < parts.length - 1 ? part : settled(part), ended || i < parts.length - 1)}</div>
+    <div class="block">{@html html(ended || i < parts.length - 1 ? part : settled(part), colour && (ended || i < parts.length - 1))}</div>
   {/each}
 </div>
 

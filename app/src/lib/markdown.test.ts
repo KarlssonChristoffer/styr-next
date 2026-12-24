@@ -19,7 +19,7 @@ test("marks that are not closed yet never show", () => {
 });
 
 test("text made to be slow is drawn anyway", () => {
-  for (const part of ["*a_", "_a*b~", "~~a_", "1. ", "- ", ">", "> ", "["]) {
+  for (const part of ["*a_", "_a*b~", "~~a_", "1. ", "- ", ">", "> ", "[", "    a\n***_*", "*a **b **a*~~~\n", "``` \\"]) {
     const text = part.repeat(90_000 / part.length);
     const since = performance.now();
     for (const block of blocks(text)) draw(settled(block));

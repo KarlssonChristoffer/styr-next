@@ -11,13 +11,14 @@
 
   /** More than this takes a while to draw as Markdown. */
   const DRAWN = 100_000;
+  const DRAWN_LINES = 10_000;
   const view = $derived(files.view);
   const file = $derived(view?.file);
   const name = $derived(base(file?.path ?? view?.name ?? ""));
   const text = $derived(file?.text ?? "");
   const lines = $derived(text ? text.split("\n").length - (text.endsWith("\n") ? 1 : 0) : 0);
   const numbers = $derived(Array.from({ length: lines }, (_, i) => i + 1).join("\n"));
-  const canDraw = $derived(!!file?.markdown && text.length <= DRAWN);
+  const canDraw = $derived(!!file?.markdown && text.length <= DRAWN && lines <= DRAWN_LINES);
   /** What the user chose. Until then Markdown is drawn, unless a line was named. */
   let source = $state<boolean>();
   const drawn = $derived(canDraw && !(source ?? !!view?.line));
@@ -148,7 +149,7 @@
       {:else if file.too_large}<p class="say">This picture is too large to show here. The limit is {Math.round(file.limit! / 1024 / 1024)} MB.</p>
       {:else if file.kind === "other"}<p class="say">Styr cannot show what is in this kind of file.</p>
       {:else if !lines}<p class="say">This file is empty.</p>
-      {:else if drawn}<div class="page"><Reply {text} /></div>
+      {:else if drawn}<div class="page"><Reply {text} colour={false} /></div>
       {:else}
         <div class="source">
           {#if line}<div class="here" style:top="{12 + (line - 1) * 20}px"></div>{/if}
