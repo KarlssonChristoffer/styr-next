@@ -195,8 +195,13 @@ fn arguments<'a>(s: &Start<'a>) -> Vec<&'a str> {
 pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + 'static) -> Result<Proc> {
     let args = arguments(s);
     let remote = crate::ssh::parse(s.cwd)?;
+    let mut launch = None;
     let mut cmd = match remote {
-        Some(target) => target.command("claude", &args)?,
+        Some(target) => {
+            let (ssh, this) = target.agent(&args)?;
+            launch = Some(this);
+            ssh
+        }
         None => {
             let program = find().context("Claude Code was not found on this computer. Install it and sign in, then try again.")?;
             let mut local = std::process::Command::new(program);
@@ -274,8 +279,11 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         // Something it left running can hold the error pipe open.
         let said = tokio::time::timeout(std::time::Duration::from_secs(1), errors).await;
         let said = said.ok().and_then(Result::ok).unwrap_or_default();
-        let certain = !via_ssh || crate::ssh::never_started(code, &said, heard);
-        let reason = if via_ssh { crate::ssh::reason(code, said) } else { said };
+        let certain = launch.as_ref().is_none_or(|launch| launch.never_started(code, &said, heard));
+        let reason = match launch {
+            Some(launch) => launch.reason(code, said),
+            None => said,
+        };
         out(Out::Gone(code, reason, certain)).await;
     });
     let proc = Proc {
