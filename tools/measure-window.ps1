@@ -6,8 +6,9 @@
 # Group by Time for client totals, then compare samples in time order. Day mode reuses sample numbers.
 # CPU is percent of one logical core. Add private MiB across the shell and its WebView2 children, not working sets.
 # -Baseline leaves the startup view untouched, without accessibility automation.
-param([Parameter(Mandatory)][string]$Bin, [switch]$Day, [switch]$Baseline)
-if ($Baseline -and $Day) { throw 'Baseline is a separate short run' }
+param([Parameter(Mandatory)][string]$Bin, [switch]$Day, [switch]$Baseline, [switch]$Compare)
+# -Compare reopens the same thread without automation and inspects the window only after sampling.
+if (($Baseline -and $Day) -or ($Compare -and ($Baseline -or $Day))) { throw 'Choose one mode' }
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $Bin = (Resolve-Path -LiteralPath $Bin).Path
@@ -128,6 +129,33 @@ function Invoke-Measurement {
         Measure-Phase idle 35 1000
         return
     }
+    Connect-SampleWindow
+    $target = Find-Control 'Sample 20*'
+    $target.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Wait-UntilReady { Find-Control 'Message' }
+    if ($Compare) {
+        Start-Sleep -Seconds 10
+        Measure-Phase automated 15 1000
+        $browser = @(Get-ChildrenOf $client.Id msedgewebview2)
+        $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
+        if (!$client.WaitForExit(8000)) { throw 'Window stayed open' }
+        foreach ($process in $browser) {
+            if (!$process.WaitForExit(8000)) { throw 'Browser stayed open' }
+        }
+        $script:window = $null
+        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
+        $script:client = Start-Process "$Bin\styr.exe" -WorkingDirectory $root -WindowStyle Hidden -PassThru
+        Start-Sleep -Seconds 10
+        Measure-Phase reopened 15 1000
+        Connect-SampleWindow
+        if (!(Find-Control 'Message') -or !(Find-Control 'Sample 20') -or !(Test-Resting)) {
+            throw 'Cannot confirm the same idle thread after restart'
+        }
+        return
+    }
+    Start-SampleCycles $id
+}
+function Connect-SampleWindow {
     # The process main handle can point to Tao's event window instead of the app.
     $pidFilter = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$client.Id)
     $classFilter = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ClassNameProperty,'StyrIsolatedWindow')
@@ -138,10 +166,9 @@ function Invoke-Measurement {
     }
     Wait-UntilReady { Find-Control 'Sample 20*' }
     if (!(Test-Path -LiteralPath $env:WEBVIEW2_USER_DATA_FOLDER)) { throw 'No isolated browser profile' }
-    $target = Find-Control 'Sample 20*'
-    $target.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+function Start-SampleCycles($id) {
     $field = (Find-Control 'Search threads').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
-    Wait-UntilReady { Find-Control 'Message' }
     $field.SetValue('missing-sample')
     Wait-UntilReady { Find-Control 'No matches' }
     $field.SetValue('')
