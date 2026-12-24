@@ -1723,7 +1723,7 @@ mod tests {
             for choice in ["allow", "allow_thread", "deny"] {
                 assert!(hub.answer(&idle, "old", choice, None, None).await.is_err());
             }
-            assert!(hub.read(&broken).await.expect_err("damaged history").to_string().contains("historik"));
+            assert!(hub.read(&broken).await.expect_err("damaged history").to_string().contains("thread history"));
             let raw: String = db.query_row("SELECT data FROM items WHERE id = ?1", [damaged], |r| r.get(0))?;
             assert_eq!(raw, "bad JSON");
             assert_eq!(history()?, original, "unreadable history must stay intact");
@@ -1762,7 +1762,7 @@ mod tests {
                 assert_eq!(failed.state, State::Failed);
                 assert!(failed.unread && failed.wants.is_none() && failed.activity.is_none());
                 let err = hub.read(&broken.id).await.expect_err("must report unreadable history");
-                assert!(err.to_string().contains("historik"));
+                assert!(err.to_string().contains("thread history"));
                 assert!(hub.warm(&broken.id).await.is_err());
                 assert!(hub.send(&broken.id, &uuid::Uuid::new_v4().to_string(), "no", vec![]).await.is_err());
                 assert_eq!(hub.runs.load(Ordering::Relaxed), 0);

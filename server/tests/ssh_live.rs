@@ -35,6 +35,6 @@ async fn missing_remote_agent_survives_restart_without_replay() -> Result<()> {
     let (_, items) = restored.read(&thread.id).await?;
     ensure!(t.cwd == cwd && t.state == State::Failed && t.session.is_none());
     ensure!(t.unsent == 1 && items.iter().filter(|i| matches!(i.body, Body::Turn { .. })).count() == 1);
-    ensure!(t.error.as_deref().is_some_and(|s| s.contains("hittar inte claude")));
+    ensure!(t.error.as_deref().is_some_and(|s| s.contains("cannot find claude")));
     Ok(())
 }

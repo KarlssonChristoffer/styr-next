@@ -140,12 +140,12 @@ mod tests {
     #[test]
     fn failures_explain_what_to_check() {
         assert_eq!(reason(Some(124), "timeout".into()), "timeout");
-        assert!(reason(Some(124), MISSING_AGENT.into()).contains("hittar inte claude"));
-        assert!(reason(Some(255), String::new()).contains("redan körs"));
-        assert!(reason(Some(125), String::new()).contains("Mappen"));
+        assert!(reason(Some(124), MISSING_AGENT.into()).contains("cannot find claude"));
+        assert!(reason(Some(255), String::new()).contains("already running"));
+        assert!(reason(Some(125), String::new()).contains("folder"));
         assert!(reason(Some(127), String::new()).contains("Claude Code"));
-        assert!(reason(Some(255), "Permission denied".into()).contains("nyckel"));
-        assert!(reason(Some(255), "Host key verification failed".into()).contains("värdnyckeln"));
+        assert!(reason(Some(255), "Permission denied".into()).contains("SSH key"));
+        assert!(reason(Some(255), "Host key verification failed".into()).contains("host key"));
         assert_eq!(reason(Some(1), "No conversation found".into()), "No conversation found");
     }
 

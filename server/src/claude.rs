@@ -220,7 +220,7 @@ mod tests {
             let args = arguments(&Start { cwd: ".", model: None, mode: None, resume, copy: false });
             assert!(!args.contains(&"--system-prompt"));
             let context = args.windows(2).find(|pair| pair[0] == "--append-system-prompt").context("missing window context")?[1];
-            for word in ["Styr", "Arkivera", "Ctrl+E"] {
+            for word in ["Styr", "Archive", "Ctrl+E"] {
                 assert!(context.contains(word));
             }
         }

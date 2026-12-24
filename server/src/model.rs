@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     fn clips_on_a_whole_letter() {
-        assert!(clip_str("åäöåäö", 3).starts_with("å\n…"));
+        assert_eq!(clip_str("åäöåäö", 3), "å\n… (5 more characters)");
         assert_eq!(clip_str("kort", 10), "kort");
     }
 
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn title_is_the_first_real_line() {
         assert_eq!(title_of("\n\n  Hej du \nmer"), "Hej du");
-        assert_eq!(title_of("   "), "Ny tråd");
+        assert_eq!(title_of("   "), "New thread");
         assert_eq!(title_of("Lägg till en rabatt i kassan. Gör det på en egen gren."), "Lägg till en rabatt i kassan");
         assert_eq!(title_of("Hej. Kan du titta på felet?"), "Hej. Kan du titta på felet?");
         assert_eq!(title_of(&"ordet ".repeat(30)), format!("{}…", "ordet ".repeat(11).trim_end()));
