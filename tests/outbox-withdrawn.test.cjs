@@ -134,22 +134,54 @@ async function takenBackElsewhere(browser, server, thread) {
   sender.state.blind = false;
   await sender.page.reload();
   await sender.row("långsamt").waitFor();
-  await sleep(500);
+  await until("withdrawal receipt", () => sender.state.told > 0);
   console.log("info   on opening the thread: withdrawal receipts seen by the sender", sender.state.told);
-  for (let attempt = 1; attempt <= 2 && await saved(); attempt++) {
-    const status = await sender.retry(TAKEN);
-    for (let i = 0; i < 40 && await saved(); i++) await sleep(50);
-    const said = await saved() ? await sender.row(TAKEN).locator(".bad").innerText() : "resolved";
-    console.log("info   Try again", attempt, "answered", status, "-", said);
+  const resend = sender.row(TAKEN).getByRole("button", { name: "Send again", exact: true });
+  await resend.waitFor({ timeout: 3000 }).catch(() => {});
+  check(await resend.count() === 1, "verified withdrawal offers an explicit new send");
+  if (await resend.count()) {
+    sender.state.blind = true;
+    await resend.click();
+    await sender.row(TAKEN).locator(".bad").waitFor();
+    check(await saved(), "no rotation without a fresh receipt");
+    sender.state.blind = false;
+    await sender.page.reload();
+    await resend.waitFor();
+    check(!(await users()).some(i => i.text === TAKEN || i.text === OTHER), "no automatic resend");
+    await sender.page.evaluate(() => {
+      const save = Storage.prototype.setItem;
+      Storage.prototype.setItem = function(key, value) {
+        if (key.startsWith("server-outgoing:")) throw new DOMException("Full", "QuotaExceededError");
+        return save.call(this, key, value);
+      };
+    });
+    await resend.click();
+    await sender.row(TAKEN).getByText(/Could not verify or save/).waitFor();
+    assert(await saved());
+    await sender.page.reload();
+    await resend.waitFor();
+    sender.state.drop = true;
+    await resend.click();
+    await sender.row(TAKEN).getByRole("button", { name: "Try again", exact: true }).waitFor();
+    const attempts = (await sender.outbox()).filter(([, text]) => text === TAKEN);
+    assert.equal(attempts.length, 1);
+    const fresh = attempts[0][0];
+    assert.notEqual(fresh, uuid);
+    await sender.page.reload();
+    await sender.row(TAKEN).locator(".bad").waitFor();
+    assert.equal(await sender.retry(TAKEN), 200);
+    await until("one new row", async () => (await users()).some(i => i.uuid === fresh));
+    await until("confirmed", async () => !(await sender.outbox()).some(([, text]) => text === TAKEN));
+    const sent = (await users()).filter(i => i.text === TAKEN);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].images.length, 1);
   }
-  check(!await saved(), "Try again does not leave the message under an ID that was taken back");
+  check(!await saved(), "old ID does not stay stuck");
   await sender.page.reload();
-  await sender.box.waitFor();
   await sender.row("långsamt").waitFor();
-  check(!await saved(), "nor does opening the window again");
   check((await sender.box.inputValue()).includes(NEWER), "the newer edit is still in the box");
   check((await sender.outbox()).some(([, text]) => text === OTHER), "the other unsent message is still there");
-  check(!(await users()).some(i => i.text === TAKEN || i.text === OTHER), "nothing was sent without the user");
+  check(!(await users()).some(i => i.text === OTHER), "unrelated message never sent");
   await sender.context.close();
 }
 
@@ -160,10 +192,11 @@ async function reusedId(browser, server, thread) {
   await api("threads/" + thread + "/send", { uuid, text: "Earlier words", images: [] });
   await api("threads/" + thread + "/withdraw", { uuid });
   const scope = require("node:crypto").createHash("sha256").update(token).digest("hex");
-  const seed = { key: "server-outgoing:" + scope + ":" + uuid, record: { thread, message: { uuid, text: REUSED, images: [], error: null }, at: 1 } };
+  const seed = { key: "server-outgoing:" + scope + ":" + uuid, record: { thread, message: { uuid, text: REUSED, images, error: null }, at: 1 } };
   const sender = await client(browser, server, thread, seed);
   await sender.row(REUSED).locator(".bad").waitFor();
-  console.log("info   Try again with other words under a taken back ID answered", await sender.retry(REUSED));
+  await sender.row(REUSED).getByRole("button", {name: "Send again", exact: true}).waitFor();
+  assert.equal(await sender.row(REUSED).locator("button img").getAttribute("src"), "data:image/gif;base64," + images[0].data);
   await sleep(500);
   const kept = (await sender.outbox()).some(([, text]) => text === REUSED) || (await sender.box.inputValue()).includes(REUSED);
   check(kept, "words that only the sender has are not removed on the receipt alone");
@@ -201,10 +234,12 @@ async function run() {
     };
     await api("trust", { cwd });
     const start = async text => (await api("threads", { cwd, text, images: [], uuid: crypto.randomUUID() })).id;
-    browser = await loadPlaywright().chromium.launch();
+    const name = process.argv[2] || "chrome";
+    const pw = loadPlaywright();
+    browser = name === "chrome" ? await pw.chromium.launch({ channel: "chrome" }) : await pw[name].launch();
     const server = { api, origin, token, window };
     await takenBackElsewhere(browser, server, await start("långsamt one"));
-    await reusedId(browser, server, await start("långsamt two"));
+    if (!wrong.length) await reusedId(browser, server, await start("långsamt two"));
   } finally {
     await browser?.close();
     if (child) {

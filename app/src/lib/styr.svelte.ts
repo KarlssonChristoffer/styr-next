@@ -1,4 +1,4 @@
-import { forgetSaved, isSaved, remember, restore } from "./outbox";
+import { forgetSaved, isSaved, remember, restart, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
@@ -12,6 +12,8 @@ export interface Picture {
 }
 /** A message on its way: shown at once, gone when the server has it. */
 export interface Outgoing {
+  slot?: string;
+  takenBack?: boolean;
   uuid: string;
   text: string;
   images: Picture[];
@@ -341,12 +343,16 @@ class Styr {
     return (await this.#receipt(id, uuid)).withdrawn;
   }
 
-  async #confirmedRow(id: string, items: Item[], uuid: string) {
+  async #confirmedRow(id: string, items: Item[], uuid: string, out?: Outgoing) {
     const find = (key: string) => items.find((item): item is UserItem => item.kind === "user" && item.uuid === key);
     const original = find(uuid);
     if (original) return original;
     // Send now replaces the UUID. Missing or older receipts prove nothing.
     const receipt = await this.#receipt(id, uuid).catch(() => null);
+    if (out && receipt?.withdrawn === true && !("replacement" in receipt)) {
+      out.takenBack = true;
+      out.error = "The server confirmed a withdrawal for this ID. Check other drafts before sending again.";
+    }
     if (receipt?.withdrawn === false && typeof receipt.replacement === "string" && receipt.replacement.trim()) {
       return find(receipt.replacement);
     }
@@ -379,7 +385,7 @@ class Styr {
 
   async #arrived(id: string, items: Item[], history = false) {
     for (const out of this.outbox[id] ?? []) {
-      const row = history ? await this.#confirmedRow(id, items, out.uuid)
+      const row = history ? await this.#confirmedRow(id, items, out.uuid, out)
         : items.find((item): item is UserItem => item.kind === "user" && item.uuid === out.uuid);
       if (!row) continue;
       if (await this.#matches(row, out)) this.forget(id, out.uuid);
@@ -493,9 +499,26 @@ class Styr {
     return true;
   }
 
+  async resend(id: string, uuid: string) {
+    const out = this.outbox[id]?.find(o => o.uuid === uuid);
+    if (!out?.takenBack || !out.error) return;
+    out.error = null;
+    try {
+      const receipt = await this.#receipt(id, uuid);
+      if (!receipt.withdrawn || "replacement" in receipt) throw new Error();
+      const next = await restart(id, out);
+      if (!next) throw new Error();
+      this.outbox[id] = this.outbox[id].map(o => o.uuid === uuid ? next : o);
+      await this.deliver(id, next.uuid);
+    } catch {
+      out.error = "Could not verify or save a new attempt. Check your connection, storage and other windows.";
+    }
+  }
+
   async deliver(id: string, uuid: string) {
     const out = this.outbox[id]?.find((o) => o.uuid === uuid);
-    if (!out) return;
+    if (!out || out.takenBack) return;
+    const retry = !!out.error;
     out.error = null;
     try {
       await this.call("POST", `/api/threads/${id}/send`, { uuid, text: out.text, images: out.images });
@@ -503,18 +526,19 @@ class Styr {
         // A duplicate POST succeeds without a new socket event. Read after the receipt.
         if (this.#loading.has(id)) this.#refresh.add(id);
         else await this.#read(id);
-        if (this.outbox[id]?.some((m) => m.uuid === uuid) &&
+        if (!out.takenBack && this.outbox[id]?.some((m) => m.uuid === uuid) &&
           !this.talks[id]?.items.some(i => i.kind === "user" && i.uuid === uuid)) {
           out.error = "Check the thread before trying again";
         }
       }
     } catch (e) {
       out.error = (e as Error).message;
+      if (retry && e instanceof Rejected) await this.#confirmedRow(id, [], uuid, out);
     }
   }
 
   forget(id: string, uuid: string) {
-    forgetSaved(uuid);
+    forgetSaved(uuid, this.outbox[id]?.find(o => o.uuid === uuid)?.slot);
     this.outbox[id] = (this.outbox[id] ?? []).filter((o) => o.uuid !== uuid);
   }
 

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { duringTest } from "./test-window";
-import { forgetSaved, remember, restore } from "./outbox";
+import { forgetSaved, remember, restart, restore } from "./outbox";
 import type { Outgoing } from "./styr.svelte";
 
 const CHECK_FIRST = "Check the thread before trying again";
@@ -259,4 +259,24 @@ test.each(["exact", "text", "picture", "missing", "legacy", "withdrawn"])("Send 
     expect(styr.outbox.a[0].error).toBeTruthy();
     expect(restore(scope).a[0]).toMatchObject({ uuid: out.uuid, text: out.text, images });
   }
+});
+
+test("a withdrawn follow-up keeps one durable slot across retries and stale windows", async () => {
+  vi.stubGlobal("navigator", { locks: { request: (_key: string, commit: () => void) => commit() } });
+  const old = { ...said("original"), images: [{ media: "image/gif", data: "Yw==" }] };
+  expect(remember("t", old)).toBe(true);
+  expect(await restart("another", old)).toBeNull();
+  expect(await restart("t", { ...old, images: [] })).toBeNull();
+  const next = await restart("t", old);
+  expect(next?.uuid).not.toBe(old.uuid);
+  expect(await restart("t", old)).toBeNull();
+  expect(remember("t", old)).toBe(false);
+  forgetSaved(old.uuid);
+  expect(restore(scope).t).toEqual([{ ...next, error: CHECK_FIRST }]);
+  const last = await restart("t", next!);
+  expect(last?.uuid).not.toBe(next?.uuid);
+  forgetSaved(next!.uuid, next!.slot);
+  expect(restore(scope).t).toEqual([{ ...last, error: CHECK_FIRST }]);
+  forgetSaved(last!.uuid, last!.slot);
+  expect(restore(scope)).toEqual({});
 });
