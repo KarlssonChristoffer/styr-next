@@ -182,6 +182,44 @@ async function outbox(browser, a, other, id) {
   await context.close();
 }
 
+// Two real windows. The first approval reaches the server only after the second question opens.
+async function decisions(browser, { origin, token, api }, cwd) {
+  const { id } = await api("threads", { cwd, text: "reuse request", images: [], uuid: crypto.randomUUID() });
+  const context = await browser.newContext();
+  let release;
+  const gate = new Promise(resolve => release = resolve);
+  try {
+    await serve(context, [origin]);
+    async function open() {
+      const page = await context.newPage();
+      await page.addInitScript(id => localStorage.open = id, id);
+      await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+      await page.locator("main .ask").filter({ hasText: "echo FIRST" }).waitFor();
+      return page;
+    }
+    const [a, b] = await Promise.all([open(), open()]);
+    await sleep(500);
+    await a.route("**/answer", async route => { await gate; await route.fallback(); });
+    const posted = a.waitForRequest("**/answer");
+    const result = a.waitForResponse("**/answer");
+    await a.getByRole("button", { name: /^Allow once/ }).click();
+    await posted;
+    await b.getByRole("button", { name: /^Deny command/ }).click();
+    await b.locator("main .ask").filter({ hasText: "echo SECOND" }).waitFor();
+    release();
+    assert.equal((await result).status(), 400);
+    const questions = (await api("threads/" + id)).items.filter(i => i.kind === "ask");
+    assert.deepEqual(questions.map(q => q.status), ["denied", "open"]);
+    assert.notEqual(questions[0].request, questions[1].request);
+    await sleep(500);
+    await b.getByRole("button", { name: /^Deny command/ }).click();
+    await b.getByText("second denied", { exact: true }).waitFor();
+  } finally {
+    release();
+    await context.close();
+  }
+}
+
 async function compareServers(home, a, cwd) {
   const { DatabaseSync, backup } = require("node:sqlite");
   const { id } = await a.api("threads", { cwd, text: "shared thread", images: [], uuid: crypto.randomUUID() });
@@ -240,6 +278,11 @@ async function run() {
       for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) {
         const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
         try {
+          if (process.argv.includes("--decisions")) {
+            await decisions(browser, server, cwd);
+            console.log(name, "two decisions with one agent request ID");
+            continue;
+          }
           for (const scenario of ["stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
             console.log(name, scenario);
             await probe(browser, scenario, origin, token, api, cwd);

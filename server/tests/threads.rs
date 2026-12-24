@@ -491,6 +491,41 @@ async fn stopping_closes_an_open_question() {
     assert!(open_ask(&items).is_none());
 }
 
+#[tokio::test]
+async fn reused_request_cannot_approve_a_different_command() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("reuse request").await;
+    let first = open_ask(&styr.until(&t, "first", |_, i| open_ask(i).is_some()).await).unwrap();
+    let old = format!("/api/threads/{t}/answer");
+    assert_eq!(styr.post(&old, json!({"request":first,"choice":"deny"})).await.0, 200);
+    let next = styr.until(&t, "second", |_, i| of(i, "ask").len() == 2).await;
+    let second = open_ask(&next).unwrap();
+    for stale in [&first[..], "shared"] {
+        assert_eq!(styr.post(&old, json!({"request":stale,"choice":"allow"})).await.0, 400);
+    }
+    assert_ne!(first, second);
+    assert_ne!(second, "shared");
+    assert_eq!(styr.get("/api/state").await["decision_ids"], 1);
+    let new = format!("/api/threads/{t}/v1/answer");
+    assert_eq!(styr.post(&new, json!({"request":first,"choice":"deny"})).await.0, 400);
+    assert_eq!(styr.post(&new, json!({"request":second,"choice":"allow"})).await.0, 200);
+    assert!(said(&styr.done(&t).await).contains("second allowed"));
+}
+
+#[tokio::test]
+async fn overlapping_request_ids_leave_no_decision_open() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("overlap requests").await;
+    let items = styr.until(&t, "first", |_, i| !of(i, "ask").is_empty()).await;
+    let first = of(&items, "ask")[0]["request"].clone();
+    let items = styr.done(&t).await;
+    assert!(said(&items).contains("second denied"));
+    assert!(open_ask(&items).is_none());
+    assert_eq!(styr.post(&format!("/api/threads/{t}/answer"), json!({"request":first,"choice":"allow"})).await.0, 400);
+}
+
 /// Several windows at once: each call is in line for the thread's lock before the next is made, and none is let in until
 /// all are. That needs a runtime with one thread, see `in_hand`.
 async fn in_line(styr: &Styr, thread: &str, calls: Vec<(&str, Value)>) -> Vec<(u16, Value)> {

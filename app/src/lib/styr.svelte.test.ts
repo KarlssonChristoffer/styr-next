@@ -96,3 +96,12 @@ test("the first text remains recoverable until thread creation is confirmed", as
   expect(pending).toBe("första");
   expect(record()).toBeUndefined();
 });
+
+test("a window never sends decisions to a server without decision IDs", async () => {
+  const state = { threads: [], folders: [], limit: null, claude: true };
+  const fetch = answer(true, state);
+  vi.stubGlobal("fetch", fetch);
+  await styr.load();
+  expect(await styr.answer("a", { request: "old", choice: "allow" })).toBe(false);
+  expect(fetch).toHaveBeenCalledOnce();
+});
