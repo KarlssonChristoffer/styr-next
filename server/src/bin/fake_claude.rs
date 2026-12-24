@@ -48,6 +48,21 @@ impl Fake {
             return Ok(());
         }
         match (v["type"].as_str(), v["request"]["subtype"].as_str()) {
+            (Some("user"), _) if words(&v) == "egen tur" => {
+                say(json!({"type":"system","subtype":"init","session_id":self.session}));
+                say(json!({"type":"command_lifecycle","command_uuid":v["uuid"],"state":"queued"}));
+                self.waiting.push_back(v);
+                say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}));
+                while !self.waiting.is_empty() {
+                    let Ok(request) = self.input.recv() else { return Ok(()) };
+                    self.take(request)?;
+                }
+                // Only an interrupt, never the server's fallback timer, can produce this receipt.
+                if self.tool("Bash", json!({"command":"echo test"}), "ok", 30000).is_err() {
+                    self.text("interrupt received")?;
+                    say(json!({"type":"result","subtype":"error_during_execution","is_error":true}));
+                }
+            }
             (Some("user"), _) => {
                 say(json!({"type":"command_lifecycle","command_uuid":v["uuid"],"state":"queued"}));
                 self.waiting.push_back(v);
