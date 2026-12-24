@@ -208,12 +208,24 @@ fn show_open_window() -> bool {
     true
 }
 
+fn window_context(isolated: bool) -> tauri::Context<tauri::Wry> {
+    let mut context = tauri::generate_context!();
+    // Default startup and --quit find windows by class alone, across processes.
+    if cfg!(windows) && isolated {
+        for window in &mut context.config_mut().app.windows {
+            window.window_classname = Some("StyrIsolatedWindow".into());
+        }
+    }
+    context
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--quit") {
         return quit(&home());
     }
+    let isolated = std::env::var_os("STYR_HOME").is_some();
     #[cfg(windows)]
-    if std::env::var_os("STYR_HOME").is_none() && show_open_window() {
+    if !isolated && show_open_window() {
         return;
     }
     tauri::Builder::default()
@@ -233,7 +245,7 @@ fn main() {
                 keep_place(window);
             }
         })
-        .run(tauri::generate_context!())
+        .run(window_context(isolated))
         .expect("Styr could not open its window");
 }
 
@@ -241,4 +253,17 @@ fn main() {
 fn invalid_targets_report_errors_in_english() {
     assert_eq!(open_url("file:///example".into()).unwrap_err(), "Enter a web address starting with http:// or https://.");
     assert_eq!(open_folder("\0".into()).unwrap_err(), "Styr could not find the folder.");
+}
+
+#[cfg(windows)]
+#[test]
+fn isolated_windows_are_invisible_to_default_start_and_quit() {
+    for (isolated, expected) in [(false, "StyrWindow"), (true, "StyrIsolatedWindow")] {
+        let context = window_context(isolated);
+        let windows = &context.config().app.windows;
+        assert!(!windows.is_empty());
+        for window in windows {
+            assert_eq!(window.window_classname.as_deref(), Some(expected));
+        }
+    }
 }

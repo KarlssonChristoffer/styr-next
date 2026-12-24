@@ -31,7 +31,7 @@ If the first send is interrupted, check whether the thread already exists before
 
 ## Further reading
 
-- [First working day and project goals](docs/PROJECT.md) (Swedish)
+- [First working day and project goals](docs/PROJECT.md)
 - [Operations, security and recovery](docs/DRIFT.md)
 - [Working on another machine over SSH](docs/STYR-SSH.md)
 - [Instructions for coding agents](AGENTS.md)
