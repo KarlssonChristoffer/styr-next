@@ -25,7 +25,7 @@ Setting `STYR_CLAUDE` blocks all SSH use in Styr, including file suggestions. Th
 
 Use a workspace where the startup command works. The tincan host requires a separate script, so never select it directly in Styr. Never use the admin account for Styr. Submit admin tasks to Countersign and consider them separately in review.
 
-SSH approval applies only to the exact address. Trusting a local folder, another machine or a parent folder on the remote machine does not grant access. Keep approved SSH names pointing to the same machines. For an older thread without approval, select the same address in **New thread** (**Ny tråd**), approve it and return to the original thread. **Own copy** (**Egen kopia**) is available only for local folders.
+SSH approval applies only to the exact address. Trusting a local folder, another machine or a parent folder on the remote machine does not grant access. Keep approved SSH names pointing to the same machines. For an older thread without approval, select the same address in **New thread**, approve it and return to the original thread. **Separate copy** is available only for local folders.
 
 <a name="kontrollera-startvägen-i-workshop"></a>
 
@@ -72,5 +72,5 @@ d=$(mktemp -d) && cd "$d" && git init -q -b main &&
 ```
 
 - **If Claude Code is missing**, set `STYR_TEST_SSH` to the full SSH address of the test folder and run `cargo test --locked -p styrd --test ssh_live -- --ignored`. This test approves the address in a temporary database and sends a prompt. **It can cost money if Claude Code is present.** After a restart and a retry with the same message ID, expect one failed attempt and one unsent message.
-- **Once Styr can find Claude Code**, ask the agent to show the output of `pwd` and `git branch --show-current`, explain the devkit rule for adding dependencies and report the result of `check`. Confirm that the folder is the test folder and the branch is `ssh-probe`. Try the [word test](#prova). Then ask the agent to wait, select **Stop agent** (**Stoppa agenten**) and continue in the same thread.
+- **Once Styr can find Claude Code**, ask the agent to show the output of `pwd` and `git branch --show-current`, explain the devkit rule for adding dependencies and report the result of `check`. Confirm that the folder is the test folder and the branch is `ssh-probe`. Try the [word test](#prova). Then ask the agent to wait, select **Stop agent** and continue in the same thread.
 - **If SSH disconnects**, the work may already have started. Check the test folder and any remaining processes before resending. A new message gets a new ID. Styr cannot guarantee that an external command runs only once. Styr never switches to a local agent when SSH fails.

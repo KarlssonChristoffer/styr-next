@@ -24,7 +24,7 @@ The server listens on 127.0.0.1, normally on port 7979. The health check shows t
 
 Styr stores history and images locally in SQLite. The window may also store drafts and messages awaiting confirmation. Keep secrets out of both places. SSH sends text and attachments to the selected machine. Check the machine and folder in the header before sending anything private.
 
-If the connection drops during your first message, Styr restores the text. Check whether the thread already exists before sending again. You may need to attach the files again. In an existing thread, **Retry** (**Försök igen**) uses the same message ID. If you see a storage warning, keep the window open until Styr confirms receipt.
+If the connection drops during your first message, Styr restores the text. Check whether the thread already exists before sending again. You may need to attach the files again. In an existing thread, **Try again** uses the same message ID. If you see a storage warning, keep the window open until Styr confirms receipt.
 
 <a name="återställning"></a>
 
@@ -49,7 +49,7 @@ Devkit’s `check` runs separately. Shared checks still need Rust support in the
 <!-- covers: server/src/trust.rs, server/src/store.rs, app/src/parts/NewThread.svelte, shell/src/main.rs, shell/capabilities/window.json -->
 
 - Styr asks whether you trust a new local folder unless Styr or Claude Code already trusts it. Local trust extends to subfolders. Check the full path because project settings can run programs at startup.
-- Select **Own copy** (**Egen kopia**) in the root of a local Git project with at least one commit. When you send your message, Claude Code creates a working copy on its own branch from committed code. Commit any changes you want to include first. The next message continues in that copy.
+- Select **Separate copy** in the root of a local Git project with at least one commit. When you send your message, Claude Code creates a working copy on its own branch from committed code. Commit any changes you want to include first. The next message continues in that copy.
 - Click a local folder to open it in File Explorer. Styr displays remote folders as text. Trusting a folder grants no admin rights.
 - When upgrading from 0.2.0, use the 0.2.0 executable with `--quit` to stop the old server before replacing it. Close the window first, confirm that `styrd` has stopped and follow the [backup steps](#återställning). Starting with 0.3.0, the server locks its data folder for as long as it runs.
 
