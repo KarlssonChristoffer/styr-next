@@ -43,6 +43,10 @@ fn write(home: &Path, project: &Path, id: &str, text: &str) -> Result<PathBuf> {
 
 impl Styr {
     async fn start(dir: &Path) -> Result<Self> {
+        Self::start_with(dir, Path::new(env!("CARGO_BIN_EXE_fake_claude"))).await
+    }
+
+    async fn start_with(dir: &Path, agent: &Path) -> Result<Self> {
         let home = dir.join("home");
         std::fs::remove_file(home.join("port")).ok();
         let process = common::styrd()
@@ -50,7 +54,7 @@ impl Styr {
             .env("HOME", dir)
             .env("USERPROFILE", dir)
             .env("STYR_PORT", "0")
-            .env("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude"))
+            .env("STYR_CLAUDE", agent)
             .env("FAKE_RECEIPTS", dir.join("receipts"))
             .env("FAKE_AGENTS", dir.join("agents.json"))
             .env_remove("CLAUDE_CONFIG_DIR")
@@ -337,5 +341,223 @@ async fn a_resting_agent_never_goes_on_without_what_was_said_elsewhere() -> Resu
     assert_eq!(styr.post(&send, json!({ "text": "three", "uuid": id() })).await?.0, 200);
     styr.rested(thread).await?;
     assert_eq!((styr.starts(), notes(&styr.items(thread).await?).len()), (2, 1));
+    Ok(())
+}
+
+/// A program in the place of `claude`. `{fake}` in the script is the usual stand-in, and `{dir}` the test's folder.
+#[cfg(unix)]
+fn stand_in(dir: &Path, script: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("agent");
+    let script = script.replace("{fake}", env!("CARGO_BIN_EXE_fake_claude")).replace("{dir}", &dir.display().to_string());
+    std::fs::write(&path, script)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(path)
+}
+
+/// A thread that has had one turn, and the id of its conversation.
+#[cfg(unix)]
+async fn talked(styr: &Styr, project: &Path) -> Result<(String, String)> {
+    styr.trust(project).await?;
+    let (status, new) = styr.post("/api/threads", json!({ "cwd": project, "text": "one", "uuid": id() })).await?;
+    anyhow::ensure!(status == 200, "{new}");
+    let thread = new["id"].as_str().context("id")?.to_string();
+    let session = styr.rested(&thread).await?["session"].as_str().context("session")?.to_string();
+    Ok((thread, session))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn when_nobody_can_tell_the_user_decides() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project)?;
+    // An older Claude Code has no such list.
+    let agent = stand_in(dir.path(), "#!/bin/sh\n[ \"$1\" = agents ] && exit 1\nexec '{fake}' \"$@\"\n")?;
+    let styr = Styr::start_with(dir.path(), &agent).await?;
+    let (thread, _) = talked(&styr, &project).await?;
+    let send = format!("/api/threads/{thread}/send");
+    // Without the command nothing points to a terminal.
+    assert_eq!(styr.post(&send, json!({ "text": "two", "uuid": id() })).await?.0, 200);
+    styr.rested(&thread).await?;
+    assert_eq!(styr.post(&format!("/api/threads/{thread}/terminal"), json!({})).await?.0, 200);
+    let mut message = json!({ "text": "three", "uuid": id() });
+    let (status, refused) = styr.post(&send, message.clone()).await?;
+    assert_eq!((status, refused["unchecked"].as_str()), (400, Some("terminal")), "{refused}");
+    assert!(refused["error"].as_str().context("error")?.contains("could not check"));
+    assert_eq!((styr.starts(), styr.thread(&thread).await?["unsent"].as_i64()), (1, Some(0)), "nothing was taken or started");
+    message["closed"] = json!(true);
+    assert_eq!(styr.post(&send, message).await?.0, 200);
+    styr.rested(&thread).await?;
+    assert_eq!(styr.starts(), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_yes_does_not_overrule_a_terminal_that_is_open() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project)?;
+    let styr = Styr::start(dir.path()).await?;
+    let (thread, session) = talked(&styr, &project).await?;
+    assert_eq!(styr.post(&format!("/api/threads/{thread}/terminal"), json!({})).await?.0, 200);
+    styr.open_elsewhere(Some(&session.to_uppercase()))?;
+    let (status, refused) =
+        styr.post(&format!("/api/threads/{thread}/send"), json!({ "text": "two", "uuid": id(), "closed": true })).await?;
+    assert_eq!((status, refused["unchecked"].as_str()), (400, None), "{refused}");
+    Ok(())
+}
+
+/// Takes a while to end after its input has closed, and is in the list of Claude Codes until then, as another process.
+#[cfg(unix)]
+const SLOW_END: &str = r#"#!/bin/sh
+if [ "$1" = agents ]; then
+  [ -e '{dir}/here' ] && printf '[{"pid":1,"sessionId":"%s"}]' "$(cat '{dir}/session')" || echo '[]'
+  exit
+fi
+touch '{dir}/here'
+'{fake}' "$@"
+sleep "$(cat '{dir}/slow')"
+rm '{dir}/here'
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_command_comes_when_the_agent_here_has_ended() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project)?;
+    std::fs::write(dir.path().join("slow"), "1")?;
+    let styr = Styr::start_with(dir.path(), &stand_in(dir.path(), SLOW_END)?).await?;
+    let (thread, session) = talked(&styr, &project).await?;
+    std::fs::write(dir.path().join("session"), &session)?;
+    let here = dir.path().join("here");
+    assert!(here.exists());
+    let command = format!("/api/threads/{thread}/terminal");
+    assert_eq!(styr.post(&command, json!({})).await?.0, 200);
+    assert!(!here.exists(), "two could have written at once");
+    // Styr's own agent is never taken for a terminal, whatever number it has.
+    assert_eq!(styr.post(&format!("/api/threads/{thread}/warm"), json!({})).await?.0, 200);
+    for _ in 0..200 {
+        if here.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(here.exists());
+    let (status, answer) = styr.post(&format!("/api/threads/{thread}/send"), json!({ "text": "two", "uuid": id() })).await?;
+    assert_eq!(status, 200, "{answer}");
+    styr.rested(&thread).await?;
+    // One that does not end by itself is ended.
+    std::fs::write(dir.path().join("slow"), "60")?;
+    let (status, answer) = styr.post(&command, json!({})).await?;
+    assert_eq!(status, 200, "{answer}");
+    Ok(())
+}
+
+/// Each message is checked in turn, and the slow one must not be overtaken.
+#[cfg(unix)]
+#[tokio::test]
+async fn messages_keep_their_order_while_styr_looks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project)?;
+    let agent = stand_in(dir.path(), "#!/bin/sh\n[ \"$1\" = agents ] && sleep 1\nexec '{fake}' \"$@\"\n")?;
+    let styr = Styr::start_with(dir.path(), &agent).await?;
+    let (thread, _) = talked(&styr, &project).await?;
+    assert_eq!(styr.post(&format!("/api/threads/{thread}/terminal"), json!({})).await?.0, 200);
+    let send = format!("/api/threads/{thread}/send");
+    let after = |ms, text| {
+        let (styr, send) = (&styr, &send);
+        async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            styr.post(send, json!({ "text": text, "uuid": id() })).await
+        }
+    };
+    let (a, b) = tokio::join!(after(0, "first"), after(200, "second"));
+    assert_eq!((a?.0, b?.0), (200, 200));
+    styr.rested(&thread).await?;
+    let items = styr.items(&thread).await?;
+    let said: Vec<_> = items.iter().filter(|i| i["kind"] == "user").filter_map(|i| i["text"].as_str()).collect();
+    assert_eq!(said, ["one", "first", "second"]);
+    Ok(())
+}
+
+/// Once all that was said since is known to come from here, the thread is an ordinary one again.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_mark_goes_only_when_the_agent_is_known_to_have_it_all() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project)?;
+    let styr = Styr::start(dir.path()).await?;
+    let (thread, session) = talked(&styr, &project).await?;
+    let send = async |text: &str| -> Result<Value> {
+        let (status, answer) = styr.post(&format!("/api/threads/{thread}/send"), json!({ "text": text, "uuid": id() })).await?;
+        anyhow::ensure!(status == 200, "{answer}");
+        styr.rested(&thread).await
+    };
+    assert_eq!(styr.post(&format!("/api/threads/{thread}/terminal"), json!({})).await?.0, 200);
+    let old = "2026-01-02T03:04:05.000Z";
+    // Nothing says who wrote this, so it proves nothing.
+    write(dir.path(), &project, &session, &entry("user", &project, old, "one").replace("\"cli\"", "null"))?;
+    assert_eq!((send("two").await?["terminal"].as_bool(), styr.starts()), (Some(true), 2));
+    assert_eq!((send("three").await?["terminal"].as_bool(), styr.starts()), (Some(true), 3), "each one reads it again");
+    write(dir.path(), &project, &session, &entry("user", &project, old, "one").replace("\"cli\"", "\"sdk-cli\""))?;
+    assert_eq!((send("four").await?["terminal"].as_bool(), styr.starts()), (None, 3), "the agent has it all");
+    // Asked for the command again, the first message after it is as careful as before.
+    assert_eq!(styr.post(&format!("/api/threads/{thread}/terminal"), json!({})).await?.0, 200);
+    assert_eq!((send("five").await?["terminal"].as_bool(), styr.starts()), (Some(true), 4));
+    Ok(())
+}
+
+/// The terminal's words are older than the end of the turn, but say that no program wrote them.
+#[cfg(unix)]
+#[tokio::test]
+async fn words_typed_during_a_turn_are_told_also_without_the_command() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project)?;
+    let styr = Styr::start(dir.path()).await?;
+    let (thread, session) = talked(&styr, &project).await?;
+    let send = format!("/api/threads/{thread}/send");
+    assert_eq!(styr.post(&send, json!({ "text": "långsamt", "uuid": id() })).await?.0, 200);
+    let at = later(dir.path());
+    let ours = entry("user", &project, "2026-01-02T03:04:05.000Z", "one").replace("\"cli\"", "\"sdk-cli\"");
+    write(dir.path(), &project, &session, &(ours + &entry("user", &project, &at, "typed in the terminal")))?;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    std::fs::write(project.join("go"), "")?;
+    styr.rested(&thread).await?;
+    for text in ["three", "four"] {
+        assert_eq!(styr.post(&send, json!({ "text": text, "uuid": id() })).await?.0, 200);
+        styr.rested(&thread).await?;
+    }
+    let items = styr.items(&thread).await?;
+    assert_eq!((notes(&items).len(), styr.starts()), (1, 2), "told once: {items:?}");
+    assert!(notes(&items)[0].contains("may not have all of it"));
+    Ok(())
+}
+
+/// Two files whose names differ only in the size of the letters are one conversation to many disks.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn large_and_small_letters_give_one_thread() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project)?;
+    let small = "abcdefab-1111-4111-8111-111111111111";
+    for id in [small, &small.to_uppercase()] {
+        write(dir.path(), &project, id, &entry("user", &project, "2026-01-02T03:04:05.000Z", "hello"))?;
+    }
+    let styr = Styr::start(dir.path()).await?;
+    styr.trust(&project).await?;
+    let told = styr.earlier(&project).await?.1;
+    assert_eq!(told["conversations"].as_array().map(Vec::len), Some(1), "{told}");
+    let (status, new) = styr.carry_on(&project, small, "go on").await?;
+    assert_eq!(status, 200, "{new}");
+    let (status, refused) = styr.carry_on(&project, &small.to_uppercase(), "go on").await?;
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(styr.earlier(&project).await?.1["conversations"][0]["thread"], new["id"]);
     Ok(())
 }

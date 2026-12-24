@@ -396,4 +396,52 @@ mod tests {
         assert!(live.lock().await.proc.is_none());
         Ok(())
     }
+
+    /// The choice is only Styr's until an agent has run with it, and must not be lost on the way to a terminal.
+    #[tokio::test]
+    async fn the_terminal_never_asks_less_than_the_thread() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let hub = Threads::new(Store::open(&folder.path().join("test.db"))?)?;
+        hub.trust("ssh://box/tmp/project")?;
+        let mut live = hub.new_live("ssh://box/tmp/project", None, Some("acceptEdits".into()))?;
+        let id = live.thread.id.clone();
+        live.thread.session = Some("one".into());
+        let live = Arc::new(Mutex::new(live));
+        hub.list_live(&id, &live)?;
+        let given = async || -> Result<String> { Ok(hub.hand_over(&id).await?[0].command.replace(['\'', '\\'], "")) };
+        assert!(given().await?.contains("--permission-mode acceptEdits"));
+        // The agent went to plan mode by itself. Also the second time.
+        live.lock().await.thread.mode_now = Some("plan".into());
+        for _ in 0..2 {
+            assert!(given().await?.contains("--permission-mode plan"));
+        }
+        // Taken back, the conversation still ends in it, and a terminal would restore that.
+        hub.patch(&id, &json!({ "mode": null })).await?;
+        assert!(given().await?.contains("--permission-mode default"));
+        let mut news = hub.listen();
+        given().await?;
+        assert!(news.try_recv().is_err(), "nothing was new");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_ends_what_runs_in_the_background() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let hub = Threads::new(Store::open(&folder.path().join("test.db"))?)?;
+        hub.trust("ssh://box/tmp/project")?;
+        let mut live = hub.new_live("ssh://box/tmp/project", None, None)?;
+        let (id, (proc, _line)) = (live.thread.id.clone(), Proc::never_reads());
+        (live.proc, live.thread.session) = (Some(proc), Some("one".into()));
+        let live = Arc::new(Mutex::new(live));
+        hub.list_live(&id, &live)?;
+        let mut held = live.lock().await;
+        hub.on_system(&mut held, &json!({ "subtype": "task_started", "is_backgrounded": true, "task_id": "server" }));
+        assert!(held.thread.background, "the window can offer to stop it");
+        drop(held);
+        assert!(hub.hand_over(&id).await.is_err());
+        hub.stop(&id, false, None, None).await?;
+        assert!(!live.lock().await.thread.background && live.lock().await.proc.is_none());
+        assert_eq!(hub.hand_over(&id).await?.len(), 2);
+        Ok(())
+    }
 }
