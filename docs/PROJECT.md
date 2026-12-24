@@ -47,3 +47,10 @@ Det här repot innehåller bara nya Styr. Gamla Hub ligger kvar i det publika re
 2. Ha en verklig agent aktiv under arbetspasset. När du behöver byta till terminalen, anteckna exakt vad du försökte göra, vad du såg och vad du förväntade dig. Lämna inga privata konversationer i ett ärende.
 3. Mät tio lika frågor vid kall start och tio i en öppen tråd på samma dator, modell och mapp. Skilj tiden till synlig bekräftelse från tiden till agentens första text. Anteckna median och långsammaste försök. Jämför med samma uppgift direkt i Claude Code. Äldre siffror ovan kommer från olika frågor.
 4. Prioritera förlorat arbete, fel behörigheter, hängningar och återkommande friktion. Följ upp efter en vecka med hur ofta du behövde lämna Styr och varför. Låt övriga idéer vänta.
+
+## Provat i den privata versionen 0.3.0
+
+- [x] En riktig Claude-agent skapade en egen arbetskopia i ett tomt Git-projekt på Windows. Efter omstart av motorn och återöppning av databasen fortsatte den i samma katalog och mindes testordet.
+- [x] Godkännande av SSH-mapp och återställning av text provades i Firefox, Chrome och WebKit med simulerade serversvar.
+- [ ] Prova det installerade fönstret på PC:n med en verklig arbetsuppgift från fråga till PR. Testa även omstart av datorn.
+- [ ] Prova i workshop först när Claude kan startas via vanlig SSH.

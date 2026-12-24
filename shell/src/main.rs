@@ -38,7 +38,9 @@ fn running(dir: &Path) -> Option<u16> {
 fn quit(dir: &Path) {
     // The window first: it starts the server again when it loses it.
     #[cfg(windows)]
-    close_windows();
+    if std::env::var_os("STYR_HOME").is_none() {
+        close_windows();
+    }
     let Some(port) = running(dir) else { return };
     let token = std::fs::read_to_string(dir.join("token")).unwrap_or_default();
     ask(port, "POST", "/api/quit", token.trim());

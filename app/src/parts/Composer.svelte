@@ -185,7 +185,7 @@
       {/each}
     </div>
   {/if}
-  <textarea bind:this={box} bind:value={text} {placeholder} aria-label="Meddelande" rows="1" onkeydown={key} onpaste={paste} oninput={() => ((at = 0), (caret = box.selectionStart), ontype?.())} onselect={() => (caret = box.selectionStart)} onclick={() => (caret = box.selectionStart)}></textarea>
+  <textarea bind:this={box} bind:value={text} {placeholder} aria-label="Meddelande" rows="1" onkeydown={key} onpaste={paste} oninput={() => ((at = 0), (caret = box.selectionStart), ontype?.())} onselect={(e) => (caret = e.currentTarget.selectionStart)} onclick={() => (caret = box.selectionStart)}></textarea>
   <div class="row">
     {@render choices?.()}
     <span class="gap"></span>

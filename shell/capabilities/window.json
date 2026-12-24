@@ -2,5 +2,5 @@
   "identifier": "window",
   "description": "What Styr's own pages may ask the program for",
   "windows": ["main"],
-  "permissions": ["core:default", "core:window:allow-request-user-attention", "core:window:allow-set-focus", "dialog:allow-open", "notification:default", "allow-server", "allow-open-url"]
+  "permissions": ["core:default", "core:window:allow-request-user-attention", "core:window:allow-set-focus", "dialog:allow-open", "notification:default", "allow-server", "allow-open-url", "allow-open-folder"]
 }

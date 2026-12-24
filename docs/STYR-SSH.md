@@ -31,3 +31,5 @@ Att skriva i rutan startar ingen fjärragent. Filförslag med @ kan däremot lä
 Använd en arbetsmiljö med ett fungerande startkommando. På själva tincan krävs ett separat startskript.
 Välj därför inte värden tincan direkt i Styr. Använd aldrig administratörskontot. Administratörsjobb
 lämnas till Countersign och du granskar dem separat i review.
+
+Ett ja till SSH gäller den exakta adressen. Ett ja till en lokal mapp, en annan dator eller en överordnad fjärrmapp räcker inte. Ändra inte vad ett redan godkänt SSH-namn pekar på. För en äldre tråd utan godkännande, välj samma adress i Ny tråd, godkänn där och gå tillbaka till den befintliga tråden. Egen kopia erbjuds bara lokalt.

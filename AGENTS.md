@@ -26,6 +26,9 @@ is next. Keep the former Hub implementation outside this repository.
 - What the user wrote is never lost: shown before it is sent, kept with a way to send it again when it fails.
 - Permissions are Claude Code's own. "Allow in this thread" sends back its own suggestion with `destination: session`. Never match
   commands here, never write to the user's Claude settings, never offer a mode that skips every question.
+- Check local trust before starting the engine, including a resumed one. Remote approval is for an exact SSH address. Never inherit it from local trust, or run Git in an unapproved remote folder.
+- Only a local Git project can request an engine-created working copy. Preserve remote paths and never pass them to the local file manager.
+- The server holds its data lock for its lifetime. Never ask an installed instance to close in an isolated test.
 - Every API call needs the token, also from this computer. No page address counts as a key.
 - Nothing about one user's machines or network in the code.
 - Words in the window are Swedish and plain. Colour means state, or is the one accent.

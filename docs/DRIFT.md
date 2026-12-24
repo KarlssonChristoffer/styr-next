@@ -32,3 +32,11 @@ Vid avbrott under första meddelandet återställs texten. Se efter om tråden r
 GitHub Actions testar fönstret och servern, granskar npm-paket i drift och bygger Windows-paketet. macOS testar servern separat. Ett installerarpaket betyder inte att den körningen är helt godkänd. Kontrollera samtliga jobb på aktuell commit. Inget publiceras automatiskt.
 
 Devkits check körs separat. För den gemensamma granskningen behövs stöd för Rust i vald testmiljö, en provkörning enligt fixer, en godkänd ändring i pipeline och fixer samt din avgränsade GitHub-behörighet. Se [anslutningsguiden](https://github.com/KarlssonChristoffer/devkit/tree/main/templates/checks). Inga nycklar ska in i Styr. GitHub tillåter inte tekniskt grenskydd för det privata repot på den nuvarande planen. Ditt godkännande kontrolleras därför av den som hanterar ändringen.
+
+## 0.3.0 på Windows
+<!-- covers: server/src/trust.rs, server/src/store.rs, app/src/parts/NewThread.svelte, shell/src/main.rs, shell/capabilities/window.json -->
+
+- I en ny lokal mapp frågar Styr om du litar på den, om den inte redan är godkänd i Styr eller Claude Code. Ett lokalt ja gäller också underliggande mappar. Kontrollera därför hela sökvägen. Inställningar i projektet kan köra program vid start.
+- Välj **Egen kopia** i ett lokalt Git-projekt för att låta Claude Code skapa en arbetskopia på en egen gren när du skickar. Den börjar från incheckad kod. Spara egna ändringar först. Nästa meddelande fortsätter i kopian.
+- Klicka på en lokal mapp för att öppna den i Utforskaren. Fjärrmappar visas som text. Ett godkännande av mappen ger inga administratörsrättigheter.
+- Vid uppgradering från 0.2.0 behöver du avsluta den gamla servern med den gamla installationens `--quit` innan du byter version. Stäng fönstret först. Kontrollera att styrd inte längre körs och följ återställningsguiden ovan. Från 0.3.0 låser servern datamappen medan den används.

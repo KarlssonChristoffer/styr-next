@@ -21,3 +21,13 @@ test("one version for the window, installer and server", () => {
   assert.equal(json("app/package-lock.json").packages[""].version, version);
   assert.equal(readFileSync("Cargo.toml", "utf8").match(/^version = "([^"]+)"/m)[1], version);
 });
+
+test("the native folder button is registered and allowed only for a local folder", () => {
+  assert.match(readFileSync("shell/build.rs", "utf8"), /"open_folder"/);
+  assert.ok(json("shell/capabilities/window.json").permissions.includes("allow-open-folder"));
+  assert.match(readFileSync("app/src/parts/Thread.svelte", "utf8"), /canPickFolder && !sshFolder\(thread.cwd\)/);
+});
+
+test("an isolated shutdown cannot target the installed window", () => {
+  assert.match(readFileSync("shell/src/main.rs", "utf8"), /if std::env::var_os\("STYR_HOME"\).is_none\(\) \{\s*close_windows\(\);/);
+});

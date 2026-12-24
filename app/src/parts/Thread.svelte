@@ -4,7 +4,7 @@
   import { canPickFolder, openFolder, openUrl } from "../lib/native";
   import { styr, type Picture } from "../lib/styr.svelte";
   import type { AskItem, Thread } from "../lib/types";
-  import { inCopy, project, TESTS } from "../lib/words";
+  import { inCopy, project, sshFolder, TESTS } from "../lib/words";
   import Ask from "./Ask.svelte";
   import Choices from "./Choices.svelte";
   import Composer from "./Composer.svelte";
@@ -79,7 +79,7 @@
     {#if naming}<input class="title" value={thread.title} aria-label="Trådens namn" {@attach ready} onblur={rename} onkeydown={nameKey} />
     {:else}<button class="title" onclick={() => (naming = true)} title="Byt namn"><h1>{thread.title}</h1></button>{/if}
     <p>
-      {#if canPickFolder}<button class="folder" onclick={() => openFolder(thread.cwd).catch((e) => styr.say(String(e)))} title="Öppna {thread.cwd}">{project(thread.cwd)}{inCopy(thread.cwd) ? ", egen kopia" : ""}</button>{:else}<span title={thread.cwd}>{project(thread.cwd)}{inCopy(thread.cwd) ? ", egen kopia" : ""}</span>{/if}
+      {#if canPickFolder && !sshFolder(thread.cwd)}<button class="folder" onclick={() => openFolder(thread.cwd).catch((e) => styr.say(String(e)))} title="Öppna {thread.cwd}">{project(thread.cwd)}{inCopy(thread.cwd) ? ", egen kopia" : ""}</button>{:else}<span title={thread.cwd}>{project(thread.cwd)}{inCopy(thread.cwd) ? ", egen kopia" : ""}</span>{/if}
       {#if thread.branch}<span class="branch"><Icon name="branch" size={12} />{thread.branch}</span>{/if}
       {#if thread.pr}<button onclick={() => openUrl(thread.pr!.url)} title={thread.pr.title}>Pull request {thread.pr.number ?? thread.pr.url.split("/").pop()}{thread.pr.state === "MERGED" ? ", inlagd" : thread.pr.state === "CLOSED" ? ", stängd" : thread.pr.isDraft ? ", utkast" : ""}</button>
         {#if thread.pr.state === "OPEN" && thread.pr.checks}<span class={thread.pr.checks}>{TESTS[thread.pr.checks]}</span>{/if}{/if}

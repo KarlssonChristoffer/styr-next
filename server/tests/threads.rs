@@ -520,7 +520,13 @@ async fn a_thread_in_a_copy_of_its_own_stays_in_the_same_copy() {
     let copy = styr.thread(&t).await["cwd"].as_str().unwrap().to_string();
     assert!(copy.contains("worktrees"), "{copy}");
     let folders = styr.get("/api/state").await["folders"].clone();
-    assert_eq!(folders[0].as_str().map(PathBuf::from), Some(styr.dir.clone()), "new threads start from the project, not the copy");
+    let selected = PathBuf::from(folders[0].as_str().expect("project folder"));
+    // On macOS the same temporary directory is visible under /var and /private/var.
+    assert_eq!(
+        selected.canonicalize().expect("selected folder"),
+        styr.dir.canonicalize().expect("test project"),
+        "new threads start from the project, not the copy"
+    );
     styr.threads.stop_idle(-1).await;
     styr.send(&t, "igen").await;
     styr.until(&t, "two turns", |_, i| of(i, "turn").len() == 2).await;

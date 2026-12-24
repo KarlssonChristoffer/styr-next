@@ -12,7 +12,7 @@ Ett fönster på min Windows-dator där jag startar en kodagent, ser vems tur de
 
 ## Första leveransen
 
-Den privata historiken börjar med en plan. Koden utgår från `ny-styr` vid `57b54c8`, SSH-servern `b83224c`, SSH-fönstret `0cd3c19` och uppföljningarna till och med `97a2145` i KarlssonChristoffer/styr. Gamla Hub ingår inte. Senare ändringar i det gamla repot förs inte över automatiskt.
+Den privata historiken börjar med en plan. Koden utgår från `ny-styr` vid `57b54c8`, SSH-servern `b83224c`, SSH-fönstret `0cd3c19` och uppföljningarna till och med `33a7014` i KarlssonChristoffer/styr. Gamla Hub ingår inte. Senare ändringar i det gamla repot förs inte över automatiskt.
 
 ## Utveckling
 

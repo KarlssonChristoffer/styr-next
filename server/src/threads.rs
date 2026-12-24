@@ -1232,7 +1232,11 @@ fn checks(all: &Value) -> Option<&'static str> {
     if any(&["FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "CANCELLED", "ACTION_REQUIRED"]) {
         return Some("failed");
     }
-    Some(if said.iter().all(|s| ["SUCCESS", "NEUTRAL", "SKIPPED"].contains(&s.as_str())) { "passed" } else { "running" })
+    if any(&["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"]) {
+        return Some("running");
+    }
+    (said.len() == all.len() && any(&["SUCCESS"]) && said.iter().all(|s| ["SUCCESS", "NEUTRAL", "SKIPPED"].contains(&s.as_str())))
+        .then_some("passed")
 }
 
 /// The address `gh pr create` answered with.
@@ -1327,6 +1331,10 @@ mod tests {
         let run = |status: &str, conclusion: &str| json!({ "status": status, "conclusion": conclusion });
         let (ok, going, bad) = (run("COMPLETED", "SUCCESS"), run("IN_PROGRESS", ""), run("COMPLETED", "FAILURE"));
         assert_eq!(checks(&json!([])), None);
+        assert_eq!(checks(&json!([{}])), None);
+        assert_eq!(checks(&json!([ok, {}])), None);
+        assert_eq!(checks(&json!([run("COMPLETED", "SKIPPED")])), None);
+        assert_eq!(checks(&json!([run("COMPLETED", "NEUTRAL")])), None);
         assert_eq!(checks(&json!([ok, { "state": "SUCCESS" }, run("COMPLETED", "SKIPPED")])), Some("passed"));
         assert_eq!(checks(&json!([ok, going])), Some("running"));
         assert_eq!(checks(&json!([going, bad])), Some("failed"));
