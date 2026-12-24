@@ -33,8 +33,15 @@ fn running(dir: &Path) -> Option<u16> {
     if std::fs::File::options().write(true).open(dir.join("lock")).ok()?.try_lock().is_ok() {
         return None;
     }
-    let port: u16 = std::fs::read_to_string(dir.join("port")).ok()?.trim().parse().ok()?;
-    ask(port, "GET", "/health", "")?.contains("\"styr\"").then_some(port)
+    let port = recorded_port(dir)?;
+    healthy(&ask(port, "GET", "/health", "")?).then_some(port)
+}
+
+fn healthy(reply: &str) -> bool {
+    let Some((headers, body)) = reply.split_once("\r\n\r\n") else { return false };
+    headers.starts_with("HTTP/1.1 200 ")
+        && serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|data| data["styr"].as_str().is_some_and(|version| !version.trim().is_empty()))
 }
 
 /// How long `--quit` waits for the server to let go: as long as the window lets it start.
@@ -52,34 +59,42 @@ fn quit(dir: &Path) -> Result<(), String> {
     stop_server(dir, QUIT_WAIT, &ask_briefly)
 }
 
-/// Asks the server that holds `dir` to stop, and waits until nobody holds it. The lock alone decides: a server that starts
-/// holds it before it has written its port, and the port on file may be from an earlier one.
+/// The launcher holds startup.lock before the server owns lock. Both must stay free.
+/// A replacement may take over between polls, without an observable unlocked interval.
 fn stop_server(dir: &Path, wait: Duration, ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>) -> Result<(), String> {
     let began = Instant::now();
     let mut free_since = None;
-    let mut asked = false;
+    let mut acknowledged = None;
+    let startup = dir.join("startup.lock");
+    let lifetime = dir.join("lock");
     loop {
-        if unheld(dir)? {
+        let starting = !unheld(&startup)?;
+        if !starting && unheld(&lifetime)? {
             if free_since.get_or_insert_with(Instant::now).elapsed() >= QUIT_SETTLE {
                 return Ok(());
             }
             // Whoever takes it next is another server, and has not been asked.
-            asked = false;
+            acknowledged = None;
         } else {
             free_since = None;
             if began.elapsed() >= wait {
                 return Err(format!("The Styr server is still using {}. Try again in a moment.", dir.display()));
             }
-            asked = asked || ask_to_stop(dir, ask).is_some();
+            if !starting
+                && let Some(port) = recorded_port(dir)
+                && acknowledged != Some(port)
+                && ask_to_stop(dir, port, ask).is_some()
+            {
+                acknowledged = Some(port);
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-/// Whether no server holds the data folder. An error is not a yes.
-fn unheld(dir: &Path) -> Result<bool, String> {
-    let why = |e: std::io::Error| format!("Styr could not check whether its server is still using {}. {e}", dir.display());
-    let file = match std::fs::File::options().write(true).open(dir.join("lock")) {
+fn unheld(path: &Path) -> Result<bool, String> {
+    let why = |e: std::io::Error| format!("Styr could not check {}. {e}", path.display());
+    let file = match std::fs::File::options().write(true).open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(why(e)),
@@ -91,18 +106,18 @@ fn unheld(dir: &Path) -> Result<bool, String> {
     }
 }
 
-/// Something only when a server took the key and said yes. Nobody gets the key before it has answered as Styr.
-fn ask_to_stop(dir: &Path, ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>) -> Option<()> {
-    let port = || std::fs::read_to_string(dir.join("port")).ok()?.trim().parse::<u16>().ok();
-    let yes = |said: &String| said.starts_with("HTTP/1.1 200 ");
-    let to = port()?;
-    ask(to, "GET", "/health", "").filter(yes).filter(|said| said.contains("\"styr\""))?;
-    // It may have stopped, or another may have taken over, while it answered.
-    if port()? != to || unheld(dir).ok()? {
+fn recorded_port(dir: &Path) -> Option<u16> {
+    std::fs::read_to_string(dir.join("port")).ok()?.trim().parse().ok()
+}
+
+/// Recheck both locks and the port after the unauthenticated health check, before sending the key.
+fn ask_to_stop(dir: &Path, to: u16, ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>) -> Option<()> {
+    ask(to, "GET", "/health", "").filter(|reply| healthy(reply))?;
+    let token = std::fs::read_to_string(dir.join("token")).ok().filter(|t| !t.trim().is_empty())?;
+    if !unheld(&dir.join("startup.lock")).ok()? || unheld(&dir.join("lock")).ok()? || recorded_port(dir)? != to {
         return None;
     }
-    let token = std::fs::read_to_string(dir.join("token")).ok().filter(|t| !t.trim().is_empty())?;
-    ask(to, "POST", "/api/quit", token.trim()).filter(yes).map(|_| ())
+    ask(to, "POST", "/api/quit", token.trim()).filter(|said| said.starts_with("HTTP/1.1 200 ")).map(|_| ())
 }
 
 /// `ask`, given up on after a while also when the other end keeps talking. The program ends soon after, and the thread with it.
