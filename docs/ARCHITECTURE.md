@@ -104,7 +104,7 @@ run of the same commit cannot complete the current one. Record the final line an
 Only a complete run with all 15 results and exit code 0 counts.
 
 Run `bash tools/browser-probes.test.sh` to exercise wrong commits, replayed output, omitted probes, missing
-or duplicate engines and early or late failures using local fixtures. The delivery tests also check each CI checkout,
+or duplicate engines and early or late failures using local fixtures. The window job runs this offline self-test with synthetic results, without Playwright or browsers. The delivery tests also check each CI checkout,
 the full app and server commands and the workshop invocation. CI does not run the browsers.
 
 All five probes intercept HTTP and WebSocket traffic. Real-server withdrawal recovery and the two-server

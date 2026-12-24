@@ -10,7 +10,7 @@ function requiredJob(name) {
   const job = jobs?.split(/^  (?=[\w-]+:\n)/m).find(block => block.startsWith(name + ":\n"));
   assert.ok(job, "Missing job " + name);
   const [settings, ...steps] = job.split(/^      - /m);
-  assert.doesNotMatch(settings, /^    (?:if|continue-on-error|defaults)\s*:/m, name + " must keep the workflow failure rules");
+  assert.doesNotMatch(settings, /^    ['"]?(?:if|continue-on-error|defaults)['"]?\s*:/m, name + " must keep the workflow failure rules");
   const clean = steps.map(step => step.trimEnd());
   assert.equal(clean.filter(step => step.includes("actions/checkout@")).length, 1, name + " requires one checkout");
   assert.match(clean[0], /^uses: actions\/checkout@[a-f0-9]{40}(?: #.*)?\n        with: \{ persist-credentials: false \}$/);
@@ -28,6 +28,7 @@ test("the window job checks the whole app and delivery workflow", () => {
     "npm ci --prefix app",
     "node --test tests/package.test.mjs tests/delivery.test.mjs",
     "python3 tools/preview/switch.test.py",
+    "bash tools/browser-probes.test.sh",
     "npm run check --prefix app",
     "npm test --prefix app",
     "npm run build --prefix app",
@@ -55,16 +56,16 @@ test("Windows packaging waits only for the window and both server matrix jobs", 
   const { settings } = requiredJob("installer");
   assert.match(settings, /^    needs: \[window, server\]$/m);
   const server = requiredJob("server");
-  assert.match(server.settings, /^        os: \[ubuntu-latest, windows-latest\]$/m);
+  assert.match(server.settings, /^      matrix:\n        os: \[ubuntu-latest, windows-latest\]\n    runs-on:/m);
   for (const job of [server, requiredJob("window")]) {
-    assert.doesNotMatch(job.settings, /^    needs\s*:/m, "Keep packaging independent of the macOS queue");
+    assert.doesNotMatch(job.settings, /^    ['"]?needs['"]?\s*:/m, "Keep packaging independent of the macOS queue");
   }
 });
 
 test("macOS independently requires the locked server tests for the same checkout", () => {
   const { settings, steps } = requiredJob("macos");
   assert.match(settings, /^    runs-on: macos-latest$/m);
-  assert.doesNotMatch(settings, /^    needs\s*:/m);
+  assert.doesNotMatch(settings, /^    ['"]?needs['"]?\s*:/m);
   assert.ok(steps.includes("run: cargo test --locked -p styrd"), "Require the full macOS server suite");
 });
 
@@ -87,7 +88,7 @@ test("the installer requires shell, startup and shutdown tests before upload", (
   assert.equal(lifecycle, shellTest + 1, "Require one pass each for simultaneous startup and same-port shutdown");
   assert.equal(uploads.length, 1, "Require a single installer upload");
   assert.equal(steps.indexOf(uploads[0]), lifecycle + 1, "Upload only after both lifecycle probes");
-  assert.doesNotMatch(uploads[0], /^\s*(?:if|continue-on-error)\s*:/m, "Do not upload after a failure");
+  assert.doesNotMatch(uploads[0], /^\s*['"]?(?:if|continue-on-error)['"]?\s*:/m, "Do not upload after a failure");
 });
 
 test("both Windows lifecycle probes copy the target-specific server used by the installer", () => {
@@ -104,6 +105,11 @@ test("both Windows lifecycle probes copy the target-specific server used by the 
   assert.doesNotMatch(probe, /bin\.join\("styrd\.exe"\)/);
 });
 
-test("pushes to the integration branch run CI without a manual dispatch", () => {
-  assert.match(workflow, /^  push:\n    branches: \[main, codex\/styr-english-38a0\]$/m);
+test("pull requests and integration pushes run the whole workflow without path filters", () => {
+  assert.equal(workflow.split("\npermissions:")[0], `name: styr
+on:
+  push:
+    branches: [main, codex/styr-english-38a0]
+  pull_request:
+  workflow_dispatch:`);
 });
