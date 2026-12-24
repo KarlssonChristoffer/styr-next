@@ -361,6 +361,12 @@ async function measure(stop) {
   const opening = Date.now();
   await list.filter({ hasText: "Scroll test 0" }).click();
   const rows = recent ? 120 : MESSAGES;
+  // A search draws only the rows around the match. The rest come a few hundred at a time, as when the user asks for them.
+  if (!recent) await page.evaluate(async () => {
+    const frame = () => new Promise(requestAnimationFrame);
+    while (!document.querySelector("main .view [data-key]")) await frame();
+    for (let more; (more = document.querySelector("main .view :is(.older, .later) button")); await frame()) more.click();
+  });
   await page.waitForFunction((n) => document.querySelectorAll("main .view [data-key]").length === n, rows);
   const opened = Date.now() - opening;
   await field.fill("");
