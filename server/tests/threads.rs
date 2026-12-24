@@ -2747,3 +2747,53 @@ async fn a_replayed_result_does_not_settle_what_the_id_owes() {
     assert_eq!(unknown, [false, true, true], "{rows:?}");
     assert!(!rows[2].2.contains("from SECOND"), "{rows:?}");
 }
+
+/// FIRST finished before A and B started together under its ID. A replay of FIRST cannot count as B's result.
+/// When only A has a fresh result, the next one may still belong to B even though C is now running.
+async fn check_overlap_receipts(results: &str, last: &str, ambiguous: bool) {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin(&format!("shared tool: +FIRST;-old;+A;+B;{results};+C;{last}")).await;
+    let items = styr.done(&t).await;
+    styr.server.abort();
+    styr.threads.shut_down().await;
+    let restored = Styr::start(&dir).await.items(&t).await;
+    assert_eq!(of(&items, "tool"), of(&restored, "tool"), "restart changed the command history");
+
+    let rows = tool_rows(&items);
+    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), ["FIRST", "A", "B", "C"]);
+    assert_eq!(rows[0], ("FIRST", "ok", "old"));
+    let unknown: Vec<_> = of(&items, "tool").iter().map(|r| r["outcome_unknown"] == true).collect();
+    assert_eq!(unknown, [false, true, true, ambiguous], "{rows:?}");
+    if ambiguous {
+        assert_eq!(rows[3].1, "stopped");
+        assert!(!rows[3].2.contains("from B"), "{rows:?}");
+    } else {
+        assert_eq!(rows[3], ("C", "ok", "own"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlap_receipts_allow_reuse_after_two_fresh_results() {
+    check_overlap_receipts("-from A;-from B", "-own", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlap_receipts_replay_first_cannot_pass_success_to_c() {
+    check_overlap_receipts("-old;-from A", "-from B", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlap_receipts_replay_last_cannot_pass_success_to_c() {
+    check_overlap_receipts("-from A;-old", "-from B", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlap_receipts_replay_first_cannot_pass_failure_to_c() {
+    check_overlap_receipts("-old;-from A", "!from B", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlap_receipts_replay_last_cannot_pass_failure_to_c() {
+    check_overlap_receipts("-from A;-old", "!from B", true).await;
+}
