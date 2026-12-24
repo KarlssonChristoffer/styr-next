@@ -722,10 +722,83 @@ async fn true_reuse_works_with_distinct_tool_rows() {
     three_decisions("one id: tool A, ask A, read, result A, tool B, ask B, read, result B, tool C, ask C, read", ["A", "B", "C"]).await;
 }
 
+/// Two identical tool results do not prove that the agent read two answers. A later message does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn true_reuse_works_when_both_ids_repeat_after_each_receipt() {
-    let steps = "one id: tool A, ask A, read, result A, tool A, ask A, read, result A, tool A, ask A, read";
-    three_decisions(steps, ["A"; 3]).await;
+async fn true_reuse_works_when_both_ids_repeat_after_a_later_message() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let steps = "one id: tool A, ask A, read, result A";
+    let t = styr.begin(steps).await;
+    for (n, choice) in ["allow", "deny", "allow"].into_iter().enumerate() {
+        if n > 0 {
+            styr.send(&t, steps).await;
+        }
+        let items = styr.until(&t, "fresh question", |_, i| open_ask(i).is_some()).await;
+        let answer = json!({ "request": open_ask(&items), "choice": choice });
+        assert_eq!(styr.post(&format!("/api/threads/{t}/v1/answer"), answer).await.0, 200);
+        let done = styr.done(&t).await;
+        assert_eq!(of(&done, "turn").len(), n + 1);
+        assert!(styr.threads.has_engine(&t).await);
+    }
+    let items = styr.items(&t).await;
+    assert_eq!(said(&items), "[allow][deny][allow]");
+    assert_eq!(of(&items, "ask").iter().map(|a| a["status"].as_str().unwrap()).collect::<Vec<_>>(), ["allowed", "denied", "allowed"]);
+}
+
+/// The last answer is in the pipe but the agent never reads it before asking THIRD. Its only evidence is an old result.
+async fn late_result(prefix: &str, prior: usize, first_read: bool, choice: &str) {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let late = if choice == "allow" { "ok" } else { "no" };
+    let t = styr.begin(&format!("one id: {prefix}ask A, until go, {late} A, ask THIRD, read")).await;
+    for n in if first_read { 0 } else { prior }..=prior {
+        let items = styr.until(&t, "question about A", |_, i| of(i, "ask").len() == n + 1).await;
+        let ask = of(&items, "ask")[n];
+        assert_eq!(ask["status"], "open");
+        let answer = json!({ "request": ask["request"], "choice": choice, "message": "not now" });
+        assert_eq!(styr.post(&format!("/api/threads/{t}/v1/answer"), answer).await.0, 200);
+    }
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    let items = styr.until(&t, "reuse handled", |t, i| t["error"].is_string() || of(i, "ask").len() > prior + 1).await;
+    assert_eq!(of(&items, "ask").len(), prior + 1, "THIRD could take an unread {choice}");
+    assert_eq!(said(&items), if first_read { format!("[{choice}]") } else { String::new() });
+    assert!(!styr.threads.has_engine(&t).await);
+    assert_eq!(styr.thread(&t).await["state"], "failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_result_after_yes() {
+    late_result("ask A, read, result A, ", 1, true, "allow").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_result_after_no() {
+    late_result("ask A, read, result A, ", 1, true, "deny").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_result_after_visible_yes() {
+    late_result("tool A, ask A, read, result A, tool A, ", 1, true, "allow").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_result_after_visible_no() {
+    late_result("tool A, ask A, read, result A, tool A, ", 1, true, "deny").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_result_after_two_questions() {
+    late_result("also A, another A, ok A, ", 2, false, "allow").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_result_after_cancellation() {
+    late_result("ask A, cancel, ", 1, false, "allow").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_result_after_overlapping_turn() {
+    late_result("tool A, tool A, done, tool A, ", 0, false, "allow").await;
 }
 
 async fn three_decisions(steps: &str, commands: [&str; 3]) {
