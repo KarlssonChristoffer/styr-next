@@ -39,6 +39,10 @@ export interface Thread {
   pr: { url: string; number?: number; title?: string; state?: string; isDraft?: boolean; checks?: "running" | "passed" | "failed" | null } | null;
 }
 
+/** What the server could not find out, and the user has to say: that no terminal has the conversation, or that Styr's own agent on
+ *  another computer has ended. */
+export type Unchecked = "terminal" | "agent";
+
 /** One the user has had in a folder outside Styr. */
 export interface Conversation {
   id: string;

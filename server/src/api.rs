@@ -109,9 +109,9 @@ impl<E: Into<anyhow::Error>> From<E> for Failed {
 impl IntoResponse for Failed {
     fn into_response(self) -> Response {
         let mut said = json!({ "error": format!("{:#}", self.0) });
-        if self.0.is::<threads::Unchecked>() {
-            // The window can offer to send with `closed`.
-            said["unchecked"] = json!("terminal");
+        if let Some(what) = self.0.downcast_ref::<threads::Unchecked>() {
+            // The window can offer to go on with `closed`.
+            said["unchecked"] = json!(what);
         }
         (StatusCode::BAD_REQUEST, Json(said)).into_response()
     }
@@ -195,7 +195,8 @@ struct Sent {
     text: String,
     #[serde(default)]
     images: Vec<SentImage>,
-    /// The user says that no terminal has the conversation, after Styr could not find out.
+    /// The user says that no terminal has the conversation, or that the agent on another computer has ended, after Styr could not
+    /// find out.
     #[serde(default)]
     closed: bool,
 }
@@ -282,8 +283,15 @@ async fn earlier(State(app): State<App>, Query(f): Query<Folder>) -> Answer {
     Ok(Json(app.threads.earlier(&f.cwd).await?))
 }
 
-async fn terminal(State(app): State<App>, Path(id): Path<String>) -> Answer {
-    Ok(Json(json!({ "commands": to_the_end(async move { app.threads.hand_over(&id).await }).await? })))
+#[derive(Deserialize)]
+struct HandOver {
+    /// As in `Sent`, about the agent.
+    #[serde(default)]
+    closed: bool,
+}
+
+async fn terminal(State(app): State<App>, Path(id): Path<String>, Json(h): Json<HandOver>) -> Answer {
+    Ok(Json(json!({ "commands": to_the_end(async move { app.threads.hand_over(&id, h.closed).await }).await? })))
 }
 
 #[derive(Deserialize)]

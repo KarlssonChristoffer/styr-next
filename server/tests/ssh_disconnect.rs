@@ -1569,3 +1569,40 @@ async fn ssh_stop_during_a_follow_up_warns_once_about_the_earlier_answer() -> Re
     tokio::try_join!(stop_after_ssh_answer("allow", false), stop_after_ssh_answer("deny", true))?;
     Ok(())
 }
+
+/// The connection works, but the agent over there never ends, so the local `ssh` does not either.
+#[tokio::test]
+async fn an_agent_that_never_ends_over_there_holds_the_thread_only_until_the_user_says_so() -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, "one").await?;
+    let first = lab.accept(1, usize::MAX).await?;
+    let session = styr.idle().await?.thread["session"].clone();
+    lab.linger()?;
+    // Said before anyone has asked, it is about another agent than this one.
+    let why = styr.tell("terminal", json!({ "closed": true })).await.err().context("two could write at once")?.to_string();
+    ensure!(why.contains("400") && why.contains("ended"), "{why}");
+    let why = styr.tell("terminal", json!({})).await.err().context("two could write at once")?.to_string();
+    ensure!(why.contains("other computer") && why.contains(r#""unchecked":"agent""#), "{why}");
+    styr.tell("terminal", json!({ "closed": true })).await?;
+    first.client_ended().await?;
+
+    // Back again. The agent of this turn is let go of as the turn ends, and stays too.
+    styr.send("two").await?;
+    let second = lab.accept(2, usize::MAX).await?;
+    goes_on_in(&second, &session)?;
+    styr.until("the second answer", |v| v.of("turn").len() == 2).await?;
+    let message = json!({ "uuid": uuid::Uuid::new_v4().to_string(), "text": "three" });
+    let why = styr.tell("send", message.clone()).await.err().context("two could write at once")?.to_string();
+    ensure!(why.contains(r#""unchecked":"agent""#), "{why}");
+    ensure!(styr.view().await?.messages().len() == 2 && lab.links() == 2, "nothing was taken or started");
+    let mut sure = message;
+    sure["closed"] = json!(true);
+    styr.tell("send", sure).await?;
+    second.client_ended().await?;
+    let third = lab.accept(3, usize::MAX).await?;
+    goes_on_in(&third, &session)?;
+    styr.until("the third answer", |v| v.of("turn").len() == 3).await?;
+    assert_eq!(third.messages(), ["three"]);
+    Ok(())
+}

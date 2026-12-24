@@ -1,7 +1,7 @@
 import { forgetSaved, isSaved, remember, restart, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
-import type { Conversation, Engine, Item, Json, News, Thread, UserItem } from "./types";
+import type { Conversation, Engine, Item, Json, News, Thread, Unchecked, UserItem } from "./types";
 import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft, settleAnswers } from "./drafts.svelte";
 import { byNeed, shelf, TESTS, wants } from "./words";
 
@@ -24,9 +24,9 @@ const AWAY = "Styr is not responding";
 const WAITING_TO_ARCHIVE = "A message is waiting. Take it back or wait until the agent has read it.";
 type InThread = Extract<News, { thread: string }>;
 
-class Rejected extends Error {
-  /** Set when the server could not find out if a terminal has the conversation, and the user has to say. */
-  unchecked = false;
+export class Rejected extends Error {
+  /** Set when the server could not find out if someone else has the conversation, and the user has to say. */
+  unchecked: Unchecked | null = null;
 }
 
 // A malformed user row must never look like a missing message.
@@ -51,8 +51,8 @@ class Styr {
   decisionIds = $state(false);
   /** Whether this server can move conversations to and from a terminal. */
   canMove = $state(false);
-  /** Messages the user can send by saying that no terminal has the conversation, by uuid. */
-  unchecked = $state<Record<string, boolean>>({});
+  /** Messages the user can send by saying that nobody else has the conversation, by uuid. */
+  unchecked = $state<Record<string, Unchecked>>({});
   link = $state<"connecting" | "on" | "lost">("connecting");
   problem = $state<string | null>(null);
   /** The open thread. Null is the page for a new one. */
@@ -192,7 +192,7 @@ class Styr {
       // Older servers identify this queue warning by its Swedish text.
       const legacy = "Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.";
       const no = new Rejected(said.error === legacy ? WAITING_TO_ARCHIVE : (said.error ?? `Styr returned ${r.status}`));
-      no.unchecked = said.unchecked === "terminal";
+      no.unchecked = said.unchecked === "terminal" || said.unchecked === "agent" ? said.unchecked : null;
       throw no;
     }
     return said;
@@ -465,8 +465,10 @@ class Styr {
     const none = { conversations: [], more: false };
     return this.canMove ? this.call("GET", `/api/conversations?${new URLSearchParams({ cwd })}`).catch(() => none) : none;
   }
-  /** Makes Styr's agent let go of the conversation, and gives the commands that carry it on in a terminal. */
-  terminal = (id: string): Promise<{ commands: { shell: string; command: string }[] }> => this.call("POST", `/api/threads/${id}/terminal`, {});
+  /** Makes Styr's agent let go of the conversation, and gives the commands that carry it on in a terminal. `closed`: the user says that
+   *  the agent on another computer has ended. */
+  terminal = (id: string, closed = false): Promise<{ commands: { shell: string; command: string }[] }> =>
+    this.call("POST", `/api/threads/${id}/terminal`, closed ? { closed } : {});
 
   /** Starts Claude Code while the user is still writing, so the answer comes sooner. */
   warm(id: string) {
@@ -602,7 +604,7 @@ class Styr {
       }
     } catch (e) {
       out.error = (e as Error).message;
-      if (e instanceof Rejected && e.unchecked) this.unchecked[uuid] = true;
+      if (e instanceof Rejected && e.unchecked) this.unchecked[uuid] = e.unchecked;
       if (retry && e instanceof Rejected) await this.#confirmedRow(id, [], uuid, out);
     }
   }
@@ -672,7 +674,7 @@ class Styr {
       await this.call("POST", `/api/threads/${id}/again`, { uuid, ...(confirmUncertain ? { confirm_uncertain: true } : {}), ...(closed ? { closed } : {}) });
       return true;
     } catch (e) {
-      if (e instanceof Rejected && e.unchecked) this.unchecked[uuid] = true;
+      if (e instanceof Rejected && e.unchecked) this.unchecked[uuid] = e.unchecked;
       this.say((e as Error).message);
       return false;
     }

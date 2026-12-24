@@ -4,6 +4,7 @@ import { duringTest } from "./test-window";
 const conversation = "11111111-1111-4111-8111-111111111111";
 let calls: { path: string; body: any }[];
 let state: Record<string, unknown>;
+let unchecked: string;
 
 function memoryStore() {
   const values: Record<string, string> = {};
@@ -15,6 +16,7 @@ function memoryStore() {
 }
 beforeEach(() => {
   calls = [];
+  unchecked = "terminal";
   state = { threads: [], folders: [], claude: true, decision_ids: 1, terminal: 1 };
   vi.stubGlobal("navigator", { locks: { request: async (_: string, commit: () => boolean) => commit() } });
   vi.stubGlobal("localStorage", memoryStore());
@@ -24,7 +26,7 @@ beforeEach(() => {
     const { pathname } = new URL(url);
     calls.push({ path: pathname, body: init.body ? JSON.parse(String(init.body)) : null });
     if (pathname === "/api/state") return Response.json(state);
-    if (pathname.endsWith("/again") || pathname.endsWith("/send")) return Response.json({ error: "could not check", unchecked: "terminal" }, { status: 400 });
+    if (["/again", "/send", "/terminal"].some(p => pathname.endsWith(p))) return Response.json({ error: "could not check", unchecked }, { status: 400 });
     return Response.json({ error: "stop here" }, { status: 400 });
   }));
 });
@@ -66,9 +68,22 @@ test("an older server is never asked about terminals", async () => {
 test("only the user can say that a terminal is closed", async () => {
   const styr = await boot();
   await styr.again("t", "one");
-  expect(styr.unchecked.one).toBe(true);
+  expect(styr.unchecked.one).toBe("terminal");
   await styr.again("t", "one", false, true);
   await styr.create("/tmp/x", "new", [], null, null, false);
   expect(calls.map(c => c.body.closed)).toEqual([undefined, true, undefined]);
   expect(Object.keys(styr.unchecked)).toEqual(["one"]);
+});
+
+test("the user can say that an agent on another computer has ended", async () => {
+  unchecked = "agent";
+  const styr = await boot();
+  await styr.again("t", "one");
+  expect(styr.unchecked.one).toBe("agent");
+  await expect(styr.terminal("t")).rejects.toMatchObject({ unchecked: "agent" });
+  await styr.terminal("t", true).catch(() => {});
+  expect(calls.slice(1).map(c => c.body)).toEqual([{}, { closed: true }]);
+  unchecked = "something newer";
+  await styr.again("t", "two");
+  expect(styr.unchecked.two).toBeUndefined();
 });

@@ -1,15 +1,18 @@
 //! Starts Claude Code and speaks its `stream-json` with it. Everything Styr knows about that format is here and in
-//! `threads::Live::on_line`.
+//! `threads::Live::on_line`. What it knows about Claude Code's commands is here, and about its files in `conversations`.
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, ready};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
+
+pub mod conversations;
 
 /// Modes the window may ask for. The one that skips every question is left out on purpose.
 pub const MODES: [&str; 4] = ["default", "acceptEdits", "plan", "auto"];
@@ -99,9 +102,28 @@ pub struct Ending {
     #[cfg(windows)]
     copy_job: Option<Arc<crate::copy_job::CopyJob>>,
     ended: watch::Receiver<bool>,
+    /// The user has been told that it stays.
+    told: Arc<AtomicBool>,
 }
 
 impl Ending {
+    /// Whether the user has been told that it has not ended, so that a word from them can be about this one.
+    pub fn is_told(&self) -> bool {
+        self.told.load(Ordering::Relaxed)
+    }
+
+    pub fn tell(&self) {
+        self.told.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a kill would also end the workers that may go on in a finished separate copy after it.
+    pub fn has_workers(&self) -> bool {
+        #[cfg(windows)]
+        return self.copy_job.is_some();
+        #[cfg(not(windows))]
+        false
+    }
+
     pub fn is_over(&self) -> bool {
         // Without a sender nobody can tell any more, as when the wait for it failed.
         *self.ended.borrow() || self.ended.has_changed().is_err()
@@ -170,6 +192,7 @@ impl Proc {
             #[cfg(windows)]
             copy_job: self.copy_job,
             ended: self.ended,
+            told: Arc::default(),
         }
     }
 }
@@ -210,6 +233,22 @@ pub fn find() -> Option<PathBuf> {
     let name = if cfg!(windows) { "claude.exe" } else { "claude" };
     let on_path = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|f| f.is_file()));
     on_path.or_else(|| std::env::home_dir().map(|h| h.join(".local").join("bin").join(name)).filter(|f| f.is_file()))
+}
+
+/// What carries on a conversation in a terminal, as pairs of a flag and its value.
+pub fn resume<'a>(session: &'a str, mode: Option<&'a str>, model: Option<&'a str>) -> Vec<(&'static str, &'a str)> {
+    let choices = [("--permission-mode", mode), ("--model", model)];
+    std::iter::once(("--resume", session)).chain(choices.into_iter().filter_map(|(flag, value)| Some((flag, value?)))).collect()
+}
+
+/// Asks who has a conversation open now. Documented, but an older Claude Code has no such list.
+pub const WHO: [&str; 2] = ["agents", "--json"];
+
+/// Whether anyone but `ours` has the conversation, by the answer to `WHO`. None when that is no list.
+pub fn is_open(said: &str, session: &str, ours: Option<u32>) -> Option<bool> {
+    let Ok(Value::Array(all)) = serde_json::from_str(said) else { return None };
+    let has = |a: &Value| a["sessionId"].as_str().is_some_and(|s| conversations::same(s, session));
+    Some(all.iter().any(|a| has(a) && (ours.is_none() || a["pid"].as_u64() != ours.map(u64::from))))
 }
 
 fn arguments<'a>(s: &Start<'a>) -> Vec<&'a str> {

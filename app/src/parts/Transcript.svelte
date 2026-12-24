@@ -11,6 +11,9 @@
   import Reply from "./Reply.svelte";
   import Tools from "./Tools.svelte";
 
+  /** What the user says by sending anyway, when the server could not find out. */
+  const sure = { terminal: "I closed it, send", agent: "It has ended, send" };
+
   let { thread, ontakeback }: { thread: Thread; ontakeback: (message: UserItem) => void } = $props();
   const items = $derived(styr.talks[thread.id]?.items);
   const out = $derived(styr.outbox[thread.id] ?? []);
@@ -406,7 +409,7 @@
                     {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === lastQueued}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
                     {#if m.status === "queued" && row === lastQueued}<button class="interrupt" bind:this={interrupt} onkeydown={(e) => e.repeat && e.key === "Enter" && e.preventDefault()} onpointerdown={() => (pressed = asked)} onclick={interruptNow} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
                     {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
-                    {#if styr.unchecked[m.uuid]}<button onclick={() => styr.again(thread.id, m.uuid, m.status === "uncertain", true)}>I closed it, send</button>{/if}
+                    {#if styr.unchecked[m.uuid]}<button onclick={() => styr.again(thread.id, m.uuid, m.status === "uncertain", true)}>{sure[styr.unchecked[m.uuid]]}</button>{/if}
                     {#if m.status === "uncertain" && reviewing === m}
                       <button onclick={() => reviewing = null}>Cancel retry</button>
                       <button onclick={() => { reviewing = null; void styr.again(thread.id, m.uuid, true); }}>Send again anyway</button>
@@ -451,7 +454,7 @@
                   <button onclick={() => styr.resend(thread.id, o.uuid)}>Send again</button>
                 {:else}
                   <span class="bad">Delivery unconfirmed. {o.error}</span>
-                  {#if styr.unchecked[o.uuid]}<button onclick={() => styr.deliver(thread.id, o.uuid, true)}>I closed it, send</button>{/if}
+                  {#if styr.unchecked[o.uuid]}<button onclick={() => styr.deliver(thread.id, o.uuid, true)}>{sure[styr.unchecked[o.uuid]]}</button>{/if}
                   <button onclick={() => styr.deliver(thread.id, o.uuid)}>Try again</button>
                 {/if}
                 <button onclick={() => styr.forget(thread.id, o.uuid)}>Remove</button>

@@ -17,11 +17,9 @@ pub fn commands(cwd: &str, session: &str, mode: Option<&str>, model: Option<&str
         "The name of this folder has characters that cannot be pasted safely in a terminal."
     );
     let claude = |quote: fn(&str) -> String| {
-        let mut line = format!("claude --resume {}", quote(session));
-        for (flag, value) in [("--permission-mode", mode), ("--model", model)] {
-            if let Some(value) = value {
-                line += &format!(" {flag} {}", quote(value));
-            }
+        let mut line = String::from("claude");
+        for (flag, value) in crate::claude::resume(session, mode, model) {
+            line += &format!(" {flag} {}", quote(value));
         }
         line
     };

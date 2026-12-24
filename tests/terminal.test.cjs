@@ -141,6 +141,37 @@ const cases = {
     await until("both turns", async () => await page.locator("main .row.turn").count() === 2);
     assert.equal(await yes.count(), 0);
   }],
+  "an agent on another computer that stays is let go of only when the user says so": [{ width: 340, height: 700 }, 0, async t => {
+    const { page, box } = t;
+    await box.fill("Begin here");
+    await box.press("Enter");
+    await page.locator("main .row.turn").waitFor();
+    // Only the answers are made up. The server's own are tried in server/tests/ssh_disconnect.rs.
+    const asked = [];
+    const stays = async route => {
+      const body = route.request().postDataJSON();
+      asked.push(body.closed);
+      if (body.closed) return route.continue();
+      await route.fulfill({ status: 400, json: { error: "The agent on the other computer has not ended yet.", unchecked: "agent" } });
+    };
+    await page.route("**/terminal", stays);
+    await page.route("**/send", stays);
+    await page.getByRole("button", { name: "Continue in a terminal" }).click();
+    await page.getByText(/has not ended yet/).waitFor();
+    const again = page.getByRole("button", { name: "Try again" });
+    await until("the harmless choice has the focus", () => again.evaluate(el => el === document.activeElement));
+    await t.shot("agent-stays");
+    await page.keyboard.press("Enter");
+    await until("asked again", () => asked.length === 2);
+    await page.getByRole("button", { name: "It has ended, show the command" }).click();
+    await page.getByRole("button", { name: /^Copy for/ }).first().waitFor();
+    await page.keyboard.press("Escape");
+    await box.fill("Go on");
+    await box.press("Enter");
+    await page.getByRole("button", { name: "It has ended, send" }).click();
+    await until("both turns", async () => await page.locator("main .row.turn").count() === 2);
+    assert.deepEqual(asked, [undefined, undefined, true, undefined, true]);
+  }],
   "background work can be stopped to go to the terminal": [{ width: 1200, height: 800 }, 0, async t => {
     const { page, box } = t;
     await box.fill("bakgrund");

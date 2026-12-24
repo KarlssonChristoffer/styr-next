@@ -7,6 +7,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use win32job::Job;
 
+pub(crate) const STILL_RUNS: &str = "The previous agent may still be running. Wait until it has ended and send again.";
+
 pub(crate) struct CopyJob {
     job: Job,
     ended: watch::Receiver<bool>,
@@ -37,8 +39,7 @@ impl CopyJob {
     /// After init, background tools may outlive the agent. Only the agent needs to finish before we resume.
     pub async fn wait_for_agent(&self) -> Result<()> {
         let mut ended = self.ended.clone();
-        let message = "The previous agent may still be running. Wait until it has ended and send again.";
-        tokio::time::timeout(crate::copy::ENDING, ended.wait_for(|done| *done)).await.context(message)?.context(message)?;
+        tokio::time::timeout(crate::copy::ENDING, ended.wait_for(|done| *done)).await.context(STILL_RUNS)?.context(STILL_RUNS)?;
         Ok(())
     }
 

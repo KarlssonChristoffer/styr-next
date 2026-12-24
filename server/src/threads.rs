@@ -173,7 +173,7 @@ pub struct Live {
     /// Uncertain messages sent again with a yes, by uuid, until they are read. An earlier one may have been read, so they are never just unread.
     repeats: HashSet<String>,
     /// Claude Code's own file of the conversation as it was when nobody else had added to it. See `handover.rs`.
-    stamp: Option<crate::conversations::Stamp>,
+    stamp: Option<claude::conversations::Stamp>,
     /// Agents that were told to end and may not have done so yet.
     leaving: Vec<claude::Ending>,
     /// The user has written here since the command for a terminal was given.
@@ -945,6 +945,10 @@ impl Threads {
                 );
             } else {
                 // Keep the job open for its workers, but do not wait for them in a confirmed copy.
+                if live.leaving.iter().any(claude::Ending::is_told) {
+                    // `catch_up` has waited already.
+                    bail!(crate::copy_job::STILL_RUNS);
+                }
                 job.wait_for_agent().await?;
             }
         }

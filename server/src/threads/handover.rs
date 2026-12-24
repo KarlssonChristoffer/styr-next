@@ -1,7 +1,7 @@
 //! Moves a conversation between a terminal and Styr. Both can write to it, but neither sees what the other has added since it
 //! read it, so only one may have it at a time.
 use super::*;
-use crate::conversations::{self, Conversation};
+use crate::claude::conversations::{self, Conversation};
 use crate::terminal::{self, Command};
 
 const FROM_TERMINAL: &str = "This conversation began outside Styr. What was said before is not shown here, but the agent has it.";
@@ -14,19 +14,29 @@ const UNCHECKED: &str =
     "Styr could not check whether this conversation is still open in a terminal. Send only if you have closed it there.";
 const STILL_RUNS: &str = "Something the agent started here still runs in the background. Stop it first, then try again.";
 const STAYS: &str = "The agent here has not ended yet. Wait a moment, then try again.";
+const STAYS_THERE: &str = "The agent on the other computer has not ended yet, so it may still write in this conversation. Wait a moment, then \
+                           try again. Go on only if you have checked on that computer that it has ended.";
 const STOPPED: &str = "You stopped what the agent had left running in the background.";
 /// Claude Code saves its last words a moment after it has told them.
 const SETTLING: i64 = 1000;
 /// How long an agent gets to end by itself. Claude Code first ends what it has started.
 const ENDING: Duration = Duration::from_secs(10);
 
-/// Styr does not know if a terminal has the conversation, and only the user can.
-#[derive(Debug)]
-pub struct Unchecked;
+/// Styr does not know if someone else has the conversation, and only the user can.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Unchecked {
+    Terminal,
+    /// Styr's own agent on another computer, which has been told to end.
+    Agent,
+}
 
 impl std::fmt::Display for Unchecked {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(UNCHECKED)
+        f.write_str(match self {
+            Self::Terminal => UNCHECKED,
+            Self::Agent => STAYS_THERE,
+        })
     }
 }
 impl std::error::Error for Unchecked {}
@@ -36,7 +46,7 @@ impl std::error::Error for Unchecked {}
 pub(super) enum For {
     /// Start an agent ahead of the next message.
     Warmth,
-    /// `closed`: the user says that no terminal has it.
+    /// `closed`: the user says that no terminal has it, or that the agent Styr told them of has ended.
     Message { closed: bool },
 }
 
@@ -109,8 +119,9 @@ impl Threads {
         Item { id: 0, ts: now(), body: Body::Note { text: FROM_TERMINAL.into() } }
     }
 
-    /// Lets go of the conversation and tells how to go on with it in a terminal, once the agent here has ended.
-    pub async fn hand_over(&self, id: &str) -> Result<Vec<Command>> {
+    /// Lets go of the conversation and tells how to go on with it in a terminal, once the agent here has ended. `closed`: the user
+    /// says that the one on another computer has.
+    pub async fn hand_over(&self, id: &str, closed: bool) -> Result<Vec<Command>> {
         let live = self.get(id)?;
         let _door = self.door(id)?.lock_owned().await;
         let mut live = live.lock().await;
@@ -137,9 +148,7 @@ impl Threads {
         }
         let (remote, leaving) = (live.is_remote(), live.leaving());
         drop(live);
-        if !over(leaving, remote).await {
-            bail!(STAYS);
-        }
+        over(leaving, remote, closed).await?;
         Ok(commands)
     }
 
@@ -150,7 +159,7 @@ impl Threads {
         self.add(live, Body::Note { text: STOPPED.into() });
         self.changed(live);
         // Claude Code ends what it started before it ends itself, so it is killed only if it does not.
-        tokio::spawn(over(live.leaving(), live.is_remote()));
+        tokio::spawn(over(live.leaving(), live.is_remote(), false));
     }
 
     /// Before Styr goes on: makes sure nobody else has the conversation, and that its own agent does not go on with an older
@@ -174,7 +183,7 @@ impl Threads {
                 if !marked || live.proc.is_none() && live.leaving().is_empty() {
                     return Ok(live);
                 }
-                self.replace(live).await?;
+                self.replace(live, closed).await?;
                 continue;
             }
             if !self.trusts(&live.thread.cwd).unwrap_or(false) {
@@ -184,10 +193,16 @@ impl Threads {
                 // Stopped or let go, it can still write until it has ended.
                 let leaving = live.leaving();
                 drop(live);
-                if !over(leaving, false).await {
-                    bail!(STAYS);
+                let Some(last) = leaving.iter().find(|e| e.has_workers()).cloned() else {
+                    over(leaving, false, false).await?;
+                    continue;
+                };
+                // Never killed for a message. `ensure` refuses to start another, and the message is kept.
+                if last.clone().within(copy::ENDING).await {
+                    continue;
                 }
-                continue;
+                last.tell();
+                return self.locked(&handle).await;
             }
             let before = live.at();
             let told = live.thread.followed.unwrap_or(live.thread.created);
@@ -234,11 +249,11 @@ impl Threads {
                 if !live.rests() {
                     match there {
                         Elsewhere::Open => bail!(OPEN),
-                        Elsewhere::Unknown if marked && !closed => return Err(Unchecked.into()),
+                        Elsewhere::Unknown if marked && !closed => return Err(Unchecked::Terminal.into()),
                         _ => bail!(STILL_RUNS),
                     }
                 }
-                live = self.replace(live).await?;
+                live = self.replace(live, closed).await?;
                 if live.turn.is_some() || !live.sent.is_empty() || live.proc.is_some() || live.thread.cwd != cwd {
                     continue;
                 }
@@ -257,7 +272,7 @@ impl Threads {
             }
             match there {
                 Elsewhere::Open => bail!(OPEN),
-                Elsewhere::Unknown if marked && !closed => return Err(Unchecked.into()),
+                Elsewhere::Unknown if marked && !closed => return Err(Unchecked::Terminal.into()),
                 _ => {}
             }
             if let Some(found) = found.filter(|_| grown) {
@@ -282,7 +297,7 @@ impl Threads {
     }
 
     /// Ends the agent at rest and waits for that with the thread unlocked.
-    async fn replace(&self, mut live: OwnedMutexGuard<Live>) -> Result<OwnedMutexGuard<Live>> {
+    async fn replace(&self, mut live: OwnedMutexGuard<Live>, closed: bool) -> Result<OwnedMutexGuard<Live>> {
         if !live.rests() {
             bail!(STILL_RUNS);
         }
@@ -290,9 +305,7 @@ impl Threads {
         let (remote, leaving) = (live.is_remote(), live.leaving());
         let handle = OwnedMutexGuard::mutex(&live).clone();
         drop(live);
-        if !over(leaving, remote).await {
-            bail!(STAYS);
-        }
+        over(leaving, remote, closed).await?;
         self.locked(&handle).await
     }
 }
@@ -337,34 +350,35 @@ impl Live {
 }
 
 /// Waits for agents to end, and kills those on this computer that do not. The end of an ssh does not prove the end of an agent over
-/// there, so none is killed: that could only hide it.
-async fn over(leaving: Vec<claude::Ending>, remote: bool) -> bool {
+/// there, so it is killed only when the user has been told of it and says that the agent has ended (`closed`).
+async fn over(leaving: Vec<claude::Ending>, remote: bool, closed: bool) -> Result<()> {
     let until = tokio::time::Instant::now() + ENDING;
     for mut one in leaving {
-        if one.within(until.saturating_duration_since(tokio::time::Instant::now())).await {
+        let sure = remote && closed && one.is_told();
+        if !sure && one.within(until.saturating_duration_since(tokio::time::Instant::now())).await {
             continue;
         }
-        if remote {
-            return false;
+        if remote && !sure {
+            one.tell();
+            return Err(Unchecked::Agent.into());
         }
         one.kill();
         if !one.within(Duration::from_secs(2)).await {
-            return false;
+            bail!(STAYS);
         }
     }
-    true
+    Ok(())
 }
 
 /// Whether another Claude Code has the conversation now, by its own documented list. An older one has no such list.
 async fn elsewhere(folder: &str, session: &str, ours: Option<u32>) -> Elsewhere {
     let Some(program) = claude::find() else { return Elsewhere::Unknown };
-    let Some(said) = run(folder, &program.to_string_lossy(), &["agents", "--json"]).await else { return Elsewhere::Unknown };
-    let Ok(Value::Array(all)) = serde_json::from_str(&said) else { return Elsewhere::Unknown };
-    let has = |a: &Value| a["sessionId"].as_str().is_some_and(|s| conversations::same(s, session));
-    if all.iter().any(|a| has(a) && (ours.is_none() || a["pid"].as_u64() != ours.map(u64::from))) {
-        return Elsewhere::Open;
+    let Some(said) = run(folder, &program.to_string_lossy(), &claude::WHO).await else { return Elsewhere::Unknown };
+    match claude::is_open(&said, session, ours) {
+        Some(true) => Elsewhere::Open,
+        Some(false) => Elsewhere::Free,
+        None => Elsewhere::Unknown,
     }
-    Elsewhere::Free
 }
 
 #[cfg(test)]
@@ -401,13 +415,13 @@ mod tests {
         live.proc = Some(proc);
         let live = Arc::new(Mutex::new(live));
         hub.list_live(&id, &live)?;
-        assert!(hub.hand_over(&id).await.is_err(), "there is no conversation yet");
+        assert!(hub.hand_over(&id, false).await.is_err(), "there is no conversation yet");
         live.lock().await.thread.session = Some("one".into());
         live.lock().await.background.insert("task".into());
-        assert!(hub.hand_over(&id).await.is_err(), "something still runs in the background");
+        assert!(hub.hand_over(&id, false).await.is_err(), "something still runs in the background");
         assert!(live.lock().await.proc.is_some() && !live.lock().await.thread.terminal);
         live.lock().await.background.clear();
-        assert_eq!(hub.hand_over(&id).await?.len(), 2);
+        assert_eq!(hub.hand_over(&id, false).await?.len(), 2);
         assert!(live.lock().await.proc.is_none());
         Ok(())
     }
@@ -423,7 +437,7 @@ mod tests {
         live.thread.session = Some("one".into());
         let live = Arc::new(Mutex::new(live));
         hub.list_live(&id, &live)?;
-        let given = async || -> Result<String> { Ok(hub.hand_over(&id).await?[0].command.replace(['\'', '\\'], "")) };
+        let given = async || -> Result<String> { Ok(hub.hand_over(&id, false).await?[0].command.replace(['\'', '\\'], "")) };
         assert!(given().await?.contains("--permission-mode acceptEdits"));
         // The agent went to plan mode by itself. Also the second time.
         live.lock().await.thread.mode_now = Some("plan".into());
@@ -453,10 +467,10 @@ mod tests {
         hub.on_system(&mut held, &json!({ "subtype": "task_started", "is_backgrounded": true, "task_id": "server" }));
         assert!(held.thread.background, "the window can offer to stop it");
         drop(held);
-        assert!(hub.hand_over(&id).await.is_err());
+        assert!(hub.hand_over(&id, false).await.is_err());
         hub.stop(&id, false, None, None).await?;
         assert!(!live.lock().await.thread.background && live.lock().await.proc.is_none());
-        assert_eq!(hub.hand_over(&id).await?.len(), 2);
+        assert_eq!(hub.hand_over(&id, false).await?.len(), 2);
         Ok(())
     }
 }

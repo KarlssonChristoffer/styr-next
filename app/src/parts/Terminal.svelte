@@ -1,19 +1,32 @@
 <!-- How to go on with a thread in a terminal. Styr gives the command and never runs it. -->
 <script lang="ts">
   import { onMount } from "svelte";
-  import { styr } from "../lib/styr.svelte";
+  import { Rejected, styr } from "../lib/styr.svelte";
 
   let { thread, onclose }: { thread: string; onclose: () => void } = $props();
 
   let commands = $state<{ shell: string; command: string }[]>([]);
   let problem = $state("");
   let said = $state("");
+  let unchecked = $state(false);
+  let old = false;
   // Asked for once, as it opens, and not again each time the thread changes: the server lets go of the conversation then.
   onMount(() => {
-    let old = false;
-    styr.terminal(thread).then((t) => old || (commands = t.commands), (e: Error) => old || (problem = e.message));
+    void ask();
     return () => (old = true);
   });
+
+  async function ask(closed = false) {
+    problem = "";
+    try {
+      const t = await styr.terminal(thread, closed);
+      if (!old) commands = t.commands;
+    } catch (e) {
+      if (old) return;
+      problem = (e as Error).message;
+      unchecked = e instanceof Rejected && e.unchecked === "agent";
+    }
+  }
 
   async function copy({ shell, command }: { shell: string; command: string }) {
     try {
@@ -30,6 +43,12 @@
 <section aria-label="Continue in a terminal" onkeydown={(e) => e.key === "Escape" && (e.preventDefault(), e.stopPropagation(), onclose())}>
   {#if problem}
     <p role="alert">{problem}</p>
+    {#if unchecked}
+      <div class="command">
+        <button class="btn" onclick={() => ask()} {@attach focus}>Try again</button>
+        <button class="btn quiet" onclick={() => ask(true)}>It has ended, show the command</button>
+      </div>
+    {/if}
   {:else if !commands.length}
     <p role="status">Waiting for the agent here to end…</p>
   {:else}
