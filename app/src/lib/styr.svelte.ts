@@ -497,7 +497,7 @@ class Styr {
           return false;
         }
         endCreation(true);
-        this.say("You already took this message back. Send it again to start a new thread.");
+        this.say("You already took this message back. If its delivery was uncertain, the agent may have read it, so check its thread first. Send it again to start a new thread.");
         return false;
       }
       const generation = this.#generation;

@@ -299,6 +299,7 @@ test("a first message that was sent again and then taken back is not left unconf
   const w = await boot();
   expect(await w.submit()).toBe(false);
   expect(w.styr.toast?.text).toContain("already took this message back");
+  expect(w.styr.toast?.text).toContain("may have read it");
   expect(w.styr.current).toBeNull();
   expect(w.drafts.new).toBe("first");
   expect(w.pictures.new).toEqual([gif]);
@@ -306,6 +307,30 @@ test("a first message that was sent again and then taken back is not left unconf
   // The next try is the user's own, and starts over.
   expect(await w.submit()).toBe(true);
   expect(ids()[2]).not.toBe(ids()[0]);
+});
+
+test.each([false, true])("a first message sent again opens its thread, unless that one was taken back and others are left (%s)", async (back) => {
+  answer = "lost";
+  await (await boot()).submit();
+  answer = "ok";
+  const again = crypto.randomUUID();
+  const row = { kind: "user", id: 9, status: "read", ...(back ? { uuid: "other", text: "other", images: [] } : { uuid: again, text: "first", images: [1] }) };
+  const server = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    const asked = new URL(String(url), "http://localhost").searchParams.get("uuid");
+    if (asked) return Response.json(asked === again ? { withdrawn: back } : { withdrawn: false, replacement: again });
+    if (init?.method !== "POST" && String(url).endsWith("/thread-0")) return Response.json({ rev: 1, items: [row] });
+    return server(url, init);
+  });
+  const w = await boot();
+  expect(await w.submit()).toBe(!back);
+  expect(w.styr.current).toBe(back ? null : "thread-0");
+  if (back) {
+    expect(w.styr.toast?.text).toContain("may include it");
+    expect(w.drafts.new).toBe("first");
+  }
+  expect(new Set(ids()).size).toBe(1);
+  expect(threads.size).toBe(1);
 });
 
 test("a receipt that cannot be read for the message sent again settles nothing", async () => {
