@@ -2,7 +2,7 @@ import { forgetSaved, remember, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread } from "./types";
-import { drafts, keep } from "./drafts.svelte";
+import { drafts, keep, recoveredFirst } from "./drafts.svelte";
 import { byNeed, shelf, wants } from "./words";
 
 export interface Picture {
@@ -61,6 +61,7 @@ class Styr {
       return;
     }
     this.#connect(200);
+    if (recoveredFirst) this.say("Utkastet är tillbaka. Kontrollera om tråden redan skapades innan du skickar igen.");
     addEventListener("focus", () => this.#seen());
   }
 
@@ -252,6 +253,7 @@ class Styr {
 
   async create(cwd: string, text: string, images: Picture[], model: string | null, mode: string | null): Promise<boolean> {
     try {
+      localStorage.setItem("creating", text);
       const { id } = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, uuid: crypto.randomUUID() });
       await this.#read(id);
       this.held = null;
@@ -265,6 +267,8 @@ class Styr {
     } catch (e) {
       this.say((e as Error).message);
       return false;
+    } finally {
+      localStorage.removeItem("creating");
     }
   }
 

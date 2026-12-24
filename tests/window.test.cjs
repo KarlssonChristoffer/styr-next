@@ -21,6 +21,12 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  if(url.origin!=="http://127.0.0.1:1430")return route.abort();
  return route.fulfill({path:path.join("app/dist",url.pathname==="/"?"index.html":url.pathname)});
  });
+ await page.addInitScript(() => {
+   if (!sessionStorage.probed) {
+     localStorage.setItem("creating", "Avbrutet");
+     sessionStorage.probed = "yes";
+   }
+ });
  await page.goto("http://127.0.0.1:1430/#port=1430&token=fixture");
  await page.getByText("välj mapp",{exact:true}).first().click();
  await page.getByText("Mapp via SSH",{exact:true}).first().click();
@@ -31,6 +37,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await input.fill("ssh://example.invalid/tmp/test");
  await ok.click();
  const box=page.locator("textarea").first();
+ assert.equal(await box.inputValue(), "Avbrutet");
  await box.fill("Första");
  const sent=page.waitForRequest("**/api/threads");
  await box.press("Enter");

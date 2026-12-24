@@ -13,3 +13,11 @@ export function keep(id: string, text: string) {
     localStorage.removeItem(PREFIX + id);
   }
 }
+
+// A window can close before POST /threads has answered. Never replay a possibly accepted request.
+const interrupted = localStorage.getItem("creating");
+if (interrupted) {
+  keep("new", [interrupted, drafts.new].filter(Boolean).join("\n"));
+  localStorage.removeItem("creating");
+}
+export const recoveredFirst = Boolean(interrupted);

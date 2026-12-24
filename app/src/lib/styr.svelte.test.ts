@@ -63,3 +63,21 @@ test("an unacknowledged text survives window reload with its original id and is 
   vi.resetModules();
   expect((await import("./styr.svelte")).styr.outbox.reload).toBeUndefined();
 });
+
+test("the first text remains recoverable until thread creation is confirmed", async () => {
+  const values = new Map<string,string>();
+  vi.stubGlobal("localStorage", {
+    setItem(key: string, value: string) { values.set(key, value); },
+    removeItem(key: string) { values.delete(key); },
+    getItem(key: string) { return values.get(key) ?? null; },
+  });
+  let resolve!: (response: Response) => void;
+  const reply = new Promise<Response>((done) => { resolve = done; });
+  vi.stubGlobal("fetch", () => reply);
+  const started = styr.create("/tmp/example", "första", [], null, null);
+  const pending = values.get("creating");
+  resolve(new Response(JSON.stringify({ id: "created", items: [] })));
+  await started;
+  expect(pending).toBe("första");
+  expect(values.has("creating")).toBe(false);
+});
