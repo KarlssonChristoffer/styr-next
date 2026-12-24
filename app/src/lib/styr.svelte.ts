@@ -31,7 +31,7 @@ function withdrawalSnapshot(talk: Talk): Item[] {
   for (const item of talk.items) {
     if (!Number.isSafeInteger(item?.id) || typeof item.kind !== "string" || !item.kind) throw new Error(error);
     if (item.kind !== "user") continue;
-    if (typeof item.uuid !== "string" || !item.uuid || typeof item.status !== "string" || !item.status) throw new Error(error);
+    if (typeof item.uuid !== "string" || !item.uuid || /\s/.test(item.uuid) || typeof item.status !== "string" || !item.status) throw new Error(error);
   }
   return [...talk.items];
 }

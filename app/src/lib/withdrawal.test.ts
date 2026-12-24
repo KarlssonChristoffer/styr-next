@@ -334,6 +334,8 @@ test("a contiguous drop on the retry still gets a fresh snapshot", async () => {
 test.each([
   { rev: -1, items: [] },
   { rev: 5, items: [{ ...queued, uuid: undefined }] },
+  { rev: 5, items: [{ ...queued, uuid: " \t " }] },
+  { rev: 5, items: [{ ...queued, uuid: " 0a55f465-4d81-46f2-b52f-411808e1f44a" }] },
   { rev: 5, items: null },
 ])("invalid history cannot settle a withdrawal ($rev, $items)", async history => {
   const { d, styr, reads, receipt } = await secondWindow();
