@@ -1,19 +1,20 @@
 //! Runs the threads. One lock per thread: everything that changes a thread happens under it, is saved, and goes to the
 //! window as a numbered message, so a window that missed one notices and reads the thread again.
-use crate::claude::{self, Answer, Out, Proc, Stage, Start};
+use crate::claude::{self, Answer, Out, Proc, Stage, Start, Why};
 use crate::copy::{self, Copying};
 use crate::identity;
 use crate::model::{Activity, Body, Image, Item, State, Thread, clip, clip_str, last_question, now, title_of};
+use crate::repository::own_pull_request;
 use crate::store::Store;
 use crate::trust;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
 use std::time::Duration;
-use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, oneshot, watch};
 
 const FOLLOW_CHECKS: i64 = 6 * 60 * 60 * 1000;
 /// An engine nobody has used for this long is stopped; the next message starts it again.
@@ -26,12 +27,18 @@ const REFUSED: &str = "The user said no to this. Do not try it another way; ask 
 const UNCONFIRMED: &str = "Styr could not confirm delivery of your answer.";
 /// Kinds of pictures that go both ways.
 pub const PICTURES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const LONG_NAME: usize = 4096;
 const LONG_TEXT: usize = 20_000;
 const LONG_OUTPUT: usize = 12_000;
 /// Finished messages still remembered while the engine is not known to have read a reply sent before them.
 const FINISHED_KEPT: usize = 32;
 /// Tool IDs remembered because a turn ended before their result. Far more than one engine leaves behind.
 const OWED_KEPT: usize = 4096;
+/// Rows of one thread that may wait for a disk that refuses them, and their bytes. Beyond either the agent is stopped.
+const WAITING_ROWS: usize = 1000;
+const WAITING_BYTES: usize = 32 * 1024 * 1024;
+/// How many of them an ordinary save of the thread finds refused before it leaves the rest for `save_again`.
+const REFUSED_IN_PASSING: usize = 4;
 
 /// The latest reply under one request ID, from the user or from Styr itself. Only the engine knows when it has read it.
 struct Reply {
@@ -95,6 +102,16 @@ impl Owed {
     }
 }
 
+/// A row SQLite refused, as the windows have it. It is saved in its right place as soon as SQLite takes it again.
+struct Waiting {
+    item: Item,
+    /// Not on disk at all. Otherwise the disk has an older one.
+    new: bool,
+    /// Tells of an answer that may be unread. The thread keeps its marker on disk until this is saved.
+    warning: bool,
+    bytes: usize,
+}
+
 /// One thread while the server runs.
 pub struct Live {
     pub thread: Thread,
@@ -106,7 +123,7 @@ pub struct Live {
     copy_job: Option<Arc<crate::copy_job::CopyJob>>,
     /// Which start of the engine this is; what an older one still says is ignored.
     run: u64,
-    /// Items still changing. Newer here than on disk.
+    /// Items still changing. Newer here than on disk and in `waiting`.
     open: HashMap<i64, Item>,
     /// The text now being written, and when it was last saved.
     writing: Option<(i64, i64)>,
@@ -135,15 +152,16 @@ pub struct Live {
     finished: VecDeque<String>,
     /// Messages the engine has not finished with, by uuid.
     sent: HashMap<String, i64>,
-    /// Messages the agent has read while the disk still says otherwise. They stay in `open` until that is saved: a restart
-    /// would offer them again, and the agent would do the same work twice.
-    unsaved: HashSet<i64>,
-    /// The last save of `thread` failed, so the disk has an older one. `save_read` tries again.
+    /// Every row whose last save was refused, by its number. See `save_waiting`.
+    waiting: BTreeMap<i64, Waiting>,
+    /// The last save of `thread` failed, so the disk has an older one. `save_again` tries again.
     thread_unsaved: bool,
-    /// A warning about an unread answer that SQLite refused. The thread keeps its marker on disk until this is saved.
-    warning: Option<Item>,
     /// Do not forward these to a replacement engine. Only withdraw can delete them.
     withdrawn: HashSet<String>,
+    /// Messages that a stop gives back although the engine may already have begun with them. Then that turn is stopped too.
+    halted: HashSet<String>,
+    /// Messages for the next engine, since this one had to be ended before it read them. A stop empties this.
+    next: VecDeque<String>,
     background: HashSet<String>,
     turn: Option<i64>,
     /// An engine turn outlives individual command completions until its result arrives.
@@ -169,6 +187,8 @@ pub struct Live {
     certain: bool,
     /// Uncertain messages sent again with a yes, by uuid, until they are read. An earlier one may have been read, so they are never just unread.
     repeats: HashSet<String>,
+    /// How much the engine has said since `unfinished` was last measured.
+    heard: usize,
     /// Last sign of use, for `IDLE_STOP`.
     used: i64,
     /// Started ahead of its first message. Nobody sees it and nothing is saved until then.
@@ -195,6 +215,48 @@ impl Live {
             let Body::Ask { request, status, .. } = &self.open.get(&id)?.body else { return None };
             (request == decision && status == "open").then(|| (engine_id.clone(), id))
         })
+    }
+
+    /// Remembers a row that SQLite refused.
+    fn wait(&mut self, item: Item, new: bool, warning: bool) {
+        let bytes = serde_json::to_string(&item).map_or(0, |data| data.len());
+        self.waiting.insert(item.id, Waiting { item, new, warning, bytes });
+    }
+
+    fn too_much_waits(&self) -> bool {
+        self.waiting.len() >= WAITING_ROWS || self.waiting.values().map(|row| row.bytes).sum::<usize>() >= WAITING_BYTES
+    }
+
+    /// About how much memory everything the engine has not finished takes.
+    fn unfinished(&self) -> usize {
+        let rows = self.open.values().map(|item| item.body.size());
+        let names = self.tools.keys().chain(self.asks.keys()).chain(self.replies.keys()).chain(&self.background);
+        rows.chain(names.map(|name| name.len() + 200)).sum()
+    }
+
+    /// Whether there is room for one more line, this long. Measured seldom, since most of what is said is finished at once.
+    fn has_room(&mut self, line: usize) -> bool {
+        self.heard += line;
+        if self.heard <= UNFINISHED {
+            return true;
+        }
+        self.heard = 0;
+        self.unfinished() <= UNFINISHED
+    }
+
+    /// Messages to review that the disk does not know as such yet.
+    fn unsent_waiting(&self) -> usize {
+        let review = |row: &&Waiting| matches!(&row.item.body, Body::User { status, .. } if status == "failed" || status == "uncertain");
+        self.waiting.values().filter(review).count()
+    }
+
+    /// The engine closed its input. It may finish what it is doing, unless a message was still on its way to it: that one would
+    /// wait forever, so then the engine is ended, and `on_gone` gives the message back.
+    fn end_if_unheard(&self) {
+        let sending = |id| matches!(self.open.get(id).map(|item| &item.body), Some(Body::User { status, .. }) if status == "sending");
+        if let Some(proc) = self.proc.as_ref().filter(|_| self.sent.values().any(sending)) {
+            proc.kill();
+        }
     }
 
     // A read message may still await its completion event when the turn ends.
@@ -293,10 +355,11 @@ impl Live {
             after_reply: HashMap::new(),
             finished: VecDeque::new(),
             sent: HashMap::new(),
-            unsaved: HashSet::new(),
+            waiting: BTreeMap::new(),
             thread_unsaved: false,
-            warning: None,
             withdrawn: HashSet::new(),
+            halted: HashSet::new(),
+            next: VecDeque::new(),
             background: HashSet::new(),
             turn: None,
             engine_started: false,
@@ -312,6 +375,7 @@ impl Live {
             read_now: false,
             certain: false,
             repeats: HashSet::new(),
+            heard: 0,
             used: now(),
             spare: false,
         }
@@ -324,6 +388,14 @@ const SHARED_TOOL: &str = "The agent used the same ID for overlapping tool reque
                            relying on it.";
 const SHARED_TOOL_NOTE: &str = "The agent used the same ID for overlapping tool requests. Styr \
                                 cannot tell which result belongs to which command. Check what ran before continuing.";
+
+/// How much an agent may have unfinished at once: replies, tools and questions. Styr keeps all of it in memory.
+const UNFINISHED: usize = 16 * 1024 * 1024;
+const TOO_MUCH_UNFINISHED: &str = "The agent left more unfinished than Styr can keep in memory, so Styr stopped the agent.";
+/// How much news may wait for a window that does not read it.
+const NEWS: usize = 64 * 1024 * 1024;
+const UNSAVABLE: &str = "Styr cannot save this thread, so the agent was stopped. Check that the disk has free space and that Styr may write to \
+                         it.";
 
 const UNREADABLE: &str = "Styr cannot read the thread history. The thread is still here. Restore its history before continuing.";
 
@@ -349,6 +421,10 @@ pub struct Threads {
     /// Listed but never run or modified. Retry normal recovery on the next startup after repair.
     unreadable: HashMap<String, Thread>,
     tx: broadcast::Sender<String>,
+    /// How long each message is that some window has not read yet, oldest first.
+    unread: StdMutex<VecDeque<usize>>,
+    /// Counts the times that was too much. Every window then reads all of it again.
+    pub(crate) behind: watch::Sender<u64>,
     runs: AtomicU64,
     /// The thread started ahead, by id.
     spare: StdMutex<Option<String>>,
@@ -376,6 +452,8 @@ impl Threads {
     pub fn new(store: Store) -> Result<Arc<Self>> {
         let mut lives = HashMap::new();
         let mut unreadable = HashMap::new();
+        // Older servers saved more than this one does. If it fails, the next start tries again.
+        saved(store.tidy());
         let mut threads = store.threads()?;
         let mut interrupted = store.threads_with_open_questions()?;
         interrupted.extend(threads.iter().filter(|t| matches!(t.state, State::Working | State::NeedsYou)).map(|t| t.id.clone()));
@@ -430,6 +508,8 @@ impl Threads {
             closing: AtomicBool::new(false),
             unreadable,
             tx: broadcast::channel(4096).0,
+            unread: StdMutex::default(),
+            behind: watch::channel(0).0,
             runs: AtomicU64::new(0),
             spare: StdMutex::new(None),
             beginning: Mutex::new(()),
@@ -453,8 +533,18 @@ impl Threads {
     }
 
     fn say(&self, message: Value) {
+        let message = message.to_string();
+        let mut unread = held(&self.unread);
+        unread.push_back(message.len());
         // Nobody listening is fine: the window reads everything when it opens.
-        self.tx.send(message.to_string()).ok();
+        self.tx.send(message).ok();
+        while unread.len() > self.tx.len() {
+            unread.pop_front();
+        }
+        if unread.iter().sum::<usize>() > NEWS {
+            // The queue is let go of when the windows that hold it are.
+            self.behind.send_modify(|times| *times += 1);
+        }
     }
 
     fn say_in(&self, live: &mut Live, mut message: Value) {
@@ -509,45 +599,137 @@ impl Threads {
     pub async fn read(&self, id: &str) -> Result<(u64, Vec<Item>)> {
         let live = self.get(id)?;
         let live = live.lock().await;
-        let mut items = self.store.items(id)?;
+        Ok((live.rev, self.items(&live)?))
+    }
+
+    /// What was said in a thread, as the windows have been told it. The disk can have less.
+    fn items(&self, live: &Live) -> Result<Vec<Item>> {
+        let mut items = self.store.items(&live.thread.id)?;
+        let newest = |id: &i64| live.open.get(id).or_else(|| live.waiting.get(id).map(|row| &row.item));
         for item in &mut items {
-            if let Some(newer) = live.open.get(&item.id) {
+            if let Some(newer) = newest(&item.id) {
                 *item = newer.clone();
+                continue;
+            }
+            // Nothing changes it any more. Its end was never saved, since the server ended while SQLite still refused it.
+            match &mut item.body {
+                Body::Text { done, .. } => *done = true,
+                Body::Tool { status, inside, .. } if status == "running" => {
+                    *status = "stopped".into();
+                    *inside = None;
+                }
+                _ => {}
             }
         }
-        Ok((live.rev, items))
+        let shown = |id: &&i64| live.waiting[*id].new && !shown_when_saved(&live.waiting[*id].item);
+        let new: Vec<_> = live.waiting.keys().filter(shown).filter(|id| items.binary_search_by_key(*id, |i| i.id).is_err()).collect();
+        if !new.is_empty() {
+            items.extend(new.into_iter().filter_map(newest).cloned());
+            items.sort_by_key(|item| item.id);
+        }
+        Ok(items)
+    }
+
+    /// How many messages the user has to review.
+    fn unsent(&self, live: &Live) -> usize {
+        self.store.unsent(&live.thread.id).map_or(live.thread.unsent, |saved| saved + live.unsent_waiting())
     }
 
     /// Every save of a listed thread goes through here, so a failed one is remembered and the next takes all that is newer too.
+    /// The rows that wait are saved first, so that a disk that works again has all of the thread.
     fn save_thread(&self, live: &mut Live) -> Result<()> {
-        if let Some(mut item) = live.warning.take() {
-            match self.store.add_item(&live.thread.id, &mut item) {
-                Ok(()) => {
-                    // The window has it without a number.
-                    self.say_in(live, json!({ "t": "drop", "id": 0 }));
-                    self.announce(live, &item);
-                }
-                Err(e) => {
-                    saved(Err(e));
-                    live.warning = Some(item);
-                }
-            }
-        }
-        let result = if live.warning.is_some() {
+        self.save_waiting(live, REFUSED_IN_PASSING);
+        self.save_only_thread(live)
+    }
+
+    fn save_only_thread(&self, live: &mut Live) -> Result<()> {
+        let result = if live.waiting.values().any(|row| row.warning) {
             self.store.save_thread(&Thread { answer_unconfirmed: true, ..live.thread.clone() })
         } else {
             self.store.save_thread(&live.thread)
         };
-        live.thread_unsaved = result.is_err() || live.warning.is_some();
+        live.thread_unsaved = result.is_err();
         result
+    }
+
+    /// Tries once more to save what SQLite refused, oldest first and as it is now. Each row has had its number all along, so it is
+    /// never there twice or in the wrong place, and one that is refused on its own does not hold up the others. When the disk
+    /// refuses everything, one attempt is enough. Otherwise it gives up after `refusals`.
+    fn save_waiting(&self, live: &mut Live, refusals: usize) {
+        let mut refused = 0;
+        for id in live.waiting.keys().copied().collect::<Vec<_>>() {
+            let Some(row) = live.waiting.remove(&id) else { continue };
+            let item = live.open.get(&id).cloned().unwrap_or(row.item);
+            let Err(e) = self.save_row(live, &item, row.new, row.warning) else {
+                if row.new && shown_when_saved(&item) {
+                    if live.last > id {
+                        // The windows would put it last. Without a number they notice that they missed something, and read again.
+                        live.rev += 1;
+                    }
+                    self.announce(live, &item);
+                }
+                continue;
+            };
+            live.wait(item, row.new, row.warning);
+            let only_this = Store::refused_only_this(&e);
+            refused += 1;
+            if refused == 1 {
+                saved(Err(e));
+            }
+            if !only_this || refused == refusals {
+                return;
+            }
+        }
+    }
+
+    fn save_row(&self, live: &Live, item: &Item, new: bool, warning: bool) -> Result<()> {
+        match (new, warning) {
+            (_, true) => self.store.save_warning(&live.thread.id, item, !live.waiting.values().any(|row| row.warning)),
+            (true, false) => self.store.save_numbered(&live.thread.id, item),
+            (false, false) => self.store.save_item(item),
+        }
+    }
+
+    /// Tries again when anything about the thread could not be saved: when the agent is done with a message, when a turn ends, about
+    /// once a minute and at an orderly shutdown. The windows know it all already.
+    fn save_again(&self, live: &mut Live) {
+        if !live.spare && (live.thread_unsaved || !live.waiting.is_empty()) {
+            self.save_waiting(live, usize::MAX);
+            saved(self.save_only_thread(live));
+        }
+    }
+
+    /// Saves what has become of a row, or remembers it until SQLite takes it.
+    fn keep(&self, live: &mut Live, item: &Item) {
+        let (new, warning) = live.waiting.remove(&item.id).map_or((false, false), |row| (row.new, row.warning));
+        if let Err(e) = self.save_row(live, item, new, warning) {
+            saved(Err(e));
+            live.wait(item.clone(), new, warning);
+        }
+    }
+
+    /// Nothing more is taken in for a thread that has more waiting than Styr can keep in memory.
+    fn can_save(&self, live: &mut Live) -> Result<()> {
+        if live.too_much_waits() {
+            self.save_again(live);
+        }
+        if live.too_much_waits() {
+            bail!("Styr cannot save this thread, so nothing was sent. Check that the disk has free space, then try again.");
+        }
+        Ok(())
     }
 
     /// Tells that an answer may not have been read. Until that is on disk, a restart must still be able to tell it.
     fn warn(&self, live: &mut Live, text: &str) {
-        let item = self.add(live, Body::Note { text: text.into() });
-        if item.id == 0 {
-            live.warning = Some(item);
+        let item = Item { id: self.store.number(), ts: now(), body: Body::Note { text: text.into() } };
+        if let Err(e) = self.save_row(live, &item, true, true) {
+            saved(Err(e));
+            live.wait(item.clone(), true, true);
         }
+        // From here on the warning stands for it, and is told once.
+        live.unconfirmed = 0;
+        live.thread.answer_unconfirmed = false;
+        self.announce(live, &item);
     }
 
     fn changed(&self, live: &mut Live) {
@@ -559,54 +741,30 @@ impl Threads {
         self.say_in(live, json!({ "t": "thread", "data": thread }));
     }
 
-    /// True when it was saved. The windows hear about it either way.
-    fn put(&self, live: &mut Live, item: &Item) -> bool {
-        let result = self.store.save_item(item);
-        let kept = result.is_ok();
-        saved(result);
-        if kept {
-            live.unsaved.remove(&item.id);
-        } else if matches!(&item.body, Body::User { status, .. } if status == "read") {
-            live.unsaved.insert(item.id);
-        }
+    /// Saves what has become of a row and tells the windows.
+    fn put(&self, live: &mut Live, item: &Item) {
+        self.keep(live, item);
         self.say_in(live, json!({ "t": "item", "item": item }));
-        kept
     }
 
-    /// Tries again to save what the agent has read, and the thread if its last save failed. The windows know already.
-    fn save_read(&self, live: &mut Live) {
-        for id in live.unsaved.iter().copied().collect::<Vec<_>>() {
-            if let Some(item) = live.open.get(&id) {
-                if let Err(e) = self.store.save_item(item) {
-                    saved(Err(e));
-                    continue;
-                }
-                if !live.sent.values().any(|sent| *sent == id) {
-                    live.open.remove(&id);
-                }
-            }
-            live.unsaved.remove(&id);
-        }
-        if live.thread_unsaved {
-            saved(self.save_thread(live));
-        }
-    }
-
-    /// The end of a turn is shown only when it was saved: without a number it is nowhere on disk. The thread itself still
-    /// tells how the turn ended.
+    /// Adds a row last in the thread. It has its own number also when SQLite refuses it, so nothing is taken for something else.
     fn add(&self, live: &mut Live, body: Body) -> Item {
         let mut item = Item { id: 0, ts: now(), body };
         let result = self.store.add_item(&live.thread.id, &mut item);
         let kept = result.is_ok();
         saved(result);
-        if kept || !matches!(item.body, Body::Turn { .. }) {
+        if !kept {
+            item.id = self.store.number();
+            live.wait(item.clone(), true, false);
+        }
+        if kept || !shown_when_saved(&item) {
             self.announce(live, &item);
         }
         item
     }
 
     fn announce(&self, live: &mut Live, item: &Item) {
-        live.last = item.id;
+        live.last = live.last.max(item.id);
         self.say_in(live, json!({ "t": "item", "item": item }));
     }
 
@@ -621,22 +779,23 @@ impl Threads {
                 return item;
             }
         };
-        live.unsaved.remove(&item.id);
+        live.waiting.remove(&item.id);
         // Told only now, when both are true on disk.
         self.say_in(live, json!({ "t": "drop", "id": item.id }));
         self.announce(live, &moved);
         moved
     }
 
-    /// Changes an open item, saves it and shows it. It stays open only while `keep`, except a decision that could not be
-    /// saved: it is read from here instead of from disk, and saved again when a turn ends.
-    fn edit(&self, live: &mut Live, id: i64, keep: bool, change: impl FnOnce(&mut Body)) {
-        let Some(mut item) = live.open.remove(&id) else { return };
+    /// Changes an open item, saves it and shows it. It stays open only while `keep`. Otherwise it is given back as it became.
+    fn edit(&self, live: &mut Live, id: i64, keep: bool, change: impl FnOnce(&mut Body)) -> Option<Item> {
+        let mut item = live.open.remove(&id)?;
         change(&mut item.body);
-        let kept = self.put(live, &item);
-        if keep || !kept && matches!(item.body, Body::Ask { .. }) {
+        self.put(live, &item);
+        if keep {
             live.open.insert(id, item);
+            return None;
         }
+        Some(item)
     }
 
     fn doing(&self, live: &mut Live, phase: &str, tool: Option<Value>) {
@@ -848,6 +1007,7 @@ impl Threads {
             // Its start was cut off. Finding the copy again can take a while, and only a message is worth that.
             return Ok(());
         }
+        self.can_save(&mut live)?;
         self.ensure(&mut live).await
     }
 
@@ -891,10 +1051,18 @@ impl Threads {
                     return;
                 }
                 match out {
-                    Out::Line(line) => hub.on_line(&mut live, &line),
-                    Out::Gone(code, said, certain) => {
+                    Out::Line(line, length) => {
+                        hub.on_line(&mut live, &line);
+                        // It may have ended the engine itself.
+                        if live.run == run && !live.has_room(length) {
+                            hub.too_much(&mut live, TOO_MUCH_UNFINISHED);
+                        }
+                    }
+                    Out::TooMuch(why) => hub.too_much(&mut live, why),
+                    Out::Deaf => live.end_if_unheard(),
+                    Out::Gone(code, why, certain) => {
                         live.certain = certain;
-                        hub.on_gone(&mut live, code, &said);
+                        hub.on_gone(&mut live, code, why);
                     }
                 }
             })
@@ -965,6 +1133,7 @@ impl Threads {
         let live = self.get(id)?;
         let mut live = live.lock().await;
         self.still_open()?;
+        self.can_save(&mut live)?;
         let mut item = sending(uuid, text);
         if !self.store.take_message(&live.thread.id, &mut item, &images)? {
             return Ok(());
@@ -997,7 +1166,7 @@ impl Threads {
             self.edit(live, item_id, false, |b| set_status(b, status));
             self.add(live, Body::Turn { ms: 0, result: "failed".into(), error: Some(format!("{e:#}")) });
             live.thread.error = Some(clip_str(&format!("{e:#}"), 300));
-            live.thread.unsent = self.store.unsent(&live.thread.id)?;
+            live.thread.unsent = self.unsent(live);
             live.thread.state = State::Failed;
             live.thread.activity = None;
             self.changed(live);
@@ -1040,9 +1209,10 @@ impl Threads {
                 bail!("The agent is not responding. Try again.");
             }
         }
-        let (item, _) = self.recoverable(id, uuid)?;
-        let remaining = self.store.unsent(id)?.saturating_sub(1);
+        let (item, _) = self.recoverable(&live, uuid)?;
+        let remaining = self.unsent(&live).saturating_sub(1);
         self.store.withdraw_message(id, uuid, item).context("Styr could not take back the message.")?;
+        live.waiting.remove(&item);
         live.left.retain(|pending| pending.id != item);
         self.say_in(&mut live, json!({ "t": "drop", "id": item }));
         live.thread.unsent = remaining;
@@ -1057,16 +1227,21 @@ impl Threads {
 
     pub async fn retry(self: &Arc<Self>, id: &str, uuid: &str, confirm_uncertain: bool) -> Result<()> {
         let live = self.get(id)?;
-        let mut live = live.lock().await;
+        self.retry_in(&mut *live.lock().await, uuid, confirm_uncertain).await
+    }
+
+    async fn retry_in(self: &Arc<Self>, live: &mut Live, uuid: &str, confirm_uncertain: bool) -> Result<()> {
+        let id = live.thread.id.clone();
         self.still_open()?;
-        let (item, body) = self.recoverable(id, uuid)?;
+        self.can_save(live)?;
+        let (item, body) = self.recoverable(live, uuid)?;
         let Body::User { text, images, status, .. } = body else { bail!("Message not found.") };
         if status == "uncertain" && !confirm_uncertain {
             bail!("Delivery uncertain. Check the work before confirming a retry. The agent may already have read this message.");
         }
         if live.thread.copy {
             // Reject before replacing the original message and its receipt.
-            copy::is_own(&live.thread.cwd, &copy::name(id), live.copy_project()?)?;
+            copy::is_own(&live.thread.cwd, &copy::name(&id), live.copy_project()?)?;
         }
         let mut pictures = vec![];
         for &image in &images {
@@ -1076,17 +1251,19 @@ impl Threads {
         let next = uuid::Uuid::new_v4().to_string();
         let body = Body::User { uuid: next.clone(), text: text.clone(), images, status: "sending".into() };
         let mut replacement = Item { id: 0, ts: now(), body };
-        live.thread.unsent = self.store.retry_message(id, item, uuid, &mut replacement)?;
+        let unsent = self.store.retry_message(&id, item, uuid, &mut replacement)?;
+        live.waiting.remove(&item);
+        live.thread.unsent = unsent + live.unsent_waiting();
         if status == "uncertain" {
             live.repeats.insert(next.clone());
         }
         live.left.retain(|pending| pending.id != item);
-        self.say_in(&mut live, json!({ "t": "drop", "id": item }));
-        self.deliver(&mut live, &next, &text, &pictures, replacement).await
+        self.say_in(live, json!({ "t": "drop", "id": item }));
+        self.deliver(live, &next, &text, &pictures, replacement).await
     }
 
-    fn recoverable(&self, thread: &str, uuid: &str) -> Result<(i64, Body)> {
-        for item in self.store.items(thread)? {
+    fn recoverable(&self, live: &Live, uuid: &str) -> Result<(i64, Body)> {
+        for item in self.items(live)? {
             let Body::User { uuid: u, status, .. } = &item.body else { continue };
             if u == uuid {
                 match status.as_str() {
@@ -1096,7 +1273,7 @@ impl Threads {
                 }
             }
         }
-        if self.store.resolution(thread, uuid)?.1.is_some() {
+        if self.store.resolution(&live.thread.id, uuid)?.1.is_some() {
             bail!("This message was retried. Check its current status in the thread.");
         }
         bail!("Message not found.")
@@ -1111,12 +1288,16 @@ impl Threads {
         if decisions.is_some_and(|seen| seen != live.asks.values().copied().collect()) {
             bail!("The agent's questions have changed. Check what it waits for before you interrupt.");
         }
+        if !read {
+            // An engine was just replaced to read these, and has not got them yet.
+            live.next.retain(|uuid| Some(uuid.as_str()) == one);
+        }
         if live.turn.is_none() && !live.asks.is_empty() {
             if live.asks.values().any(|item| live.answering.contains_key(item)) {
                 // An answer is stuck on its way and could still arrive after a no. Ending the engine takes a moment, in which
                 // it could read again.
                 live.stopping = true;
-                self.stop_engine(&mut live);
+                self.stop_engine(&mut live, "stopped", None);
                 return Ok(());
             }
             // Something it left running asked. There is no turn to stop, only a question to say no to.
@@ -1125,19 +1306,20 @@ impl Threads {
             return Ok(());
         }
         if live.turn.is_none() || live.stopping {
+            // Already interrupted to read what waits, or about to begin with it. This stop came later, so it counts.
+            if !read && (live.turn.is_none() || std::mem::take(&mut live.read_now)) {
+                self.halt_waiting(&mut live, one);
+            }
             return Ok(());
         }
-        self.doing(&mut live, "stopping", None);
-        live.stopping = true;
-        live.stops += 1;
+        self.begin_stop(&mut live);
         live.read_now = read && !live.sent.is_empty();
         // The engine reads in order, so a yes still in line would run before it hears the stop.
         if live.take_back_answers() {
-            let waiting = self.replace_engine(&mut live);
-            tokio::spawn(self.clone().read_next(id.into(), waiting));
+            self.replace_engine(&mut live);
+            tokio::spawn(self.clone().read_next(id.into()));
             return Ok(());
         }
-        let (run, stop) = (live.run, live.stops);
         for (uuid, item) in &live.sent {
             let waits = !matches!(live.open.get(item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
             if waits && !read && Some(uuid.as_str()) != one {
@@ -1147,47 +1329,82 @@ impl Threads {
         if let Some(proc) = &live.proc {
             proc.send(claude::control("stop", json!({ "subtype": "interrupt" })));
         }
-        let hub = self.clone();
-        let id = id.to_string();
+        Ok(())
+    }
+
+    /// The turn is to end, by itself or else with its engine.
+    fn begin_stop(self: &Arc<Self>, live: &mut Live) {
+        self.doing(live, "stopping", None);
+        live.stopping = true;
+        live.stops += 1;
+        let stop = live.stops;
+        self.replace_unless_done(live, move |live| live.stopping && live.stops == stop);
+    }
+
+    /// Gives back every message the engine has not read, except `one`. It may just have begun with the first of them, and then the
+    /// interrupt ends that turn. See `halted`.
+    fn halt_waiting(self: &Arc<Self>, live: &mut Live, one: Option<&str>) {
+        let read = |item: &i64| matches!(live.open.get(item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
+        let unread = live.sent.iter().filter(|(uuid, item)| !read(item) && Some(uuid.as_str()) != one);
+        let unread: Vec<String> = unread.map(|(uuid, _)| uuid.clone()).collect();
+        let Some(proc) = live.proc.as_ref().filter(|_| !unread.is_empty()) else { return };
+        for uuid in &unread {
+            cancel(live, uuid);
+        }
+        proc.send(claude::control("stop", json!({ "subtype": "interrupt" })));
+        live.halted.extend(unread);
+        self.replace_unless_done(live, |live| live.halted.iter().any(|uuid| live.sent.contains_key(uuid)));
+    }
+
+    /// Replaces the engine if it still has not stopped after a while.
+    fn replace_unless_done(self: &Arc<Self>, live: &Live, waits: impl Fn(&Live) -> bool + Send + 'static) {
+        let (hub, id, run) = (self.clone(), live.thread.id.clone(), live.run);
         tokio::spawn(async move {
             tokio::time::sleep(STOP_GRACE).await;
             let Ok(live) = hub.get(&id) else { return };
             let mut live = live.lock().await;
-            if live.run != run || live.stops != stop || !live.stopping {
+            if live.run != run || !waits(&live) {
                 return;
             }
             // It did not stop by itself.
-            let waiting = hub.replace_engine(&mut live);
+            hub.replace_engine(&mut live);
             drop(live);
-            hub.read_next(id, waiting).await;
+            hub.read_next(id).await;
         });
-        Ok(())
     }
 
-    /// Ends an engine that cannot be stopped, and its turn. Returns what the user wanted read, for the next engine.
-    fn replace_engine(self: &Arc<Self>, live: &mut Live) -> Vec<String> {
+    /// Ends an engine that cannot be stopped, and its turn. What the user wanted read is left in `next`.
+    fn replace_engine(self: &Arc<Self>, live: &mut Live) {
         let read = live.read_now;
         // Except what is being taken back. Chosen before the turn ends, which forgets that and lets `withdraw` finish.
         let kept = live.sent.iter().filter(|(uuid, _)| read && !live.withdrawn.contains(*uuid));
         let mut waiting: Vec<_> = kept.map(|(uuid, item)| (*item, uuid.clone())).collect();
         waiting.sort_unstable();
-        self.stop_engine(live);
-        waiting.into_iter().map(|(_, uuid)| uuid).collect()
+        live.next = waiting.into_iter().map(|(_, uuid)| uuid).collect();
+        self.stop_engine(live, "stopped", None);
     }
 
-    fn stop_engine(self: &Arc<Self>, live: &mut Live) {
+    fn stop_engine(self: &Arc<Self>, live: &mut Live, result: &str, error: Option<String>) {
         self.drop_engine(live);
-        // This stop discards the agent's exit event. Tell the user here if a local answer may still be in the pipe.
-        if live.unconfirmed > 0 && !live.thread.cwd.starts_with("ssh://") {
+        // One that is whole in the input of an ended engine will read as given, although nobody knows if it was read.
+        let on_its_way = live.asks.values().any(|item| live.answering.contains_key(item));
+        live.thread.answer_unconfirmed |= on_its_way;
+        // This stop discards the agent's exit event. Tell the user here if a local answer may still be in the pipe. Over SSH the
+        // end of the turn does.
+        if (on_its_way || live.unconfirmed > 0) && !live.thread.cwd.starts_with("ssh://") {
             self.warn(live, ANSWER_AT_CRASH);
         }
-        self.end_turn(live, "stopped", None);
+        self.end_turn(live, result, error);
     }
 
-    async fn read_next(self: Arc<Self>, id: String, waiting: Vec<String>) {
-        for uuid in waiting {
+    async fn read_next(self: Arc<Self>, id: String) {
+        let Ok(live) = self.get(&id) else { return };
+        loop {
+            // Under one lock, so a stop comes either before all of this message or after it.
+            let mut live = live.lock().await;
+            let Some(uuid) = live.next.pop_front() else { return };
             // Those it did read are not found, and stay as they are. So do those it may have read, until the user says yes.
-            self.again(&id, &uuid).await.ok();
+            self.retry_in(&mut live, &uuid, false).await.ok();
         }
     }
 
@@ -1217,6 +1434,7 @@ impl Threads {
         }
         live.run = 0;
         live.background.clear();
+        live.halted.clear();
     }
 
     /// Gives the engine the user's answer. It counts only when it is saved and has reached the engine. It is never sent twice.
@@ -1423,7 +1641,10 @@ impl Threads {
             if archived {
                 live.thread.unread = false;
                 live.thread.answer_unconfirmed = false;
-                live.warning = None;
+                live.next.clear();
+                for row in live.waiting.values_mut() {
+                    row.warning = false;
+                }
                 self.drop_engine(&mut live);
                 self.forget_asks(&mut live);
             }
@@ -1460,7 +1681,7 @@ impl Threads {
         let all: Vec<_> = held(&self.lives).values().cloned().collect();
         for live in all {
             let mut live = live.lock().await;
-            self.save_read(&mut live);
+            self.save_again(&mut live);
             if live.proc.is_some()
                 && live.turn.is_none()
                 && live.background.is_empty()
@@ -1504,17 +1725,31 @@ impl Threads {
                 // Leave the saved choice open for recovery. A late settle must not report success.
                 live.answering.clear();
             }
-            self.save_read(&mut live);
-            if let Some(item) = live.writing.and_then(|(id, _)| live.open.get(&id)) {
-                saved(self.store.save_item(item));
+            if let Some(item) = live.writing.and_then(|(id, _)| live.open.get(&id)).cloned() {
+                self.keep(&mut live, &item);
             }
+            self.save_again(&mut live);
         }
     }
 
     // ---- What the engine says ----
 
+    /// Ends an engine that says more than Styr can take in. Only its own thread hears of it.
+    fn too_much(self: &Arc<Self>, live: &mut Live, why: &str) {
+        if live.spare {
+            // Nobody has seen it. The first message starts another.
+            return self.drop_engine(live);
+        }
+        live.stopping = true;
+        self.stop_engine(live, "failed", Some(why.into()));
+    }
+
     fn on_line(self: &Arc<Self>, live: &mut Live, m: &Value) {
         live.used = now();
+        if live.proc.is_some() && self.can_save(live).is_err() {
+            // What more it says could be neither saved nor kept.
+            return self.too_much(live, UNSAVABLE);
+        }
         if let Some(helper) = m["parent_tool_use_id"].as_str() {
             return self.on_helper(live, helper, m);
         }
@@ -1532,7 +1767,8 @@ impl Threads {
                 self.say(json!({ "t": "engine", "data": about }));
             }
             "control_response" if m["response"]["subtype"] == "error" => {
-                let text = format!("Claude Code rejected a change: {}", m["response"]["error"].as_str().unwrap_or("unknown error"));
+                let why = m["response"]["error"].as_str().unwrap_or("unknown error");
+                let text = format!("Claude Code rejected a change: {}", clip_str(why, LONG_OUTPUT));
                 self.add(live, Body::Note { text });
             }
             "command_lifecycle" => self.on_message_state(live, m),
@@ -1553,6 +1789,7 @@ impl Threads {
                     let all: Vec<&str> = m["errors"].as_array()?.iter().filter_map(Value::as_str).collect();
                     (!all.is_empty()).then(|| all.join("\n"))
                 });
+                let error = error.map(|e| clip_str(&e, LONG_OUTPUT));
                 match (stopped, failed) {
                     (true, _) => self.end_turn(live, "stopped", None),
                     (_, true) => {
@@ -1565,7 +1802,7 @@ impl Threads {
         }
     }
 
-    fn on_message_state(&self, live: &mut Live, m: &Value) {
+    fn on_message_state(self: &Arc<Self>, live: &mut Live, m: &Value) {
         let Some(uuid) = m["command_uuid"].as_str() else { return };
         match m["state"].as_str() {
             Some("queued" | "started") => {
@@ -1582,7 +1819,9 @@ impl Threads {
         let Some(&item) = live.sent.get(uuid) else { return };
         let read = matches!(live.open.get(&item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
         match m["state"].as_str() {
-            Some("queued") if !read => self.edit(live, item, true, |b| set_status(b, "queued")),
+            Some("queued") if !read => {
+                self.edit(live, item, true, |b| set_status(b, "queued"));
+            }
             Some("started") if !read => {
                 live.engine_started = true;
                 live.repeats.remove(uuid);
@@ -1597,15 +1836,17 @@ impl Threads {
                     live.sent.insert(uuid.into(), read.id);
                     live.open.insert(read.id, read);
                 }
+                if live.halted.remove(uuid) && !live.stopping {
+                    self.begin_stop(live);
+                }
             }
             Some("completed" | "cancelled") => {
                 live.sent.remove(uuid);
                 live.withdrawn.remove(uuid);
+                live.halted.remove(uuid);
                 if read {
-                    self.save_read(live);
-                    if !live.unsaved.contains(&item) {
-                        live.open.remove(&item);
-                    }
+                    live.open.remove(&item);
+                    self.save_again(live);
                 } else if let Some(mut unread) = live.open.remove(&item) {
                     set_status(&mut unread.body, live.unread_status(uuid));
                     self.put(live, &unread);
@@ -1627,7 +1868,7 @@ impl Threads {
                             }
                         }
                     }
-                    live.thread.unsent = self.store.unsent(&live.thread.id).unwrap_or(live.thread.unsent);
+                    live.thread.unsent = self.unsent(live);
                     self.changed(live);
                 }
             }
@@ -1638,7 +1879,8 @@ impl Threads {
     fn on_system(&self, live: &mut Live, m: &Value) {
         match m["subtype"].as_str().unwrap_or("") {
             "init" => {
-                let text = |k: &str| m[k].as_str().map(String::from);
+                // They are kept and sent with the thread each time it changes, so nothing but a name will do.
+                let text = |k: &str| m[k].as_str().filter(|t| t.len() <= LONG_NAME).map(String::from);
                 live.thread.session = text("session_id").or(live.thread.session.take());
                 live.thread.model_now = text("model");
                 live.thread.mode_now = text("permissionMode");
@@ -1655,7 +1897,7 @@ impl Threads {
                 self.doing(live, "waiting", None);
             }
             "status" => {
-                if let Some(mode) = m["permissionMode"].as_str() {
+                if let Some(mode) = m["permissionMode"].as_str().filter(|t| t.len() <= LONG_NAME) {
                     live.thread.mode_now = Some(mode.into());
                     self.changed(live);
                 }
@@ -1670,7 +1912,7 @@ impl Threads {
             }
             "api_retry" => {
                 let try_again = json!({ "attempt": m["attempt"], "of": m["max_retries"], "status": m["error_status"] });
-                self.doing(live, "retrying", Some(try_again));
+                self.doing(live, "retrying", Some(clip(&try_again, 300)));
             }
             "task_started" if m["is_backgrounded"] == true => {
                 live.background.extend(m["task_id"].as_str().map(String::from));
@@ -1709,7 +1951,8 @@ impl Threads {
                     text.push_str(more);
                 }
                 if now() - last > 1000 {
-                    saved(self.store.save_item(item));
+                    let item = item.clone();
+                    self.keep(live, &item);
                     live.writing = Some((id, now()));
                 }
                 self.say_in(live, json!({ "t": "more", "id": id, "text": more }));
@@ -1790,7 +2033,7 @@ impl Threads {
         }
     }
 
-    fn on_results(&self, live: &mut Live, content: &Value) {
+    fn on_results(self: &Arc<Self>, live: &mut Live, content: &Value) {
         for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
             let Some(id) = block["tool_use_id"].as_str() else { continue };
             let said = match &block["content"] {
@@ -1845,7 +2088,7 @@ impl Threads {
                 }
             }
             if let Some(url) = opened_pull_request(live.open.get(&item).map(|i| &i.body), &said) {
-                live.thread.pr = Some(json!({ "url": url, "mine": true }));
+                self.adopt_pull_request(live, url);
             }
             let status = match (block["is_error"] == true, live.stopping) {
                 (true, true) => "stopped",
@@ -2003,7 +2246,7 @@ impl Threads {
             self.drop_engine(live);
         }
         self.finish_text(live);
-        self.save_read(live);
+        self.save_again(live);
         let waited = std::mem::take(&mut live.waited) + live.asked_at.take().map_or(0, |t| now() - t);
         live.engine_started = false;
         let ms = live.turn.take().map_or(0, |t| (now() - t - waited).max(0));
@@ -2028,10 +2271,10 @@ impl Threads {
         let repeats = live.repeats.clone();
         let open: Vec<i64> = live.open.keys().copied().collect();
         for id in open {
-            if engine && waiting.contains(&id) || live.unsaved.contains(&id) || live.asks.values().any(|a| *a == id) {
+            if engine && waiting.contains(&id) || live.asks.values().any(|a| *a == id) {
                 continue;
             }
-            self.edit(live, id, false, |b| {
+            let closed = self.edit(live, id, false, |b| {
                 if matches!(b, Body::User { uuid, status, .. }
                     if (unsure || repeats.contains(uuid)) && matches!(status.as_str(), "sending" | "queued"))
                 {
@@ -2040,7 +2283,7 @@ impl Threads {
                 close(b, if matches!(result, "stopped" | "interrupted") { "stopped" } else { "gone" });
             });
             if waiting.contains(&id) && id != live.first {
-                live.left.extend(self.store.items(&live.thread.id).unwrap_or_default().into_iter().find(|i| i.id == id));
+                live.left.extend(closed);
             }
         }
         if !engine {
@@ -2064,7 +2307,7 @@ impl Threads {
                 live.open.insert(moved.id, moved);
             }
         }
-        live.thread.unsent = self.store.unsent(&live.thread.id).unwrap_or(live.thread.unsent);
+        live.thread.unsent = self.unsent(live);
         live.thread.wants = wants(live);
         live.thread.question = last_question(&std::mem::take(&mut live.said)).filter(|_| result == "done");
         live.thread.asked = live.thread.question.is_some();
@@ -2085,7 +2328,7 @@ impl Threads {
         }
     }
 
-    fn on_gone(self: &Arc<Self>, live: &mut Live, code: Option<i32>, said: &str) {
+    fn on_gone(self: &Arc<Self>, live: &mut Live, code: Option<i32>, why: Why) {
         for item in live.asks.values() {
             if let Some(answer) = live.answering.get(item) {
                 answer.failure.get_or_init(|| "The agent ended. Styr could not confirm delivery of your answer.");
@@ -2100,7 +2343,8 @@ impl Threads {
         live.proc = None;
         live.run = 0;
         live.background.clear();
-        if said.contains("No conversation found") {
+        live.halted.clear();
+        if why == Why::Known(claude::NO_CONVERSATION) {
             // Its memory of the talk is gone from disk; the next message starts a fresh one.
             live.thread.session = None;
             let text = "Claude Code can no longer find this conversation. Your next message will start a new conversation without the history above.";
@@ -2112,18 +2356,13 @@ impl Threads {
         }
         if live.turn.is_some() || !live.sent.is_empty() || unheard {
             let stopped = live.stopping;
-            let why = if said.trim().is_empty() {
-                format!("exit code {}", code.map_or("unknown".into(), |c| c.to_string()))
-            } else {
-                said.trim().into()
-            };
             let error = (!stopped).then(|| {
                 let prefix = if live.certain && live.thread.cwd.starts_with("ssh://") {
                     "Claude Code did not start"
                 } else {
                     "Claude Code exited unexpectedly"
                 };
-                format!("{prefix}: {}", clip_str(&why, 800))
+                format!("{prefix}: {}", why.told(code))
             });
             self.end_turn(live, if stopped { "stopped" } else { "failed" }, error);
         } else {
@@ -2136,6 +2375,27 @@ impl Threads {
         }
     }
 
+    /// Follows a pull request a command said it opened, once the folder's remotes say that it is in the project. Any program can
+    /// print an address, and this one is shown as the thread's own and looked up without asking.
+    fn adopt_pull_request(self: &Arc<Self>, live: &Live, url: String) {
+        let (hub, id, cwd) = (self.clone(), live.thread.id.clone(), live.thread.cwd.clone());
+        tokio::spawn(async move {
+            if !hub.trusts(&cwd).unwrap_or(false) {
+                return;
+            }
+            let Some(remotes) = run(&cwd, "git", &["remote", "-v"]).await else { return };
+            let Some(url) = own_pull_request(&remotes, &url) else { return };
+            let Ok(live) = hub.get(&id) else { return };
+            let mut live = live.lock().await;
+            live.thread.pr = Some(json!({ "url": url, "mine": true }));
+            hub.changed(&mut live);
+            if live.turn.is_none() {
+                // The look after the turn came before this.
+                hub.look_at_git(&live);
+            }
+        });
+    }
+
     /// The branch and its pull request, read with `gh` after each turn, beside the thread. A pull request the agent opened
     /// itself is followed by its address: agents often work in a copy of the folder, on another branch than the folder's.
     fn look_at_git(self: &Arc<Self>, live: &Live) {
@@ -2146,14 +2406,22 @@ impl Threads {
                 return;
             }
             let Some(mut branch) = run(&cwd, "git", &["branch", "--show-current"]).await.filter(|b| !b.is_empty()) else { return };
+            // An older version took the address from any command. `gh` would ask whatever server it names.
+            let own = match &known {
+                Some(url) => match run(&cwd, "git", &["remote", "-v"]).await {
+                    Some(remotes) => own_pull_request(&remotes, url),
+                    None => return,
+                },
+                None => None,
+            };
             let mut ask = vec!["pr", "view"];
-            ask.extend(known.as_deref());
+            ask.extend(own.as_deref());
             ask.extend(["--json", "number,title,url,state,isDraft,headRefName,statusCheckRollup"]);
             let mut found = run(&cwd, "gh", &ask).await.and_then(|p| serde_json::from_str::<Value>(&p).ok());
             if let Some(pr) = &mut found {
                 pr["checks"] = checks(&pr["statusCheckRollup"]).into();
                 pr["statusCheckRollup"].take();
-                if known.is_some() {
+                if own.is_some() {
                     pr["mine"] = true.into();
                 }
             }
@@ -2168,7 +2436,7 @@ impl Threads {
                 return;
             }
             // No answer means no network, not that it is gone, as long as the folder is on the same branch.
-            let same = known.is_some() || live.thread.branch.as_ref() == Some(&branch);
+            let same = own.is_some() || known.is_none() && live.thread.branch.as_ref() == Some(&branch);
             let pr = found.or(old.filter(|_| same));
             if live.thread.branch.as_ref() != Some(&branch) || live.thread.pr != pr {
                 live.thread.branch = Some(branch);
@@ -2280,6 +2548,11 @@ fn wants(live: &Live) -> Option<Value> {
     };
     let text = text.as_str().and_then(|t| t.lines().next()).unwrap_or(if what == "permission" { tool } else { "" });
     Some(json!({ "what": what, "tool": tool, "text": clip_str(text, 200) }))
+}
+
+/// The end of a turn is shown only when it is on disk. Until then the thread itself tells how the turn ended.
+fn shown_when_saved(item: &Item) -> bool {
+    matches!(item.body, Body::Turn { .. })
 }
 
 fn set_status(body: &mut Body, to: &str) {
@@ -2452,7 +2725,7 @@ mod tests {
                 live.thread.cwd = "ssh://example.invalid/tmp".into();
             }
             live.certain = certain;
-            threads.on_gone(&mut live, Some(125), "test reason");
+            threads.on_gone(&mut live, Some(125), Why::Known("test reason"));
             let expected = format!("{prefix}: test reason");
             assert_eq!(live.thread.error.as_deref(), Some(expected.as_str()));
             let items = threads.store.items(&live.thread.id)?;
@@ -3218,6 +3491,29 @@ mod tests {
         Ok(())
     }
 
+    /// The engine was replaced to have a message read at once. A stop that comes before the next one has it gives it back.
+    #[tokio::test]
+    async fn a_stop_before_the_next_agent_has_the_message_counts() -> Result<()> {
+        for stopped in [true, false] {
+            let (hub, handle, uuid) = with_waiting(std::path::Path::new(":memory:")).await?;
+            let id = {
+                let mut live = handle.lock().await;
+                (live.stopping, live.read_now) = (true, true);
+                hub.replace_engine(&mut live);
+                assert_eq!(live.next.front(), Some(&uuid));
+                live.thread.id.clone()
+            };
+            if stopped {
+                hub.stop(&id, false, None, None).await?;
+            }
+            hub.clone().read_next(id.clone()).await;
+            // Sent again it has another ID. Its folder is gone, so it goes no further than that.
+            let kept = hub.items(&*handle.lock().await)?.iter().any(|i| matches!(&i.body, Body::User { uuid: u, .. } if *u == uuid));
+            assert_eq!(kept, stopped);
+        }
+        Ok(())
+    }
+
     /// Forgetting a finished message never frees an ID, and a late word about one still remembered counts as before.
     #[tokio::test]
     async fn a_late_word_about_a_finished_message_still_counts() -> Result<()> {
@@ -3353,7 +3649,8 @@ mod tests {
             for choice in ["allow", "allow_thread", "deny"] {
                 for full in [false, true] {
                     let kept: Outcome = ("gone".into(), Some(choice.into()));
-                    let (read, saved, error) = answer_overtaken(turn, choice, full, |hub, live| hub.on_gone(live, Some(3), "")).await?;
+                    let (read, saved, error) =
+                        answer_overtaken(turn, choice, full, |hub, live| hub.on_gone(live, Some(3), Why::Silent)).await?;
                     assert_eq!(error, "The agent ended. Styr could not confirm delivery of your answer.");
                     assert_eq!((read, saved), (kept.clone(), kept), "turn: {turn}, disk full: {full}");
                 }
@@ -3369,7 +3666,7 @@ mod tests {
             let found = answer_overtaken(true, choice, false, |hub, live| {
                 live.stopping = true;
                 live.take_back_answers();
-                hub.on_gone(live, Some(3), "");
+                hub.on_gone(live, Some(3), Why::Silent);
             });
             let stopped: Outcome = ("denied".into(), None);
             assert_eq!(found.await?, (stopped.clone(), stopped, "The agent was stopped before it got your answer.".into()));

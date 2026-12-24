@@ -2309,7 +2309,7 @@ async fn a_crash_and_an_error_are_told_and_the_thread_still_works() {
     let styr = Styr::start(&dir).await;
     let t = styr.begin("krasch").await;
     let items = styr.until(&t, "failed", |t, _| t["state"] == "failed").await;
-    assert!(items.last().unwrap()["error"].as_str().unwrap().contains("Claude Code exited unexpectedly: fake crash"));
+    assert!(items.last().unwrap()["error"].as_str().unwrap().contains("Claude Code exited unexpectedly: exit code 3."));
     styr.send(&t, "ett fel").await;
     let items = styr.until(&t, "failed again", |t, i| t["state"] == "failed" && of(i, "turn").len() == 2).await;
     assert!(items.last().unwrap()["error"].as_str().unwrap().contains("529"));
@@ -2617,6 +2617,37 @@ async fn a_first_message_again_finds_its_thread_while_the_server_closes() {
     assert_eq!(status, 400);
     assert!(refused["error"].as_str().unwrap().contains("Styr is closing"), "{refused}");
     assert_eq!(styr.threads.list().await.len(), 1);
+}
+
+/// What a window has not read waits in the server's memory. A window that stops reading is let go of before that is too much, and
+/// reads everything again when it comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_that_stops_reading_is_let_go_of() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let follow = async || {
+        let (mut ws, _) = tokio_tungstenite::connect_async(styr.base.replace("http", "ws") + "/ws").await.unwrap();
+        futures::SinkExt::send(&mut ws, Message::Text(TOKEN.into())).await.unwrap();
+        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("hello"));
+        ws
+    };
+    let mut stuck = follow().await;
+    for _ in 0..6 {
+        let t = styr.begin("too much: open").await;
+        styr.until(&t, "stopped", |t, _| t["state"] == "failed").await;
+    }
+    let mut read = 0;
+    let rest = async {
+        while let Some(Ok(Message::Text(text))) = stuck.next().await {
+            read += text.len();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), rest).await.expect("it is still connected");
+    assert!(read < 90 * 1024 * 1024, "{read}");
+    let mut back = follow().await;
+    let t = styr.begin("hej").await;
+    let heard = async { while !back.next().await.unwrap().unwrap().to_text().unwrap().contains(&t) {} };
+    tokio::time::timeout(Duration::from_secs(20), heard).await.expect("nothing comes to the new connection");
 }
 
 /// The promise the window builds on: what it read plus the numbered messages after it is what the server has.
