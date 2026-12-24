@@ -72,10 +72,16 @@ async fn main() -> Result<()> {
 
 async fn serve(dir: &Path) -> Result<()> {
     let port: u16 = std::env::var("STYR_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7979);
-    // First of all: a second server stops here, before it touches the threads of the first.
+    // First of all: a second server stops here, before it touches the port file and the threads of the first.
+    let _held = hold(dir).await?;
+    // The port of an earlier server can belong to any program now. No window may be sent there while this one starts.
+    if let Err(e) = std::fs::remove_file(dir.join("port"))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e).context("Styr could not remove the port of the previous server.");
+    }
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("Port {port} is already in use."))?;
     let port = listener.local_addr()?.port();
-    let _held = hold(dir).await?;
     #[cfg(windows)]
     if let Err(e) = tie_children() {
         eprintln!("styrd: {e:#}");
