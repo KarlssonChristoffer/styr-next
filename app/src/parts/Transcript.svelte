@@ -169,7 +169,7 @@
                 {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} meddelanden läses` : "I kö. Agenten läser det"} efter pågående steg</span>{/if}
                 {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Avbryt steget och skicka</button>{/if}
                 {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Skicka nu</button>{/if}
-                {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>Ta bort</button>{/if}{/snippet}</Mine>
+                {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>Ta tillbaka</button>{/if}{/snippet}</Mine>
             {:else}<Mine text={m.text} images={m.images} />{/if}
           </div>
         {:else if row.item.kind === "text"}
