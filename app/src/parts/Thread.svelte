@@ -100,7 +100,7 @@
   <div class="decision">
     {#key ask.id}
       <Ask {ask} thread={thread.id} cwd={thread.cwd} more={asks.length - 1}
-        type={(t) => composer.type(t)} onanswer={() => composer?.focus()} bind:this={card} />
+        type={(t) => composer.type(t)} focusComposer={() => composer?.focus()} bind:this={card} />
     {/key}
   </div>
 {/if}

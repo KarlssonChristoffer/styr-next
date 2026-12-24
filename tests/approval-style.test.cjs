@@ -22,6 +22,10 @@ const items = [
 ];
 
 async function probe(page, name) {
+  const answers = [];
+  page.on("request", r => {
+    if (new URL(r.url()).pathname.endsWith("/answer")) answers.push(r.postDataJSON().choice);
+  });
   page.setDefaultTimeout(20000);
   await page.routeWebSocket("**/ws", ws => ws.onMessage(() => ws.send(JSON.stringify({ t: "hello" }))));
   await page.route("**/*", route => {
@@ -74,9 +78,15 @@ async function probe(page, name) {
   await page.locator(".ask footer button").first().focus();
   await page.keyboard.press("ArrowUp");
   assert.match(await page.locator(".ask .marked").innerText(), /Neka/);
+  await page.keyboard.press("Escape");
+  assert(await page.locator(".foot textarea").evaluate(el => el === document.activeElement), "Escape clears decision focus");
+  await page.keyboard.press("Enter");
+  await page.locator(".ask footer button").first().focus();
+  await page.keyboard.press("ArrowUp");
   const sent = page.waitForRequest("**/answer");
   await page.keyboard.press("Enter");
   assert.equal((await sent).postDataJSON().choice, "deny");
+  assert.deepEqual(answers, ["deny"]);
   const selection = await style(row("review"), "backgroundColor");
   await row("running").click();
   assert.equal(await style(row("running"), "backgroundColor"), selection);
