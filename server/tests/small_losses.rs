@@ -12,6 +12,7 @@ use styrd::{store::Store, threads::Threads};
 /// `asks-with-one-in-line`: its first turn leaves a question open and ends with the next message still in line.
 /// `two-in-line`: ends its first turn with two messages in line. A cancelled one is dropped, and then the other begins at once.
 /// `another-between`: ends its first turn with one message in line, and reads that one only when it has got another.
+/// `dies-after-reading`: reads one more message in its first turn and ends without finishing it.
 /// `slow-to-cancel`: like it, but has begun with the first of them before it reads that it is cancelled.
 static AGENT: LazyLock<PathBuf> = LazyLock::new(|| {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("small-losses-agent");
@@ -39,6 +40,11 @@ elif [ -f another-between ]; then
     state "$two" started; printf '%s\n' '{{"type":"result","subtype":"success"}}'
     while hear; do :; done
     exit 0
+elif [ -f dies-after-reading ]; then
+    begin
+    hear; one=$(id "$line"); state "$one" queued; state "$one" started
+    printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t","name":"Bash","input":{{"command":"ls"}}}}]}}}}'
+    exit 3
 elif [ -f slow-to-cancel ]; then
     begin
     hear; one=$(id "$line"); state "$one" queued
@@ -218,5 +224,19 @@ async fn a_message_sent_between_turns_stays_below_the_one_in_line() -> Result<()
     let shown: Vec<_> =
         items.iter().filter_map(|i| if let Body::User { uuid, .. } = &i.body { Some(uuid.clone()) } else { None }).collect();
     assert_eq!(shown, sent);
+    Ok(())
+}
+
+/// Found by message_order.rs. A message the agent had read in the turn was moved below its end as if it had not.
+#[tokio::test]
+async fn a_message_read_before_the_agent_died_stays_in_its_turn() -> Result<()> {
+    let styr = Styr::start("dies-after-reading").await?;
+    styr.send("go").await?;
+    let read = styr.send("read in the turn").await?;
+    let items = styr.until("the end of the agent", 10, |t, i| t.state == State::Failed && turns(i) == ["failed"]).await?;
+    assert_eq!(status(&items, &read), Some("read"));
+    let place = |is: &dyn Fn(&Body) -> bool| items.iter().position(|i| is(&i.body));
+    let message = place(&|b| matches!(b, Body::User { uuid, .. } if *uuid == read));
+    assert!(message < place(&|b| matches!(b, Body::Tool { .. })), "it is shown after what the agent did next: {items:#?}");
     Ok(())
 }
