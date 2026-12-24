@@ -163,6 +163,38 @@ impl Fake {
         }
     }
 
+    /// Requests under one ID, in the order the message says, and replies read only where it says `read`.
+    fn one_id(&mut self, steps: &str) -> Step {
+        for step in steps.split(", ") {
+            match step.split_once(' ').unwrap_or((step, "")) {
+                ("ask", command) => say(
+                    json!({"type":"control_request","request_id":"shared","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":command}}}),
+                ),
+                ("hook", _) => say(json!({"type":"control_request","request_id":"shared","request":{"subtype":"hook_callback"}})),
+                ("cancel", _) => say(json!({"type":"control_cancel_request","request_id":"shared"})),
+                ("done", _) => say(json!({"type":"result","subtype":"success","is_error":false,"result":"ok"})),
+                ("fail", _) => say(json!({"type":"result","subtype":"error_during_execution","is_error":true})),
+                ("until", file) => {
+                    while !std::path::Path::new(file).exists() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                ("read", _) => {
+                    let reply = loop {
+                        let Ok(v) = self.input.recv() else { std::process::exit(0) };
+                        if v["type"] == "control_response" && v["response"]["request_id"] == "shared" {
+                            break v;
+                        }
+                        self.take(v)?;
+                    };
+                    self.text(&format!("[{}]", reply["response"]["response"]["behavior"].as_str().unwrap_or("error")))?;
+                }
+                _ => panic!("unknown step: {step}"),
+            }
+        }
+        Ok(())
+    }
+
     fn turn(&mut self, m: &Value) -> Step {
         let said = words(m);
         let has = |w: &str| said.to_lowercase().contains(w);
@@ -175,6 +207,9 @@ impl Fake {
             }
         }
         self.wait(10)?;
+        if let Some(steps) = said.strip_prefix("one id: ") {
+            return self.one_id(steps);
+        }
         if said == "reuse request" {
             self.ask_with_id("shared", "Bash", json!({"command":"echo FIRST"}), json!({}))?;
             let second = self.ask_with_id("shared", "Bash", json!({"command":"echo SECOND"}), json!({}))?;

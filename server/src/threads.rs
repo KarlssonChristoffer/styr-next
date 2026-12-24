@@ -2028,6 +2028,51 @@ mod tests {
         Ok(())
     }
 
+    /// Styr has replied by itself, but the reply is not whole in the agent's input. An agent that uses the ID again cannot
+    /// have read it, so the two overlap and the new one is never offered.
+    #[tokio::test]
+    async fn an_id_is_not_free_until_the_automatic_reply_is_written() -> Result<()> {
+        let ask = |subtype: &str| json!({ "type": "control_request", "request_id": "shared", "request": {"subtype":subtype,"tool_name":"Bash","input":{}} });
+        for replied in ["hook", "stop", "failed turn", "unsaved"] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let hub = Threads::new(Store::open(&path)?)?;
+            let cwd = dir.path().to_string_lossy();
+            hub.trust(&cwd)?;
+            let id = hub.create(&cwd, None, None, false, "test").await?.id;
+            let handle = hub.get(&id)?;
+            let mut live = handle.lock().await;
+            let (proc, _line) = Proc::never_reads();
+            (live.run, live.proc) = (7, Some(proc));
+            match replied {
+                "hook" => hub.on_line(&mut live, &ask("hook_callback")),
+                "stop" => {
+                    hub.on_line(&mut live, &ask("can_use_tool"));
+                    drop(live);
+                    hub.stop(&id, false, None).await?;
+                    live = handle.lock().await;
+                }
+                "failed turn" => {
+                    live.turn = Some(now());
+                    hub.on_line(&mut live, &ask("can_use_tool"));
+                    hub.on_line(&mut live, &json!({ "type": "result", "is_error": true, "result": "failed" }));
+                }
+                _ => {
+                    let db = rusqlite::Connection::open(&path)?;
+                    db.execute_batch("CREATE TRIGGER full BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT, 'full'); END;")?;
+                    hub.on_line(&mut live, &ask("can_use_tool"));
+                    db.execute_batch("DROP TRIGGER full;")?;
+                }
+            }
+            assert!(live.asks.is_empty() && live.proc.is_some(), "{replied}: Styr replied by itself");
+            hub.on_line(&mut live, &ask("can_use_tool"));
+            assert!(live.asks.is_empty() && live.proc.is_none(), "{replied}: offered while the reply was in line");
+            let why = live.thread.error.clone().context("no reason")?;
+            assert!(why.ends_with("Check what ran before continuing."), "{replied}: {why}");
+        }
+        Ok(())
+    }
+
     type Outcome = (String, Option<String>);
 
     /// The status and the choice of the only request.
