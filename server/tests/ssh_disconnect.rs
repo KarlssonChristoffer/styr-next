@@ -975,6 +975,35 @@ async fn a_yes_that_never_arrived_leaves_the_message_as_uncertain_as_before() ->
     Ok(())
 }
 
+/// The agent says itself that it never read the second one. That says nothing about the first.
+#[tokio::test]
+async fn a_yes_that_a_stop_took_back_leaves_the_message_as_uncertain_as_before() -> Result<()> {
+    let lab = Lab::new()?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, "hej").await?;
+    let first = lab.accept(1, 0).await?;
+    first.agent_said("the end of its turn", |v| v["type"] == "result" && v["is_error"] == false).await?;
+    first.cut()?;
+    let old = styr.lost(&lab).await?.uuid("hej")?;
+
+    styr.send("långsamt").await?;
+    let second = lab.accept(2, usize::MAX).await?;
+    styr.until("the tool", |v| !v.of("tool").is_empty()).await?;
+    styr.tell("again", json!({ "uuid": old, "confirm_uncertain": true })).await?;
+    styr.until("the queue", |v| v.messages().contains(&("hej", "queued"))).await?;
+    styr.tell("stop", json!({})).await?;
+    let stopped = styr.until("the stop", |v| v.thread["state"] == "idle").await?;
+    second.agent_said("that it left the message", |v| v["state"] == "cancelled").await?;
+    assert!(stopped.messages().contains(&("hej", "uncertain")), "{:?}", stopped.messages());
+    let new = stopped.uuid("hej")?;
+    styr.needs_a_yes(&new).await?;
+    let styr = styr.restart(&lab, false).await?;
+    assert_eq!(styr.view().await?.items, stopped.items);
+    styr.needs_a_yes(&new).await?;
+    assert_eq!(lab.links(), 2);
+    Ok(())
+}
+
 /// Sending it again needs no yes, also after a restart.
 async fn never_sent(ends: Ends) -> Result<()> {
     let lab = Lab::new()?;
