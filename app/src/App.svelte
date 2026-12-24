@@ -123,7 +123,7 @@
       {#if styr.thread}
         {#key styr.thread.id}<Thread thread={styr.thread} />{/key}
       {:else if styr.link !== "connecting"}<NewThread />{:else}<p class="wait">Loading threads</p>{/if}
-      {#if lost}<p class="lost" role="alert">Styr is reconnecting. Your draft is safe.</p>{/if}
+      {#if lost}<p class="lost" role="alert">Styr is reconnecting. Your draft is safe.{#if styr.away}<br />{styr.away}{/if}</p>{/if}
     </main>
   </div>
 {/if}
@@ -148,6 +148,6 @@
   .problem { display: grid; place-items: center; height: 100%; padding: 32px; text-align: center; color: var(--text-2); }
   .wait { margin: auto; color: var(--muted); animation: late 0.3s 0.4s both; }
   @keyframes late { from { opacity: 0; } }
-  .lost { position: absolute; top: 72px; left: 50%; translate: -50%; z-index: 30; max-width: min(560px, 90%); padding: 10px 16px; border-radius: var(--r-m); background: var(--raised); border: 1px solid var(--line-strong); box-shadow: 0 8px 24px rgb(0 0 0 / 35%); }
+  .lost { overflow-wrap: anywhere; position: absolute; top: 72px; left: 50%; translate: -50%; z-index: 30; max-width: min(560px, 90%); padding: 10px 16px; border-radius: var(--r-m); background: var(--raised); border: 1px solid var(--line-strong); box-shadow: 0 8px 24px rgb(0 0 0 / 35%); }
   .lost { border-color: var(--amber); }
 </style>
