@@ -21,6 +21,7 @@ body{display:grid;grid-template-rows:auto minmax(0,1fr);grid-template-columns:mi
 @media(max-height:360px) and (orientation:landscape){
  /* Leave a scrollable conversation above the command on short phones. */
  #demo{min-height:36px}
+ #app .decision{max-height:36vh}
  #app main>header{padding-block:2px}
  #app .names{display:flex;align-items:center;gap:12px}
  #app .decision :is(header,footer){padding-block:4px}
@@ -33,3 +34,7 @@ body{display:grid;grid-template-rows:auto minmax(0,1fr);grid-template-columns:mi
 @container(max-width:23em){
  #demo>div{order:1;flex-basis:100%}
 }
+
+/* Let the sample banner scroll away before an open question hides the conversation. */
+body:has(.decision){overflow-y:auto}
+#app .talk:has(+ .decision){min-height:40px}
