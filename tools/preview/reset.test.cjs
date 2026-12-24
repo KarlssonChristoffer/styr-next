@@ -8,6 +8,49 @@ const scope = createHash("sha256").update("demo").digest("hex");
 const key = "thread-draft:" + scope + ":chat";
 const origin = "http://127.0.0.1:1430";
 
+async function resetHint(page) {
+  const button = page.getByRole("button", { name: "Reset", exact: true });
+  const hint = "Backup images and copies in other tabs may remain.";
+  const sizes = [[1366,820], [320,568], [390,844], [430,932], [320,300], [480,320], [568,320], [601,350],
+    [320,300,1.25], [320,300,1,24], [320,568,1.25], [320,568,1,24], [568,320,1.25], [568,320,1,24]];
+  for (const [width, height, zoom = 1, font] of sizes) {
+    const size = width + "x" + height + " zoom " + zoom + " font " + (font ?? "default");
+    await page.locator("#demo").evaluate((bar, { zoom, font }) => {
+      bar.style.zoom = zoom;
+      bar.style.fontSize = font ? font + "px" : "";
+    }, { zoom, font });
+    await page.setViewportSize({ width, height });
+    const narrow = width <= 760;
+    await page.locator(narrow ? "#switch" : "nav button.new").focus();
+    await page.keyboard.press(narrow ? "Tab" : "Shift+Tab");
+    assert(await button.evaluate(el => el === document.activeElement), "Reach Reset by keyboard at " + width);
+    const description = await button.getAttribute("aria-describedby");
+    assert(description, "Describe what Reset leaves behind");
+    const note = page.locator("#" + description);
+    assert(await note.isVisible(), 'Show the Reset note at ' + width);
+    assert.equal(await note.innerText(), hint);
+    assert(await note.evaluate(el => {
+      const bar = el.closest("#demo");
+      const bounds = bar.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      return bar.scrollWidth <= bar.clientWidth && [...range.getClientRects()].every(r =>
+        r.left >= 0 && r.right <= innerWidth && r.top >= bounds.top && r.bottom <= bounds.bottom &&
+        [r.left + 1, r.right - 1].every(x => el.contains(document.elementFromPoint(x, r.y + r.height / 2))));
+    }), "Read the entire Reset note at " + size);
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    for (const target of ["#reset", ...(narrow ? ["#switch"] : []), "main .view", "main .composer textarea"]) {
+      assert(await page.locator(target).evaluate(el => {
+        const r = el.getBoundingClientRect();
+        return r.height >= 20 && r.top >= 0 && r.bottom <= innerHeight + 1 &&
+          el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+      }), target + " must stay reachable at " + size);
+    }
+  }
+  await page.locator("#demo").evaluate(bar => bar.removeAttribute("style"));
+  await page.setViewportSize({ width: 1366, height: 820 });
+}
+
 async function probe(page, reset) {
   page.setDefaultTimeout(6000);
   await page.routeWebSocket("**/*", socket => socket.close());
@@ -19,6 +62,7 @@ async function probe(page, reset) {
   await page.goto(origin);
   const box = page.locator("main .composer textarea");
   await box.waitFor();
+  if (reset) await resetHint(page);
   // Block the first write. There must be no previous record, so pagehide can save a checkpoint.
   await page.evaluate(key => new Promise(resolve => {
     for (const storage of [localStorage, sessionStorage]) {

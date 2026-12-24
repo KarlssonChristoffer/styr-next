@@ -4,11 +4,12 @@
 
 This is a user-level preview of a reviewed desktop UI. No agent, real conversations, server credentials,
 external font services or changes to the desktop build. Example answers are simulated in the tab.
-Drafts can persist locally. Use only example input. Reset clears drafts and outgoing records scoped to the sample server, including pending edits in this tab and their recovery markers in the current history entry. It leaves unrelated history, other servers and records with no server identity alone. Pictures pinned for a possible duplicate tab also stay.
+Drafts can persist locally. Use only example input. Reset clears drafts and outgoing records scoped to the sample server, including pending edits in this tab and their recovery markers in the current history entry. It leaves unrelated history, other servers and records with no server identity alone. Pictures pinned for a possible duplicate tab also stay. The visible note beside Reset doubles as the button’s accessible description.
 
 After preparing app/dist, run `node tools/preview/reset.test.cjs` from the repository root with the existing Playwright installation on NODE_PATH. This uses fresh browser contexts and local files without a listener.
 Run `node tools/preview/decisions.test.cjs` the same way. It tries Allow once and Deny command and checks that missing, stale and repeated decisions cannot change the sample. Both the older preview route and v1/answer require the current question ID. The test also checks keyboard scrolling through long commands and permission rules and the visibility of numbered choices down to 320 × 300.
 The same probe checks both ends of a long command while the buttons and message box stay visible on desktop and at 320, 390 and 430 pixels, including reduced heights.
+In short landscape views with an open question, Jump to bottom appears as an arrow beside the conversation. The preview routes wheel movement over it to the conversation. The probe checks both directions, focus, click, Enter and Ctrl+End with the banner enlarged.
 The small-screen toggle is for the preview only. This does not certify the desktop app.
 
 ## Promote one UI build

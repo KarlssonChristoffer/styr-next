@@ -4,6 +4,73 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const origin = "http://127.0.0.1:1430";
 
+const enlarged = [{ zoom: "1.25" }, { fontSize: "24px" }];
+
+async function jumpWheel(page, failures) {
+  const view = page.locator("main .view");
+  const jump = page.getByRole("button", { name: "Jump to bottom" });
+  const position = () => view.evaluate(el => [el.scrollTop, el.scrollHeight - el.clientHeight, window.scrollY]);
+  for (const action of ["click", "Enter", "Control+End"]) {
+    await view.evaluate(el => { el.scrollTop = 0; });
+    await jump.hover();
+    // Start a new wheel gesture over the button, not over the banner.
+    await page.waitForTimeout(500);
+    const [, end, outer] = await position();
+    await page.mouse.wheel(0, 8);
+    await page.waitForTimeout(250);
+    const [down, , after] = await position();
+    if (down <= 0 || down >= end || after !== outer) {
+      failures.push({ action, down, end, outer, after });
+      return;
+    }
+    await page.mouse.wheel(0, -4);
+    await page.waitForTimeout(250);
+    const [up, , back] = await position();
+    assert(up > 0 && up < down && back === outer, "Reverse wheel stays in the conversation");
+    await jump.focus();
+    assert.equal((await position())[0], up, "Focus preserves the chosen reading position");
+    if (action === "click") await jump.click();
+    else await page.keyboard.press(action);
+    await page.waitForFunction(() => {
+      const el = document.querySelector("main .view");
+      return Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop) < 2;
+    }, null, { timeout: 2500 });
+  }
+}
+
+async function zoomedQuestion(page) {
+  const failures = [];
+  for (const style of enlarged) {
+    const result = await page.evaluate(async style => {
+      const bar = document.querySelector("#demo");
+      bar.removeAttribute("style");
+      Object.assign(bar.style, style);
+      await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+      const view = document.querySelector("main .view");
+      const targets = ["#reset-note", "#reset", "#switch", ".view .answer p", ".ask pre",
+        ".ask footer button:first-child", ".ask footer button:last-child", ".composer textarea"];
+      const missed = [];
+      for (const selector of targets) {
+        const node = document.querySelector(selector);
+        node.scrollIntoView({ block: "nearest" });
+        const r = node.getBoundingClientRect();
+        if (![r.top + 2, r.bottom - 2].every(y => node.contains(document.elementFromPoint(r.x + r.width / 2, y)))) missed.push(selector);
+      }
+      window.scrollTo(0, 0);
+      return { height: view.clientHeight, missed };
+    }, style);
+    if (result.height < 40 || result.missed.length) failures.push({ style, ...result });
+    // scrollIntoView can move even a hidden overflow area. Check real wheel input too.
+    await page.mouse.move(150, 15);
+    await page.mouse.wheel(0, 400);
+    await page.waitForFunction(() => document.querySelector(".composer textarea").getBoundingClientRect().bottom <= innerHeight + 1,
+      null, { timeout: 2500 });
+    await jumpWheel(page, failures);
+  }
+  await page.locator("#demo").evaluate(el => el.removeAttribute("style"));
+  assert.deepEqual(failures, [], "Open question at 320x300: " + JSON.stringify(failures));
+}
+
 async function longCommand(page) {
   const command = "tail -n 20 /" + "very-long-backup-directory/".repeat(22) + "LAST.log";
   await page.goto(origin);
@@ -15,8 +82,17 @@ async function longCommand(page) {
   await page.evaluate(() => document.fonts.ready);
   assert.equal(await pre.textContent(), command);
   const failures = [];
-  for (const [width, height] of [[1366,820],[1366,450],[390,844],[390,420],[430,932],[430,470],[320,568],[320,300]]) {
+  for (const [width, height, style] of [[1366,820],[1366,450],[390,844],[390,420],[430,932],[430,470],[320,568],[320,300],
+    ...enlarged.map(style => [320,300,style])]) {
     await page.setViewportSize({ width, height });
+    if (style) {
+      await page.locator("#demo").evaluate((bar, style) => {
+        bar.removeAttribute("style");
+        Object.assign(bar.style, style);
+      }, style);
+      await page.locator(".composer textarea").focus();
+      await page.locator(".composer textarea").scrollIntoViewIfNeeded();
+    }
     const ok = await pre.evaluate(async el => {
       const area = el.closest(".what");
       const buttons = [...document.querySelectorAll(".ask footer button")];
@@ -45,7 +121,7 @@ async function longCommand(page) {
       button.blur();
       return stable;
     });
-    if (!ok) failures.push([width, height]);
+    if (!ok) failures.push([width, height, style]);
   }
   assert.deepEqual(failures, [], "Keep both buttons visible while reading the whole command at " + JSON.stringify(failures));
 }
@@ -211,6 +287,13 @@ async function decisions(page) {
     assert.equal((await ask()).status, status);
     stale = current.request;
   }
+  await page.goto(origin);
+  await page.locator("button.thread").filter({ hasText: "Review backup job" }).first().click();
+  await page.locator(".ask pre").waitFor();
+  await page.setViewportSize({ width: 320, height: 300 });
+  await page.evaluate(() => document.fonts.ready);
+  await zoomedQuestion(page);
+  await page.setViewportSize({ width: 1366, height: 820 });
   await longCommand(page);
   await longRule(page);
   await confirmationKeys(page);

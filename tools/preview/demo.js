@@ -77,6 +77,19 @@ window.fetch=async (url,options={})=>{
  }
  return Response.json({error:"This action is only available in the desktop app."},{status:403});
 };
+// The floating button is a sibling of the scrolling conversation.
+document.addEventListener("DOMContentLoaded",()=>{
+ document.querySelector("#app").addEventListener("wheel",e=>{
+  const button=e.target.closest(".to-end");
+  if(!button || e.ctrlKey || e.metaKey || e.shiftKey || !e.deltaY || !e.cancelable) return;
+  const view=button.closest(".talk").querySelector(".view");
+  const unit=e.deltaMode===WheelEvent.DOM_DELTA_PAGE ? view.clientHeight :
+   e.deltaMode===WheelEvent.DOM_DELTA_LINE ? parseFloat(getComputedStyle(view).lineHeight) : 1;
+  const before=view.scrollTop;
+  view.scrollTop+=e.deltaY*unit;
+  if(view.scrollTop!==before) e.preventDefault();
+ },{passive:false});
+});
 const toggle=document.querySelector("#switch");
 function showList(open){
  document.body.classList.toggle("show-list",open);
