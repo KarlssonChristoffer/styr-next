@@ -15,8 +15,10 @@ test("words that are no address stay calm", () => {
 });
 
 test("a text that reads as another address tells where it leads", () => {
+  for (const text of ["https://known.example/sign-in", "known.example", "Sign in at known.example now", "known\u200b.\u200bexample", "known。example", "known․example", "app.ts"]) {
+    expect(beside(text, "https://outside.example/page"), text).toBe("outside.example");
+  }
   for (const text of [
-    "https://known.example/sign-in", "known.example", "Sign in at known.example now", "known\u200b.\u200bexample", "known。example", "known․example",
     "outside.example.known.example", "https://known.example@outside.example/page", "outside.example/other", "http://outside.example/page",
   ]) expect(beside(text, "https://outside.example/page"), text).toBe("outside.example/page");
 });
@@ -27,7 +29,7 @@ test("the right address is told again when it can be misread", () => {
 });
 
 test("a long address keeps its host", () => {
-  const told = beside("known.example", "https://outside.example/" + "a".repeat(200))!;
+  const told = beside("outside.example/a", "https://outside.example/" + "a".repeat(200))!;
   expect(told).toMatch(/^outside\.example\/a+…$/);
   expect(told.length).toBe(81);
 });

@@ -102,12 +102,12 @@ test("a request tells of more to read until the end has been reached, and its bu
   const page = await card("Bash", { command: ["first", ...Array(200).fill(""), "last"].join("\n") });
   const more = page.locator(".ask .more"), what = page.locator(".ask .what"), allow = page.locator(".ask footer button").first();
   const place = await allow.boundingBox();
-  assert.match(await more.innerText(), /more below/);
+  assert.match(await more.innerText(), /More to read/);
   await what.evaluate(el => { el.scrollTop = el.scrollHeight / 2; });
-  assert.match(await more.innerText(), /There is more below/);
+  assert.match(await more.innerText(), /More to read/);
   await what.focus();
   await page.keyboard.press("End");
-  await page.waitForFunction(() => /No more/.test(document.querySelector(".ask .more").innerText));
+  await more.waitFor({ state: "detached" });
   assert.deepEqual(await allow.boundingBox(), place);
   await page.close();
 });
@@ -145,7 +145,7 @@ test("where a link leads can be seen without the mouse, and nothing in the text 
   const { page } = await open(reply(`[known.example](${outside}/page "https://known.example")\n\n[<span title="https://known.example" aria-label="known">the docs</span>](${outside}/docs)\n\n${outside}/same`));
   const links = page.locator(".reply a");
   await links.first().waitFor();
-  assert.match(await drawnAfter(links.nth(0)), /outside\.example\/page/);
+  assert.match(await drawnAfter(links.nth(0)), /outside\.example/);
   assert.equal(await links.nth(0).getAttribute("title"), outside + "/page");
   // Calm until it is looked at.
   assert.equal(await drawnAfter(links.nth(1)), "none");

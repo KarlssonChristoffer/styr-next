@@ -17,12 +17,14 @@ const LIKE = /[\p{L}\p{N}][^\p{L}\p{N}\p{M}\s'’\-_/&+]+[\p{L}\p{N}]/u;
 /** What to show beside a link whose text reads as an address, unless it is the very address that opens. `to` comes from `address`. */
 export function destination(text: string, to: string): string | null {
   if (!/^https?:/.test(to)) return null;
-  const url = new URL(to);
   const said = text.trim();
   if (!LIKE.test(bare(said).normalize("NFKC"))) return null;
+  const url = new URL(to);
   // A name before the host or letters that only look like others make even the right address mislead.
   const plain = !url.username && !url.password && !/(^|\.)xn--/.test(url.hostname);
   if (plain && (address(said) === to || (!/^https?:/i.test(said) && [`https://${said}`, `http://${said}`].some((s) => address(s) === to)))) return null;
+  // The host is what matters. More is only needed when the text names it too.
+  if (!said.toLowerCase().includes(url.host)) return url.host;
   const short = url.host + (url.pathname === "/" ? "" : url.pathname) + url.search + url.hash;
   return short.length > LONGEST ? short.slice(0, LONGEST) + "…" : short;
 }

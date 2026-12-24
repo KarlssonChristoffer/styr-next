@@ -39,7 +39,6 @@
   let visibleHeight = $state(0);
   let contentHeight = $state(0);
   let scrolled = $state(0);
-  const long = $derived(contentHeight > visibleHeight);
   let typed = "";
   // A choice begun before the list covered the card is not one Enter may take afterwards.
   $effect(() => {
@@ -287,7 +286,7 @@
     </header>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex (Only overflowing details need a tab stop for keyboard scrolling.) -->
     <div class="what" role="region" aria-label="Request details" bind:clientHeight={visibleHeight}
-      onscroll={(e) => (scrolled = e.currentTarget.scrollTop)} tabindex={long ? 0 : undefined}>
+      onscroll={(e) => (scrolled = e.currentTarget.scrollTop)} tabindex={contentHeight > visibleHeight ? 0 : undefined}>
       <div class="details" bind:clientHeight={contentHeight}>
         {#each shown as p, i (i)}
           {#if p.kind === "plan"}<Reply text={p.text} exact />
@@ -304,8 +303,8 @@
       </div>
     </div>
     <footer>
-      <!-- There whenever the request is longer than its place, so the buttons never move while it is read. -->
-      {#if long}<p class="more">{contentHeight - visibleHeight - scrolled > 4 ? "There is more below. Scroll to read all of it." : "No more below."}</p>{/if}
+      <!-- Lies over the end of what shows, so it never moves a button. Gone once the end has been reached. -->
+      {#if contentHeight - visibleHeight - scrolled > 4}<p class="more">More to read below</p>{/if}
       {#each acts as a, i (a.name)}
         <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1 && (typing || mark !== i), deny: i === acts.length - 1, marked: mark === i }]} disabled={sending}
           onfocus={() => (mark = i)} onblur={() => (mark = -1)} onclick={a.run}>{a.name}{#if !typing}<kbd>{i + 1}</kbd>{/if}</button>
@@ -344,7 +343,7 @@
   .plus, .minus { display: block; margin: 0 -12px; padding: 0 12px; }
   .plus { background: var(--green-bg); color: var(--green); }
   .minus { background: var(--red-bg); color: var(--red); }
-  footer { container-type: inline-size; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 14px; }
+  footer { position: relative; container-type: inline-size; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 14px; }
   footer .btn { font-size: 14px; }
   footer kbd { width: 18px; height: 18px; background: color-mix(in srgb, currentColor 10%, transparent); color: inherit; font-size: 12px; }
   .btn.marked { box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--accent); }
@@ -352,10 +351,10 @@
   .field:first-child { margin-top: 0; }
   .field b { margin: 0 0 4px; font-size: 13px; line-height: 18px; color: var(--text-2); overflow-wrap: anywhere; }
   .diff + .diff { margin-top: 4px; }
-  .what .all { color: var(--amber); }
+  .what p.all:not(.why) { color: var(--text); font-weight: 500; }
   /* The name of a character that would not show. Kept apart from the order of the text around it. */
   mark, .what :global(mark) { unicode-bidi: isolate; padding: 0 3px; border-radius: 3px; background: var(--amber); color: var(--bg); font: 600 11px/16px var(--mono); }
-  .more { width: 100%; font-size: 12px; line-height: 16px; color: var(--amber); }
+  .more { position: absolute; bottom: 100%; right: 28px; z-index: 1; padding: 2px 8px; border-radius: var(--r-s); background: var(--raised); color: var(--text); font-size: 12px; line-height: 16px; pointer-events: none; }
   .hint { margin-left: auto; font-size: 12px; color: var(--muted); }
   /* If the focus hint would wrap, pressing a button can move it before release. */
   @container (max-width: 620px) {

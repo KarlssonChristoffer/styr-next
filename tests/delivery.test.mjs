@@ -25,7 +25,7 @@ const elsewhere = {
   "tests/response.cjs": "helper: withdraw-recovery --response",
   "tests/scroll-frames.test.cjs": "opt-in: controls for scroll-performance, needs a browser",
   "tests/scroll-performance.test.cjs": "opt-in: measurement with a browser and a private server",
-  "tests/security-window.test.cjs": "opt-in: a browser and a built window, and it fails until the known weaknesses are fixed",
+  "tests/security-window.test.cjs": "opt-in: a browser and a built window",
   "tests/sqlite-upgrade.test.sh": "opt-in: builds older versions from the full history",
   "tests/walkthrough.test.cjs": "opt-in: a browser, a built window and a private server",
   "tests/withdraw-recovery.test.cjs": "opt-in: browsers and a private server",

@@ -16,6 +16,14 @@ Läs igenom feltexten först. Om agenten avslutas oväntat under arbete kan dela
 - SSH kräver känd värdnyckel och exakt godkänd adress. Vidarebefordran av portar, X11 och SSH-agent stängs av. Kontrollera målet på nytt om ett alias eller en länk bytt mål. Lokala godkännanden omfattar undermappar. Trådens tillåtelseregler begränsas till sessionen. Detta granskades i koden och med enhetstester. Ingen fjärragent startades.
 - Webbläsarprovet i utvecklingsläge sparar anslutningen i flikens sessionslagring och tar bort nyckeln ur adressfältet. Utkast och obekräftade meddelanden kan ligga kvar lokalt. Skydda hela datamappen och kopiorna. På Unix får en nyskapad nyckelfil läge 0600. Befintliga filrättigheter och Windows-behörigheter på din dator har inte kontrollerats.
 
+## Fönstrets skydd efter 0.3.0
+
+- Nyckeln skickas bara till en server som programmet nyss har hittat. Annars väntar fönstret och frågar igen. Det du har skrivit ligger kvar.
+- En begäran visar allt som ett ja godkänner, även osynliga tecken, och säger till när det finns mer att läsa.
+- En länk som ser ut som en annan adress visar vart den leder. Ett svar kan inte rita rutor över fönstret eller hämta bilder utifrån.
+
+Reglerna och det som återstår står i [arkitekturen](ARCHITECTURE.md#what-the-window-may-trust). Proven är körda i Chromium på Linux med påhittade data. Firefox, WebKit, det installerade Windows-fönstret och viloläge på en riktig dator återstår.
+
 ## Återställningsprov
 
 Följ [driftguiden](DRIFT.md#återställning) för riktiga data. Kör `cargo test --locked -p styrd --test recovery` för ett separat prov. Testet stänger databasen, kopierar mappen två gånger och läser den återställda kopian med Styrs egen kod. Det jämför trådens id, meddelandet, bilagans typ och byte. Bilagan är provdata och visas inte i ett fönster.
