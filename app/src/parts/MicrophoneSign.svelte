@@ -22,8 +22,10 @@
 <div class={["dictation", dictation.phase]}>
   <strong role="status">{now}</strong>
   {#if dictation.on || dictation.phase === "working"}
-    {#if dictation.guess}<span class="guess">{dictation.guess}</span>{/if}
+    {#if dictation.unplaced}<span class="guess">{dictation.unplaced}</span>{/if}
     <span class="how">{dictation.on ? "Enter to stop" : "Esc to discard"}</span>
+  {:else if dictation.waiting.length}
+    <span class="guess">{dictation.unplaced}</span>
   {:else if trouble}
     <button class="btn quiet" onclick={() => dictation.cancel()}>Dismiss</button>
   {/if}

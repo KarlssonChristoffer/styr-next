@@ -1,7 +1,10 @@
 import { joined } from "./dictation.svelte";
 import { draftChanged, drafts, keep, pictures, preserveConflict } from "./drafts.svelte";
 
-/** Writes at the cursor, as typing does: nothing else in the box changes, and undo takes back only these words. */
+/**
+ * Writes at the cursor, as typing does: nothing else in the box changes, and undo takes back only these words. Only for when
+ * the box or nothing has the focus. Moving it away from a button and back would count as choosing that button again.
+ */
 export function insert(box: HTMLTextAreaElement, words: string) {
   // After a selection, never in place of it. Speaking must not delete anything.
   const at = box.selectionEnd;
@@ -15,25 +18,12 @@ export function insert(box: HTMLTextAreaElement, words: string) {
     box.setRangeText(text, at, at, "end");
     box.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
   }
-  // The next Enter belongs to whatever had the focus, or to nothing.
-  if (from === box) return;
-  if (from instanceof HTMLElement && from !== document.body) from.focus({ preventScroll: true });
-  else box.blur();
+  // Nothing had the focus, so the next Enter must not reach anything either.
+  if (from !== box) box.blur();
 }
 
-/** The message boxes on the screen, by the draft they show. */
-const boxes = new Map<string, (words: string) => boolean>();
-export function showing(name: string, place: (words: string) => boolean) {
-  boxes.set(name, place);
-  return () => {
-    if (boxes.get(name) === place) boxes.delete(name);
-  };
-}
-
-/** For words that come after the user has left the thread they were spoken in. They never go to another one. */
+/** Adds words to a draft whose message box is not on the screen. `left` is where the cursor was, and moves along. */
 export function deliver(name: string, words: string, left: { text: string; at: number }) {
-  const place = boxes.get(name);
-  if (place) return place(words);
   const text = drafts[name] ?? "";
   const at = text === left.text ? left.at : text.length;
   const added = joined(text.slice(0, at), words, text.slice(at));

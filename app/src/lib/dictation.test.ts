@@ -6,6 +6,7 @@ function setup() {
   const log: string[] = [];
   const heard: Hearing[] = [];
   const source: SpeechSource = {
+    works: true,
     start(on) {
       heard.push(on);
       log.push("start");
@@ -81,11 +82,11 @@ test.each(["failed", "no-microphone", "refused"] as const)("%s closes the record
 
 test("a source that fails or throws while it starts leaves no recording behind", () => {
   const cancel = vi.fn();
-  const d = new Dictation({ start: (on) => (on.fail("refused"), { stop() {}, cancel }) });
+  const d = new Dictation({ works: true, start: (on) => (on.fail("refused"), { stop() {}, cancel }) });
   d.start();
   expect(d.phase).toBe("refused");
   expect(cancel).toHaveBeenCalledOnce();
-  const broken = new Dictation({ start: () => { throw new Error(); } });
+  const broken = new Dictation({ works: true, start: () => { throw new Error(); } });
   broken.start();
   expect(broken.phase).toBe("failed");
 });
@@ -117,8 +118,9 @@ test("the button stops, a double click keeps the last words, and one more press 
   expect([d.phase, ...log]).toEqual(["working", "start", "stop"]);
   d.press(1, focus);
   expect([d.phase, ...log]).toEqual(["ready", "start", "stop", "cancel"]);
+  // Also from the keyboard, since words wait while the focus is on the button.
   d.press(0, focus);
-  expect(focus).toHaveBeenCalledOnce();
+  expect(focus).toHaveBeenCalledTimes(2);
 });
 
 test.each([
@@ -133,4 +135,41 @@ test.each([
   ["Byt", "  ", "", ""],
 ])("%j + %j + %j", (before, words, after, want) => {
   expect(joined(before, words, after)).toBe(want);
+});
+
+test("the microphone opens only when no other window has it, and is given back once it has closed", () => {
+  const { log, heard } = setup();
+  const turns: (() => void)[] = [];
+  const source: SpeechSource = {
+    works: true,
+    start(on) {
+      heard.push(on);
+      log.push("start");
+      return { stop: () => void log.push("stop"), cancel: () => void log.push("cancel") };
+    },
+  };
+  const d = new Dictation(source, (go) => (turns.push(go), () => void log.push("release")));
+  d.start();
+  expect([d.phase, ...log]).toEqual(["starting"]);
+  d.cancel();
+  expect(log).toEqual(["release"]);
+  turns[0]();
+  expect(log).toEqual(["release"]);
+  d.start();
+  turns[1]();
+  heard[0].listening();
+  d.stop();
+  expect(log).toEqual(["release", "start", "stop", "release"]);
+});
+
+test("leaving gives back what could be read but was not placed, and nothing comes later", () => {
+  const { d, log, heard, placed } = setup();
+  d.place = () => false;
+  d.start();
+  heard[0].listening();
+  heard[0].words("one");
+  heard[0].guess("two");
+  expect(d.leave()).toBe("one two");
+  heard[0].words("late");
+  expect([d.phase, d.busy, placed.length, ...log]).toEqual(["ready", false, 0, "start", "cancel"]);
 });

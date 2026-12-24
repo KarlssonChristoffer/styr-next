@@ -60,7 +60,7 @@ test("the native folder button is registered and allowed only for a local folder
 });
 
 test("no button for dictation, and no made-up speech, before there is a real source", () => {
-  assert.match(readFileSync("app/src/lib/speechSource.ts", "utf8"), /^export const source: SpeechSource \| null = null;$/m);
+  assert.match(readFileSync("app/src/lib/speechSource.ts", "utf8"), /^  works: false,$/m);
   for (const file of globSync("{app/src/**/*.{ts,svelte},app/*.{ts,js,html},shell/**/*.{rs,json},build.sh}")) {
     assert.doesNotMatch(readFileSync(file, "utf8"), /pretend-speech/, file);
   }

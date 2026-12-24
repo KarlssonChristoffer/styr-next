@@ -6,6 +6,7 @@ const speech = { log: [] as string[], on: undefined as Hearing | undefined, open
 Object.assign(window, { speech });
 
 export const source: SpeechSource = {
+  works: true,
   start(on) {
     speech.log.push("start");
     speech.on = on;

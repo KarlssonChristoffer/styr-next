@@ -59,7 +59,11 @@ function handle(page, acts) {
     button: page.locator(".composer button[aria-pressed]"),
     text: () => t.box.inputValue(),
     log: () => page.evaluate(() => window.speech.log),
-    say: (what, ...args) => page.evaluate(([what, args]) => window.speech.on[what](...args), [what, args]),
+    /** What the source hears. It is only asked to listen once no other window does. */
+    say: async (what, ...args) => {
+      if (what === "listening" || what === "fail") await page.waitForFunction(() => window.speech.open);
+      await page.evaluate(([what, args]) => window.speech.on[what](...args), [what, args]);
+    },
     shows: words => page.locator(".composer [role=status]", { hasText: words }).waitFor(),
     caret: at => t.box.evaluate((el, at) => { el.focus(); el.setSelectionRange(at, at); }, at),
     async listen() {
@@ -175,7 +179,7 @@ const cases = {
     assert.equal(await t.page.locator(".composer .send").isDisabled(), true);
     await t.say("words", "igen");
     await t.say("done");
-    await sleep(300);
+    await sleep(500); // An Enter just after the end is still meant for the microphone.
     assert.deepEqual(t.acts, []);
     assert.equal(await t.text(), "Hej igen");
     await t.page.keyboard.press("Enter");
@@ -461,6 +465,36 @@ const cases = {
     for (let i = 0; i < 3; i++) await t.page.keyboard.down("Enter");
     await t.page.keyboard.up("Enter");
     assert.deepEqual(await t.log(), ["start", "stop"]);
+  },
+  async "words wait while text is selected in the conversation"(t) {
+    await t.listen();
+    const selected = () => t.page.evaluate(() => getSelection().toString());
+    await t.page.locator("main .talk").getByText(t.title).first().selectText();
+    await t.page.evaluate(() => document.activeElement.blur());
+    const before = await selected();
+    assert.ok(before);
+    await t.say("words", "hej");
+    await t.settle();
+    assert.equal(await selected(), before);
+    assert.equal(await t.text(), "");
+    await t.page.evaluate(() => getSelection().removeAllRanges());
+    await until("the words", t.text, x => x === "hej");
+  },
+  async "a microphone waits until the one in another window has closed, and Esc takes the wish back"(t) {
+    const b = await t.window();
+    // Another window that is slow to let go.
+    await t.page.evaluate(() => new Promise(got => navigator.locks.request("styr-dictation", () => (got(), new Promise(done => { window.letGo = done; })))));
+    await b.page.bringToFront();
+    await b.page.keyboard.press("Control+d");
+    await b.shows("Opening the microphone");
+    await sleep(200);
+    assert.deepEqual(await b.log(), []);
+    await b.page.keyboard.press("Escape");
+    await b.page.keyboard.press("Control+d");
+    await t.page.evaluate(() => window.letGo());
+    await b.say("listening");
+    await b.shows("Microphone on");
+    assert.deepEqual(await b.log(), ["start"]);
   },
 };
 

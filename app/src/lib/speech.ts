@@ -23,5 +23,7 @@ export interface Recording {
 }
 
 export interface SpeechSource {
+  /** It can be used on this computer, now. */
+  readonly works: boolean;
   start(on: Hearing): Recording;
 }
