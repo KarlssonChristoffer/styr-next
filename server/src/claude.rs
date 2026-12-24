@@ -59,11 +59,6 @@ impl Answer {
         self.stage.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether all of it is in the engine's input. Until then the engine cannot have read it.
-    pub fn is_written(&self) -> bool {
-        *self.stage() == Stage::Written
-    }
-
     /// From now on no more of it is written, unless all of it already was. Says how far it had come. After `Begun` the
     /// engine's input ends in half a line, so nothing more can be said to it.
     pub fn take_back(&self) -> Stage {

@@ -667,31 +667,43 @@ async fn a_question_in_between_does_not_forget_a_written_approval() {
     unread_reply_then_reuse("ask FIRST, until go, ask MIDDLE, cancel, ask SECOND, read", false, &["allowed", "gone"]).await;
 }
 
-/// An agent that reads each reply before it uses the ID again gets a decision of its own every time, whoever replied.
+/// An agent that waits for the user's answer before it uses the ID again gets a decision of its own every time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn true_reuse_works_after_every_kind_of_reply() {
+async fn true_reuse_works_after_the_users_own_answers() {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
-    let steps = "hook, read, ask A, read, hook, read, ask B, read, ask C, done, read, ask D, read, ask E, fail, read, ask F, read";
-    let t = styr.begin(&format!("one id: {steps}")).await;
-    for (command, choice) in [("A", "allow"), ("B", "deny"), ("C", "stop"), ("D", "allow"), ("E", "fail"), ("F", "allow")] {
-        if choice == "fail" {
-            // The turn ends as failed at once, and Styr says no by itself.
-            continue;
-        }
-        let asked = |t: &Value, i: &[Value]| {
-            let open = of(i, "ask").last().is_some_and(|a| a["status"] == "open" && a["input"]["command"] == command);
-            open && (choice != "stop" || t["state"] == "needs_you" && !of(i, "turn").is_empty())
-        };
+    let t = styr.begin("one id: ask A, read, ask B, read, ask C, read").await;
+    for (command, choice) in [("A", "allow"), ("B", "deny"), ("C", "allow")] {
+        let asked = |_: &Value, i: &[Value]| open_ask(i).is_some() && of(i, "ask").last().unwrap()["input"]["command"] == command;
         let request = open_ask(&styr.until(&t, command, asked).await);
-        let (path, body) =
-            if choice == "stop" { ("stop", json!({})) } else { ("v1/answer", json!({ "request": request, "choice": choice })) };
-        assert_eq!(styr.post(&format!("/api/threads/{t}/{path}"), body).await.0, 200);
+        let answer = json!({ "request": request, "choice": choice });
+        assert_eq!(styr.post(&format!("/api/threads/{t}/v1/answer"), answer).await.0, 200);
     }
-    let items = styr.until(&t, "last reply read", |_, i| said(i).ends_with("[deny][allow]")).await;
-    assert_eq!(said(&items), "[error][allow][error][deny][deny][allow][deny][allow]");
+    let items = styr.done(&t).await;
+    assert_eq!(said(&items), "[allow][deny][allow]");
     let asks: Vec<_> = of(&items, "ask").iter().map(|a| a["status"].as_str().unwrap()).collect();
-    assert_eq!(asks, ["allowed", "denied", "denied", "allowed", "gone", "allowed"]);
+    assert_eq!(asks, ["allowed", "denied", "allowed"]);
+}
+
+/// Styr's own replies do not end an agent for good: once it has a later message, the ID can be used again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_message_frees_the_id_after_every_reply_of_styrs_own() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("one id: hook, read").await;
+    styr.until(&t, "hook refused", |t, i| t["state"] == "idle" && said(i) == "[error]").await;
+    styr.send(&t, "one id: ask A, done, read").await;
+    styr.until(&t, "A in the background", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 2).await;
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({})).await.0, 200);
+    styr.until(&t, "no after stop", |t, i| t["state"] == "idle" && said(i) == "[error][deny]").await;
+    styr.send(&t, "one id: ask B, fail, read").await;
+    styr.until(&t, "no after failure", |_, i| said(i) == "[error][deny][deny]").await;
+    styr.send(&t, "one id: ask C, read").await;
+    let request = open_ask(&styr.until(&t, "C", |_, i| open_ask(i).is_some()).await);
+    assert_eq!(styr.post(&format!("/api/threads/{t}/v1/answer"), json!({ "request": request, "choice": "allow" })).await.0, 200);
+    let items = styr.until(&t, "C read", |_, i| said(i) == "[error][deny][deny][allow]").await;
+    let asks: Vec<_> = of(&items, "ask").iter().map(|a| a["status"].as_str().unwrap()).collect();
+    assert_eq!(asks, ["denied", "gone", "allowed"]);
 }
 
 /// The first reply was read, and Stop closed the question after it. The agent reads in order, so once it has the next

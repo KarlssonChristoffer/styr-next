@@ -28,7 +28,8 @@ const LONG_OUTPUT: usize = 12_000;
 
 /// The latest reply under one request ID, from the user or from Styr itself. Only the engine knows when it has read it.
 struct Reply {
-    line: Arc<Answer>,
+    /// Styr said it by itself, to a request nobody will answer. Such an agent may not be waiting for it.
+    own: bool,
     /// The engine cancelled something under this ID after a reply, so it may never have taken that reply as read.
     cancelled: bool,
     /// Its place among the replies to this engine.
@@ -126,10 +127,10 @@ impl Live {
         torn
     }
 
-    fn remember_reply(&mut self, request: &str, line: Arc<Answer>) {
+    fn remember_reply(&mut self, request: &str, own: bool) {
         self.replied += 1;
         let cancelled = self.replies.get(request).is_some_and(|r| r.cancelled);
-        self.replies.insert(request.into(), Reply { line, cancelled, number: self.replied });
+        self.replies.insert(request.into(), Reply { own, cancelled, number: self.replied });
     }
 
     /// The engine has this message, and so every reply that was sent before it. Their IDs are free again.
@@ -142,8 +143,8 @@ impl Live {
     /// Styr's own reply to a request nobody will answer. The engine reads it like the user's, so it is remembered like one.
     fn reply(&mut self, request: &str, message: Value) {
         if let Some(proc) = &self.proc {
-            let (line, _) = proc.deliver(message);
-            self.remember_reply(request, line);
+            proc.send(message);
+            self.remember_reply(request, true);
         }
     }
 
@@ -1025,8 +1026,8 @@ impl Threads {
         self.after_ask(&mut live);
         if arrived {
             // A cancellation may already have seen Written while we waited to regain the lock.
-            if let Some(line) = mine.filter(|_| live.run == run) {
-                live.remember_reply(&engine_id, line);
+            if live.run == run {
+                live.remember_reply(&engine_id, false);
             }
             return Ok(());
         }
@@ -1493,10 +1494,9 @@ impl Threads {
         let Some(request) = m["request_id"].as_str() else { return };
         // Retire only this decision before the engine can reuse its ID. A complete line belongs to settle.
         let item = live.asks.get(request).copied();
-        let answer = item.and_then(|item| live.answering.get(&item)).cloned();
-        let stage = answer.as_ref().map(|answer| answer.take_back());
-        if let Some(line) = answer.filter(|_| stage == Some(Stage::Written)) {
-            live.remember_reply(request, line);
+        let stage = item.and_then(|item| live.answering.get(&item)).map(|answer| answer.take_back());
+        if stage == Some(Stage::Written) {
+            live.remember_reply(request, false);
         }
         // Also when a newer question is what closes here: an earlier reply under the ID may be unread all the same.
         if let Some(reply) = live.replies.get_mut(request) {
@@ -1524,12 +1524,13 @@ impl Threads {
     fn on_ask(self: &Arc<Self>, live: &mut Live, m: &Value) {
         let Some(request) = m["request_id"].as_str() else { return };
         // The old reply may still be unread. Do not invite a second answer or claim the tool was stopped in time.
-        // One that is not yet whole in its input is certainly unread. One that is may have been read, and the ID is then free.
-        if let Some(reply) = live.replies.get(request).filter(|r| r.cancelled || !r.line.is_written()) {
+        // That the reply is whole in its input says nothing about that, so only a later message it has read frees the ID.
+        // The user's own answers are the exception: an agent that waited for one may use the ID again, unless it cancelled.
+        if let Some(reply) = live.replies.get(request).filter(|r| r.cancelled || r.own) {
             let why = if reply.cancelled {
                 "The agent reused a cancelled question ID. Styr requested a stop. Check what ran before continuing."
             } else {
-                "The agent reused a request ID before it could read the last reply. Styr requested a stop. Check what ran before continuing."
+                "The agent reused a request ID, and Styr cannot tell if it had read the last reply. Styr requested a stop. Check what ran before continuing."
             };
             self.drop_engine(live);
             self.end_turn(live, "failed", Some(why.into()));
@@ -2244,10 +2245,10 @@ mod tests {
         Ok(())
     }
 
-    /// Styr has replied by itself, but the reply is not whole in the agent's input. An agent that uses the ID again cannot
-    /// have read it, so the two overlap and the new one is never offered.
+    /// Styr has replied by itself. An agent that uses the ID again without having reported a later message may not have
+    /// read that, so the new request is never offered. Here the reply never even leaves the line.
     #[tokio::test]
-    async fn an_id_is_not_free_until_the_automatic_reply_is_written() -> Result<()> {
+    async fn an_id_styr_replied_to_by_itself_is_not_offered_again() -> Result<()> {
         let ask = |subtype: &str| json!({ "type": "control_request", "request_id": "shared", "request": {"subtype":subtype,"tool_name":"Bash","input":{}} });
         for replied in ["hook", "stop", "failed turn", "unsaved"] {
             let dir = tempfile::tempdir()?;
@@ -2282,7 +2283,7 @@ mod tests {
             }
             assert!(live.asks.is_empty() && live.proc.is_some(), "{replied}: Styr replied by itself");
             hub.on_line(&mut live, &ask("can_use_tool"));
-            assert!(live.asks.is_empty() && live.proc.is_none(), "{replied}: offered while the reply was in line");
+            assert!(live.asks.is_empty() && live.proc.is_none(), "{replied}: offered though the reply may be unread");
             let why = live.thread.error.clone().context("no reason")?;
             assert!(why.ends_with("Check what ran before continuing."), "{replied}: {why}");
         }
@@ -2297,7 +2298,7 @@ mod tests {
         let mut live = handle.lock().await;
         for (step, name) in ["first", "second"].into_iter().enumerate() {
             live.after_reply.insert(format!("before {name}"), step as u64);
-            live.remember_reply(name, Arc::new(Answer::waiting()));
+            live.remember_reply(name, step == 1);
             hub.on_line(&mut live, &json!({ "type": "control_cancel_request", "request_id": name }));
         }
         live.after_reply.insert("last".into(), 2);
