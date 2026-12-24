@@ -561,18 +561,133 @@ fn unlink(at: &Path) -> Result<()> {
 
 /// Everything in a folder, with what the files say.
 fn all_in(folder: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    Ok(seen_in(folder)?.into_iter().map(|(path, says, _)| (path, says)).collect())
+}
+
+/// What `all_in` gives, and what each is. The last part only explains a difference, `untouched` leaves it out.
+type Seen = (PathBuf, Vec<u8>, std::fs::FileType);
+
+fn seen_in(folder: &Path) -> Result<Vec<Seen>> {
     let mut all = vec![];
     for entry in std::fs::read_dir(folder)? {
-        let path = entry?.path();
+        let entry = entry?;
+        let (path, kind) = (entry.path(), entry.file_type()?);
         if path.is_dir() {
-            all.push((path.clone(), vec![]));
-            all.extend(all_in(&path)?);
+            all.push((path.clone(), vec![], kind));
+            all.extend(seen_in(&path)?);
         } else {
-            all.push((path.clone(), std::fs::read(&path)?));
+            all.push((path.clone(), std::fs::read(&path)?, kind));
         }
     }
-    all.sort();
+    all.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(all)
+}
+
+/// Exactly the same paths with exactly the same bytes.
+fn untouched(before: &[Seen], after: &[Seen]) -> bool {
+    before.iter().map(|(path, says, _)| (path, says)).eq(after.iter().map(|(path, says, _)| (path, says)))
+}
+
+/// How a folder changed, for a log anyone may read. Only the fixed words here, never a name, a path or what a file says.
+fn changes(folder: &Path, before: &[Seen], after: &[Seen]) -> String {
+    let find = |all: &[Seen], path: &Path| all.iter().position(|(at, ..)| at == path);
+    let mut told = std::collections::BTreeSet::new();
+    for (path, says, kind) in before {
+        let how = match find(after, path).map(|n| &after[n]) {
+            None => "removed",
+            Some((.., now)) if now != kind => "type",
+            Some((_, now, _)) if now != says => "content",
+            Some(_) => continue,
+        };
+        told.insert((how, sort_of(folder, path)));
+    }
+    for (path, ..) in after.iter().filter(|(path, ..)| find(before, path).is_none()) {
+        told.insert(("added", sort_of(folder, path)));
+    }
+    if told.is_empty() {
+        return "nothing".into();
+    }
+    told.iter().map(|(how, sort)| format!("{how} in {sort}")).collect::<Vec<_>>().join(", ")
+}
+
+/// What sort of thing a path is, in a fixed word.
+fn sort_of(folder: &Path, path: &Path) -> &'static str {
+    let parts: Vec<_> = path.strip_prefix(folder).unwrap_or(Path::new("")).iter().collect();
+    let Some(git) = parts.iter().position(|part| *part == ".git") else { return "project" };
+    let inside = &parts[git + 1..];
+    if inside.last().is_some_and(|name| Path::new(name).extension().is_some_and(|e| e == "lock")) {
+        "git lock"
+    } else if matches!(inside, [name] if *name == "index") || matches!(inside, [held, _, name] if *held == "worktrees" && *name == "index")
+    {
+        "git index"
+    } else {
+        "other git"
+    }
+}
+
+#[test]
+fn a_change_is_told_without_what_is_private() -> Result<()> {
+    let git = "project/.git";
+    // What is done to which path, and all that may be said about it.
+    let cases = [
+        ("add", "project/SECRET_new.pem", "added in project"),
+        ("remove", "project/SECRET_token.key", "removed in project"),
+        ("write", "project/SECRET_token.key", "content in project"),
+        ("retype", "project/SECRET_token.key", "type in project"),
+        ("write", "project/.git/index", "content in git index"),
+        ("write", "project/.git/worktrees/SECRET_copy/index", "content in git index"),
+        ("add", "project/.git/index.lock", "added in git lock"),
+        ("add", "project/.git/refs/heads/SECRET_branch.lock", "added in git lock"),
+        ("write", "project/.git/config", "content in other git"),
+        ("retype", "project/.git/config", "type in other git"),
+        // Names that only look like Git's own.
+        ("write", "project/.git/refs/heads/index", "content in other git"),
+        ("write", "project/index", "content in project"),
+        ("add", "project/SECRET.lock", "added in project"),
+        ("write", "project/.claude/worktrees/SECRET_copy/.git", "content in other git"),
+    ];
+    for (n, (how, what, told)) in cases.into_iter().enumerate() {
+        // The folder's own place says nothing about what is in it, not even with a `.git` there.
+        let dir = tempfile::Builder::new().prefix("SECRET_home").tempdir()?;
+        let dir = dir.path().join(".git");
+        let folder = dir.join("project");
+        for held in ["worktrees/SECRET_copy", "refs/heads"] {
+            std::fs::create_dir_all(dir.join(git).join(held))?;
+        }
+        std::fs::create_dir_all(folder.join(".claude/worktrees/SECRET_copy"))?;
+        for (_, file, _) in cases.iter().filter(|(how, ..)| *how != "add") {
+            std::fs::write(dir.join(file), "SECRET_dummy_before")?;
+        }
+        let before = seen_in(&folder)?;
+        assert!(untouched(&before, &seen_in(&folder)?));
+        assert_eq!(changes(&folder, &before, &before), "nothing");
+
+        let at = dir.join(what);
+        match how {
+            "remove" => std::fs::remove_file(&at)?,
+            "retype" => {
+                std::fs::remove_file(&at)?;
+                std::fs::create_dir(&at)?;
+            }
+            _ => std::fs::write(&at, "SECRET_dummy_after")?,
+        }
+        let after = seen_in(&folder)?;
+        assert!(!untouched(&before, &after), "case {n}");
+        // Exactly this and no more, so nothing private is in it.
+        assert_eq!(changes(&folder, &before, &after), told, "case {n}");
+    }
+
+    // Several at once are each told once, in a fixed order.
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path();
+    std::fs::create_dir(folder.join(".git"))?;
+    std::fs::write(folder.join(".git/index"), "SECRET_dummy_before")?;
+    let before = seen_in(folder)?;
+    for file in ["SECRET_one", "SECRET_two", ".git/index", ".git/index.lock"] {
+        std::fs::write(folder.join(file), "SECRET_dummy_after")?;
+    }
+    assert_eq!(changes(folder, &before, &seen_in(folder)?), "added in git lock, added in project, content in git index");
+    Ok(())
 }
 
 /// The user trusts everything around the project too, so only the project itself is left to stop a copy.
@@ -746,11 +861,17 @@ async fn a_project_that_took_the_place_of_the_threads_own_gets_no_agent() -> Res
                 std::fs::write(made[0].join("b.txt"), "work")?;
             }
             let moved = replace(dir, with).context(what.clone())?;
-            let before = (all_in(&moved)?, all_in(&project(dir))?);
+            let before = (seen_in(&moved)?, seen_in(&project(dir))?);
 
             let styr = Styr::start(dir, "").await?;
             styr.wrong_project(&id).await.context(what.clone())?;
-            assert!((all_in(&moved)?, all_in(&project(dir))?) == before, "{what}: nothing is touched in either");
+            let after = (seen_in(&moved)?, seen_in(&project(dir))?);
+            assert!(
+                untouched(&before.0, &after.0) && untouched(&before.1, &after.1),
+                "{what}: nothing is touched in either, but its own had {} and the other had {}",
+                changes(&moved, &before.0, &after.0),
+                changes(&project(dir), &before.1, &after.1)
+            );
             styr.quit().await?;
 
             // With its own project back, the thread goes on where it was.
@@ -838,7 +959,7 @@ async fn unknown_project(how: &str, replacement: Option<&str>) -> Result<()> {
     if let Some(with) = replacement {
         replace(dir, with)?;
     }
-    let before = all_in(&project(dir))?;
+    let before = seen_in(&project(dir))?;
     let styr = Styr::start(dir, "").await?;
     let history = format!("/api/threads/{id}");
     let original = styr.get(&history).await?["items"].clone();
@@ -873,7 +994,8 @@ async fn unknown_project(how: &str, replacement: Option<&str>) -> Result<()> {
     let thread = styr.thread().await?;
     assert_eq!(thread["unsent"], 2);
     assert!(thread["error"].as_str().is_some_and(|s| s.contains("cannot be sure")));
-    assert!(all_in(&project(dir))? == before);
+    let after = seen_in(&project(dir))?;
+    assert!(untouched(&before, &after), "nothing is touched, but the project had {}", changes(&project(dir), &before, &after));
     styr.quit().await
 }
 
