@@ -236,3 +236,9 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("Styr could not open its window");
 }
+
+#[test]
+fn invalid_targets_report_errors_in_english() {
+    assert_eq!(open_url("file:///example".into()).unwrap_err(), "Enter a web address starting with http:// or https://.");
+    assert_eq!(open_folder("\0".into()).unwrap_err(), "Styr could not find the folder.");
+}
