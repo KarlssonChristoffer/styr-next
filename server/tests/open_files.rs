@@ -459,3 +459,145 @@ async fn junctions_streams_and_devices_never_lead_out() -> Result<()> {
     }
     Ok(())
 }
+
+/// The user is asked before the common places where tools keep keys, not only for the names that say so.
+#[tokio::test]
+async fn common_files_with_keys_are_not_read_before_the_user_says_so() -> Result<()> {
+    let styr = Styr::start().await?;
+    let mut shown = Vec::new();
+    for name in [
+        ".claude/.credentials.json",
+        ".claude.json",
+        ".envrc",
+        ".env-production",
+        ".env~",
+        ".dev.vars",
+        ".docker/config.json",
+        ".kube/config",
+        "kubeconfig",
+        ".config/gh/hosts.yml",
+        ".my.cnf",
+        ".vault-token",
+        "id_ed25519_work",
+        "id_rsa.bak",
+        "terraform.tfstate.backup",
+        "client_secret.json",
+        "service-account.json",
+        "passwords.txt",
+        "local.settings.json",
+        ".git-credentials.bak",
+        "server.key.bak",
+    ] {
+        let file = styr.project.join(name);
+        std::fs::create_dir_all(file.parent().context("a folder")?)?;
+        std::fs::write(file, "KEY=hidden\n")?;
+        if styr.open(name).await?.1["kind"] != "secret" {
+            shown.push(name);
+        }
+    }
+    assert_eq!(shown, [""; 0], "shown without asking");
+    Ok(())
+}
+
+/// Swaps two names in the project back and forth until told to stop.
+#[cfg(target_os = "linux")]
+fn swapping(
+    project: &std::path::Path,
+    one: &str,
+    other: &str,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let (one, other, aside) = (project.join(one), project.join(other), project.join("aside"));
+    std::thread::spawn(move || {
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            for (from, to) in [(&one, &aside), (&other, &one), (&one, &other), (&aside, &one)] {
+                std::fs::rename(from, to).expect("a swap");
+            }
+        }
+    })
+}
+
+/// Opening is an act of its own: it lets go of whoever waits at the other end of a pipe, and wakes some devices.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_pipe_outside_is_never_opened_even_when_swapped_in() -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let styr = Styr::start().await?;
+    let pipe = styr.project.parent().context("a folder")?.join("pipe");
+    ensure!(std::process::Command::new("mkfifo").arg(&pipe).status()?.success());
+    styr.write("a.txt", "inside")?;
+    std::os::unix::fs::symlink(&pipe, styr.project.join("link"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let swaps = swapping(&styr.project, "a.txt", "link", stop.clone());
+    let (watched, done) = (pipe.clone(), stop.clone());
+    // Without waiting, opening to write works only while someone has it open to read.
+    let watch = std::thread::spawn(move || {
+        let mut met = 0;
+        while !done.load(Ordering::Relaxed) {
+            met += usize::from(std::fs::File::options().write(true).custom_flags(0o4000).open(&watched).is_ok());
+        }
+        met
+    });
+    let since = std::time::Instant::now();
+    while since.elapsed() < Duration::from_secs(8) {
+        styr.open("a.txt").await?;
+    }
+    stop.store(true, Ordering::Relaxed);
+    swaps.join().expect("the swaps");
+    assert_eq!(watch.join().expect("the watch"), 0, "times the pipe outside was seen open");
+    Ok(())
+}
+
+/// The size, the time and whether it is there are also something a file outside keeps to itself.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn nothing_is_told_about_a_file_outside_when_a_folder_is_swapped() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let styr = Styr::start().await?;
+    let out = styr.project.parent().context("a folder")?.join("beside");
+    std::fs::write(out.join("a"), "OUTSIDE, and longer")?;
+    std::fs::write(styr.project.join("docs/a"), "inside")?;
+    std::os::unix::fs::symlink(&out, styr.project.join("link"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let swaps = swapping(&styr.project, "docs", "link", stop.clone());
+    let (mut sizes, mut exists, mut asked) = (0, 0, 0);
+    let since = std::time::Instant::now();
+    while since.elapsed() < Duration::from_secs(8) {
+        asked += 1;
+        let said: Value = styr.ask(&[("name", "docs/a"), ("facts", "true")]).await?.json().await?;
+        sizes += usize::from(said["size"] == 19);
+        // Only there outside.
+        exists += styr.found(&["docs/secret.txt"]).await?.len();
+    }
+    stop.store(true, Ordering::Relaxed);
+    swaps.join().expect("the swaps");
+    assert_eq!((sizes, exists), (0, 0), "size and existence told, of {asked} each");
+    Ok(())
+}
+
+/// A question about names stays cheap whatever a project holds, since a reply alone can cause it.
+#[cfg(unix)]
+#[tokio::test]
+async fn names_through_many_links_do_not_keep_the_server_busy() -> Result<()> {
+    let styr = Styr::start().await?;
+    std::fs::create_dir(styr.project.join("d"))?;
+    // Each link goes in and out of a folder many times before it reaches the next.
+    for i in 0..15 {
+        std::os::unix::fs::symlink(format!("{}l{}", "d/../".repeat(800), i + 1), styr.project.join(format!("l{i}")))?;
+    }
+    styr.write("l15", "end")?;
+    let names: Vec<String> = (0..200).map(|i| format!("{}l0", "./".repeat(i))).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let since = std::time::Instant::now();
+    let found = styr.found(&names).await?.len();
+    let took = since.elapsed();
+    assert!(took < Duration::from_secs(1), "{found} names took {took:?}");
+    Ok(())
+}

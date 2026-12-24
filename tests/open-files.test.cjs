@@ -227,6 +227,51 @@ const cases = {
     assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await t.shot("narrow-thread");
   },
+  "a picture dropped on the file does not go into the message behind it": async t => {
+    t.write("a.md", "a\n");
+    await t.say("See a.md");
+    await link(t, "a.md").click();
+    await view(t).locator(".page").waitFor();
+    await view(t).locator(".body").evaluate((el, bytes) => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File([new Uint8Array(bytes)], "x.png", { type: "image/png" }));
+      el.dispatchEvent(new DragEvent("drop", { dataTransfer, bubbles: true, cancelable: true }));
+    }, [...png()]);
+    await sleep(500);
+    assert.equal(await t.page.locator(".composer img").count(), 0);
+  },
+  "a small file never makes the window stand still": async t => {
+    // Marks that are opened and never closed.
+    t.write("marks.md", "*a_".repeat(6000));
+    await t.say("See marks.md");
+    await link(t, "marks.md").waitFor();
+    await t.page.evaluate(() => {
+      window.longest = 0;
+      let last = performance.now();
+      setInterval(() => { const now = performance.now(); window.longest = Math.max(window.longest, now - last); last = now; }, 20);
+    });
+    await link(t, "marks.md").click();
+    await view(t).locator(".page, .text").first().waitFor({ timeout: 40000 });
+    await sleep(100);
+    const longest = await t.page.evaluate(() => window.longest);
+    assert.ok(longest < 1000, `18 kB held up the window for ${Math.round(longest)} ms`);
+  },
+  "a file that cannot be drawn as a page is still shown": async t => {
+    t.write("deep.md", ">".repeat(5000) + " the end\n");
+    await t.say("See deep.md");
+    await link(t, "deep.md").click();
+    await view(t).locator(".page, .text").first().waitFor();
+  },
+  "a slow answer about the open file is waited for, not asked for again": async t => {
+    t.write("a.md", "a\n");
+    await t.say("See a.md");
+    let asked = 0;
+    await t.page.route(/facts=true/, () => { asked++; });
+    await link(t, "a.md").click();
+    await view(t).locator(".page").waitFor();
+    await sleep(7000);
+    assert.equal(asked, 1);
+  },
 };
 
 async function run(browser, name) {
