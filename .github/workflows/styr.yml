@@ -46,7 +46,7 @@ jobs:
       - run: cargo test --locked -p styrd
 
   installer:
-    needs: [window, server, macos]
+    needs: [window, server]
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
