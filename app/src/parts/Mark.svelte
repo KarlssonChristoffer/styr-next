@@ -14,7 +14,7 @@
   .mark { display: inline-grid; grid-template-columns: repeat(3, 3px); gap: 2px; flex: none; width: 13px; height: 13px; }
   i { width: 3px; height: 3px; border-radius: 1px; background: currentColor; opacity: 0.22; }
   i.on { opacity: 1; }
-  .brand { color: var(--text-2); transform: scale(1.45); margin: 0 4px; }
+  .brand { color: var(--text-2); gap: 3px; width: 15px; height: 15px; }
   .brand i:nth-child(3), .brand i:nth-child(7) { opacity: .24; }
   .brand i:nth-child(4), .brand i:nth-child(6) { border-radius: 50%; }
   .you, .working { color: var(--muted); }

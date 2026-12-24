@@ -112,8 +112,10 @@
               <time>{when(t.state === "working" && t.activity ? t.activity.since : t.updated, now)}</time>
               {const summary = $derived(status(t))}
               <span class="details">
-                <span class="project">{#if host}<span>{host}</span>{label.slice(host.length)}{:else}{label}{/if}</span>
-                {#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Utkast</span>{/if}
+                <span class="origin">
+                  <span class="project">{#if host}<span>{host}</span>{label.slice(host.length)}{:else}{label}{/if}</span>
+                  {#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Utkast</span>{/if}
+                </span>
                 <span class="meta">
                 {#if lines[t.id] && !named(t)}{lines[t.id]}
                 {:else if lost(t)}Meddelandet kom inte fram
@@ -141,70 +143,68 @@
   @media (max-width: 960px) { nav { width: 232px !important; } }
   .edge { position: absolute; top: 0; bottom: 0; right: -3px; z-index: 5; width: 6px; cursor: col-resize; touch-action: none; }
   .edge:hover, .edge:active { background: rgb(119 186 255 / 25%); }
-  nav { width: clamp(320px, 24vw, 440px); position: relative; display: flex; flex-direction: column; flex: none; padding: 0 12px; background: var(--side); border-right: 1px solid var(--line); }
+  nav { container-type: inline-size; width: clamp(320px, 24vw, 440px); position: relative; display: flex; flex-direction: column; flex: none; padding: 0 12px; background: var(--side); border-right: 1px solid var(--line); }
   .bar, strong, .new { display: flex; align-items: center; }
-  .bar { justify-content: space-between; padding: 18px 6px; }
-  strong { gap: 10px; font-size: 23px; letter-spacing: -0.7px; }
-  .new { gap: 6px; padding: 9px 12px; border-radius: var(--r-m); background: var(--raised); font-weight: 550; }
-  .project { color: var(--text-2); font-weight: 450; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar { justify-content: space-between; padding: 12px 4px 12px 10px; }
+  strong { gap: 8px; font-size: 19px; letter-spacing: -0.5px; font-weight: 600; }
+  .new { gap: 6px; padding: 7px 10px; border-radius: var(--r-m); color: var(--text-2); font-weight: 500; }
+  .origin { display: flex; align-items: baseline; gap: 6px; flex: 1 1 auto; min-width: 0; }
+  .project { color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .project span { color: var(--muted); font-weight: 400; }
   .search:focus-within { border-color: var(--accent); }
   .search kbd { font-size: 11px; }
-  .new:hover { background: var(--hover); }
-  .thread:hover:not(.here) { background: rgb(255 255 255 / 4%); }
-  .new.here { background: var(--accent-bg); color: var(--accent); }
-  .thread.here { background: var(--raised); }
+  .new:hover, .thread:hover:not(.here) { background: var(--hover); }
+  .new.here, .thread.here { background: var(--raised); color: var(--text); }
   .thread.at { outline: 1px solid var(--accent); outline-offset: -1px; }
-  .search { border: 1px solid var(--line); border-radius: var(--r-m); background: var(--surface); display: flex; align-items: center; gap: 12px; height: 36px; padding: 0 12px; color: var(--muted); }
+  .search { border: 1px solid var(--line); border-radius: var(--r-m); background: var(--surface); display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px; color: var(--muted); }
   .search input { flex: 1; min-width: 0; background: none; border: 0; color: var(--text); }
   .search input::placeholder { color: var(--muted); }
   .scroll { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 16px; }
-  .head { display: flex; align-items: center; gap: 6px; padding: 16px 12px 8px; font-size: 13px; line-height: 16px; font-weight: 500; color: var(--muted); }
+  .head { display: flex; align-items: center; gap: 6px; padding: 14px 10px 6px; font-size: 13px; line-height: 18px; font-weight: 550; color: var(--muted); }
   /* A heading stays in sight, at the edge its threads are beyond. */
   h2.head { position: sticky; top: 0; bottom: 0; z-index: 1; background: var(--side); }
   @media (max-height: 640px) { h2.head { position: static; } }
-  .signal { grid-area: 1 / 3; width: 8px; height: 8px; border-radius: 50%; }
+  .signal { grid-area: 1 / 3; width: 7px; height: 7px; border-radius: 50%; }
   .signal.you { background: var(--amber); }
   .signal.unread { background: var(--accent); }
   .signal.failed { background: var(--red); }
   .signal.working { border: 2px solid var(--muted); }
   .head.you { color: var(--text-2); font-weight: 600; }
-  .head i { font: 12px/18px var(--mono); opacity: .8; }
+  .head i { font: 400 12px/18px var(--font); font-variant-numeric: tabular-nums; color: var(--muted); }
   .head kbd { margin-left: auto; font-size: 11px; font-weight: 400; color: var(--muted); }
   .turn { transition: transform 120ms; }
   .turn.open { transform: rotate(90deg); }
   .title i { margin-left: 8px; font-style: normal; font-weight: 400; font-size: 12px; color: var(--muted); }
-  .thread { scroll-margin-top: 48px; display: grid; grid-template-columns: minmax(0, 1fr) auto 8px; gap: 0 8px; margin-bottom: 4px; align-items: center; width: 100%; padding: 8px 12px; border-radius: var(--r-m); }
+  .thread { scroll-margin-top: 48px; display: grid; grid-template-columns: minmax(0, 1fr) auto 7px; gap: 1px 8px; margin-bottom: 2px; align-items: center; width: 100%; padding: 7px 10px; border-radius: var(--r-m); }
   .thread:focus-visible { outline-offset: -2px; }
-  .title { grid-area: 1 / 1; font-weight: 480; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
-  .strong .title, .here .title { color: var(--text); }
-  .meta { margin-left: auto; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 18px; color: var(--muted); }
+  .title { grid-area: 1 / 1; font-weight: 450; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+  .strong .title { color: var(--text); font-weight: 520; }
+  .here .title { color: var(--text); font-weight: 600; }
+  .meta { max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
   .waiting .details { flex-wrap: wrap; }
-  .waiting .meta { flex-basis: 100%; max-width: 100%; display: -webkit-box; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; -webkit-line-clamp: 2; line-clamp: 2; }
-  .details { grid-area: 2 / 1 / 3 / -1; display: flex; gap: 0 8px; min-width: 0; align-items: baseline; }
-  .draft { font-size: 12px; }
-  @media (min-width: 1540px) { .title { font-size: 16px; } .project, .meta { font-size: 14px; } }
+  .waiting .meta { max-width: 100%; display: -webkit-box; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; -webkit-line-clamp: 2; line-clamp: 2; }
+  .details { grid-area: 2 / 1 / 3 / -1; font-size: 13px; line-height: 18px; display: flex; gap: 0 8px; min-width: 0; align-items: baseline; }
+  .draft { font-size: 12px; color: var(--text-2); }
+  @media (min-width: 1540px) { .title { font-size: 16px; } .details { font-size: 14px; line-height: 20px; } }
   .meta:empty { display: none; }
-  .draft { color: var(--text-2); }
   time { grid-area: 1 / 2; justify-self: end; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .toast { display: flex; align-items: baseline; gap: 12px; margin: 8px 0 12px; padding: 10px 12px; border-radius: var(--r-m); background: var(--raised); border: 1px solid var(--line-strong); }
   .toast span { flex: 1; overflow-wrap: anywhere; }
   .toast button { color: var(--accent); font-weight: 500; }
   .limit { border-top: 1px solid var(--line); font-size: 12px; line-height: 16px; }
   p { padding: 12px; color: var(--muted); }
-  @media (max-width: 960px) {
-    .title { grid-column-end: 3; }
-    time { grid-area: 2 / 2 / 3 / -1; align-self: start; }
-    .project { max-width: calc(100% - 40px); }
-    .details { flex-wrap: wrap; }
-    .meta { flex-basis: 100%; max-width: none; margin: 0; }
-    .title { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
+  @container (max-width: 275px) {
+    .title { grid-column-end: 3; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
+    time { grid-area: 2 / 2 / 3 / -1; }
+    .details { display: contents; }
+    .origin { grid-area: 2 / 1; }
+    .meta { grid-area: 3 / 1 / 4 / -1; max-width: none; }
   }
   @media (max-height: 640px) {
     .bar { padding: 8px 4px; }
     .new { padding: 4px 8px; }
     .head { padding: 8px 8px 4px; }
     .thread { padding: 4px 8px; gap: 0 4px; margin: 0; }
-    .title, .project, .meta { font-size: 13px; line-height: 16px; }
+    .title, .details { font-size: 13px; line-height: 16px; }
   }
 </style>
