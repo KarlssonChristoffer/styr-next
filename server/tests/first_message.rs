@@ -1,5 +1,6 @@
 //! The first message of a new thread, when the server closes or its answer is lost. The whole program, with a fake agent,
 //! on a loopback port and a data folder of its own.
+mod common;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -23,7 +24,7 @@ impl Styr {
         let home = dir.join("home");
         // The one before this may have been killed and left its port behind.
         std::fs::remove_file(home.join("port")).ok();
-        let process = tokio::process::Command::new(env!("CARGO_BIN_EXE_styrd"))
+        let process = common::styrd()
             .env("STYR_HOME", &home)
             .env("HOME", dir)
             .env("USERPROFILE", dir)
@@ -31,7 +32,6 @@ impl Styr {
             .env("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude"))
             .env("FAKE_PACE", "12")
             .env_remove("STYR_DEV_ORIGIN")
-            .kill_on_drop(true)
             .spawn()?;
         let port = tokio::time::timeout(Duration::from_secs(30), async {
             loop {

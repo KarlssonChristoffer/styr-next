@@ -1,5 +1,6 @@
 //! A thread in a separate copy, when its agent goes away before it has told where the copy is. The whole program, with a fake
 //! agent and real Git, on a loopback port and a data folder of its own.
+mod common;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ impl Styr {
         let home = dir.join("home");
         // The one before this may have been killed and left its port behind.
         std::fs::remove_file(home.join("port")).ok();
-        let process = tokio::process::Command::new(env!("CARGO_BIN_EXE_styrd"))
+        let process = common::styrd()
             .env("STYR_HOME", &home)
             .env("HOME", dir)
             .env("USERPROFILE", dir)
@@ -26,7 +27,6 @@ impl Styr {
             .env("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude"))
             .env("FAKE_COPY", how)
             .env_remove("STYR_DEV_ORIGIN")
-            .kill_on_drop(true)
             .spawn()?;
         let port = until("the server", async || std::fs::read_to_string(home.join("port")).ok().and_then(|p| p.parse().ok())).await?;
         let token = std::fs::read_to_string(home.join("token"))?;
