@@ -1,0 +1,99 @@
+//! `styrd`: keeps Styr's threads going, with or without a window. The window starts it and finds it through the files in
+//! its data folder.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use styrd::{api, store::Store, threads::Threads};
+
+/// `STYR_HOME`, else `.styr` in the user's folder.
+fn home() -> Result<PathBuf> {
+    match std::env::var_os("STYR_HOME") {
+        Some(set) => Ok(set.into()),
+        None => Ok(std::env::home_dir().context("no home folder")?.join(".styr")),
+    }
+}
+
+/// The key every call shows. Made once, readable only by this user.
+fn token(dir: &Path) -> Result<String> {
+    let file = dir.join("token");
+    if let Ok(old) = std::fs::read_to_string(&file)
+        && old.trim().len() >= 64
+    {
+        return Ok(old.trim().into());
+    }
+    let new = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    std::io::Write::write_all(&mut open.open(&file)?, new.as_bytes())?;
+    Ok(new)
+}
+
+/// Everything started from here ends with this program, also when it crashes.
+#[cfg(windows)]
+fn tie_children() -> Result<()> {
+    let job = win32job::Job::create()?;
+    let mut info = job.query_extended_limit_info()?;
+    info.limit_kill_on_job_close();
+    job.set_extended_limit_info(&info)?;
+    job.assign_current_process()?;
+    // Closed by Windows when the program ends, and that is the point.
+    std::mem::forget(job);
+    Ok(())
+}
+
+/// Held as long as this server runs. The window looks at it before it gives anyone its key: a stranger can answer on the
+/// port, but not hold a file in the user's folder.
+async fn hold(dir: &Path) -> Result<std::fs::File> {
+    let file = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join("lock"))?;
+    for _ in 0..40 {
+        // A window that looks holds it for a blink.
+        if file.try_lock().is_ok() {
+            return Ok(file);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("En annan av Styrs servrar använder {}", dir.display())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let dir = home()?;
+    std::fs::create_dir_all(&dir)?;
+    if let Err(e) = serve(&dir).await {
+        std::fs::write(dir.join("error.txt"), format!("{e:#}")).ok();
+        return Err(e);
+    }
+    Ok(())
+}
+
+async fn serve(dir: &Path) -> Result<()> {
+    let port: u16 = std::env::var("STYR_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7979);
+    // First of all: a second server stops here, before it touches the threads of the first.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("Port {port} är upptagen"))?;
+    let port = listener.local_addr()?.port();
+    let _held = hold(dir).await?;
+    #[cfg(windows)]
+    if let Err(e) = tie_children() {
+        eprintln!("styrd: {e:#}");
+    }
+    let token = token(dir)?;
+    let threads = Threads::new(Store::open(&dir.join("styr.db"))?)?;
+    let quit = Arc::new(tokio::sync::Notify::new());
+    let dev = std::env::var("STYR_DEV_ORIGIN").ok().map(Arc::from);
+    let app = api::App { threads: threads.clone(), token: token.into(), port, dev, quit: quit.clone() };
+    std::fs::write(dir.join("port"), port.to_string())?;
+    std::fs::remove_file(dir.join("error.txt")).ok();
+    let server = axum::serve(listener, api::router(app));
+    tokio::select! {
+        r = server => r?,
+        _ = quit.notified() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    threads.shut_down().await;
+    // Lets the answer to "quit" out, and the engines go.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    Ok(())
+}

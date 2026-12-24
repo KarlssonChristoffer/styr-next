@@ -1,0 +1,1980 @@
+//! Runs the threads. One lock per thread: everything that changes a thread happens under it, is saved, and goes to the
+//! window as a numbered message, so a window that missed one notices and reads the thread again.
+use crate::claude::{self, Out, Proc, Start};
+use crate::model::{Activity, Body, Image, Item, State, Thread, clip, clip_str, last_question, now, title_of};
+use crate::store::Store;
+use crate::trust;
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
+use std::time::Duration;
+use tokio::sync::{Mutex, broadcast};
+
+const FOLLOW_CHECKS: i64 = 6 * 60 * 60 * 1000;
+/// An engine nobody has used for this long is stopped; the next message starts it again.
+const IDLE_STOP: i64 = 30 * 60_000;
+/// How long Stop waits for the agent to stop by itself.
+const STOP_GRACE: Duration = Duration::from_secs(8);
+/// Kinds of pictures that go both ways.
+pub const PICTURES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const LONG_TEXT: usize = 20_000;
+const LONG_OUTPUT: usize = 12_000;
+
+/// One thread while the server runs.
+pub struct Live {
+    pub thread: Thread,
+    /// Counts the messages about this thread.
+    rev: u64,
+    proc: Option<Proc>,
+    /// Which start of the engine this is; what an older one still says is ignored.
+    run: u64,
+    /// Items still changing. Newer here than on disk.
+    open: HashMap<i64, Item>,
+    /// The text now being written, and when it was last saved.
+    writing: Option<(i64, i64)>,
+    /// Items by the engine's tool id.
+    tools: HashMap<String, i64>,
+    /// Items by permission request.
+    asks: HashMap<String, i64>,
+    /// Messages the engine has not finished with, by uuid.
+    sent: HashMap<String, i64>,
+    /// Do not forward these to a replacement engine. Only withdraw can delete them.
+    withdrawn: HashSet<String>,
+    background: HashSet<String>,
+    turn: Option<i64>,
+    /// An engine turn outlives individual command completions until its result arrives.
+    engine_started: bool,
+    /// The message that started the turn, and the newest item.
+    first: i64,
+    last: i64,
+    /// Messages the agent never read, to be shown after the turn that left them.
+    left: Vec<Item>,
+    /// Since when it waits for the user, and how long it did before in this turn.
+    asked_at: Option<i64>,
+    waited: i64,
+    /// The last whole text it wrote.
+    said: String,
+    stopping: bool,
+    /// Counts the stops, so the clock of one never ends a later one.
+    stops: u64,
+    /// The engine runs with a choice the user took back. It is started anew as soon as it rests.
+    stale: bool,
+    /// Stopped only to read what the user wrote meanwhile.
+    read_now: bool,
+    /// Last sign of use, for `IDLE_STOP`.
+    used: i64,
+    /// Started ahead of its first message. Nobody sees it and nothing is saved until then.
+    spare: bool,
+}
+
+impl Live {
+    // A read message may still await its completion event when the turn ends.
+    fn first_pending_message(&self) -> Option<i64> {
+        self.sent.values().copied().filter(|id| {
+            matches!(self.open.get(id).map(|item| &item.body), Some(Body::User { status, .. }) if status == "sending" || status == "queued")
+        }).min()
+    }
+
+    fn new(thread: Thread) -> Self {
+        Self {
+            thread,
+            rev: 0,
+            proc: None,
+            run: 0,
+            open: HashMap::new(),
+            writing: None,
+            tools: HashMap::new(),
+            asks: HashMap::new(),
+            sent: HashMap::new(),
+            withdrawn: HashSet::new(),
+            background: HashSet::new(),
+            turn: None,
+            engine_started: false,
+            first: 0,
+            last: 0,
+            left: vec![],
+            asked_at: None,
+            waited: 0,
+            said: String::new(),
+            stopping: false,
+            stops: 0,
+            stale: false,
+            read_now: false,
+            used: now(),
+            spare: false,
+        }
+    }
+}
+
+const UNREADABLE: &str = "Styr kan inte läsa trådens historik. Tråden finns kvar men kan inte fortsätta innan historiken har återställts.";
+
+pub struct Threads {
+    pub store: Store,
+    lives: StdMutex<HashMap<String, Arc<Mutex<Live>>>>,
+    /// Listed but never run or modified. Retry normal recovery on the next startup after repair.
+    unreadable: HashMap<String, Thread>,
+    tx: broadcast::Sender<String>,
+    runs: AtomicU64,
+    /// The thread started ahead, by id.
+    spare: StdMutex<Option<String>>,
+    /// Models and commands, as Claude Code last listed them.
+    pub engine: StdMutex<Value>,
+    /// The plan's limits, as Claude Code last told them.
+    pub limit: StdMutex<Value>,
+}
+
+fn held<T>(m: &StdMutex<T>) -> StdGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A failed write is worth a line, never a stopped thread.
+fn saved(result: Result<()>) {
+    if let Err(e) = result {
+        eprintln!("styrd: kunde inte spara: {e:#}");
+    }
+}
+
+impl Threads {
+    pub fn new(store: Store) -> Result<Arc<Self>> {
+        let mut lives = HashMap::new();
+        let mut unreadable = HashMap::new();
+        let mut threads = store.threads()?;
+        let mut interrupted = store.threads_with_open_questions()?;
+        interrupted.extend(threads.iter().filter(|t| matches!(t.state, State::Working | State::NeedsYou)).map(|t| t.id.clone()));
+        store.recover_pending(&mut threads, &interrupted)?;
+        for mut thread in threads {
+            // No engine survives the server, so whatever ran was cut off.
+            if interrupted.contains(&thread.id) {
+                thread.state = State::Failed;
+                thread.activity = None;
+                thread.wants = None;
+                thread.unread = true;
+                let items = match store.items(&thread.id) {
+                    Ok(items) => items,
+                    Err(error) if error.is::<serde_json::Error>() => {
+                        // Keep the interrupted state on disk. A partial history must never be treated as complete.
+                        thread.error = Some(UNREADABLE.into());
+                        unreadable.insert(thread.id.clone(), thread);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let closed = items.into_iter().filter_map(|mut item| close(&mut item.body, "gone").then_some(item));
+                let text = "Styr startade om mitt i arbetet. Skriv \"fortsätt\" så tar agenten vid där den var.".to_string();
+                store.recover_interrupted(&mut thread, closed, Item { id: 0, ts: now(), body: Body::Note { text } })?;
+            }
+            lives.insert(thread.id.clone(), Arc::new(Mutex::new(Live::new(thread))));
+        }
+        let hub = Arc::new(Self {
+            store,
+            lives: StdMutex::new(lives),
+            unreadable,
+            tx: broadcast::channel(4096).0,
+            runs: AtomicU64::new(0),
+            spare: StdMutex::new(None),
+            engine: StdMutex::new(Value::Null),
+            limit: StdMutex::new(Value::Null),
+        });
+        let tidy = Arc::downgrade(&hub);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let Some(hub) = tidy.upgrade() else { return };
+                hub.stop_idle(IDLE_STOP).await;
+                hub.follow_checks().await;
+            }
+        });
+        Ok(hub)
+    }
+
+    pub fn listen(&self) -> broadcast::Receiver<String> {
+        self.tx.subscribe()
+    }
+
+    fn say(&self, message: Value) {
+        // Nobody listening is fine: the window reads everything when it opens.
+        self.tx.send(message.to_string()).ok();
+    }
+
+    fn say_in(&self, live: &mut Live, mut message: Value) {
+        if live.spare {
+            return;
+        }
+        live.rev += 1;
+        message["thread"] = live.thread.id.clone().into();
+        message["rev"] = live.rev.into();
+        self.say(message);
+    }
+
+    pub fn get(&self, id: &str) -> Result<Arc<Mutex<Live>>> {
+        if self.unreadable.contains_key(id) {
+            bail!(UNREADABLE);
+        }
+        held(&self.lives).get(id).cloned().context("Tråden finns inte")
+    }
+
+    pub async fn list(&self) -> Vec<Thread> {
+        let all: Vec<_> = held(&self.lives).values().cloned().collect();
+        let mut out = Vec::with_capacity(all.len() + self.unreadable.len());
+        out.extend(self.unreadable.values().cloned());
+        for live in all {
+            let live = live.lock().await;
+            if !live.spare {
+                out.push(live.thread.clone());
+            }
+        }
+        out.sort_by_key(|t| std::cmp::Reverse(t.updated));
+        out
+    }
+
+    /// Everything said in a thread, and the number the next message about it follows on.
+    pub async fn read(&self, id: &str) -> Result<(u64, Vec<Item>)> {
+        let live = self.get(id)?;
+        let live = live.lock().await;
+        let mut items = self.store.items(id)?;
+        for item in &mut items {
+            if let Some(newer) = live.open.get(&item.id) {
+                *item = newer.clone();
+            }
+        }
+        Ok((live.rev, items))
+    }
+
+    fn changed(&self, live: &mut Live) {
+        if live.spare {
+            return;
+        }
+        saved(self.store.save_thread(&live.thread));
+        let thread = json!(live.thread);
+        self.say_in(live, json!({ "t": "thread", "data": thread }));
+    }
+
+    fn put(&self, live: &mut Live, item: &Item) {
+        saved(self.store.save_item(item));
+        self.say_in(live, json!({ "t": "item", "item": item }));
+    }
+
+    fn add(&self, live: &mut Live, body: Body) -> Item {
+        let mut item = Item { id: 0, ts: now(), body };
+        saved(self.store.add_item(&live.thread.id, &mut item));
+        self.announce(live, &item);
+        item
+    }
+
+    fn announce(&self, live: &mut Live, item: &Item) {
+        live.last = item.id;
+        self.say_in(live, json!({ "t": "item", "item": item }));
+    }
+
+    /// Shows a message where the agent read it, or after the turn that never did, instead of where it was written.
+    /// When that cannot be saved it stays where it was: a message in the wrong place is better than none.
+    fn move_down(&self, live: &mut Live, item: Item) -> Item {
+        live.open.remove(&item.id);
+        let moved = match self.store.move_last(&live.thread.id, &Item { ts: now(), ..item.clone() }) {
+            Ok(moved) => moved,
+            Err(e) => {
+                saved(Err(e));
+                return item;
+            }
+        };
+        // Told only now, when both are true on disk.
+        self.say_in(live, json!({ "t": "drop", "id": item.id }));
+        self.announce(live, &moved);
+        moved
+    }
+
+    /// Changes an open item, saves it and shows it. It stays open only while `keep`.
+    fn edit(&self, live: &mut Live, id: i64, keep: bool, change: impl FnOnce(&mut Body)) {
+        let Some(mut item) = live.open.remove(&id) else { return };
+        change(&mut item.body);
+        self.put(live, &item);
+        if keep {
+            live.open.insert(id, item);
+        }
+    }
+
+    fn doing(&self, live: &mut Live, phase: &str, tool: Option<Value>) {
+        if live.stopping && phase != "stopping" {
+            return;
+        }
+        if live.thread.activity.as_ref().is_some_and(|a| a.phase == phase && a.tool == tool) {
+            return;
+        }
+        live.thread.activity = Some(Activity { phase: phase.into(), since: now(), tool });
+        if live.asks.is_empty() {
+            live.thread.state = State::Working;
+        }
+        self.changed(live);
+    }
+
+    pub fn trusts(&self, folder: &str) -> Result<bool> {
+        if crate::ssh::parse(folder)?.is_some() {
+            return Ok(self.store.trusted()?.iter().any(|entry| entry == folder));
+        }
+        let folder = trust::name(folder).with_context(|| format!("Mappen finns inte: {folder}"))?;
+        Ok(trust::covers(&self.store.trusted()?, &folder) || trust::covers(&trust::by_claude(), &folder))
+    }
+
+    pub fn trust(&self, folder: &str) -> Result<()> {
+        if crate::ssh::parse(folder)?.is_some() {
+            return self.store.trust(folder);
+        }
+        self.store.trust(&trust::name(folder).with_context(|| format!("Mappen finns inte: {folder}"))?)
+    }
+
+    fn new_live(&self, cwd: &str, model: Option<String>, mode: Option<String>) -> Result<Live> {
+        crate::ssh::check_folder(cwd)?;
+        check_choice(model.as_deref(), mode.as_deref())?;
+        if !self.trusts(cwd)? {
+            bail!("Du har inte sagt att du litar på mappen {cwd}");
+        }
+        let ts = now();
+        Ok(Live::new(Thread {
+            id: uuid::Uuid::now_v7().to_string(),
+            title: String::new(),
+            cwd: cwd.into(),
+            copy: false,
+            model,
+            mode,
+            model_now: None,
+            mode_now: None,
+            session: None,
+            state: State::Idle,
+            activity: None,
+            created: ts,
+            updated: ts,
+            archived: false,
+            unread: false,
+            wants: None,
+            error: None,
+            question: None,
+            asked: false,
+            unsent: 0,
+            branch: None,
+            pr: None,
+        }))
+    }
+
+    /// The thread started ahead, when it is for this folder and these choices. Any other one is ended.
+    async fn take_spare(&self, cwd: &str, model: &Option<String>, mode: &Option<String>) -> Option<Arc<Mutex<Live>>> {
+        let id = held(&self.spare).take()?;
+        let found = self.get(&id).ok()?;
+        let mut live = found.lock().await;
+        if live.proc.is_some() && live.thread.cwd == cwd && live.thread.model == *model && live.thread.mode == *mode {
+            drop(live);
+            return Some(found);
+        }
+        self.drop_engine(&mut live);
+        held(&self.lives).remove(&id);
+        None
+    }
+
+    /// Starts the engine for a thread that is still being written, so the first answer comes as fast as the next ones.
+    pub async fn prepare(self: &Arc<Self>, cwd: &str, model: Option<String>, mode: Option<String>) -> Result<()> {
+        if crate::ssh::parse(cwd)?.is_some() {
+            return Ok(());
+        }
+        if let Some(ready) = self.take_spare(cwd, &model, &mode).await {
+            let id = ready.lock().await.thread.id.clone();
+            *held(&self.spare) = Some(id);
+            return Ok(());
+        }
+        let mut live = self.new_live(cwd, model, mode)?;
+        live.spare = true;
+        let id = live.thread.id.clone();
+        let live = Arc::new(Mutex::new(live));
+        // Listed first: the engine's first words look it up.
+        held(&self.lives).insert(id.clone(), live.clone());
+        self.ensure(&mut *live.lock().await)?;
+        *held(&self.spare) = Some(id);
+        Ok(())
+    }
+
+    /// A new thread. With `copy` it gets a working copy of the folder, so it never meets another agent's changes.
+    pub async fn create(
+        self: &Arc<Self>,
+        cwd: &str,
+        model: Option<String>,
+        mode: Option<String>,
+        copy: bool,
+        title: &str,
+    ) -> Result<Thread> {
+        if copy && !can_copy(cwd) {
+            bail!("Det går inte att göra en egen kopia av den mappen. Välj ett projekts översta mapp, med minst en sparad version i git.");
+        }
+        // The one started ahead stands in the folder itself.
+        let ready = if copy { None } else { self.take_spare(cwd, &model, &mode).await };
+        let live = match ready {
+            Some(ready) => ready,
+            None => Arc::new(Mutex::new(self.new_live(cwd, model, mode)?)),
+        };
+        let mut l = live.lock().await;
+        l.spare = false;
+        l.thread.copy = copy;
+        l.thread.title = title_of(title);
+        l.thread.created = now();
+        l.thread.updated = now();
+        held(&self.lives).insert(l.thread.id.clone(), live.clone());
+        self.changed(&mut l);
+        Ok(l.thread.clone())
+    }
+
+    /// Starts the engine when it is not running, so it is ready when the message comes.
+    pub async fn warm(self: &Arc<Self>, id: &str) -> Result<()> {
+        let live = self.get(id)?;
+        let mut live = live.lock().await;
+        if crate::ssh::parse(&live.thread.cwd)?.is_some() {
+            return Ok(());
+        }
+        self.ensure(&mut live)
+    }
+
+    fn ensure(self: &Arc<Self>, live: &mut Live) -> Result<()> {
+        live.used = now();
+        if live.proc.is_some() {
+            return Ok(());
+        }
+        let t = &live.thread;
+        crate::ssh::check_folder(&t.cwd)?;
+        if !self.trusts(&t.cwd)? {
+            bail!("Godkänn mappen i Ny tråd innan du fortsätter.");
+        }
+        let run = self.runs.fetch_add(1, Ordering::Relaxed) + 1;
+        let (hub, id) = (Arc::downgrade(self), t.id.clone());
+        let start = Start { cwd: &t.cwd, model: t.model.as_deref(), mode: t.mode.as_deref(), resume: t.session.as_deref(), copy: t.copy };
+        let proc = claude::start(&start, move |out| {
+            let (hub, id) = (hub.clone(), id.clone());
+            Box::pin(async move {
+                let Some(hub) = hub.upgrade() else { return };
+                let Ok(live) = hub.get(&id) else { return };
+                let mut live = live.lock().await;
+                if live.run != run {
+                    return;
+                }
+                match out {
+                    Out::Line(line) => hub.on_line(&mut live, &line),
+                    Out::Gone(code, said) => hub.on_gone(&mut live, code, &said),
+                }
+            })
+        })?;
+        live.run = run;
+        live.stale = false;
+        live.proc = Some(proc);
+        Ok(())
+    }
+
+    pub async fn send(self: &Arc<Self>, id: &str, uuid: &str, text: &str, images: Vec<Image>) -> Result<()> {
+        uuid::Uuid::parse_str(uuid).context("Meddelandet saknar ett riktigt id")?;
+        if text.trim().is_empty() && images.is_empty() {
+            bail!("Meddelandet är tomt");
+        }
+        let live = self.get(id)?;
+        let mut live = live.lock().await;
+        let body = Body::User { uuid: uuid.into(), text: text.into(), images: vec![], status: "sending".into() };
+        let mut item = Item { id: 0, ts: now(), body };
+        if !self.store.take_message(&live.thread.id, &mut item, &images)? {
+            return Ok(());
+        }
+        self.deliver(&mut live, uuid, text, &images, item)
+    }
+
+    /// The receipt and item have committed before either the window or the agent sees them.
+    fn deliver(self: &Arc<Self>, live: &mut Live, uuid: &str, text: &str, images: &[Image], item: Item) -> Result<()> {
+        let mut content = vec![];
+        for image in images {
+            use base64::Engine;
+            let data = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
+            content.push(json!({ "type": "image", "source": { "type": "base64", "media_type": image.media, "data": data } }));
+        }
+        if !text.trim().is_empty() {
+            content.push(json!({ "type": "text", "text": text }));
+        }
+        let item_id = item.id;
+        self.announce(live, &item);
+        live.open.insert(item_id, item);
+        live.thread.updated = now();
+        live.thread.question = None;
+        live.thread.asked = false;
+        live.thread.error = None;
+        live.thread.archived = false;
+        let cold = live.proc.is_none();
+        if let Err(e) = self.ensure(live) {
+            self.edit(live, item_id, false, |b| set_status(b, "failed"));
+            self.add(live, Body::Turn { ms: 0, result: "failed".into(), error: Some(format!("{e:#}")) });
+            live.thread.error = Some(clip_str(&format!("{e:#}"), 300));
+            live.thread.unsent = self.store.unsent(&live.thread.id)?;
+            live.thread.state = State::Failed;
+            live.thread.activity = None;
+            self.changed(live);
+            return Ok(());
+        }
+        live.sent.insert(uuid.into(), item_id);
+        if live.turn.is_none() {
+            live.turn = Some(now());
+            live.first = item_id;
+            live.thread.activity = None;
+            self.doing(live, if cold { "starting" } else { "waiting" }, None);
+        } else {
+            self.changed(live);
+        }
+        if let Some(proc) = &live.proc {
+            proc.send(claude::user(uuid, content));
+        }
+        Ok(())
+    }
+
+    /// Takes back a message the agent has not read.
+    pub async fn withdraw(&self, id: &str, uuid: &str) -> Result<()> {
+        let thread = self.get(id)?;
+        let mut live = thread.lock().await;
+        if live.sent.contains_key(uuid) {
+            // The engine reports cancellation first. Only the waiting request may delete
+            // the failed message, so a failed DELETE can be returned to the caller.
+            live.withdrawn.insert(uuid.into());
+            cancel(&live, uuid);
+            for _ in 0..60 {
+                drop(live);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                live = thread.lock().await;
+                if !live.sent.contains_key(uuid) {
+                    break;
+                }
+            }
+            if live.sent.contains_key(uuid) {
+                bail!("Agenten svarar inte just nu. Försök igen.");
+            }
+        }
+        let (item, _) = self.unread(id, uuid)?;
+        let remaining = self.store.unsent(id)?.saturating_sub(1);
+        self.store.delete_item(item).context("Meddelandet gick inte att ta tillbaka")?;
+        live.left.retain(|pending| pending.id != item);
+        self.say_in(&mut live, json!({ "t": "drop", "id": item }));
+        live.thread.unsent = remaining;
+        self.changed(&mut live);
+        Ok(())
+    }
+
+    /// Sends a message the agent never read once more, with its pictures.
+    pub async fn again(self: &Arc<Self>, id: &str, uuid: &str) -> Result<()> {
+        let live = self.get(id)?;
+        let mut live = live.lock().await;
+        let (item, body) = self.unread(id, uuid)?;
+        let Body::User { text, images, .. } = body else { bail!("Meddelandet finns inte") };
+        let mut pictures = vec![];
+        for &image in &images {
+            let (media, bytes) = self.store.image(image)?.context("Bilden finns inte längre")?;
+            pictures.push(Image { media, bytes });
+        }
+        let next = uuid::Uuid::new_v4().to_string();
+        let body = Body::User { uuid: next.clone(), text: text.clone(), images, status: "sending".into() };
+        let mut replacement = Item { id: 0, ts: now(), body };
+        live.thread.unsent = self.store.retry_message(id, item, &mut replacement)?;
+        live.left.retain(|pending| pending.id != item);
+        self.say_in(&mut live, json!({ "t": "drop", "id": item }));
+        self.deliver(&mut live, &next, &text, &pictures, replacement)
+    }
+
+    fn unread(&self, thread: &str, uuid: &str) -> Result<(i64, Body)> {
+        let mine = |b: &Body| matches!(b, Body::User { uuid: u, status, .. } if u == uuid && status == "failed");
+        let found = self.store.items(thread)?.into_iter().find(|i| mine(&i.body));
+        found.map(|i| (i.id, i.body)).context("Agenten har redan läst meddelandet")
+    }
+
+    /// Stops the turn. Messages it has not read are given back, or with `read` it goes on with them at once.
+    pub async fn stop(self: &Arc<Self>, id: &str, read: bool, one: Option<&str>) -> Result<()> {
+        let live = self.get(id)?;
+        let mut live = live.lock().await;
+        if live.turn.is_none() && !live.asks.is_empty() {
+            // Something it left running asked. There is no turn to stop, only a question to say no to.
+            self.refuse_asks(&mut live, "stopped");
+            self.after_ask(&mut live);
+            return Ok(());
+        }
+        if live.turn.is_none() || live.stopping {
+            return Ok(());
+        }
+        self.doing(&mut live, "stopping", None);
+        live.stopping = true;
+        live.stops += 1;
+        live.read_now = read && !live.sent.is_empty();
+        let (run, stop) = (live.run, live.stops);
+        for (uuid, item) in &live.sent {
+            let waits = !matches!(live.open.get(item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
+            if waits && !read && Some(uuid.as_str()) != one {
+                cancel(&live, uuid);
+            }
+        }
+        if let Some(proc) = &live.proc {
+            proc.send(claude::control("stop", json!({ "subtype": "interrupt" })));
+        }
+        let hub = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(STOP_GRACE).await;
+            let Ok(live) = hub.get(&id) else { return };
+            let mut live = live.lock().await;
+            if live.run != run || live.stops != stop || !live.stopping {
+                return;
+            }
+            // It did not stop by itself. What the user wanted read goes to the next engine instead.
+            let read = live.read_now;
+            // Except what is being taken back. Chosen before the turn ends, which forgets that and lets `withdraw` finish.
+            let kept = live.sent.iter().filter(|(uuid, _)| !live.withdrawn.contains(*uuid));
+            let mut waiting: Vec<_> = kept.map(|(uuid, item)| (*item, uuid.clone())).collect();
+            waiting.sort_unstable();
+            hub.drop_engine(&mut live);
+            hub.end_turn(&mut live, "stopped", None);
+            drop(live);
+            for (_, uuid) in waiting.into_iter().filter(|_| read) {
+                // Those it did read are not found, and stay as they are.
+                hub.again(&id, &uuid).await.ok();
+            }
+        });
+        Ok(())
+    }
+
+    /// Says no to every open question, so nothing waits for an answer that will not come. `how` is `stopped` when the
+    /// user stopped it, `gone` when the engine went away.
+    fn refuse_asks(&self, live: &mut Live, how: &str) {
+        for (request, item) in std::mem::take(&mut live.asks) {
+            if let Some(proc) = &live.proc {
+                proc.send(claude::answer(&request, json!({ "behavior": "deny", "message": "The user stopped this." })));
+            }
+            self.edit(live, item, false, |b| {
+                close(b, how);
+            });
+        }
+    }
+
+    /// Ends the engine now. What it still says is ignored.
+    fn drop_engine(&self, live: &mut Live) {
+        if let Some(proc) = live.proc.take() {
+            proc.kill();
+        }
+        live.run = 0;
+        live.background.clear();
+    }
+
+    pub async fn answer(&self, id: &str, request: &str, choice: &str, message: Option<String>, answers: Option<Value>) -> Result<()> {
+        let live = self.get(id)?;
+        let mut live = live.lock().await;
+        let Some(&item_id) = live.asks.get(request) else { bail!("Frågan är inte öppen längre") };
+        let Some(Body::Ask { what, input, rules, .. }) = live.open.get(&item_id).map(|i| i.body.clone()) else {
+            bail!("Frågan är inte öppen längre")
+        };
+        let Some(proc) = &live.proc else { bail!("Agenten väntar inte längre på svaret") };
+        let mut input = input;
+        let (status, response) = match (what.as_str(), choice) {
+            ("question", "allow") => {
+                input["answers"] = answers.clone().filter(Value::is_object).context("Svaret saknas")?;
+                ("answered", json!({ "behavior": "allow", "updatedInput": input }))
+            }
+            (_, "allow") => ("allowed", json!({ "behavior": "allow", "updatedInput": input })),
+            ("permission", "allow_thread") if !rules.is_empty() => {
+                ("allowed", json!({ "behavior": "allow", "updatedInput": input, "updatedPermissions": rules }))
+            }
+            (_, "deny") => {
+                let why = message.clone().filter(|m| !m.trim().is_empty());
+                let said = why.unwrap_or_else(|| "The user said no to this. Do not try it another way; ask what they want instead.".into());
+                ("denied", json!({ "behavior": "deny", "message": said }))
+            }
+            _ => bail!("Okänt svar"),
+        };
+        proc.send(claude::answer(request, response));
+        live.asks.remove(request);
+        let given = json!({ "choice": choice, "message": message, "answers": answers });
+        self.edit(&mut live, item_id, false, |b| {
+            if let Body::Ask { status: s, answer, .. } = b {
+                *s = status.into();
+                *answer = Some(given);
+            }
+        });
+        self.after_ask(&mut live);
+        Ok(())
+    }
+
+    /// Closes what something left in the background asked, when the engine that would hear the answer is gone.
+    fn forget_asks(&self, live: &mut Live) {
+        if !live.asks.is_empty() {
+            self.refuse_asks(live, "gone");
+            self.after_ask(live);
+        }
+    }
+
+    fn after_ask(&self, live: &mut Live) {
+        live.thread.wants = wants(live);
+        if !live.asks.is_empty() {
+            return self.changed(live);
+        }
+        let waited = live.asked_at.take().map_or(0, |t| now() - t);
+        if live.turn.is_some() {
+            live.waited += waited;
+            live.thread.state = State::Working;
+            live.thread.activity = None;
+            self.doing(live, "waiting", None);
+        } else {
+            live.thread.state = State::Idle;
+            self.changed(live);
+        }
+    }
+
+    /// Title, archive, read, model and mode.
+    pub async fn patch(self: &Arc<Self>, id: &str, patch: &Value) -> Result<()> {
+        let live = self.get(id)?;
+        let mut live = live.lock().await;
+        if patch["archived"] == true && live.first_pending_message().is_some() {
+            bail!("Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.");
+        }
+        let choice = |key: &str| patch.get(key).map(|v| v.as_str().map(String::from));
+        let (model, mode) = (choice("model"), choice("mode"));
+        check_choice(model.as_ref().and_then(|m| m.as_deref()), mode.as_ref().and_then(|m| m.as_deref()))?;
+        if let Some(title) = patch["title"].as_str().filter(|t| !t.trim().is_empty()) {
+            live.thread.title = title_of(title);
+        }
+        if patch["seen"] == true {
+            live.thread.unread = false;
+        }
+        if let Some(model) = model {
+            if let Some(proc) = &live.proc {
+                proc.send(claude::control("model", json!({ "subtype": "set_model", "model": model })));
+            }
+            live.thread.model = model;
+        }
+        if let Some(mode) = mode {
+            live.stale = mode.is_none() && live.proc.is_some();
+            if let Some(proc) = &live.proc {
+                // Only a new start brings back what the user's own settings say. Until then it asks about everything.
+                let mode = mode.as_deref().unwrap_or("default");
+                proc.send(claude::control("mode", json!({ "subtype": "set_permission_mode", "mode": mode })));
+            }
+            live.thread.mode = mode;
+            self.renew(&mut live);
+        }
+        if let Some(archived) = patch["archived"].as_bool() {
+            if archived && live.turn.is_some() {
+                if live.asks.is_empty() {
+                    bail!("Agenten arbetar. Stoppa den först.");
+                }
+                // It only waits for an answer that will not come.
+                self.drop_engine(&mut live);
+                self.end_turn(&mut live, "stopped", None);
+            }
+            live.thread.archived = archived;
+            if archived {
+                live.thread.unread = false;
+                self.drop_engine(&mut live);
+                self.forget_asks(&mut live);
+            }
+        }
+        self.changed(&mut live);
+        Ok(())
+    }
+
+    /// Lets go of an engine with a choice that was taken back. The next message starts one that never had it.
+    fn renew(&self, live: &mut Live) {
+        if live.stale && live.turn.is_none() && live.sent.is_empty() && live.background.is_empty() && live.asks.is_empty() {
+            live.stale = false;
+            live.proc = None;
+            live.run = 0;
+            live.thread.mode_now = None;
+        }
+    }
+
+    /// Looks again at pull requests whose tests are not done, so the window tells when they are. GitHub needs a moment before it
+    /// lists them, and a failed run can be started again, so it goes on for a while after the last turn.
+    async fn follow_checks(self: &Arc<Self>) {
+        let all: Vec<_> = held(&self.lives).values().cloned().collect();
+        for live in all {
+            let live = live.lock().await;
+            let open = live.thread.pr.as_ref().is_some_and(|p| p["checks"] != "passed" && (p["state"] == "OPEN" || p["state"].is_null()));
+            if open && now() - live.thread.updated < FOLLOW_CHECKS && !live.thread.archived && live.turn.is_none() {
+                self.look_at_git(&live);
+            }
+        }
+    }
+
+    pub async fn stop_idle(&self, after: i64) {
+        let all: Vec<_> = held(&self.lives).values().cloned().collect();
+        for live in all {
+            let mut live = live.lock().await;
+            if live.proc.is_some()
+                && live.turn.is_none()
+                && live.background.is_empty()
+                && live.asks.is_empty()
+                && now() - live.used > after
+                && live.first_pending_message().is_none()
+            {
+                // Closing its input lets it end by itself.
+                live.proc = None;
+                live.run = 0;
+                if live.spare {
+                    held(&self.lives).remove(&live.thread.id);
+                }
+            }
+        }
+    }
+
+    pub async fn has_engine(&self, id: &str) -> bool {
+        let Ok(live) = self.get(id) else { return false };
+        live.lock().await.proc.is_some()
+    }
+
+    pub async fn shut_down(&self) {
+        let all: Vec<_> = held(&self.lives).values().cloned().collect();
+        for live in all {
+            self.drop_engine(&mut *live.lock().await);
+        }
+    }
+
+    // ---- What the engine says ----
+
+    fn on_line(self: &Arc<Self>, live: &mut Live, m: &Value) {
+        live.used = now();
+        if let Some(helper) = m["parent_tool_use_id"].as_str() {
+            return self.on_helper(live, helper, m);
+        }
+        match m["type"].as_str().unwrap_or("") {
+            "control_response" if m["response"]["request_id"] == "init" => {
+                let r = &m["response"]["response"];
+                let mut about = json!({ "models": r["models"], "commands": r["commands"], "mode": r["current_permission_mode"] });
+                let mut engine = held(&self.engine);
+                if live.thread.mode.is_some() {
+                    // Started with a choice of its own, so this says nothing about what is usual.
+                    about["mode"] = engine["mode"].clone();
+                }
+                *engine = about.clone();
+                drop(engine);
+                self.say(json!({ "t": "engine", "data": about }));
+            }
+            "control_response" if m["response"]["subtype"] == "error" => {
+                let text = format!("Claude Code sa nej till en ändring: {}", m["response"]["error"].as_str().unwrap_or("okänt fel"));
+                self.add(live, Body::Note { text });
+            }
+            "command_lifecycle" => self.on_message_state(live, m),
+            "system" => self.on_system(live, m),
+            "stream_event" => self.on_stream(live, &m["event"]),
+            "assistant" => self.on_assistant(live, &m["message"]),
+            "user" => self.on_results(live, &m["message"]["content"]),
+            "control_request" => self.on_ask(live, m),
+            "control_cancel_request" => {
+                if let Some(item) = m["request_id"].as_str().and_then(|r| live.asks.remove(r)) {
+                    let how = if live.stopping { "stopped" } else { "gone" };
+                    self.edit(live, item, false, |b| {
+                        close(b, how);
+                    });
+                    self.after_ask(live);
+                }
+            }
+            "rate_limit_event" => {
+                *held(&self.limit) = m["rate_limit_info"].clone();
+                self.say(json!({ "t": "limit", "data": m["rate_limit_info"] }));
+            }
+            "result" => {
+                let stopped = live.stopping;
+                let failed = m["is_error"] == true || m["subtype"].as_str().is_some_and(|s| s.starts_with("error"));
+                let error = m["result"].as_str().map(String::from).or_else(|| {
+                    let all: Vec<&str> = m["errors"].as_array()?.iter().filter_map(Value::as_str).collect();
+                    (!all.is_empty()).then(|| all.join("\n"))
+                });
+                match (stopped, failed) {
+                    (true, _) => self.end_turn(live, "stopped", None),
+                    (_, true) => {
+                        self.end_turn(live, "failed", Some(error.unwrap_or_else(|| "Claude Code avbröt utan att säga varför.".into())))
+                    }
+                    _ => self.end_turn(live, "done", None),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_message_state(&self, live: &mut Live, m: &Value) {
+        let Some(uuid) = m["command_uuid"].as_str() else { return };
+        let Some(&item) = live.sent.get(uuid) else { return };
+        let read = matches!(live.open.get(&item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
+        match m["state"].as_str() {
+            Some("queued") if !read => self.edit(live, item, true, |b| set_status(b, "queued")),
+            Some("started") if !read => {
+                live.engine_started = true;
+                self.edit(live, item, true, |b| set_status(b, "read"));
+                if live.turn.is_none() {
+                    live.turn = Some(now());
+                    live.first = item;
+                    self.doing(live, "waiting", None);
+                } else if live.first != item && live.last != item {
+                    let Some(read) = live.open.get(&item).cloned() else { return };
+                    let read = self.move_down(live, read);
+                    live.sent.insert(uuid.into(), read.id);
+                    live.open.insert(read.id, read);
+                }
+            }
+            Some("completed" | "cancelled") => {
+                live.sent.remove(uuid);
+                live.withdrawn.remove(uuid);
+                if read {
+                    live.open.remove(&item);
+                } else if let Some(mut unread) = live.open.remove(&item) {
+                    set_status(&mut unread.body, "failed");
+                    self.put(live, &unread);
+                    if live.turn.is_some() && live.first != item {
+                        live.left.push(unread);
+                    } else if live.turn.is_some() && !live.engine_started && m["state"] == "cancelled" {
+                        // An unread first message can be cancelled without a result. Only the
+                        // provisional turn belongs to it. A queued follow-up must not stop work.
+                        if let Some(next) = live.first_pending_message() {
+                            live.first = next;
+                        } else {
+                            live.turn = None;
+                            live.left.clear();
+                            live.stopping = false;
+                            live.read_now = false;
+                            live.thread.activity = None;
+                            if live.asks.is_empty() {
+                                live.thread.state = State::Idle;
+                            }
+                        }
+                    }
+                    live.thread.unsent = self.store.unsent(&live.thread.id).unwrap_or(live.thread.unsent);
+                    self.changed(live);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_system(&self, live: &mut Live, m: &Value) {
+        match m["subtype"].as_str().unwrap_or("") {
+            "init" => {
+                let text = |k: &str| m[k].as_str().map(String::from);
+                live.thread.session = text("session_id").or(live.thread.session.take());
+                live.thread.model_now = text("model");
+                live.thread.mode_now = text("permissionMode");
+                if let (true, Some(cwd)) = (live.thread.copy, text("cwd")) {
+                    live.thread.cwd = cwd;
+                    live.thread.copy = false;
+                }
+                // The engine can start a turn of its own, when something it left running is done.
+                live.turn.get_or_insert(now());
+                live.engine_started = true;
+                live.thread.activity = None;
+                self.doing(live, "waiting", None);
+            }
+            "status" => {
+                if let Some(mode) = m["permissionMode"].as_str() {
+                    live.thread.mode_now = Some(mode.into());
+                    self.changed(live);
+                }
+                match m["status"].as_str() {
+                    Some("compacting") => self.doing(live, "compacting", None),
+                    Some("requesting") if live.turn.is_some() => self.doing(live, "waiting", None),
+                    _ => {}
+                }
+            }
+            "compact_boundary" => {
+                self.add(live, Body::Note { text: "Samtalet blev långt, så agenten har kortat ner det den minns.".into() });
+            }
+            "api_retry" => {
+                let try_again = json!({ "attempt": m["attempt"], "of": m["max_retries"], "status": m["error_status"] });
+                self.doing(live, "retrying", Some(try_again));
+            }
+            "task_started" if m["is_backgrounded"] == true => {
+                live.background.extend(m["task_id"].as_str().map(String::from));
+            }
+            "task_notification" => {
+                if let Some(id) = m["task_id"].as_str() {
+                    live.background.remove(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_stream(&self, live: &mut Live, e: &Value) {
+        match e["type"].as_str().unwrap_or("") {
+            "content_block_start" => match e["content_block"]["type"].as_str() {
+                Some("thinking" | "redacted_thinking") => self.doing(live, "thinking", None),
+                Some("text") => {
+                    self.finish_text(live);
+                    let item = self.add(live, Body::Text { text: String::new(), done: false });
+                    live.writing = Some((item.id, now()));
+                    live.open.insert(item.id, item);
+                    self.doing(live, "writing", None);
+                }
+                Some("tool_use") => {
+                    let name = e["content_block"]["name"].clone();
+                    self.doing(live, "tool", Some(json!({ "name": name })));
+                }
+                _ => {}
+            },
+            "content_block_delta" => {
+                let Some(more) = e["delta"]["text"].as_str() else { return };
+                let Some((id, last)) = live.writing else { return };
+                let Some(item) = live.open.get_mut(&id) else { return };
+                if let Body::Text { text, .. } = &mut item.body {
+                    text.push_str(more);
+                }
+                if now() - last > 1000 {
+                    saved(self.store.save_item(item));
+                    live.writing = Some((id, now()));
+                }
+                self.say_in(live, json!({ "t": "more", "id": id, "text": more }));
+            }
+            "content_block_stop" => self.finish_text(live),
+            _ => {}
+        }
+    }
+
+    fn finish_text(&self, live: &mut Live) {
+        let Some((id, _)) = live.writing.take() else { return };
+        let mut said = String::new();
+        self.edit(live, id, false, |b| {
+            if let Body::Text { done, text } = b {
+                *done = true;
+                said.clone_from(text);
+            }
+        });
+        if !said.trim().is_empty() {
+            live.said = said;
+        }
+    }
+
+    /// A whole message. Its text has been streamed already; its tools show now, with what they were asked.
+    fn on_assistant(&self, live: &mut Live, message: &Value) {
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_use") => {
+                    let (Some(tool_id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) else { continue };
+                    // Questions and plans show as a card of their own.
+                    if matches!(name, "AskUserQuestion" | "ExitPlanMode") || live.tools.contains_key(tool_id) {
+                        continue;
+                    }
+                    let input = clip(&block["input"], LONG_TEXT);
+                    let body = Body::Tool {
+                        tool_id: tool_id.into(),
+                        name: name.into(),
+                        input: input.clone(),
+                        output: String::new(),
+                        status: "running".into(),
+                        ended: None,
+                        inside: None,
+                        steps: 0,
+                        images: vec![],
+                    };
+                    let item = self.add(live, body);
+                    live.tools.insert(tool_id.into(), item.id);
+                    live.open.insert(item.id, item);
+                    self.doing(live, "tool", Some(json!({ "name": name, "input": clip(&input, 300) })));
+                }
+                // Text that never streamed: an error Claude Code writes itself.
+                Some("text") if message["model"] == "<synthetic>" => {
+                    let text = block["text"].as_str().unwrap_or("").to_string();
+                    self.add(live, Body::Text { text, done: true });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn on_results(&self, live: &mut Live, content: &Value) {
+        for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
+            let Some(item) = block["tool_use_id"].as_str().and_then(|id| live.tools.remove(id)) else { continue };
+            let said = match &block["content"] {
+                Value::String(s) => s.clone(),
+                Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                _ => String::new(),
+            };
+            let mut pictures = vec![];
+            for part in block["content"].as_array().into_iter().flatten().filter(|p| p["type"] == "image") {
+                match self.keep_picture(&part["source"]) {
+                    Ok(id) => pictures.push(id),
+                    Err(e) => eprintln!("styrd: en bild gick inte att spara: {e:#}"),
+                }
+            }
+            if let Some(url) = opened_pull_request(live.open.get(&item).map(|i| &i.body), &said) {
+                live.thread.pr = Some(json!({ "url": url, "mine": true }));
+            }
+            let status = match (block["is_error"] == true, live.stopping) {
+                (true, true) => "stopped",
+                (true, false) => "failed",
+                _ => "ok",
+            };
+            self.edit(live, item, false, |b| {
+                if let Body::Tool { output, status: s, ended, inside, images, .. } = b {
+                    *images = pictures;
+                    *output = clip_str(&said, LONG_OUTPUT);
+                    *s = status.into();
+                    *ended = Some(now());
+                    *inside = None;
+                }
+            });
+        }
+    }
+
+    fn keep_picture(&self, source: &Value) -> Result<i64> {
+        use base64::Engine;
+        let media = source["media_type"].as_str().filter(|m| PICTURES.contains(m)).context("okänd bildtyp")?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(source["data"].as_str().context("ingen bild")?)?;
+        self.store.add_image(media, &bytes)
+    }
+
+    /// A helper agent's own steps show on the line of the tool that started it.
+    fn on_helper(&self, live: &mut Live, tool: &str, m: &Value) {
+        if m["type"] == "control_request" {
+            return self.on_ask(live, m);
+        }
+        let Some(&item) = live.tools.get(tool) else { return };
+        for block in m["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+            let now_doing = json!({ "name": block["name"], "input": clip(&block["input"], 300) });
+            self.edit(live, item, true, |b| {
+                if let Body::Tool { inside, steps, .. } = b {
+                    *inside = Some(now_doing);
+                    *steps += 1;
+                }
+            });
+        }
+    }
+
+    fn on_ask(&self, live: &mut Live, m: &Value) {
+        let Some(request) = m["request_id"].as_str() else { return };
+        let q = &m["request"];
+        if q["subtype"] != "can_use_tool" {
+            if let Some(proc) = &live.proc {
+                proc.send(claude::refuse(request, "Styr cannot answer this"));
+            }
+            return;
+        }
+        let tool = q["tool_name"].as_str().unwrap_or("").to_string();
+        let what = match tool.as_str() {
+            "AskUserQuestion" => "question",
+            "ExitPlanMode" => "plan",
+            _ => "permission",
+        };
+        let body = Body::Ask {
+            request: request.into(),
+            tool_id: q["tool_use_id"].as_str().map(String::from),
+            what: what.into(),
+            tool,
+            // Whole, not clipped: this is what goes back to the engine when the answer is yes.
+            input: q["input"].clone(),
+            rules: claude::for_this_thread(&q["permission_suggestions"]),
+            reason: q["decision_reason"].as_str().map(String::from),
+            status: "open".into(),
+            answer: None,
+        };
+        let item = self.add(live, body);
+        live.asks.insert(request.into(), item.id);
+        live.open.insert(item.id, item);
+        live.asked_at.get_or_insert(now());
+        live.thread.wants = wants(live);
+        live.thread.state = State::NeedsYou;
+        live.thread.activity = None;
+        live.thread.unread = true;
+        live.thread.updated = now();
+        self.changed(live);
+    }
+
+    fn end_turn(self: &Arc<Self>, live: &mut Live, result: &str, error: Option<String>) {
+        self.finish_text(live);
+        let waited = std::mem::take(&mut live.waited) + live.asked_at.take().map_or(0, |t| now() - t);
+        live.engine_started = false;
+        let ms = live.turn.take().map_or(0, |t| (now() - t - waited).max(0));
+        live.stopping = false;
+        let result = if std::mem::take(&mut live.read_now) && result == "stopped" { "interrupted" } else { result };
+        live.tools.clear();
+        // Something it left running in the background may still wait for its answer when the turn is done.
+        if result != "done" || live.proc.is_none() {
+            self.refuse_asks(live, if matches!(result, "stopped" | "interrupted") { "stopped" } else { "gone" });
+        }
+        // Messages it has not read yet start the next turn, or are given back when there is no engine to read them.
+        let engine = live.proc.is_some();
+        let waiting: HashSet<i64> = live.sent.values().copied().collect();
+        let open: Vec<i64> = live.open.keys().copied().collect();
+        for id in open {
+            if engine && waiting.contains(&id) || live.asks.values().any(|a| *a == id) {
+                continue;
+            }
+            self.edit(live, id, false, |b| {
+                close(b, if matches!(result, "stopped" | "interrupted") { "stopped" } else { "gone" });
+            });
+            if waiting.contains(&id) && id != live.first {
+                live.left.extend(self.store.items(&live.thread.id).unwrap_or_default().into_iter().find(|i| i.id == id));
+            }
+        }
+        if !engine {
+            live.sent.clear();
+            live.withdrawn.clear();
+        }
+        live.thread.error = error.as_deref().map(|e| clip_str(e, 300));
+        self.add(live, Body::Turn { ms, result: result.into(), error });
+        let first = live.first;
+        let unread = |i: &&Item| matches!(&i.body, Body::User { status, .. } if status != "read") && i.id != first;
+        let mut late: Vec<Item> = std::mem::take(&mut live.left);
+        late.extend(live.open.values().filter(unread).cloned());
+        late.sort_by_key(|i| i.id);
+        for item in late {
+            let waits = live.open.contains_key(&item.id);
+            let moved = self.move_down(live, item);
+            if let (true, Body::User { uuid, .. }) = (waits, &moved.body) {
+                live.sent.insert(uuid.clone(), moved.id);
+                live.open.insert(moved.id, moved);
+            }
+        }
+        live.thread.unsent = self.store.unsent(&live.thread.id).unwrap_or(live.thread.unsent);
+        live.thread.wants = wants(live);
+        live.thread.question = last_question(&std::mem::take(&mut live.said)).filter(|_| result == "done");
+        live.thread.asked = live.thread.question.is_some();
+        live.thread.state = match result {
+            "failed" => State::Failed,
+            _ if live.asks.is_empty() => State::Idle,
+            _ => State::NeedsYou,
+        };
+        live.thread.activity = None;
+        // Whoever stopped it knows already.
+        live.thread.unread = !matches!(result, "stopped" | "interrupted");
+        live.thread.updated = now();
+        self.renew(live);
+        self.changed(live);
+        // A failed SSH startup must not immediately trigger another connection.
+        if engine || !live.thread.cwd.starts_with("ssh://") {
+            self.look_at_git(live);
+        }
+    }
+
+    fn on_gone(self: &Arc<Self>, live: &mut Live, code: Option<i32>, said: &str) {
+        live.proc = None;
+        live.run = 0;
+        live.background.clear();
+        if said.contains("No conversation found") {
+            // Its memory of the talk is gone from disk; the next message starts a fresh one.
+            live.thread.session = None;
+            let text = "Claude Code hittar inte det här samtalet längre. Nästa meddelande börjar om utan minne av det som står ovan.";
+            self.add(live, Body::Note { text: text.into() });
+            self.changed(live);
+        }
+        if live.turn.is_some() || !live.sent.is_empty() {
+            let stopped = live.stopping;
+            let why = if said.trim().is_empty() {
+                format!("slutkod {}", code.map_or("okänd".into(), |c| c.to_string()))
+            } else {
+                said.trim().into()
+            };
+            let error = (!stopped).then(|| format!("Claude Code stängdes oväntat: {}", clip_str(&why, 800)));
+            self.end_turn(live, if stopped { "stopped" } else { "failed" }, error);
+        } else {
+            self.forget_asks(live);
+        }
+    }
+
+    /// The branch and its pull request, read with `gh` after each turn, beside the thread. A pull request the agent opened
+    /// itself is followed by its address: agents often work in a copy of the folder, on another branch than the folder's.
+    fn look_at_git(self: &Arc<Self>, live: &Live) {
+        let (hub, id, cwd) = (self.clone(), live.thread.id.clone(), live.thread.cwd.clone());
+        let known = live.thread.pr.as_ref().filter(|p| p["mine"] == true).and_then(|p| p["url"].as_str()).map(String::from);
+        tokio::spawn(async move {
+            if !hub.trusts(&cwd).unwrap_or(false) {
+                return;
+            }
+            let Some(mut branch) = run(&cwd, "git", &["branch", "--show-current"]).await.filter(|b| !b.is_empty()) else { return };
+            let mut ask = vec!["pr", "view"];
+            ask.extend(known.as_deref());
+            ask.extend(["--json", "number,title,url,state,isDraft,headRefName,statusCheckRollup"]);
+            let mut found = run(&cwd, "gh", &ask).await.and_then(|p| serde_json::from_str::<Value>(&p).ok());
+            if let Some(pr) = &mut found {
+                pr["checks"] = checks(&pr["statusCheckRollup"]).into();
+                pr["statusCheckRollup"].take();
+                if known.is_some() {
+                    pr["mine"] = true.into();
+                }
+            }
+            if let Some(of_pr) = found.as_ref().and_then(|p| p["headRefName"].as_str()) {
+                branch = of_pr.into();
+            }
+            let Ok(live) = hub.get(&id) else { return };
+            let mut live = live.lock().await;
+            let old = live.thread.pr.clone();
+            // The agent opened one while this was looked up.
+            if old.as_ref().is_some_and(|p| p["mine"] == true && p["url"].as_str() != known.as_deref()) {
+                return;
+            }
+            // No answer means no network, not that it is gone, as long as the folder is on the same branch.
+            let same = known.is_some() || live.thread.branch.as_ref() == Some(&branch);
+            let pr = found.or(old.filter(|_| same));
+            if live.thread.branch.as_ref() != Some(&branch) || live.thread.pr != pr {
+                live.thread.branch = Some(branch);
+                live.thread.pr = pr;
+                hub.changed(&mut live);
+            }
+        });
+    }
+}
+
+/// What the tests on a pull request have come to: failed as soon as one has, running, passed, or nothing when it has none.
+fn checks(all: &Value) -> Option<&'static str> {
+    let all = all.as_array().filter(|a| !a.is_empty())?;
+    // A test run says how it went in `conclusion`, other services in `state`.
+    let of = |c: &Value| ["conclusion", "state", "status"].iter().find_map(|k| c[*k].as_str().filter(|s| !s.is_empty()).map(String::from));
+    let said: Vec<String> = all.iter().filter_map(of).collect();
+    let any = |words: &[&str]| said.iter().any(|s| words.contains(&s.as_str()));
+    if any(&["FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "CANCELLED", "ACTION_REQUIRED"]) {
+        return Some("failed");
+    }
+    if any(&["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"]) {
+        return Some("running");
+    }
+    (said.len() == all.len() && any(&["SUCCESS"]) && said.iter().all(|s| ["SUCCESS", "NEUTRAL", "SKIPPED"].contains(&s.as_str())))
+        .then_some("passed")
+}
+
+/// The address `gh pr create` answered with.
+fn opened_pull_request(tool: Option<&Body>, said: &str) -> Option<String> {
+    let Some(Body::Tool { input, .. }) = tool else { return None };
+    if !input["command"].as_str()?.contains("gh pr create") {
+        return None;
+    }
+    let url = said.split_whitespace().rev().find(|w| w.starts_with("https://") && w.contains("/pull/"))?;
+    let number = url.rsplit('/').next()?;
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then(|| url.into())
+}
+
+/// What a program answers, or nothing when it fails, is missing or takes too long.
+pub async fn run(cwd: &str, program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = match crate::ssh::parse(cwd).ok()? {
+        Some(remote) => remote.command(program, args).ok()?,
+        None => {
+            let mut local = std::process::Command::new(program);
+            local.args(args).current_dir(cwd);
+            local
+        }
+    };
+    cmd.stdin(std::process::Stdio::null());
+    claude::quiet(&mut cmd);
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    // Windows starts one program at a time, and can take seconds over it. The agents' words must not wait for that.
+    let start = tokio::task::spawn_blocking(move || tokio::process::Command::from(cmd).kill_on_drop(true).spawn());
+    let child = start.await.ok()?.ok()?;
+    let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()).await.ok()?.ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Whether Claude Code can make a working copy of a folder. It copies the whole project from its last commit, so only a
+/// project's own top folder will do: from a folder inside, the agent would stand somewhere else than the user picked.
+pub fn can_copy(folder: &str) -> bool {
+    if !matches!(crate::ssh::parse(folder), Ok(None)) {
+        return false;
+    }
+    let git = std::path::Path::new(folder).join(".git");
+    let any = |d: &str| std::fs::read_dir(git.join(d)).is_ok_and(|mut d| d.next().is_some());
+    git.is_dir() && (any("refs/heads") || git.join("packed-refs").is_file())
+}
+
+fn check_choice(model: Option<&str>, mode: Option<&str>) -> Result<()> {
+    // Both become words on a command line. A leading dash would be read as a flag.
+    if model.is_some_and(|m| m.is_empty() || m.starts_with('-') || m.len() > 100) {
+        bail!("Okänd modell");
+    }
+    if mode.is_some_and(|m| !claude::MODES.contains(&m)) {
+        bail!("Okänt läge");
+    }
+    Ok(())
+}
+
+fn cancel(live: &Live, uuid: &str) {
+    if let Some(proc) = &live.proc {
+        proc.send(claude::control("cancel", json!({ "subtype": "cancel_async_message", "message_uuid": uuid })));
+    }
+}
+
+/// What the oldest open question is about.
+fn wants(live: &Live) -> Option<Value> {
+    let first = live.asks.values().min()?;
+    let Body::Ask { what, tool, input, .. } = &live.open.get(first)?.body else { return None };
+    let text = match what.as_str() {
+        "question" => &input["questions"][0]["question"],
+        "plan" => &Value::Null,
+        _ => ["description", "command", "file_path", "url"].iter().map(|k| &input[*k]).find(|v| v.is_string()).unwrap_or(&Value::Null),
+    };
+    let text = text.as_str().and_then(|t| t.lines().next()).unwrap_or(if what == "permission" { tool } else { "" });
+    Some(json!({ "what": what, "tool": tool, "text": clip_str(text, 200) }))
+}
+
+fn set_status(body: &mut Body, to: &str) {
+    if let Body::User { status, .. } = body {
+        *status = to.into();
+    }
+}
+
+/// Closes what was left open when a turn ended or the server stopped. True when it changed something.
+fn close(body: &mut Body, how: &str) -> bool {
+    match body {
+        Body::User { status, .. } if status != "read" && status != "failed" => *status = "failed".into(),
+        Body::Text { done, .. } if !*done => *done = true,
+        Body::Tool { status, ended, inside, .. } if status == "running" => {
+            *status = "stopped".into();
+            *ended = Some(now());
+            *inside = None;
+        }
+        Body::Ask { status, .. } if status == "open" => *status = if how == "stopped" { "denied" } else { "gone" }.into(),
+        _ => return false,
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tests_on_a_pull_request_are_told_as_one() {
+        let run = |status: &str, conclusion: &str| json!({ "status": status, "conclusion": conclusion });
+        let (ok, going, bad) = (run("COMPLETED", "SUCCESS"), run("IN_PROGRESS", ""), run("COMPLETED", "FAILURE"));
+        assert_eq!(checks(&json!([])), None);
+        assert_eq!(checks(&json!([{}])), None);
+        assert_eq!(checks(&json!([ok, {}])), None);
+        assert_eq!(checks(&json!([run("COMPLETED", "SKIPPED")])), None);
+        assert_eq!(checks(&json!([run("COMPLETED", "NEUTRAL")])), None);
+        assert_eq!(checks(&json!([ok, { "state": "SUCCESS" }, run("COMPLETED", "SKIPPED")])), Some("passed"));
+        assert_eq!(checks(&json!([ok, going])), Some("running"));
+        assert_eq!(checks(&json!([going, bad])), Some("failed"));
+        assert_eq!(checks(&json!([{ "state": "PENDING" }])), Some("running"));
+    }
+
+    #[test]
+    fn finds_the_pull_request_the_agent_opened() {
+        let tool = |command: &str| Body::Tool {
+            tool_id: "t".into(),
+            name: "Bash".into(),
+            input: json!({ "command": command }),
+            output: String::new(),
+            status: "running".into(),
+            ended: None,
+            inside: None,
+            steps: 0,
+            images: vec![],
+        };
+        let url = "https://github.com/a/b/pull/12";
+        let made = tool("git push && gh pr create --title x");
+        assert_eq!(opened_pull_request(Some(&made), &format!("Creating\n{url}\n")).as_deref(), Some(url));
+        assert_eq!(opened_pull_request(Some(&made), "https://github.com/a/b/pull/new/gren"), None);
+        assert_eq!(opened_pull_request(Some(&tool("cat log")), url), None);
+    }
+
+    #[tokio::test]
+    async fn failed_insert_can_retry_with_the_same_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let threads = Threads::new(Store::open(&path)?)?;
+        let folder = tempfile::tempdir()?;
+        threads.trust(&folder.path().to_string_lossy())?;
+        let thread = threads.create(&folder.path().to_string_lossy(), None, None, false, "test").await?;
+        folder.close()?; // No agent may start, even if a broken implementation gets past the write.
+        let db = rusqlite::Connection::open(path)?;
+        db.execute_batch("CREATE TRIGGER reject_item BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT, 'full'); END;")?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let image = || vec![Image { media: "image/png".into(), bytes: vec![1] }];
+        assert!(threads.send(&thread.id, &id, "hello", image()).await.is_err());
+        assert!(threads.store.items(&thread.id)?.is_empty());
+        assert!(threads.store.image(1)?.is_none());
+        db.execute_batch("DROP TRIGGER reject_item")?;
+        threads.send(&thread.id, &id, "hello", image()).await?;
+        threads.send(&thread.id, &id, "hello", image()).await?;
+        let items = threads.store.items(&thread.id)?;
+        assert_eq!(items.iter().filter(|i| matches!(i.body, Body::User { .. })).count(), 1);
+        assert!(threads.store.image(1)?.is_some());
+        assert!(threads.store.image(2)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn typing_never_starts_ssh() -> Result<()> {
+        let threads = Threads::new(Store::open(std::path::Path::new(":memory:"))?)?;
+        let cwd = "ssh://example.invalid/tmp";
+        let before = threads.runs.load(Ordering::Relaxed);
+        threads.prepare(cwd, None, None).await?;
+        threads.trust(cwd)?;
+        let thread = threads.create(cwd, None, None, false, "test").await?;
+        threads.warm(&thread.id).await?;
+        assert_eq!(threads.runs.load(Ordering::Relaxed), before);
+        Ok(())
+    }
+
+    /// A thread in the middle of a turn, with a message and a picture that the agent has not read.
+    async fn with_waiting(path: &std::path::Path) -> Result<(Arc<Threads>, Arc<Mutex<Live>>, String)> {
+        let threads = Threads::new(Store::open(path)?)?;
+        let folder = tempfile::tempdir()?;
+        threads.trust(&folder.path().to_string_lossy())?;
+        let thread = threads.create(&folder.path().to_string_lossy(), None, None, false, "test").await?;
+        folder.close()?; // Nothing may start there.
+        let live = threads.get(&thread.id)?;
+        let uuid = uuid::Uuid::now_v7().to_string();
+        {
+            let mut live = live.lock().await;
+            live.turn = Some(now());
+            live.first = threads.add(&mut live, Body::Note { text: "first".into() }).id;
+            let body = Body::User { uuid: uuid.clone(), text: "keep me".into(), images: vec![], status: "queued".into() };
+            let mut item = Item { id: 0, ts: now(), body };
+            assert!(threads.store.take_message(&thread.id, &mut item, &[Image { media: "image/png".into(), bytes: vec![7] }])?);
+            live.sent.insert(uuid.clone(), item.id);
+            live.open.insert(item.id, item);
+            threads.add(&mut live, Body::Note { text: "later".into() });
+        }
+        Ok((threads, live, uuid))
+    }
+
+    /// Every message from the user with its place, text, status and picture, as a server that starts now would find them.
+    fn kept(path: &std::path::Path, thread: &str) -> Result<Vec<String>> {
+        let store = Store::open(path)?;
+        let mut found = vec![];
+        for (at, item) in store.items(thread)?.into_iter().enumerate() {
+            let Body::User { text, images, status, .. } = item.body else { continue };
+            let picture = store.image(images[0])?.context("picture")?.1;
+            found.push(format!("{at} {text} {status} {picture:?}"));
+        }
+        Ok(found)
+    }
+
+    fn move_it(threads: &Arc<Threads>, live: &mut Live, uuid: &str, read: bool) {
+        if read {
+            threads.on_line(live, &json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": "started" }));
+        } else {
+            threads.end_turn(live, "stopped", None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_that_cannot_be_moved_stays_where_it_was() -> Result<()> {
+        for (read, status) in [(true, "read"), (false, "failed")] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (threads, live, uuid) = with_waiting(&path).await?;
+            rusqlite::Connection::open(&path)?.execute_batch(
+                "CREATE TRIGGER reject_user BEFORE INSERT ON items WHEN NEW.data ->> 'kind' = 'user'
+                 BEGIN SELECT RAISE(ABORT, 'full'); END;",
+            )?;
+            let mut heard = threads.listen();
+            let mut live = live.lock().await;
+            move_it(&threads, &mut live, &uuid, read);
+            assert_eq!(kept(&path, &live.thread.id)?, [format!("1 keep me {status} [7]")], "read: {read}");
+            while let Ok(m) = heard.try_recv() {
+                let m: Value = serde_json::from_str(&m)?;
+                assert_ne!(m["t"], "drop", "the window must not be told it is gone");
+                assert_ne!(m["item"]["id"], 0, "nor shown one that was never saved");
+            }
+            if read {
+                let id = live.sent[&uuid];
+                assert!(live.open.contains_key(&id) && threads.store.items(&live.thread.id)?.iter().any(|i| i.id == id));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_moved_message_is_there_once_and_last() -> Result<()> {
+        for (read, status) in [(true, "read"), (false, "failed")] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (threads, live, uuid) = with_waiting(&path).await?;
+            let mut heard = threads.listen();
+            let mut live = live.lock().await;
+            let old = live.sent[&uuid];
+            move_it(&threads, &mut live, &uuid, read);
+            let items = threads.store.items(&live.thread.id)?;
+            assert_eq!(kept(&path, &live.thread.id)?, [format!("{} keep me {status} [7]", items.len() - 1)]);
+            let new = items.last().context("message")?.id;
+            let mut told = vec![];
+            while let Ok(m) = heard.try_recv() {
+                let m: Value = serde_json::from_str(&m)?;
+                if m["t"] == "drop" {
+                    told.push(("drop", m["id"].as_i64()));
+                } else if m["item"]["id"] == new {
+                    told.push(("item", Some(new)));
+                }
+            }
+            assert_eq!(told, [("drop", Some(old)), ("item", Some(new))]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn withdrawn_before_turn_end_stays_withdrawn() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let (threads, handle, uuid) = with_waiting(&path).await?;
+        let id = {
+            let mut live = handle.lock().await;
+            let body = Body::User { uuid: "other".into(), text: "keep this".into(), images: vec![], status: "queued".into() };
+            let mut other = Item { id: 0, ts: now(), body };
+            assert!(threads.store.take_message(&live.thread.id, &mut other, &[])?);
+            live.sent.insert("other".into(), other.id);
+            live.open.insert(other.id, other);
+            for command in [uuid.as_str(), "other"] {
+                threads.on_line(&mut live, &json!({"type":"command_lifecycle", "command_uuid":command, "state":"cancelled"}));
+            }
+            live.thread.id.clone()
+        };
+        threads.withdraw(&id, &uuid).await?;
+        let mut heard = threads.listen();
+        let mut live = handle.lock().await;
+        assert_eq!(live.thread.unsent, 1);
+        threads.end_turn(&mut live, "stopped", None);
+        let items = Store::open(&path)?.items(&id)?;
+        let users: Vec<_> = items.iter().filter(|i| matches!(i.body, Body::User { .. })).collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(items.last().context("remaining message")?.id, users[0].id);
+        assert!(matches!(&users[0].body, Body::User { uuid, text, status, .. }
+            if uuid == "other" && text == "keep this" && status == "failed"));
+        assert_eq!(live.thread.unsent, 1);
+        while let Ok(m) = heard.try_recv() {
+            let event: Value = serde_json::from_str(&m)?;
+            assert_ne!(event["item"]["uuid"], uuid);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_withdrawal_keeps_the_message_and_never_announces_removal() -> Result<()> {
+        for already_cancelled in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (hub, handle, uuid) = with_waiting(&path).await?;
+            let id = handle.lock().await.thread.id.clone();
+            let cancel = async {
+                let mut live = handle.lock().await;
+                hub.on_line(&mut live, &json!({"type":"command_lifecycle", "command_uuid":uuid, "state":"cancelled"}));
+            };
+            let db = rusqlite::Connection::open(&path)?;
+            db.execute_batch("CREATE TRIGGER reject BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT,'full'); END;")?;
+            let mut events = hub.listen();
+            let result = if already_cancelled {
+                cancel.await;
+                hub.withdraw(&id, &uuid).await
+            } else {
+                tokio::join!(biased; hub.withdraw(&id, &uuid), cancel).0
+            };
+            assert!(result.is_err(), "a rejected DELETE cannot return success");
+            while let Ok(event) = events.try_recv() {
+                assert_ne!(serde_json::from_str::<Value>(&event)?["t"], "drop");
+            }
+            assert_eq!(hub.list().await[0].unsent, 1);
+            assert_eq!(kept(&path, &id)?, ["1 keep me failed [7]"]);
+            db.execute_batch("DROP TRIGGER reject")?;
+            hub.end_turn(&mut *handle.lock().await, "stopped", None);
+            drop(handle);
+            drop(hub);
+
+            let restarted = Threads::new(Store::open(&path)?)?;
+            assert_eq!(restarted.list().await[0].unsent, 1);
+            let rows = kept(&path, &id)?;
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].ends_with("keep me failed [7]"));
+            restarted.withdraw(&id, &uuid).await?;
+            assert!(kept(&path, &id)?.is_empty());
+            assert_eq!(restarted.list().await[0].unsent, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn background_question_saved_before_thread_status_expires_on_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let hub = Threads::new(Store::open(&path)?)?;
+        let cwd = dir.path().to_string_lossy();
+        hub.trust(&cwd)?;
+        let idle = hub.create(&cwd, None, None, false, "idle").await?.id;
+        let broken = hub.create(&cwd, None, None, false, "broken").await?.id;
+        let healthy = hub.create(&cwd, None, None, false, "healthy").await?.id;
+
+        // Persist the background request but interrupt the following thread-state write.
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch("CREATE TRIGGER cut BEFORE UPDATE ON threads BEGIN SELECT RAISE(ABORT,'cut'); END;")?;
+        for id in [&idle, &broken] {
+            let handle = hub.get(id)?;
+            let mut live = handle.lock().await;
+            hub.on_ask(
+                &mut live,
+                &json!({
+                    "request_id": "old",
+                    "request": {"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo test"}}
+                }),
+            );
+            assert_eq!(live.thread.state, State::NeedsYou);
+        }
+        drop(hub);
+        db.execute_batch("DROP TRIGGER cut; DROP INDEX IF EXISTS open_questions;")?;
+        db.execute("INSERT INTO items(thread,data) VALUES (?1,'bad JSON')", [&broken])?;
+        let damaged = db.last_insert_rowid();
+        let store = Store::open(&path)?;
+        assert!(store.threads()?.iter().all(|t| t.state == State::Idle));
+        let body = Body::User { uuid: "pending".into(), text: "keep".into(), images: vec![], status: "queued".into() };
+        store.add_item(&broken, &mut Item { id: 0, ts: now(), body })?;
+        drop(store);
+        let history = || -> rusqlite::Result<Vec<String>> {
+            db.prepare("SELECT data FROM items WHERE thread = ?1 ORDER BY id")?.query_map([&broken], |row| row.get(0))?.collect()
+        };
+        let original = history()?;
+
+        for _ in 0..2 {
+            let hub = Threads::new(Store::open(&path)?)?;
+            let (_, items) = hub.read(&idle).await?;
+            assert!(matches!(&items[0].body, Body::Ask { status, answer: None, .. } if status == "gone"));
+            assert_eq!(items.len(), 2, "one request and one restart notice");
+            for choice in ["allow", "allow_thread", "deny"] {
+                assert!(hub.answer(&idle, "old", choice, None, None).await.is_err());
+            }
+            assert!(hub.read(&broken).await.expect_err("damaged history").to_string().contains("historik"));
+            let raw: String = db.query_row("SELECT data FROM items WHERE id = ?1", [damaged], |r| r.get(0))?;
+            assert_eq!(raw, "bad JSON");
+            assert_eq!(history()?, original, "unreadable history must stay intact");
+            assert!(hub.read(&healthy).await?.1.is_empty());
+            hub.patch(&healthy, &json!({"title":"still usable"})).await?;
+            assert_eq!(hub.runs.load(Ordering::Relaxed), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn damaged_interrupted_history_leaves_other_threads_available() -> Result<()> {
+        for state in [State::Working, State::NeedsYou] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (hub, handle, _) = with_waiting(&path).await?;
+            let mut broken = hub.list().await.remove(0);
+            broken.state = state;
+            hub.store.save_thread(&broken)?;
+            let folder = dir.path().to_string_lossy();
+            hub.trust(&folder)?;
+            let healthy = hub.create(&folder, None, None, false, "healthy").await?.id;
+            let body = Body::Text { text: "find me".into(), done: true };
+            hub.store.add_item(&healthy, &mut Item { id: 0, ts: 1, body })?;
+            drop(handle);
+            drop(hub);
+
+            let db = rusqlite::Connection::open(&path)?;
+            db.execute("INSERT INTO items(thread,data) VALUES (?1,'bad JSON')", [&broken.id])?;
+            let damaged = db.last_insert_rowid();
+            for _ in 0..2 {
+                let hub = Threads::new(Store::open(&path)?)?;
+                let list = hub.list().await;
+                assert_eq!(list.len(), 2);
+                let failed = list.iter().find(|t| t.id == broken.id).context("missing thread")?;
+                assert_eq!(failed.state, State::Failed);
+                assert!(failed.unread && failed.wants.is_none() && failed.activity.is_none());
+                let err = hub.read(&broken.id).await.expect_err("must report unreadable history");
+                assert!(err.to_string().contains("historik"));
+                assert!(hub.warm(&broken.id).await.is_err());
+                assert!(hub.send(&broken.id, &uuid::Uuid::new_v4().to_string(), "no", vec![]).await.is_err());
+                assert_eq!(hub.runs.load(Ordering::Relaxed), 0);
+                assert_eq!(hub.read(&healthy).await?.1.len(), 1);
+                assert_eq!(hub.store.search("find me")?, [(healthy.clone(), "find me".to_string())]);
+                hub.patch(&healthy, &json!({"title":"still usable"})).await?;
+                let raw: String = db.query_row("SELECT data FROM items WHERE id = ?1", [damaged], |r| r.get(0))?;
+                assert_eq!(raw, "bad JSON");
+            }
+            // Repair only the synthetic row. The original request and picture must still be there.
+            db.execute(
+                "UPDATE items SET data = ?1 WHERE id = ?2",
+                rusqlite::params![r#"{"id":0,"kind":"note","ts":1,"text":"fixed"}"#, damaged],
+            )?;
+            let hub = Threads::new(Store::open(&path)?)?;
+            assert_eq!(hub.read(&broken.id).await?.1.len(), 5);
+            assert_eq!(kept(&path, &broken.id)?, ["1 keep me failed [7]"]);
+            assert!(!hub.has_engine(&broken.id).await);
+        }
+        Ok(())
+    }
+
+    async fn take_back(hub: &Arc<Threads>, handle: &Mutex<Live>, id: &str, uuid: &str) -> Result<()> {
+        let cancelled = async {
+            let mut live = handle.lock().await;
+            hub.on_line(&mut live, &json!({"type":"command_lifecycle", "command_uuid":uuid, "state":"cancelled"}));
+        };
+        tokio::join!(biased; hub.withdraw(id, uuid), cancelled).0
+    }
+
+    #[tokio::test]
+    async fn cancellation_without_result_only_releases_an_unread_first_message() -> Result<()> {
+        for first in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (hub, handle, uuid) = with_waiting(&path).await?;
+            let id = {
+                let mut live = handle.lock().await;
+                if first {
+                    live.first = live.sent[&uuid];
+                }
+                hub.doing(&mut live, "waiting", None);
+                live.thread.id.clone()
+            };
+            take_back(&hub, &handle, &id, &uuid).await?;
+            let live = handle.lock().await;
+            let expected = if first { State::Idle } else { State::Working };
+            assert_eq!(live.thread.state, expected);
+            assert_eq!(hub.store.threads()?[0].state, expected);
+            assert_eq!(live.turn.is_none(), first);
+            assert_eq!(live.thread.activity.is_none(), first);
+            assert_eq!(live.thread.unsent, 0);
+            assert!(kept(&path, &id)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancellation_distinguishes_a_previous_read_from_work_awaiting_result() -> Result<()> {
+        for previous in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (hub, handle, first) = with_waiting(&path).await?;
+            let id = {
+                let mut live = handle.lock().await;
+                live.first = live.sent[&first];
+                hub.doing(&mut live, "waiting", None);
+                // The other command either awaits a late completion from the last turn,
+                // or starts and completes during this turn before its result arrives.
+                let status = if previous { "read" } else { "queued" };
+                let body = Body::User { uuid: "other".into(), text: "B".into(), images: vec![], status: status.into() };
+                let other = hub.add(&mut live, body);
+                live.sent.insert("other".into(), other.id);
+                live.open.insert(other.id, other);
+                if !previous {
+                    for state in ["started", "completed"] {
+                        hub.on_line(&mut live, &json!({"type":"command_lifecycle","command_uuid":"other","state":state}));
+                    }
+                }
+                live.thread.id.clone()
+            };
+            take_back(&hub, &handle, &id, &first).await?;
+            let mut live = handle.lock().await;
+            if previous {
+                hub.on_line(&mut live, &json!({"type":"command_lifecycle","command_uuid":"other","state":"completed"}));
+            } else {
+                assert!(live.turn.is_some());
+                hub.on_line(&mut live, &json!({"type":"result","subtype":"success"}));
+            }
+            assert!(live.turn.is_none());
+            assert_eq!(live.thread.state, State::Idle);
+            let rows = hub.store.items(&id)?;
+            assert_eq!(rows.iter().filter(|i| matches!(i.body, Body::User { .. })).count(), 1);
+            assert_eq!(rows.iter().filter(|i| matches!(i.body, Body::Turn { .. })).count(), usize::from(!previous));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_first_message_promotes_the_next_until_read_or_withdrawn() -> Result<()> {
+        for withdraw_next in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (hub, handle, first) = with_waiting(&path).await?;
+            let next = uuid::Uuid::now_v7().to_string();
+            let (id, second) = {
+                let mut live = handle.lock().await;
+                live.first = live.sent[&first];
+                hub.doing(&mut live, "waiting", None);
+                let body = Body::User { uuid: next.clone(), text: "B".into(), images: vec![], status: "queued".into() };
+                let mut item = Item { id: 0, ts: now(), body };
+                assert!(hub.store.take_message(&live.thread.id, &mut item, &[])?);
+                let second = item.id;
+                live.sent.insert(next.clone(), second);
+                live.open.insert(second, item);
+                (live.thread.id.clone(), second)
+            };
+            take_back(&hub, &handle, &id, &first).await?;
+            {
+                let live = handle.lock().await;
+                assert_eq!(live.first, second);
+                assert!(live.turn.is_some());
+                assert_eq!(live.thread.state, State::Working);
+            }
+            if withdraw_next {
+                take_back(&hub, &handle, &id, &next).await?;
+            } else {
+                let mut live = handle.lock().await;
+                hub.on_line(&mut live, &json!({"type":"command_lifecycle","command_uuid":next,"state":"started"}));
+                hub.on_line(&mut live, &json!({"type":"result","subtype":"success"}));
+                hub.on_line(&mut live, &json!({"type":"command_lifecycle","command_uuid":next,"state":"completed"}));
+            }
+            assert!(handle.lock().await.turn.is_none());
+            drop(handle);
+            for threads in [hub, Threads::new(Store::open(&path)?)?] {
+                let t = threads.list().await.remove(0);
+                assert_eq!((t.state, t.unsent), (State::Idle, 0));
+                let (_, rows) = threads.read(&id).await?;
+                let expected = usize::from(!withdraw_next);
+                assert_eq!(rows.iter().filter(|i| matches!(i.body, Body::Turn { .. })).count(), expected);
+                let users: Vec<_> = rows.iter().filter(|i| matches!(i.body, Body::User { .. })).collect();
+                assert_eq!(users.len(), expected);
+                if !withdraw_next {
+                    assert!(matches!(&users[0].body, Body::User { uuid, text, status, .. }
+                        if uuid == &next && text == "B" && status == "read"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn interrupted_question_recovery(cut: &str) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let hub = Threads::new(Store::open(&path)?)?;
+        let cwd = dir.path().to_string_lossy();
+        hub.trust(&cwd)?;
+        let id = hub.create(&cwd, None, None, false, "background").await?.id;
+        // Two requests reached disk before the thread's idle state could change.
+        for request in ["a", "b"] {
+            let body = Body::Ask {
+                request: request.into(),
+                tool_id: None,
+                what: "permission".into(),
+                tool: "Bash".into(),
+                input: json!({}),
+                rules: vec![],
+                reason: None,
+                status: "open".into(),
+                answer: None,
+            };
+            hub.store.add_item(&id, &mut Item { id: 0, ts: now(), body })?;
+        }
+        let original = serde_json::to_value(hub.store.items(&id)?)?;
+        drop(hub);
+
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(cut)?;
+        assert!(Threads::new(Store::open(&path)?).is_err());
+        db.execute_batch("DROP TRIGGER cut")?;
+        let store = Store::open(&path)?;
+        assert_eq!(store.threads()?[0].state, State::Idle);
+        assert_eq!(serde_json::to_value(store.items(&id)?)?, original, "partial restart committed");
+        drop(store);
+
+        for _ in 0..2 {
+            let hub = Threads::new(Store::open(&path)?)?;
+            let thread = hub.list().await.remove(0);
+            assert_eq!(thread.state, State::Failed);
+            assert!(thread.unread && thread.activity.is_none() && thread.wants.is_none());
+            let (_, items) = hub.read(&id).await?;
+            assert_eq!(items.len(), 3);
+            assert!(matches!(items[2].body, Body::Note { .. }));
+            for item in &items[..2] {
+                let Body::Ask { request, status, answer: None, .. } = &item.body else { anyhow::bail!("unexpected decision") };
+                assert_eq!(status, "gone");
+                for choice in ["allow", "allow_thread", "deny"] {
+                    assert!(hub.answer(&id, request, choice, None, None).await.is_err());
+                }
+            }
+            assert_eq!(hub.runs.load(Ordering::Relaxed), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn question_recovery_rolls_back_when_notice_fails() -> Result<()> {
+        interrupted_question_recovery("CREATE TRIGGER cut BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT,'notice'); END;").await
+    }
+
+    #[tokio::test]
+    async fn question_recovery_rolls_back_when_status_fails() -> Result<()> {
+        interrupted_question_recovery("CREATE TRIGGER cut BEFORE UPDATE ON threads BEGIN SELECT RAISE(ABORT,'status'); END;").await
+    }
+}

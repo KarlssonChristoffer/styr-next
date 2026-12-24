@@ -1,0 +1,224 @@
+<!-- The message box: text, pasted pictures, Claude Code's own commands after `/`, and the folder's files after `@`. -->
+<script lang="ts">
+  import { onMount, tick, untrack, type Snippet } from "svelte";
+  import { drafts, keep, pictures, receiveDraft, returnDraft } from "../lib/drafts.svelte";
+  import { styr, type Picture } from "../lib/styr.svelte";
+  import { base } from "../lib/words";
+  import Icon from "./Icon.svelte";
+
+  let { name, cwd, placeholder, onsend, ontype, choices, top, blocked = false, sendLabel = "Skicka" }: {
+    /** Which draft this is: a thread's id, or "new". */
+    name: string;
+    /** The folder `@` finds files in. */
+    cwd: string;
+    placeholder: string;
+    onsend: (text: string, images: Picture[]) => void | Promise<boolean>;
+    ontype?: () => void;
+    choices?: Snippet;
+    top?: Snippet;
+    blocked?: boolean;
+    sendLabel?: string;
+  } = $props();
+
+  let text = $state(untrack(() => drafts[name] ?? ""));
+  let images = $state<Picture[]>(untrack(() => pictures[name] ?? []));
+  let box: HTMLTextAreaElement;
+  let picker: HTMLInputElement;
+  let at = $state(0);
+  let closed = $state("");
+  let busy = $state(false);
+  let over = $state(false);
+
+  interface Hint {
+    name: string;
+    about: string;
+    /** The text with the hint in it, and where the cursor goes. */
+    put: [string, number];
+  }
+  let caret = $state(0);
+  let files = $state<string[]>([]);
+  const slash = $derived(/^\/([\w:-]*)$/.exec(text)?.[1]);
+  const mention = $derived(/(?:^|\s)@([^\s@]*)$/.exec(text.slice(0, caret))?.[1]);
+  const commands = $derived.by((): Hint[] => {
+    if (closed === text) return [];
+    if (slash !== undefined) {
+      const q = slash.toLowerCase();
+      const found = (styr.engine?.commands ?? []).filter((c) => c.name.toLowerCase().includes(q));
+      found.sort((a, b) => Number(b.name.startsWith(q)) - Number(a.name.startsWith(q)));
+      return found.slice(0, 50).map((c) => ({ name: `/${c.name}`, about: c.description, put: [`/${c.name} `, c.name.length + 2] }));
+    }
+    if (mention === undefined) return [];
+    const start = caret - mention.length;
+    return files.map((f) => ({ name: base(f), about: f, put: [`${text.slice(0, start)}${f} ${text.slice(caret)}`, start + f.length + 1] }));
+  });
+  $effect(() => {
+    const q = mention;
+    if (q === undefined) {
+      files = [];
+      return;
+    }
+    let old = false;
+    void styr.files(cwd, q).then((f) => old || ((files = f), (at = 0)));
+    return () => (old = true);
+  });
+  const empty = $derived(!text.trim() && !images.length);
+
+  $effect(() => {
+    void text;
+    box.style.height = "0";
+    // Whole lines only, so a long draft is never cut through its letters.
+    box.style.height = `${Math.min(box.scrollHeight, Math.floor((innerHeight * 0.4) / 24) * 24)}px`;
+  });
+  $effect(() => keep(name, text));
+  $effect(() => void (pictures[name] = $state.snapshot(images)));
+
+  export function focus() {
+    box?.focus();
+  }
+  export function type(more: string) {
+    box.focus();
+    box.setRangeText(more, box.selectionStart, box.selectionEnd, "end");
+    text = box.value;
+    caret = box.selectionStart;
+  }
+  onMount(() => receiveDraft(name, (returned, more) => {
+    text = [returned, text].filter(Boolean).join("\n");
+    images = [...more, ...images];
+  }));
+  /** Typing never goes nowhere: with no field in focus, it goes here. */
+  const elsewhere = (e: Event) => !(e.target as HTMLElement).closest?.("input, textarea, dialog");
+  function stray(e: KeyboardEvent) {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1 || !elsewhere(e)) return;
+    if (e.key === " " && (e.target as HTMLElement).closest("button")) return;
+    box.focus();
+  }
+  function strayPaste(e: ClipboardEvent) {
+    if (e.defaultPrevented || !elsewhere(e)) return;
+    const said = e.clipboardData?.getData("text/plain");
+    if (e.clipboardData?.files.length) paste(e);
+    else if (said) type(said);
+  }
+
+  async function send() {
+    if (empty || blocked || busy) return;
+    const [t, i] = [text.trim(), $state.snapshot(images)];
+    text = "";
+    images = [];
+    busy = true;
+    const ok = await onsend(t, i);
+    busy = false;
+    // Not taken: the words come back instead of being lost.
+    if (ok === false) returnDraft(name, t, i);
+  }
+
+  function key(e: KeyboardEvent) {
+    if (e.isComposing) return;
+    if (commands.length) {
+      const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+      if (step) at = (at + step + commands.length) % commands.length;
+      else if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) use(commands[at]);
+      else if (e.key === "Escape") {
+        closed = text;
+        e.stopPropagation();
+      } else return;
+      e.preventDefault();
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void send();
+    }
+  }
+  const into = (el: HTMLElement) => el.scrollIntoView({ block: "nearest" });
+  async function use(hint: Hint) {
+    text = hint.put[0];
+    await tick();
+    box.focus();
+    box.setSelectionRange(hint.put[1], hint.put[1]);
+    caret = hint.put[1];
+  }
+
+  async function add(files: Iterable<File>) {
+    for (const file of files) {
+      if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) {
+        styr.say(`${file.name} är ingen bild som går att skicka. Skriv sökvägen till filen i stället, så läser agenten den.`);
+      } else if (file.size > 5 * 1024 * 1024) styr.say(`${file.name} är större än 5 MB`);
+      else {
+        const url = await new Promise<string>((done) => {
+          const r = new FileReader();
+          r.onload = () => done(String(r.result));
+          r.readAsDataURL(file);
+        });
+        images.push({ media: file.type, data: url.slice(url.indexOf(",") + 1) });
+      }
+    }
+  }
+  function drop(e: DragEvent) {
+    e.preventDefault();
+    over = false;
+    void add(e.dataTransfer?.files ?? []);
+  }
+  function paste(e: ClipboardEvent) {
+    const files = [...(e.clipboardData?.files ?? [])];
+    if (!files.length) return;
+    e.preventDefault();
+    void add(files);
+  }
+</script>
+
+<!-- A file dropped beside the box would otherwise open in place of the whole window. -->
+<svelte:window onkeydown={stray} onpaste={strayPaste} ondragover={(e) => (e.preventDefault(), (over = true))} ondragleave={(e) => e.relatedTarget || (over = false)} ondrop={drop} />
+
+<div class={["composer", { over }]}>
+  {#if commands.length}
+    <div class="commands" role="listbox" aria-label={slash === undefined ? "Filer" : "Kommandon"}>
+      {#each commands as c, i (i)}
+        <button role="option" aria-selected={i === at} class={{ at: i === at }} {@attach i === at && into} onpointermove={() => (at = i)} onclick={() => use(c)}><b>{c.name}</b><span>{c.about}</span></button>
+      {/each}
+    </div>
+  {/if}
+  {@render top?.()}
+  {#if images.length}
+    <div class="images">
+      {#each images as p, i (i)}
+        <div><img src="data:{p.media};base64,{p.data}" alt="Bild att skicka" /><button onclick={() => images.splice(i, 1)} aria-label="Ta bort bilden"><Icon name="x" size={12} /></button></div>
+      {/each}
+    </div>
+  {/if}
+  <textarea bind:this={box} bind:value={text} {placeholder} aria-label="Meddelande" rows="1" onkeydown={key} onpaste={paste} oninput={() => ((at = 0), (caret = box.selectionStart), ontype?.())} onselect={(e) => (caret = e.currentTarget.selectionStart)} onclick={() => (caret = box.selectionStart)}></textarea>
+  <div class="row">
+    {@render choices?.()}
+    <span class="gap"></span>
+    <input bind:this={picker} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden onchange={() => (add(picker.files ?? []), (picker.value = ""))} />
+    <button class="icon-btn" onclick={() => picker.click()} aria-label="Bifoga bild" title="Bifoga bild (eller klistra in)"><Icon name="image" /></button>
+    <button class="send" onclick={send} disabled={empty || blocked || busy} aria-label={sendLabel} title="{sendLabel} (Enter)"><Icon name="up" /></button>
+  </div>
+</div>
+
+<style>
+  .composer { position: relative; border-radius: 20px; background: var(--surface); border: 1px solid var(--line-strong); transition: border-color 120ms; }
+  .composer:focus-within { border-color: rgb(255 255 255 / 28%); }
+  .composer.over { border-color: var(--accent); background: var(--accent-bg); }
+  textarea { display: block; width: calc(100% - 32px); min-height: 24px; margin: 16px; padding: 0; background: none; border: 0; resize: none; font-size: clamp(16px, 1.1vw, 19px); line-height: 24px; }
+  textarea::placeholder { color: var(--muted); }
+  .row { display: flex; align-items: center; gap: 4px; padding: 4px 12px 10px; font-size: 14px; }
+  .gap { flex: 1; }
+  .send { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--text); color: var(--side); transition: background 120ms; }
+  .send:disabled { background: var(--raised); color: var(--muted); opacity: 1; }
+  .row .icon-btn { order: -1; color: var(--text-2); }
+  .row :global(.pick) { min-width: 0; }
+  .row :global(.trigger span) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .images { display: flex; gap: 8px; padding: 12px 16px 0; flex-wrap: wrap; }
+  .images div { position: relative; }
+  .images img { height: 64px; border-radius: var(--r-s); display: block; }
+  .images button { position: absolute; top: -6px; right: -6px; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--accent); color: var(--side); }
+  .commands { position: absolute; left: 0; right: 0; bottom: calc(100% + 8px); z-index: 10; max-height: 296px; overflow-y: auto; padding: 4px; background: var(--raised); border: 1px solid var(--line-strong); border-radius: var(--r-l); box-shadow: 0 12px 32px rgb(0 0 0 / 40%); }
+  .commands button { display: flex; gap: 12px; width: 100%; padding: 8px 12px; border-radius: var(--r-m); }
+  .commands button.at { background: var(--hover); }
+  .commands b { flex: none; font: 500 13px/20px var(--mono); }
+  .commands span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-height: 640px) {
+    textarea { margin: 8px 12px; width: calc(100% - 24px); }
+    .row { padding: 4px 8px; font-size: 13px; }
+  }
+</style>

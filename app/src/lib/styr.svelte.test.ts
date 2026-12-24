@@ -1,0 +1,87 @@
+import { afterEach, expect, test, vi } from "vitest";
+import { styr } from "./styr.svelte";
+
+afterEach(() => vi.unstubAllGlobals());
+
+const answer = (ok: boolean, body: object = {}) => vi.fn(async () => ({ ok, status: ok ? 200 : 400, json: async () => body }));
+
+test("the first message in a thread shows at once and is sent", async () => {
+  const fetch = answer(true);
+  vi.stubGlobal("fetch", fetch);
+  styr.send("a", "hej", []);
+  expect(styr.outbox.a.map((o) => o.text)).toEqual(["hej"]);
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+});
+
+test("a message that did not get through stays, says why, and can be sent again as the same message", async () => {
+  vi.stubGlobal("fetch", answer(false, { error: "trasigt" }));
+  styr.send("b", "hej", []);
+  await vi.waitFor(() => expect(styr.outbox.b[0].error).toBe("trasigt"));
+  const { uuid } = styr.outbox.b[0];
+  const saved = "outgoing:" + uuid;
+  expect(JSON.parse(localStorage.getItem(saved)!).message.text).toBe("hej");
+  const again = answer(true);
+  vi.stubGlobal("fetch", again);
+  await styr.deliver("b", styr.outbox.b[0].uuid);
+  expect(styr.outbox.b).toEqual([]);
+  expect(localStorage.getItem(saved)).toBeNull();
+  const sent = JSON.parse((again.mock.calls[0] as unknown as [string, { body: string }])[1].body);
+  expect(sent.uuid).toBe(uuid);
+});
+
+test("the next waiting thread is every one of them in turn", () => {
+  const t = (id: string, over: object) => ({ id, title: id, state: "idle", archived: false, unread: false, updated: 1, ...over }) as any;
+  styr.threads = { q: t("q", { state: "needs_you" }), f: t("f", { state: "failed" }), u: t("u", { unread: true }), r: t("r", {}) };
+  styr.talks = { q: { rev: 0, items: [] }, f: { rev: 0, items: [] }, u: { rev: 0, items: [] }, r: { rev: 0, items: [] } };
+  vi.stubGlobal("fetch", answer(true));
+  vi.stubGlobal("document", { hasFocus: () => true });
+  const seen = [1, 2, 3, 4].map(() => (styr.nextWaiting(), styr.current));
+  expect(seen).toEqual(["q", "f", "u", "q"]);
+});
+
+test("every kind of news about a thread is taken in", async () => {
+  const text = (id: number) => ({ id, ts: 0, kind: "note", text: "x" }) as const;
+  vi.stubGlobal("fetch", answer(true, { threads: [], folders: [], limit: null, claude: true, rev: 0, items: [] }));
+  await styr.load();
+  styr.talks.c = { rev: 1, items: [text(1), text(2)] };
+  styr.hear({ t: "drop", thread: "c", rev: 2, id: 1 });
+  expect(styr.talks.c).toEqual({ rev: 2, items: [text(2)] });
+});
+
+test("an unacknowledged text survives window reload with its original id and is never resent automatically", async () => {
+  vi.stubGlobal("localStorage", {
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
+    setItem(key: string, value: string) { Object.assign(this, { [key]: value }); },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  });
+  const fetch = answer(false, { error: "offline" });
+  vi.stubGlobal("fetch", fetch);
+  styr.send("reload", "behåll mig", []);
+  const uuid = styr.outbox.reload[0].uuid;
+  await vi.waitFor(() => expect(styr.outbox.reload[0].error).toBe("offline"));
+  vi.resetModules();
+  const next = (await import("./styr.svelte")).styr;
+  expect(next.outbox.reload?.[0]).toMatchObject({ uuid, text: "behåll mig" });
+  expect(fetch).toHaveBeenCalledOnce();
+  next.forget("reload", uuid);
+  vi.resetModules();
+  expect((await import("./styr.svelte")).styr.outbox.reload).toBeUndefined();
+});
+
+test("the first text remains recoverable until thread creation is confirmed", async () => {
+  const values = new Map<string,string>();
+  vi.stubGlobal("localStorage", {
+    setItem(key: string, value: string) { values.set(key, value); },
+    removeItem(key: string) { values.delete(key); },
+    getItem(key: string) { return values.get(key) ?? null; },
+  });
+  let resolve!: (response: Response) => void;
+  const reply = new Promise<Response>((done) => { resolve = done; });
+  vi.stubGlobal("fetch", () => reply);
+  const started = styr.create("/tmp/example", "första", [], null, null);
+  const pending = values.get("creating");
+  resolve(new Response(JSON.stringify({ id: "created", items: [] })));
+  await started;
+  expect(pending).toBe("första");
+  expect(values.has("creating")).toBe(false);
+});

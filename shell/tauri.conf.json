@@ -1,0 +1,37 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Styr",
+  "version": "0.3.0",
+  "identifier": "se.karlsson.styr",
+  "build": {
+    "devUrl": "http://127.0.0.1:1430",
+    "frontendDist": "../app/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Styr",
+        "visible": false,
+        "width": 1280,
+        "height": 840,
+        "minWidth": 760,
+        "minHeight": 480,
+        "theme": "Dark",
+        "backgroundColor": "#1a1918",
+        "dragDropEnabled": false,
+        "zoomHotkeysEnabled": true,
+        "windowClassname": "StyrWindow"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* ws://127.0.0.1:*; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "externalBin": ["bin/styrd"],
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
+    "windows": { "nsis": { "installMode": "currentUser", "languages": ["Swedish"], "installerHooks": "installer.nsh" } }
+  }
+}

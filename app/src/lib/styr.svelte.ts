@@ -1,0 +1,388 @@
+import { forgetSaved, remember, restore } from "./outbox";
+import * as native from "./native";
+import { take, type Talk } from "./talk";
+import type { Engine, Item, Json, News, Thread } from "./types";
+import { drafts, keep, recoveredFirst } from "./drafts.svelte";
+import { byNeed, shelf, TESTS, wants } from "./words";
+
+export interface Picture {
+  media: string;
+  /** base64, without the `data:` part. */
+  data: string;
+}
+/** A message on its way: shown at once, gone when the server has it. */
+export interface Outgoing {
+  uuid: string;
+  text: string;
+  images: Picture[];
+  error: string | null;
+}
+const AWAY = "Styrs server svarar inte just nu";
+// The server supplies error text only. Never dismiss a different archive error.
+const WAITING_TO_ARCHIVE = "Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.";
+type InThread = Extract<News, { thread: string }>;
+
+class Styr {
+  threads = $state<Record<string, Thread>>({});
+  folders = $state<string[]>([]);
+  /** Kept between starts, so names and commands are there before Claude Code has said them again. */
+  engine = $state<Engine | null>(JSON.parse(localStorage.getItem("engine") ?? "null"));
+  limit = $state<Json>(null);
+  hasClaude = $state(true);
+  link = $state<"connecting" | "on" | "lost">("connecting");
+  problem = $state<string | null>(null);
+  /** The open thread. Null is the page for a new one. */
+  current = $state<string | null>(null);
+  talks = $state<Record<string, Talk>>({});
+  outbox = $state<Record<string, Outgoing[]>>(restore());
+  /** Keeps the open thread where it is in the list until the user leaves it. */
+  held = $state<string | null>(null);
+  /** Set while a thread is opened to read an answer nobody has seen, so it opens at its start. */
+  fresh: string | null = null;
+  /** Where the user was in each thread they left; nothing means at the end. */
+  places = new Map<string, number>();
+  /** Words to go to in the thread that opens, after a search. */
+  seek = $state("");
+  toast = $state<{ text: string; undo?: () => void; archiveQueue?: { thread: string; withdrawn: string[] } } | null>(null);
+
+  thread = $derived(this.current ? this.threads[this.current] : undefined);
+  list = $derived(Object.values(this.threads).sort((a, b) => b.updated - a.updated));
+
+  #server = { port: 0, token: "" };
+  #ready = false;
+  /** The thread from last time has been opened again. */
+  #opened = false;
+  #queue: News[] = [];
+  #loading = new Map<string, InThread[]>();
+  #refresh = new Set<string>();
+  #more: InThread[] = [];
+  #frame = 0;
+  #toastTimer = 0;
+
+  async start() {
+    try {
+      this.#server = await native.server();
+    } catch (e) {
+      this.problem = e instanceof Error ? e.message : String(e);
+      return;
+    }
+    this.#connect(200);
+    if (recoveredFirst) this.say("Utkastet är tillbaka. Kontrollera om tråden redan skapades innan du skickar igen.");
+  }
+
+  // ---- The line to the server ----
+
+  #connect(retry: number) {
+    const ws = new WebSocket(`ws://127.0.0.1:${this.#server.port}/ws`);
+    let heard = Date.now();
+    const alive = setInterval(() => Date.now() - heard > 50_000 && ws.close(), 10_000);
+    ws.onopen = () => ws.send(this.#server.token);
+    ws.onmessage = (e) => {
+      heard = Date.now();
+      const news: News = JSON.parse(e.data);
+      if (news.t === "hello") {
+        retry = 200;
+        void this.load().catch(() => ws.close());
+      } else if (news.t !== "beat") this.hear(news);
+    };
+    ws.onclose = () => {
+      clearInterval(alive);
+      this.link = "lost";
+      this.#ready = false;
+      this.#queue = [];
+      setTimeout(async () => {
+        // The server may have been started again, with another port.
+        this.#server = await native.server().catch(() => this.#server);
+        this.#connect(Math.min(retry * 2, 4000));
+      }, retry);
+    };
+  }
+
+  async load() {
+    const s = await this.call("GET", "/api/state");
+    this.threads = Object.fromEntries(s.threads.map((t: Thread) => [t.id, t]));
+    this.folders = s.folders;
+    if (s.engine) this.engine = s.engine;
+    this.limit = s.limit;
+    this.hasClaude = s.claude;
+    this.talks = this.current && this.talks[this.current] ? { [this.current]: this.talks[this.current] } : {};
+    this.#ready = true;
+    this.link = "on";
+    for (const news of this.#queue.splice(0)) this.hear(news);
+    if (this.current) await this.#read(this.current);
+    else if (!this.#opened && this.threads[localStorage.open] && !this.threads[localStorage.open].archived) this.open(localStorage.open);
+    this.#opened = true;
+  }
+
+  async call(method: string, path: string, body?: unknown): Promise<any> {
+    const r = await fetch(`http://127.0.0.1:${this.#server.port}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${this.#server.token}`, ...(body ? { "content-type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    }).catch(() => {
+      throw new Error(AWAY);
+    });
+    const said = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(said.error ?? `Styr svarade ${r.status}`);
+    return said;
+  }
+
+  /** Like `call`, for a button: what went wrong is shown to the user. */
+  async #ask(method: string, path: string, body?: unknown, archiveId?: string): Promise<boolean> {
+    try {
+      await this.call(method, path, body ?? {});
+      return true;
+    } catch (e) {
+      const message = (e as Error).message;
+      this.say(message, undefined, message === WAITING_TO_ARCHIVE ? archiveId : undefined);
+      return false;
+    }
+  }
+
+  files(cwd: string, q: string): Promise<string[]> {
+    return this.call("GET", `/api/files?${new URLSearchParams({ cwd, q })}`).catch(() => []);
+  }
+
+  search(q: string): Promise<Record<string, string>> {
+    return this.call("GET", `/api/search?${new URLSearchParams({ q })}`).catch(() => ({}));
+  }
+
+  async #picture(id: number): Promise<Blob> {
+    const r = await fetch(`http://127.0.0.1:${this.#server.port}/api/images/${id}`, { headers: { authorization: `Bearer ${this.#server.token}` } });
+    if (!r.ok) throw new Error("Bilden gick inte att hämta");
+    return r.blob();
+  }
+  picture = async (id: number): Promise<string> => URL.createObjectURL(await this.#picture(id));
+
+  /** A sent picture as it was before it was sent, to be sent again. */
+  async pictureData(id: number): Promise<Picture> {
+    const blob = await this.#picture(id);
+    const read = new FileReader();
+    const data = await new Promise<string>((ok, no) => {
+      read.onload = () => ok(read.result as string);
+      read.onerror = () => no(read.error);
+      read.readAsDataURL(blob);
+    });
+    return { media: blob.type, data: data.slice(data.indexOf(",") + 1) };
+  }
+
+  /** Takes in one message from the server. */
+  hear(news: News) {
+    if (!this.#ready) {
+      this.#queue.push(news);
+      return;
+    }
+    if (news.t === "more") {
+      // Text comes in many small pieces; drawing them once per frame is as fast as an eye can see.
+      this.#more.push(news);
+      if (!this.#frame) this.#frame = requestAnimationFrame(() => this.#flush());
+      return;
+    }
+    this.#flush();
+    if (news.t === "engine") {
+      this.engine = news.data;
+      localStorage.setItem("engine", JSON.stringify(news.data));
+    } else if (news.t === "limit") this.limit = news.data;
+    else if (news.t === "thread" || news.t === "item" || news.t === "drop") {
+      if (news.t === "thread") this.#changed(news.data);
+      this.#put(news);
+    }
+  }
+
+  #flush() {
+    if (this.#frame) cancelAnimationFrame(this.#frame);
+    this.#frame = 0;
+    for (const news of this.#more.splice(0)) this.#put(news);
+  }
+
+  #put(news: InThread) {
+    const waiting = this.#loading.get(news.thread);
+    if (waiting) {
+      waiting.push(news);
+      return;
+    }
+    const talk = this.talks[news.thread];
+    if (!talk) return;
+    if (take(talk, news) === "gap") void this.#read(news.thread);
+    if (news.t === "item" && news.item.kind === "user") this.#arrived(news.thread, [news.item]);
+  }
+
+  #changed(t: Thread) {
+    const before = this.threads[t.id];
+    this.threads[t.id] = t;
+    if (t.id === this.current && before && shelf(before) === "working") this.held = t.id;
+    const tests = t.pr?.checks;
+    if (before?.pr && before.pr.state !== "MERGED" && before.pr.checks !== tests && (tests === "passed" || tests === "failed")) void native.notify(t.title, TESTS[tests]).catch(() => {});
+    if (before && shelf(before) === "working" && shelf(t) === "you") {
+      const body = t.state === "needs_you" ? wants(t) : t.state === "failed" ? "Avbröts av ett fel" : "Klar, det finns ett svar att läsa";
+      void native.notify(t.title, body).catch(() => {});
+    }
+  }
+
+  async #read(id: string, retryGap = true) {
+    if (this.#loading.has(id)) return;
+    const waiting: InThread[] = [];
+    this.#loading.set(id, waiting);
+    try {
+      const talk: Talk = await this.call("GET", `/api/threads/${id}`);
+      for (const news of waiting) {
+        if (take(talk, news) !== "gap") continue;
+        if (!retryGap) throw new Error("Tråden är inte synkroniserad. Öppna fönstret igen.");
+        this.#refresh.add(id);
+        return;
+      }
+      this.talks[id] = talk;
+      this.#arrived(id, talk.items);
+    } catch (e) {
+      if (this.link === "on") this.say((e as Error).message);
+    } finally {
+      this.#loading.delete(id);
+      if (this.#refresh.delete(id)) await this.#read(id, false);
+    }
+  }
+
+  /** What the server has is no longer on its way. */
+  #arrived(id: string, items: Item[]) {
+    const out = this.outbox[id];
+    if (!out?.length) return;
+    const have = new Set(items.map((i) => (i.kind === "user" ? i.uuid : "")));
+    for (const o of out) if (have.has(o.uuid)) forgetSaved(o.uuid);
+    this.outbox[id] = out.filter((o) => !have.has(o.uuid));
+  }
+
+  // ---- What the user does ----
+
+  open(id: string | null) {
+    this.held = id && shelf(this.threads[id]) === "you" ? id : null;
+    this.fresh = id && this.threads[id].unread && this.threads[id].state !== "needs_you" ? id : null;
+    this.current = id;
+    localStorage.open = id ?? "";
+    if (id && !this.talks[id]) void this.#read(id);
+  }
+
+  /** The end of the open thread is on the screen, in a window the user has in front. */
+  seen() {
+    const t = this.thread;
+    if (!t?.unread) return;
+    t.unread = false;
+    void this.call("PATCH", `/api/threads/${t.id}`, { seen: true }).catch(() => {});
+  }
+
+  /** Whether the user has said that agents may start in a folder, and whether it has git. Null when nobody could answer. */
+  folder = (cwd: string): Promise<{ trusted: boolean; git: boolean } | null> => this.call("GET", `/api/trust?${new URLSearchParams({ cwd })}`).catch(() => null);
+  trust = (cwd: string) => this.#ask("POST", "/api/trust", { cwd });
+
+  /** Starts Claude Code while the user is still writing, so the answer comes sooner. */
+  warm(id: string) {
+    void this.call("POST", `/api/threads/${id}/warm`, {}).catch(() => {});
+  }
+
+  /** The same for a thread that does not exist yet. */
+  prepare(cwd: string, model: string | null, mode: string | null) {
+    void this.call("POST", "/api/prepare", { cwd, model, mode }).catch(() => {});
+  }
+
+  async create(cwd: string, text: string, images: Picture[], model: string | null, mode: string | null, copy = false): Promise<boolean> {
+    try {
+      localStorage.setItem("creating", text);
+      const { id } = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, copy, uuid: crypto.randomUUID() });
+      await this.#read(id);
+      this.held = id;
+      // What was written while the thread was being made belongs in it.
+      keep(id, drafts.new ?? "");
+      keep("new", "");
+      this.fresh = null;
+      this.current = id;
+      localStorage.open = id;
+      this.folders = [cwd, ...this.folders.filter((f) => f !== cwd)];
+      return true;
+    } catch (e) {
+      this.say((e as Error).message);
+      return false;
+    } finally {
+      localStorage.removeItem("creating");
+    }
+  }
+
+  send(id: string, text: string, images: Picture[]) {
+    const out: Outgoing = { uuid: crypto.randomUUID(), text, images, error: null };
+    if (!remember(id, out)) this.say("Utrymmet är slut. Håll fönstret öppet tills meddelandet kommit fram.");
+    this.outbox[id] = [...(this.outbox[id] ?? []), out];
+    void this.deliver(id, out.uuid);
+  }
+
+  async deliver(id: string, uuid: string) {
+    const out = this.outbox[id]?.find((o) => o.uuid === uuid);
+    if (!out) return;
+    const retry = !!out.error;
+    out.error = null;
+    try {
+      await this.call("POST", `/api/threads/${id}/send`, { uuid, text: out.text, images: out.images });
+      if (!this.talks[id]) this.forget(id, uuid);
+      else if (retry && this.outbox[id]?.some((m) => m.uuid === uuid)) {
+        // A duplicate POST succeeds without a new socket event. Read after the receipt.
+        if (this.#loading.has(id)) this.#refresh.add(id);
+        else await this.#read(id);
+        if (this.outbox[id]?.some((m) => m.uuid === uuid)) out.error = "Kontrollera tråden innan du försöker igen";
+      } else forgetSaved(uuid);
+    } catch (e) {
+      out.error = (e as Error).message;
+    }
+  }
+
+  forget(id: string, uuid: string) {
+    forgetSaved(uuid);
+    this.outbox[id] = (this.outbox[id] ?? []).filter((o) => o.uuid !== uuid);
+  }
+
+  /** With `read` the agent goes on at once with the messages that wait. Without, they are given back. */
+  stop = (id: string, read = false) => this.#ask("POST", `/api/threads/${id}/stop`, { read });
+  async withdraw(id: string, uuid: string) {
+    const notice = this.toast;
+    if (!(await this.#ask("POST", `/api/threads/${id}/withdraw`, { uuid }))) return false;
+    if (notice?.archiveQueue?.thread === id && this.toast === notice) {
+      // Several HTTP confirmations can arrive before their WebSocket removals.
+      const { withdrawn } = notice.archiveQueue;
+      withdrawn.push(uuid);
+      const items = this.talks[id]?.items;
+      const waiting = items?.some((i) =>
+        i.kind === "user" && (i.status === "sending" || i.status === "queued") && !withdrawn.includes(i.uuid)
+      );
+      if (waiting === false) this.toast = null;
+    }
+    return true;
+  }
+  again = (id: string, uuid: string) => this.#ask("POST", `/api/threads/${id}/again`, { uuid });
+  answer(id: string, body: { request: string; choice: string; message?: string; answers?: Record<string, string> }) {
+    return this.#ask("POST", `/api/threads/${id}/answer`, body);
+  }
+  change = (id: string, patch: Json) => this.#ask("PATCH", `/api/threads/${id}`, patch, patch.archived === true ? id : undefined);
+
+  async finish(id: string) {
+    if (!(await this.change(id, { archived: true }))) return;
+    if (this.current === id) this.open(null);
+    this.say(`"${this.threads[id].title}" är avslutad`, async () => {
+      if (await this.change(id, { archived: false })) this.open(id);
+    });
+  }
+
+  /** Threads that wait for the user, in the order the list shows them. */
+  waiting = () => this.list.filter((t) => shelf(t) === "you" || t.id === this.held).sort(byNeed);
+
+  /** The next one after the open one, round and round. */
+  nextWaiting() {
+    const all = this.waiting();
+    const at = all.findIndex((t) => t.id === this.current);
+    const next = all[(at + 1) % all.length];
+    if (next && next.id !== this.current) this.open(next.id);
+    else this.say("Ingen annan tråd väntar på dig");
+  }
+
+  say(text: string, undo?: () => void, archiveId?: string) {
+    clearTimeout(this.#toastTimer);
+    this.toast = { text, undo, archiveQueue: archiveId ? { thread: archiveId, withdrawn: [] } : undefined };
+    this.#toastTimer = window.setTimeout(() => (this.toast = null), 7000);
+  }
+}
+
+export const styr = new Styr();

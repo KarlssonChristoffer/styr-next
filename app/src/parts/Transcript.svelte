@@ -1,0 +1,253 @@
+<!-- What has been said and done in a thread. Follows the end while the user is there, and stays put when they read. -->
+<script lang="ts">
+  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { styr } from "../lib/styr.svelte";
+  import type { AskItem, Item, Thread, ToolItem, UserItem } from "../lib/types";
+  import { keepsList } from "../lib/steps";
+  import { ago, GO_ON, plain, took } from "../lib/words";
+  import Answered from "./Answered.svelte";
+  import Icon from "./Icon.svelte";
+  import Mine from "./Mine.svelte";
+  import Reply from "./Reply.svelte";
+  import Tools from "./Tools.svelte";
+
+  let { thread, ontakeback }: { thread: Thread; ontakeback: (message: UserItem) => void } = $props();
+  const items = $derived(styr.talks[thread.id]?.items);
+  const out = $derived(styr.outbox[thread.id] ?? []);
+
+  type Row = { key: number; item: Exclude<Item, ToolItem> } | { key: number; tools: ToolItem[] };
+  /** How many rows a long thread shows before asking for more. */
+  let most = $state(120);
+  const rows = $derived.by(() => {
+    const all: Row[] = [];
+    // Messages the agent has not read yet stay last, whatever it does meanwhile.
+    const waiting: Row[] = [];
+    const ran = new Set((items ?? []).map((i) => (i.kind === "tool" ? i.tool_id : "")));
+    for (const item of items ?? []) {
+      const last = all.at(-1);
+      if (item.kind === "tool" && keepsList(item)) continue;
+      if (item.kind === "tool") {
+        if (last && "tools" in last) last.tools.push(item);
+        else all.push({ key: item.id, tools: [item] });
+      } else if (item.kind === "ask" && (item.status === "open" || (item.what === "permission" && !item.answer?.message && item.status !== "gone" && ran.has(item.tool_id ?? "-")))) continue;
+      else if (item.kind === "user" && item.status === "queued") waiting.push({ key: item.id, item });
+      else if (item.kind === "text" && item.done && !item.text.trim()) continue;
+      else all.push({ key: item.id, item });
+    }
+    return [...all, ...waiting];
+  });
+  /** What the user said about a tool, by the tool's id. */
+  const leave = $derived(new Map((items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.what === "permission").map((a) => [a.tool_id ?? "", a.status === "open" ? "väntar på dig" : a.answer?.choice === "allow_thread" ? "du tillät i hela tråden" : a.status === "allowed" ? "du tillät" : a.answer ? "du nekade" : ""])));
+  const shown = $derived(rows.slice(-most));
+  const waiting = $derived((items ?? []).filter((i) => i.kind === "user" && i.status === "queued").length);
+
+  let view: HTMLDivElement;
+  let inner = $state<HTMLDivElement>();
+  let end = $state(true);
+  let top = 0;
+  function scrolled() {
+    if (!view) return;
+    // Only the user moving up leaves the end; the view changing size under them does not.
+    if (view.scrollHeight - view.scrollTop - view.clientHeight < 48) end = true;
+    else if (view.scrollTop < top - 1) end = false;
+    top = view.scrollTop;
+  }
+  /** `pages` up or down, or to an `edge`: -1 is the start and 1 the end. */
+  export function scroll(pages: number, edge: number) {
+    if (edge === 1) return toEnd();
+    view.scrollTo({ top: edge ? 0 : view.scrollTop + pages * (view.clientHeight - 80), behavior: "instant" });
+  }
+  export function toEnd(smooth = false) {
+    end = true;
+    view?.scrollTo({ top: view.scrollHeight, behavior: smooth ? "smooth" : "instant" });
+  }
+  $effect(() => {
+    if (!inner) return;
+    // Both the text growing and the box shrinking, when a question opens under it, move the end.
+    const watch = new ResizeObserver(() => end && view?.scrollTo({ top: view.scrollHeight, behavior: "instant" }));
+    watch.observe(inner);
+    watch.observe(view);
+    return () => watch.disconnect();
+  });
+  // Opens where there is something to read: at the start of an answer nobody has seen, else where the user left it.
+  $effect(() => {
+    if (!inner) return;
+    untrack(() => {
+      const id = thread.id;
+      const place = styr.places.get(id);
+      if (styr.seek) return;
+      const mine = [...inner!.querySelectorAll<HTMLElement>(".row.mine")].at(-1);
+      if (styr.fresh === id && mine) view.scrollTop = mine.offsetTop - view.offsetTop - 24;
+      else if (place !== undefined) view.scrollTop = place;
+      else return;
+      top = view.scrollTop;
+      end = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
+    });
+  });
+  let focused = $state(document.hasFocus());
+  // Read means that its end has been on the screen, not that it was opened.
+  $effect(() => {
+    if (inner && end && focused && thread.unread) untrack(() => styr.seen());
+  });
+  $effect(() => {
+    const words = styr.seek;
+    if (!inner || !words) return;
+    untrack(() => seek(words));
+    styr.seek = "";
+  });
+  /** Goes to the newest place with these words, and marks them. */
+  function seek(words: string) {
+    const at = rows.findLastIndex((r) => "item" in r && "text" in r.item && r.item.text.toLowerCase().includes(words));
+    if (at < 0) return;
+    most = Math.max(most, rows.length - at + 10);
+    void tick().then(() => {
+      const row = inner?.querySelector<HTMLElement>(`[data-key="${rows[at].key}"]`);
+      if (!row) return;
+      const walk = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+      const hits: Range[] = [];
+      while (walk.nextNode()) {
+        const from = walk.currentNode.textContent!.toLowerCase().indexOf(words);
+        if (from < 0) continue;
+        const range = new Range();
+        range.setStart(walk.currentNode, from);
+        range.setEnd(walk.currentNode, from + words.length);
+        hits.push(range);
+      }
+      const box = (hits[0] ?? row).getBoundingClientRect();
+      end = false;
+      view.scrollTop += box.top - view.getBoundingClientRect().top - view.clientHeight / 3;
+      top = view.scrollTop;
+      end = view.scrollHeight - top - view.clientHeight < 48;
+      // Older browsers have no highlights; the place is still right.
+      CSS.highlights?.set("hit", new Highlight(...hits));
+      setTimeout(() => CSS.highlights?.delete("hit"), 4000);
+    });
+  }
+  onDestroy(() => (end || !items ? styr.places.delete(thread.id) : styr.places.set(thread.id, top)));
+  async function older() {
+    const before = view.scrollHeight - view.scrollTop;
+    most += 200;
+    await tick();
+    if (view) view.scrollTop = view.scrollHeight - before;
+  }
+
+  let now = $state(Date.now());
+  onMount(() => {
+    const beat = setInterval(() => (now = Date.now()), 30_000);
+    return () => clearInterval(beat);
+  });
+  let copied = $state(0);
+  async function copy(row: number) {
+    // What it said last, as it looks: not its remarks on the way, and no marks for bold and code.
+    const start = rows.findLastIndex((r, i) => i < row && !("item" in r && r.item.kind === "text"));
+    const text = rows.slice(start + 1, row).map((r) => inner?.querySelector<HTMLElement>(`[data-key="${r.key}"]`)?.innerText.trim() ?? "");
+    await navigator.clipboard.writeText(text.join("\n\n"));
+    copied = rows[row].key;
+    setTimeout(() => (copied = 0), 1400);
+  }
+  const receipts = { sending: "Skickar", queued: "Väntar", failed: "Inte läst av agenten" } as Record<string, string>;
+</script>
+
+<svelte:window onfocus={() => (focused = true)} onblur={() => (focused = false)} />
+
+<div class="view" bind:this={view} onscroll={scrolled}>
+  {#if !items}
+    <p class="loading">Hämtar tråden</p>
+  {:else}
+    <div class="inner" bind:this={inner}>
+      {#if rows.length > shown.length}<button class="btn quiet older" onclick={older}>Visa tidigare</button>{/if}
+      {#each shown as row, i (row.key)}
+        {#if "tools" in row}
+          <div class="row tools"><Tools items={row.tools} {leave} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
+        {:else if row.item.kind === "user" && row.item.text === GO_ON}
+          <p class="row note">Du försökte igen</p>
+        {:else if row.item.kind === "user"}
+          {const m = $derived(row.item)}
+          <div class="row mine" data-key={row.key}>
+            {#if receipts[m.status]}
+              <Mine text={m.text} images={m.images}>{#snippet receipt()}
+                {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} meddelanden läses` : "I kö. Agenten läser det"} efter pågående steg</span>{/if}
+                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Avbryt steget och skicka</button>{/if}
+                {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Skicka nu</button>{/if}
+                {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>Ta tillbaka</button>{/if}{/snippet}</Mine>
+            {:else}<Mine text={m.text} images={m.images} />{/if}
+          </div>
+        {:else if row.item.kind === "text"}
+          <div class="row answer" data-key={row.key}>
+            {const next = $derived(shown[i + 1])}
+            {#if next && "item" in next && next.item.kind === "turn" && next.item.result === "done"}
+              <div class="result"><Icon name="check" />Resultat</div>
+            {:else}
+              <div class="author">Agenten</div>
+            {/if}
+            <Reply text={row.item.text} done={row.item.done} /></div>
+        {:else if row.item.kind === "ask"}
+          <div class="row"><Answered ask={row.item} /></div>
+        {:else if row.item.kind === "note"}
+          <p class="row note">{row.item.text}</p>
+        {:else}
+          {const t = $derived(row.item)}
+          <div class="row turn">
+            {#if t.error}<div class="error">{#if plain(t.error)}<p>{plain(t.error)}</p><details><summary>Visa felet</summary>{t.error}</details>{:else}<p>{t.error}</p>{/if}</div>{/if}
+            <span>{t.result === "done" ? "Klar" : t.result === "stopped" ? "Du stoppade" : t.result === "interrupted" ? "Avbröt för att läsa ditt meddelande" : "Avbröts"}{t.ms > 1000 && t.result !== "interrupted" ? ` efter ${took(t.ms)}` : ""}</span><span>·</span><span>{ago(t.ts, now)}</span>
+            {#if t.result === "done"}<button onclick={() => copy(rows.indexOf(row))} aria-label="Kopiera svaret" title="Kopiera svaret"><Icon name={copied === row.key ? "check" : "copy"} size={14} /></button>{/if}
+            {#if t.result === "failed" && i === shown.length - 1}<button class="again" onclick={() => styr.send(thread.id, GO_ON, [])}>Försök igen</button>{/if}
+          </div>
+        {/if}
+      {/each}
+      {#each out as o (o.uuid)}
+        <div class="row mine">
+          <Mine text={o.text} sources={o.images.map((p) => `data:${p.media};base64,${p.data}`)}>
+            {#snippet receipt()}
+              {#if o.error}
+                <span class="bad">Kom inte fram: {o.error}</span>
+                <button onclick={() => styr.deliver(thread.id, o.uuid)}>Försök igen</button>
+                <button onclick={() => styr.forget(thread.id, o.uuid)}>Ta bort</button>
+              {:else}<span>Skickar</span>{/if}
+            {/snippet}
+          </Mine>
+        </div>
+      {/each}
+    </div>
+  {/if}
+</div>
+{#if !end}<button class="to-end" onclick={() => toEnd(true)} aria-label="Till slutet" title="Till slutet (Ctrl+End)"><Icon name="down" />{thread.state === "working" ? "Skriver mer" : thread.unread ? "Klart, till slutet" : "Till slutet"}</button>{/if}
+
+<style>
+  .view { min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: auto; }
+  .inner { display: flex; flex-direction: column; max-width: calc(var(--column) + 48px); margin: 0 auto; padding: 24px 24px 20px; }
+  .loading { padding: 32px; text-align: center; color: var(--muted); animation: late 0.4s 0.3s both; }
+  @keyframes late { from { opacity: 0; } }
+  .older { display: flex; margin: 0 auto 16px; }
+  .row { margin-top: 20px; }
+  .author { display: none; }
+  .mine + .answer .author, .answer:first-child .author { display: block; font-size: 13px; font-weight: 550; color: var(--text-2); margin-bottom: 8px; }
+  .row:first-child { margin-top: 0; }
+  .tools { margin-top: 8px; }
+  .tools + .row { margin-top: 20px; }
+  .answer:has(+ .tools) { color: var(--text-2); }
+  .result { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; color: var(--text-2); font-size: 14px; font-weight: 550; }
+  .result :global(svg) { color: var(--green); }
+  .result:first-child { font-size: 1.05em; }
+  .mine + .answer .result { display: none; }
+  .mine { margin-top: 32px; }
+  .mine button { color: var(--text-2); font-weight: 500; background: var(--surface); padding: 4px 8px; border-radius: var(--r-s); }
+  .mine button:hover { color: var(--text); }
+  .bad { color: var(--red); }
+  .note { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .turn { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 24px; margin-top: 12px; font-size: 13px; color: var(--muted); }
+  .turn button { display: grid; place-items: center; min-width: 24px; height: 24px; border-radius: 4px; }
+  .turn button:hover { background: var(--hover); color: var(--text); }
+  .turn .again { padding: 0 8px; color: var(--text); font-weight: 500; background: var(--raised); }
+  .error { width: 100%; padding: 12px 16px; border-radius: var(--r-m); background: var(--red-bg); color: var(--text); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  details { margin-top: 4px; color: var(--muted); }
+  summary { width: fit-content; cursor: pointer; }
+  summary:hover { color: var(--text); }
+  .to-end { position: absolute; left: 50%; bottom: 12px; translate: -50%; display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px 0 8px; border-radius: 16px; font-size: 13px; background: var(--raised); border: 1px solid var(--line-strong); color: var(--text-2); }
+  .to-end:hover { background: var(--hover); color: var(--text); }
+  @media (max-height: 640px) {
+    .inner { padding: 12px 16px; }
+    .row { margin-top: 8px; }
+    .answer .author { margin-bottom: 0; }
+  }
+</style>

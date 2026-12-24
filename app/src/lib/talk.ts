@@ -1,0 +1,25 @@
+import type { Item, News } from "./types";
+
+/** One thread's items as the window holds them, and the number of the last message in them. */
+export interface Talk {
+  rev: number;
+  items: Item[];
+}
+
+/** Takes in one message. "gap" means one was missed, and the thread must be read again. */
+export function take(talk: Talk, news: Extract<News, { thread: string }>): "ok" | "old" | "gap" {
+  if (news.rev <= talk.rev) return "old";
+  if (news.rev !== talk.rev + 1) return "gap";
+  talk.rev = news.rev;
+  if (news.t === "item") {
+    const at = talk.items.findLastIndex((i) => i.id === news.item.id);
+    if (at < 0) talk.items.push(news.item);
+    else talk.items[at] = news.item;
+  } else if (news.t === "drop") {
+    talk.items = talk.items.filter((i) => i.id !== news.id);
+  } else if (news.t === "more") {
+    const item = talk.items.findLast((i) => i.id === news.id);
+    if (item?.kind === "text") item.text += news.text;
+  }
+  return "ok";
+}

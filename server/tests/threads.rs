@@ -1,0 +1,750 @@
+//! The whole server against a pretend Claude Code: what the user does, and what the window then gets to see.
+use futures::StreamExt;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use styrd::{api, store::Store, threads::Threads};
+use tempfile::TempDir;
+use tokio_tungstenite::tungstenite::Message;
+
+const TOKEN: &str = "0123456789012345678901234567890123456789012345678901234567890123";
+
+struct Styr {
+    dir: PathBuf,
+    base: String,
+    http: reqwest::Client,
+    threads: Arc<Threads>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Styr {
+    async fn start(dir: &TempDir) -> Self {
+        // Every test sets the same value, before any thread starts.
+        unsafe { std::env::set_var("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude")) };
+        // Windows looks through a program it has not seen before, for seconds. Once, before any test measures.
+        static KNOWN: std::sync::Once = std::sync::Once::new();
+        KNOWN.call_once(|| drop(std::process::Command::new(env!("CARGO_BIN_EXE_fake_claude")).args(["--resume", "borta"]).output()));
+        let threads = Threads::new(Store::open(&dir.path().join("styr.db")).unwrap()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = api::App { threads: threads.clone(), token: TOKEN.into(), port, dev: None, quit: Default::default() };
+        let server = tokio::spawn(async move { axum::serve(listener, api::router(app)).await.unwrap() });
+        let styr = Self { dir: dir.path().into(), base: format!("http://127.0.0.1:{port}"), http: reqwest::Client::new(), threads, server };
+        assert_eq!(styr.post("/api/trust", json!({ "cwd": styr.dir })).await.0, 200);
+        styr
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        let r = self.http.post(format!("{}{path}", self.base)).bearer_auth(TOKEN).json(&body).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn patch(&self, thread: &str, body: Value) {
+        let to = format!("{}/api/threads/{thread}", self.base);
+        let r = self.http.patch(to).bearer_auth(TOKEN).json(&body).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        self.http.get(format!("{}{path}", self.base)).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap()
+    }
+
+    async fn begin(&self, text: &str) -> String {
+        let (status, body) = self.post("/api/threads", json!({ "cwd": self.dir, "text": text, "uuid": id() })).await;
+        assert_eq!(status, 200, "{body}");
+        body["id"].as_str().unwrap().into()
+    }
+
+    async fn send(&self, thread: &str, text: &str) {
+        let (status, body) = self.post(&format!("/api/threads/{thread}/send"), json!({ "text": text, "uuid": id() })).await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    async fn thread(&self, id: &str) -> Value {
+        self.get("/api/state").await["threads"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap().clone()
+    }
+
+    async fn items(&self, id: &str) -> Vec<Value> {
+        self.get(&format!("/api/threads/{id}")).await["items"].as_array().unwrap().clone()
+    }
+
+    /// Waits until the thread looks right, and says what it looked like when it never does.
+    async fn until(&self, id: &str, what: &str, ok: impl Fn(&Value, &[Value]) -> bool) -> Vec<Value> {
+        for _ in 0..400 {
+            let (thread, items) = (self.thread(id).await, self.items(id).await);
+            if ok(&thread, &items) {
+                return items;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("never: {what}\n{}\n{:#?}", self.thread(id).await, self.items(id).await);
+    }
+
+    async fn done(&self, id: &str) -> Vec<Value> {
+        self.until(id, "idle", |t, i| t["state"] == "idle" && i.last().is_some_and(|l| l["kind"] == "turn")).await
+    }
+}
+
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+fn of<'a>(items: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    items.iter().filter(|i| i["kind"] == kind).collect()
+}
+fn message_uuid<'a>(items: &'a [Value], text: &str, status: &str) -> &'a str {
+    let mut matching = items.iter().filter(|i| i["kind"] == "user" && i["text"] == text && i["status"] == status);
+    let item = matching.next().unwrap_or_else(|| panic!("missing {status} message: {text}"));
+    assert!(matching.next().is_none(), "duplicate {status} message: {text}");
+    item["uuid"].as_str().expect("user message uuid")
+}
+fn said(items: &[Value]) -> String {
+    of(items, "text").iter().filter_map(|i| i["text"].as_str()).collect()
+}
+fn open_ask(items: &[Value]) -> Option<String> {
+    of(items, "ask").into_iter().find(|a| a["status"] == "open").map(|a| a["request"].as_str().unwrap().into())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_gets_an_answer_and_a_second_one_keeps_the_same_talk() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("hej\nmer text").await;
+    let items = styr.done(&t).await;
+    assert_eq!(items[0]["status"], "read");
+    assert_eq!(said(&items), "Du skrev: hej\nmer text");
+    let thread = styr.thread(&t).await;
+    assert_eq!(thread["title"], "hej");
+    assert_eq!(thread["unread"], true);
+    let session = thread["session"].clone();
+    styr.send(&t, "igen").await;
+    styr.until(&t, "two turns", |_, i| of(i, "turn").len() == 2).await;
+    assert_eq!(styr.thread(&t).await["session"], session);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_message_twice_is_sent_once() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("hej").await;
+    let twice = json!({ "text": "en gång", "uuid": id() });
+    styr.post(&format!("/api/threads/{t}/send"), twice.clone()).await;
+    styr.post(&format!("/api/threads/{t}/send"), twice).await;
+    let items = styr.done(&t).await;
+    assert_eq!(of(&items, "user").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tools_show_what_they_did() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("verktyg").await;
+    let items = styr.done(&t).await;
+    let tools = of(&items, "tool");
+    assert_eq!(tools.len(), 4);
+    assert!(tools.iter().all(|x| x["status"] == "ok" && x["ended"].is_i64()));
+    assert_eq!(tools[3]["output"], "12 tester gick igenom");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_in_the_middle_steers_without_stopping() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("långsamt").await;
+    styr.until(&t, "tool runs", |t, _| t["activity"]["phase"] == "tool" && t["activity"]["tool"]["input"].is_object()).await;
+    styr.send(&t, "gör den blå").await;
+    styr.until(&t, "queued", |_, i| i.iter().any(|x| x["status"] == "queued")).await;
+    let items = styr.done(&t).await;
+    assert!(said(&items).contains("Uppfattat: gör den blå"));
+    assert_eq!(of(&items, "turn").len(), 1);
+    assert!(of(&items, "user").iter().all(|u| u["status"] == "read"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_stops_and_the_thread_goes_on_after() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("långsamt").await;
+    styr.until(&t, "tool runs", |t, _| t["activity"]["tool"]["input"].is_object()).await;
+    styr.post(&format!("/api/threads/{t}/stop"), json!({})).await;
+    let items = styr.done(&t).await;
+    assert_eq!(items.last().unwrap()["result"], "stopped");
+    assert_eq!(of(&items, "tool")[0]["status"], "stopped");
+    styr.send(&t, "vidare").await;
+    let items = styr.until(&t, "second turn", |_, i| of(i, "turn").len() == 2).await;
+    assert!(said(&items).contains("Du skrev: vidare"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_gives_back_what_was_not_read() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("långsamt").await;
+    styr.until(&t, "tool runs", |t, _| t["activity"]["tool"]["input"].is_object()).await;
+    styr.send(&t, "ett").await;
+    styr.send(&t, "två").await;
+    styr.until(&t, "both wait", |_, i| i.iter().filter(|x| x["status"] == "queued").count() == 2).await;
+    styr.post(&format!("/api/threads/{t}/stop"), json!({})).await;
+    let items = styr.until(&t, "stopped", |t, i| t["state"] == "idle" && i.iter().any(|x| x["kind"] == "turn")).await;
+    // The turn that was stopped comes first, then what it never read.
+    let kinds: Vec<_> = items.iter().map(|i| i["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["user", "tool", "turn", "user", "user"]);
+    assert!(items[3..].iter().all(|i| i["status"] == "failed"));
+
+    let thread = styr.thread(&t).await;
+    assert_eq!((&thread["unsent"], &thread["unread"]), (&json!(2), &json!(false)));
+    assert_eq!((&items[3]["text"], &items[4]["text"]), (&json!("ett"), &json!("två")));
+    let uuid = |text| json!({ "uuid": message_uuid(&items, text, "failed") });
+    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), uuid("ett")).await.0, 200);
+    assert_eq!(styr.post(&format!("/api/threads/{t}/again"), uuid("två")).await.0, 200);
+    let items = styr.until(&t, "sent again", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
+    assert_eq!(said(&items), "Du skrev: två");
+    assert_eq!(styr.thread(&t).await["unsent"], 0);
+    assert!(!items.iter().any(|i| i["text"] == "ett"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_message_can_be_taken_back_or_read_at_once() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("långsamt").await;
+    styr.until(&t, "tool runs", |t, _| t["activity"]["tool"]["input"].is_object()).await;
+    styr.send(&t, "ångrat").await;
+    styr.send(&t, "viktigt").await;
+    let items = styr.until(&t, "both wait", |_, i| i.iter().filter(|x| x["status"] == "queued").count() == 2).await;
+    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": message_uuid(&items, "ångrat", "queued") })).await.0, 200);
+    let left = styr.until(&t, "any", |_, _| true).await;
+    assert!(!left.iter().any(|x| x["text"] == "ångrat"), "it is gone when the server says so, not later");
+    styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await;
+    let items = styr.until(&t, "read", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
+    assert_eq!(of(&items, "turn")[0]["result"], "interrupted");
+    assert_eq!(said(&items), "Du skrev: viktigt");
+}
+
+/// Send the interrupt in the same batch as the first message, before any HTTP polling can hide the race.
+#[test]
+fn the_deaf_agent_ignores_even_an_immediate_stop() {
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fake_claude"))
+        .env("FAKE_PACE", "25")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let user = |text| json!({"type":"user","uuid":text,"message":{"content":[{"type":"text","text":text}]}});
+    let stop = json!({"type":"control_request","request":{"subtype":"interrupt"}});
+    writeln!(child.stdin.take().unwrap(), "{}\n{stop}\n{}", user("döv"), user("B")).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let events: Vec<Value> = output.stdout.as_slice().lines().map(|line| serde_json::from_str(&line.unwrap()).unwrap()).collect();
+    assert!(events.iter().any(|e| e["command_uuid"] == "B" && e["state"] == "queued"));
+    assert!(!events.iter().any(|e| e["type"] == "result" || (e["command_uuid"] == "B" && e["state"] == "started")));
+}
+
+/// The agent hears neither the stop nor the withdrawal, so it is ended after eight seconds, in the middle of the
+/// withdrawal, and a new one gets what still waits. With `full` one of the waiting messages cannot be handed over.
+async fn taken_back_while_a_deaf_agent_is_replaced(full: bool) {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("döv").await;
+    styr.until(&t, "read", |_, i| i.iter().any(|u| u["kind"] == "user" && u["text"] == "döv" && u["status"] == "read")).await;
+    for text in ["ångrat", "andra", "tredje"] {
+        styr.send(&t, text).await;
+    }
+    let items = styr.until(&t, "all wait", |_, i| i.iter().filter(|x| x["status"] == "queued").count() == 3).await;
+    if full {
+        let db = rusqlite::Connection::open(dir.path().join("styr.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_again BEFORE INSERT ON items
+             WHEN NEW.data ->> 'text' = 'andra' AND NEW.data ->> 'status' = 'sending'
+             BEGIN SELECT RAISE(ABORT, 'full'); END;",
+        )
+        .unwrap();
+    }
+    let since = std::time::Instant::now();
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await.0, 200);
+    tokio::time::sleep(Duration::from_millis(6500)).await;
+    let (status, body) =
+        styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": message_uuid(&items, "ångrat", "queued") })).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(since.elapsed() >= Duration::from_secs(8), "the agent must be replaced during the withdrawal");
+
+    let settled = |i: &[Value]| of(i, "user").iter().all(|u| u["status"] == "read" || u["status"] == "failed");
+    let items = styr
+        .until(&t, "the new agent is done", |t, i| {
+            t["state"] == "idle" && settled(i) && said(i).contains("tredje") && i.last().unwrap()["kind"] != "text"
+        })
+        .await;
+    let mut users: Vec<_> = of(&items, "user").iter().map(|u| (u["text"].as_str().unwrap(), u["status"].as_str().unwrap())).collect();
+    users.sort_unstable();
+    let (second, answers) = if full { ("failed", "Du skrev: tredje") } else { ("read", "Du skrev: andraDu skrev: tredje") };
+    assert_eq!(users, [("andra", second), ("döv", "read"), ("tredje", "read")]);
+    assert_eq!(said(&items), answers);
+    assert_eq!(styr.thread(&t).await["unsent"], i32::from(full));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_taken_back_never_reaches_the_next_agent() {
+    taken_back_while_a_deaf_agent_is_replaced(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_the_next_agent_cannot_get_is_kept() {
+    taken_back_while_a_deaf_agent_is_replaced(true).await;
+}
+
+/// The withdrawal gives up before the deaf agent is replaced. The message is still not passed on: it is kept, and can
+/// be sent again once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawal_that_times_out_before_the_agent_is_replaced_keeps_the_message_back() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("döv").await;
+    styr.until(&t, "read", |_, i| i.iter().any(|u| u["kind"] == "user" && u["text"] == "döv" && u["status"] == "read")).await;
+    for text in ["ångrat", "andra"] {
+        styr.send(&t, text).await;
+    }
+    let items = styr.until(&t, "both wait", |_, i| i.iter().filter(|x| x["status"] == "queued").count() == 2).await;
+    let since = std::time::Instant::now();
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await.0, 200);
+    let (status, body) =
+        styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": message_uuid(&items, "ångrat", "queued") })).await;
+    assert_ne!(status, 200, "{body}");
+    assert!(body.to_string().contains("Agenten svarar inte just nu"), "{body}");
+    assert!(since.elapsed() < Duration::from_secs(8), "the withdrawal must give up before the agent is replaced");
+
+    let settled = |i: &[Value]| of(i, "user").iter().all(|u| u["status"] == "read" || u["status"] == "failed");
+    let items = styr
+        .until(&t, "the new agent is done", |t, i| {
+            t["state"] == "idle" && settled(i) && said(i).contains("andra") && i.last().unwrap()["kind"] == "turn"
+        })
+        .await;
+    let users = |items: &[Value]| {
+        let mut users: Vec<_> = of(items, "user")
+            .iter()
+            .map(|u| (u["text"].as_str().unwrap().to_string(), u["status"].as_str().unwrap().to_string()))
+            .collect();
+        users.sort_unstable();
+        users
+    };
+    let user = |text: &str, status: &str| (text.to_string(), status.to_string());
+    assert_eq!(users(&items), [user("andra", "read"), user("döv", "read"), user("ångrat", "failed")]);
+    assert_eq!(said(&items), "Du skrev: andra");
+    assert_eq!(styr.thread(&t).await["unsent"], 1);
+
+    let kept = message_uuid(&items, "ångrat", "failed");
+    let (path, which) = (format!("/api/threads/{t}/again"), json!({ "uuid": kept }));
+    let (one, two) = tokio::join!(styr.post(&path, which.clone()), styr.post(&path, which.clone()));
+    assert_eq!([one.0, two.0].iter().filter(|&&status| status == 200).count(), 1, "{one:?} {two:?}");
+
+    let items = styr
+        .until(&t, "sent again", |t, i| {
+            t["state"] == "idle" && settled(i) && said(i).contains("ångrat") && i.last().unwrap()["kind"] == "turn"
+        })
+        .await;
+    assert_eq!(users(&items), [user("andra", "read"), user("döv", "read"), user("ångrat", "read")]);
+    assert_eq!(said(&items), "Du skrev: andraDu skrev: ångrat");
+    assert_eq!(styr.thread(&t).await["unsent"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_says_what_is_wanted_and_the_clock_leaves_out_the_wait() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("lov").await;
+    let items = styr.until(&t, "asks", |_, i| open_ask(i).is_some()).await;
+    let wants = styr.thread(&t).await["wants"].clone();
+    assert_eq!((wants["what"].as_str(), wants["text"].as_str()), (Some("permission"), Some("Skicka grenen till GitHub")));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    styr.post(&format!("/api/threads/{t}/answer"), json!({ "request": open_ask(&items), "choice": "allow" })).await;
+    let items = styr.done(&t).await;
+    assert!(items.last().unwrap()["ms"].as_i64().unwrap() < 1200, "{}", items.last().unwrap());
+    assert!(styr.thread(&t).await["wants"].is_null());
+
+    // A thread that only waits for an answer can be put away.
+    styr.send(&t, "fråga").await;
+    styr.until(&t, "asks", |t, _| t["wants"]["text"] == "Vilken färg ska knappen ha?").await;
+    let r = styr.http.patch(format!("{}/api/threads/{t}", styr.base)).bearer_auth(TOKEN).json(&json!({ "archived": true }));
+    assert_eq!(r.send().await.unwrap().status(), 200);
+    let thread = styr.thread(&t).await;
+    assert_eq!((&thread["state"], &thread["archived"], &thread["unread"]), (&json!("idle"), &json!(true), &json!(false)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_finds_what_was_said() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("Hej\nÄndra den gröna knappen på 100% bredd").await;
+    styr.done(&t).await;
+    styr.begin("något helt annat").await;
+    let found = styr.get("/api/search?q=100%25%20bredd").await;
+    assert_eq!(found.as_object().unwrap().len(), 1);
+    assert_eq!(found[&t], "…röna knappen på 100% bredd");
+    assert_eq!(styr.get("/api/search?q=%C3%A4ndra").await.as_object().unwrap().len(), 1, "å, ä and ö have small letters too");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_waits_for_the_answer() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("fråga").await;
+    let items = styr.until(&t, "asks", |t, i| t["state"] == "needs_you" && open_ask(i).is_some()).await;
+    let answers = json!({ "Vilken färg ska knappen ha?": "Grön" });
+    let path = format!("/api/threads/{t}/answer");
+    let ask = json!({ "request": open_ask(&items), "choice": "allow", "answers": answers });
+    assert_eq!(styr.post(&path, ask.clone()).await.0, 200);
+    let items = styr.done(&t).await;
+    assert_eq!(said(&items), "Du valde Grön.");
+    assert_eq!(styr.post(&path, ask).await.0, 400, "a closed question takes no second answer");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn yes_for_the_thread_never_reaches_the_users_settings() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("lov").await;
+    let items = styr.until(&t, "asks", |_, i| open_ask(i).is_some()).await;
+    styr.post(&format!("/api/threads/{t}/answer"), json!({ "request": open_ask(&items), "choice": "allow_thread" })).await;
+    assert!(said(&styr.done(&t).await).starts_with("Svar: allow session"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_carries_the_reason() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("lov").await;
+    let items = styr.until(&t, "asks", |_, i| open_ask(i).is_some()).await;
+    let no = json!({ "request": open_ask(&items), "choice": "deny", "message": "inte än" });
+    styr.post(&format!("/api/threads/{t}/answer"), no).await;
+    let items = styr.done(&t).await;
+    assert!(said(&items).contains("deny - inte än"));
+    assert_eq!(of(&items, "ask")[0]["status"], "denied");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_closes_an_open_question() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("plan").await;
+    styr.until(&t, "asks", |_, i| open_ask(i).is_some()).await;
+    styr.post(&format!("/api/threads/{t}/stop"), json!({})).await;
+    let items = styr.done(&t).await;
+    assert!(open_ask(&items).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_and_an_error_are_told_and_the_thread_still_works() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("krasch").await;
+    let items = styr.until(&t, "failed", |t, _| t["state"] == "failed").await;
+    assert!(items.last().unwrap()["error"].as_str().unwrap().contains("fake crash"));
+    styr.send(&t, "ett fel").await;
+    let items = styr.until(&t, "failed again", |t, i| t["state"] == "failed" && of(i, "turn").len() == 2).await;
+    assert!(items.last().unwrap()["error"].as_str().unwrap().contains("529"));
+    styr.send(&t, "hej").await;
+    assert!(said(&styr.done(&t).await).contains("Du skrev: hej"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_keeps_everything_and_goes_on_with_the_same_talk() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("långsamt").await;
+    styr.until(&t, "tool runs", |t, _| t["activity"]["tool"]["input"].is_object()).await;
+    let session = styr.thread(&t).await["session"].clone();
+    styr.server.abort();
+    styr.threads.shut_down().await;
+
+    let styr = Styr::start(&dir).await;
+    let thread = styr.thread(&t).await;
+    assert_eq!((thread["state"].as_str(), thread["activity"].is_null()), (Some("failed"), true));
+    let items = styr.items(&t).await;
+    assert_eq!(of(&items, "tool")[0]["status"], "stopped");
+    assert_eq!(items.last().unwrap()["kind"], "note");
+    styr.send(&t, "fortsätt").await;
+    let items = styr.done(&t).await;
+    assert!(said(&items).contains("Du skrev: fortsätt"));
+    assert_eq!(styr.thread(&t).await["session"], session);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_after_withdrawal_reaches_the_engines_own_turn() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("hej").await;
+    styr.done(&t).await;
+    styr.send(&t, "egen tur").await;
+    let items = styr
+        .until(&t, "thinking with unread message", |t, i| t["activity"]["phase"] == "thinking" && i.iter().any(|i| i["status"] == "queued"))
+        .await;
+    let queued = message_uuid(&items, "egen tur", "queued");
+    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({"uuid":queued})).await.0, 200);
+    styr.until(&t, "tool after cancellation", |t, _| t["activity"]["tool"]["input"].is_object()).await;
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({})).await.0, 200);
+    let items = styr.until(&t, "interrupt receipt", |t, i| t["state"] == "idle" && of(i, "turn").len() == 2).await;
+    assert_eq!(items.last().unwrap()["result"], "stopped");
+    assert_eq!(said(&items).matches("interrupt received").count(), 1);
+    assert_eq!(of(&items, "user").len(), 1);
+    assert_eq!(styr.thread(&t).await["unsent"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_between_turns_keeps_the_queue_withdrawable() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("vänta mellan turer").await;
+    styr.send(&t, "B").await;
+    let items = styr
+        .until(&t, "between turns", |t, i| {
+            t["state"] == "idle" && of(i, "turn").len() == 1 && i.iter().any(|i| i["text"] == "B" && i["status"] == "queued")
+        })
+        .await;
+    let b = message_uuid(&items, "B", "queued");
+    let archive = || styr.http.patch(format!("{}/api/threads/{t}", styr.base)).bearer_auth(TOKEN).json(&json!({"archived": true}));
+    assert_eq!(archive().send().await.unwrap().status(), 400);
+    assert_eq!(styr.thread(&t).await["archived"], false);
+    // Expire the idle timeout while B still needs this engine.
+    styr.threads.stop_idle(-1).await;
+    assert!(styr.threads.has_engine(&t).await);
+    assert_eq!(styr.post(&format!("/api/threads/{t}/withdraw"), json!({"uuid": b})).await.0, 200);
+    let remaining = styr.items(&t).await;
+    assert!(!remaining.iter().any(|i| i["uuid"] == b));
+    assert_eq!(of(&remaining, "turn").len(), 1);
+    assert_eq!(archive().send().await.unwrap().status(), 200);
+    assert_eq!(styr.thread(&t).await["archived"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_is_refused_while_working_and_undone_by_a_message() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("långsamt").await;
+    styr.until(&t, "tool runs", |t, _| t["activity"]["tool"]["input"].is_object()).await;
+    let patch = |body: Value| {
+        let call = styr.http.patch(format!("{}/api/threads/{t}", styr.base)).bearer_auth(TOKEN).json(&body);
+        async move { call.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(patch(json!({ "archived": true })).await, 400);
+    styr.post(&format!("/api/threads/{t}/stop"), json!({})).await;
+    styr.done(&t).await;
+    assert_eq!(patch(json!({ "archived": true })).await, 200);
+    assert_eq!(patch(json!({ "mode": "bypassPermissions" })).await, 400, "no mode without questions");
+    assert_eq!(patch(json!({ "model": "--dangerously-skip-permissions" })).await, 400);
+    styr.send(&t, "hej").await;
+    styr.until(&t, "back", |t, _| t["archived"] == false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unused_engine_stops_and_comes_back() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("hej").await;
+    styr.done(&t).await;
+    assert!(styr.threads.has_engine(&t).await);
+    styr.threads.stop_idle(-1).await;
+    assert!(!styr.threads.has_engine(&t).await);
+    styr.send(&t, "igen").await;
+    styr.until(&t, "two turns", |_, i| of(i, "turn").len() == 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_the_agent_looked_at_can_be_shown() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("titta på en bild").await;
+    let items = styr.done(&t).await;
+    let id = of(&items, "tool")[0]["images"][0].as_i64().unwrap();
+    let r = styr.http.get(format!("{}/api/images/{id}", styr.base)).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "image/png");
+    assert!(r.bytes().await.unwrap().starts_with(b"\x89PNG"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finds_files_by_name_first() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    for (name, args) in [("src/kassa.ts", ["init", "-q"]), ("kassa/lager.ts", ["add", "."])] {
+        std::fs::create_dir_all(dir.path().join(name).parent().unwrap()).unwrap();
+        std::fs::write(dir.path().join(name), "x").unwrap();
+        assert!(std::process::Command::new("git").args(args).current_dir(dir.path()).status().unwrap().success());
+    }
+    let url = reqwest::Url::parse_with_params("http://x/api/files", [("cwd", dir.path().to_str().unwrap()), ("q", "Kassa")]).unwrap();
+    let found = styr.get(&format!("/api/files?{}", url.query().unwrap())).await;
+    assert_eq!(found, json!(["src/kassa.ts", "kassa/lager.ts"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_engine_started_ahead_is_used_once_and_never_seen_before() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let soon = json!({ "cwd": styr.dir });
+    assert_eq!(styr.post("/api/prepare", soon.clone()).await.0, 200);
+    assert_eq!(styr.post("/api/prepare", soon.clone()).await.0, 200);
+    assert_eq!(styr.get("/api/state").await["threads"], json!([]));
+    let t = styr.begin("hej").await;
+    // It was up already, so it never had to say that it starts.
+    assert_eq!(said(&styr.done(&t).await), "Du skrev: hej");
+    let other = styr.begin("hej igen").await;
+    styr.done(&other).await;
+    assert_ne!(styr.thread(&t).await["session"], styr.thread(&other).await["session"]);
+    styr.post("/api/prepare", soon).await;
+    drop(styr);
+    let styr = Styr::start(&dir).await;
+    assert_eq!(styr.get("/api/state").await["threads"].as_array().unwrap().len(), 2, "nothing saved for one never used");
+}
+
+/// The promise the window builds on: what it read plus the numbered messages after it is what the server has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reading_and_listening_add_up_to_the_same_thread() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("lång").await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(styr.base.replace("http", "ws") + "/ws").await.unwrap();
+    futures::SinkExt::send(&mut ws, Message::Text(TOKEN.into())).await.unwrap();
+    assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("hello"));
+    styr.until(&t, "writes", |_, i| said(i).len() > 200).await;
+    let start = styr.get(&format!("/api/threads/{t}")).await;
+    let mut rev = start["rev"].as_u64().unwrap();
+    let mut items = start["items"].as_array().unwrap().clone();
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(15), ws.next()).await.expect("quiet").unwrap().unwrap();
+        let m: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+        if m["thread"] != t.as_str() || m["rev"].as_u64().unwrap() <= rev {
+            continue;
+        }
+        assert_eq!(m["rev"].as_u64().unwrap(), rev + 1, "no gaps");
+        rev += 1;
+        match m["t"].as_str().unwrap() {
+            "item" => match items.iter_mut().find(|i| i["id"] == m["item"]["id"]) {
+                Some(old) => *old = m["item"].clone(),
+                None => items.push(m["item"].clone()),
+            },
+            "more" => {
+                let item = items.iter_mut().find(|i| i["id"] == m["id"]).unwrap();
+                item["text"] = format!("{}{}", item["text"].as_str().unwrap(), m["text"].as_str().unwrap()).into();
+            }
+            _ => {}
+        }
+        if items.last().unwrap()["kind"] == "turn" {
+            break;
+        }
+    }
+    assert_eq!(items, styr.items(&t).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_gets_in_without_the_token_or_from_another_page() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let url = format!("{}/api/state", styr.base);
+    let status = |r: reqwest::RequestBuilder| async { r.send().await.unwrap().status().as_u16() };
+    assert_eq!(status(styr.http.get(&url)).await, 401);
+    assert_eq!(status(styr.http.get(&url).bearer_auth("fel")).await, 401);
+    // The window's own address is no key.
+    assert_eq!(status(styr.http.get(&url).header("origin", "http://tauri.localhost")).await, 401);
+    assert_eq!(status(styr.http.get(&url).bearer_auth(TOKEN)).await, 200);
+    assert_eq!(status(styr.http.get(&url).bearer_auth(TOKEN).header("origin", "http://tauri.localhost")).await, 200);
+    assert_eq!(status(styr.http.get(&url).bearer_auth(TOKEN).header("origin", "https://evil.example")).await, 403);
+    assert_eq!(status(styr.http.get(&url).bearer_auth(TOKEN).header("host", "evil.example")).await, 403);
+    for path in ["/api/threads", "/api/threads/x/send", "/api/threads/x/answer", "/api/quit"] {
+        assert_eq!(status(styr.http.post(format!("{}{path}", styr.base))).await, 401, "{path}");
+    }
+    let (mut ws, _) = tokio_tungstenite::connect_async(styr.base.replace("http", "ws") + "/ws").await.unwrap();
+    futures::SinkExt::send(&mut ws, Message::Text("fel".into())).await.unwrap();
+    assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))), "a wrong token hears nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_agent_starts_in_a_folder_the_user_has_not_said_yes_to() {
+    let (mine, theirs) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let styr = Styr::start(&mine).await;
+    let there = json!({ "cwd": theirs.path(), "text": "hej", "uuid": id() });
+    assert_eq!(styr.post("/api/prepare", there.clone()).await.0, 400);
+    assert_eq!(styr.post("/api/threads", there.clone()).await.0, 400);
+    assert_eq!(styr.get("/api/state").await["threads"], json!([]));
+    assert_eq!(styr.post("/api/trust", there.clone()).await.0, 200);
+    assert_eq!(styr.post("/api/threads", there).await.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn going_back_to_the_usual_mode_starts_an_engine_that_never_had_the_other() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("hej").await;
+    styr.done(&t).await;
+    let patch = |body: Value| styr.http.patch(format!("{}/api/threads/{t}", styr.base)).bearer_auth(TOKEN).json(&body).send();
+    patch(json!({ "mode": "plan" })).await.unwrap();
+    styr.until(&t, "plan", |t, _| t["mode_now"] == "plan").await;
+    patch(json!({ "mode": null })).await.unwrap();
+    assert!(!styr.threads.has_engine(&t).await);
+    styr.send(&t, "igen").await;
+    styr.until(&t, "usual", |t, i| of(i, "turn").len() == 2 && t["mode_now"] == "auto").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_counts_what_was_never_read() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("långsamt").await;
+    styr.until(&t, "tool runs", |t, _| t["activity"]["tool"]["input"].is_object()).await;
+    styr.send(&t, "sen").await;
+    styr.until(&t, "waits", |_, i| i.iter().any(|i| i["status"] == "queued")).await;
+    styr.threads.shut_down().await;
+    drop(styr);
+    let styr = Styr::start(&dir).await;
+    assert_eq!(styr.thread(&t).await["unsent"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thread_in_a_copy_of_its_own_stays_in_the_same_copy() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let (_, made) = styr.post("/api/threads", json!({ "cwd": styr.dir, "text": "hej", "uuid": id(), "copy": true })).await;
+    assert!(made["error"].is_string(), "a folder without git has no copies");
+    std::fs::create_dir_all(styr.dir.join(".git/refs/heads/main")).unwrap();
+    let (_, made) = styr.post("/api/threads", json!({ "cwd": styr.dir, "text": "hej", "uuid": id(), "copy": true })).await;
+    let t = made["id"].as_str().unwrap().to_string();
+    styr.done(&t).await;
+    let copy = styr.thread(&t).await["cwd"].as_str().unwrap().to_string();
+    assert!(copy.contains("worktrees"), "{copy}");
+    let folders = styr.get("/api/state").await["folders"].clone();
+    let selected = PathBuf::from(folders[0].as_str().expect("project folder"));
+    // On macOS the same temporary directory is visible under /var and /private/var.
+    assert_eq!(
+        selected.canonicalize().expect("selected folder"),
+        styr.dir.canonicalize().expect("test project"),
+        "new threads start from the project, not the copy"
+    );
+    styr.threads.stop_idle(-1).await;
+    styr.send(&t, "igen").await;
+    styr.until(&t, "two turns", |_, i| of(i, "turn").len() == 2).await;
+    assert_eq!(styr.thread(&t).await["cwd"], copy.as_str());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_does_not_outlive_the_agent_that_asked() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("kvar").await;
+    let items = styr.until(&t, "done and asking", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 1).await;
+    let request = of(&items, "ask")[0]["request"].clone();
+    for archived in [true, false] {
+        styr.patch(&t, json!({ "archived": archived })).await;
+    }
+    let items = styr.until(&t, "idle", |t, _| t["state"] == "idle" && t["wants"].is_null()).await;
+    assert_eq!(of(&items, "ask")[0]["status"], "gone");
+    let (code, _) = styr.post(&format!("/api/threads/{t}/answer"), json!({ "request": request, "choice": "allow" })).await;
+    assert_ne!(code, 200, "a yes that nobody hears is not a yes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_is_not_told_as_the_users_own_stop() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("kvar krasch").await;
+    let items = styr.until(&t, "failed", |t, _| t["state"] == "failed").await;
+    assert_eq!(of(&items, "ask")[0]["status"], "gone");
+}

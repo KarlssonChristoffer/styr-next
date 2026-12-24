@@ -1,0 +1,338 @@
+//! Pretends to be Claude Code, for tests and for trying the window without spending anything. It answers to words in the
+//! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar", "döv". Everything else is echoed.
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::io::{BufRead, Write};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::Duration;
+
+/// What it answers when a person looks on.
+const SAMPLE: &str = "Knappen i kassan heter nu **Betala** i stället för *Fortsätt*. Den låg på två ställen:\n\n- `src/kassa/Knapp.svelte`, som syns på webben\n- `src/kassa/kvitto.ts`, där texten återanvänds i mejlet\n\nTesterna går igenom. Jag ändrade inte engelskan, eftersom den redan säger *Pay*.\n\n```ts\nexport const etikett = (språk: string) => (språk === \"sv\" ? \"Betala\" : \"Pay\");\n```\n\nVill du att jag byter i orderhistoriken också?";
+
+fn say(v: Value) {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{v}").and_then(|()| out.flush()).unwrap_or_else(|_| std::process::exit(0));
+}
+
+struct Fake {
+    input: Receiver<Value>,
+    waiting: VecDeque<Value>,
+    session: String,
+    mode: String,
+    cwd: String,
+    n: u32,
+    /// Slows everything down to a human pace, for looking at the window.
+    pace: u64,
+    /// Queues messages but hears neither an interrupt nor a cancel, so only a kill ends it.
+    deaf: bool,
+}
+
+struct Interrupted;
+type Step<T = ()> = Result<T, Interrupted>;
+
+impl Fake {
+    /// Waits, and meanwhile takes in what comes: a message queues, an interrupt stops.
+    fn wait(&mut self, ms: u64) -> Step {
+        let end = std::time::Instant::now() + Duration::from_millis(ms * self.pace);
+        loop {
+            match self.input.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
+                Ok(v) => self.take(v)?,
+                Err(RecvTimeoutError::Timeout) => return Ok(()),
+                Err(RecvTimeoutError::Disconnected) => std::process::exit(0),
+            }
+        }
+    }
+
+    fn take(&mut self, v: Value) -> Step {
+        if self.deaf && v["type"] == "control_request" {
+            return Ok(());
+        }
+        match (v["type"].as_str(), v["request"]["subtype"].as_str()) {
+            (Some("user"), _) if words(&v) == "egen tur" => {
+                say(json!({"type":"system","subtype":"init","session_id":self.session}));
+                say(json!({"type":"command_lifecycle","command_uuid":v["uuid"],"state":"queued"}));
+                self.waiting.push_back(v);
+                say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}));
+                while !self.waiting.is_empty() {
+                    let Ok(request) = self.input.recv() else { return Ok(()) };
+                    self.take(request)?;
+                }
+                // Only an interrupt, never the server's fallback timer, can produce this receipt.
+                if self.tool("Bash", json!({"command":"echo test"}), "ok", 30000).is_err() {
+                    self.text("interrupt received")?;
+                    say(json!({"type":"result","subtype":"error_during_execution","is_error":true}));
+                }
+            }
+            (Some("user"), _) => {
+                say(json!({"type":"command_lifecycle","command_uuid":v["uuid"],"state":"queued"}));
+                self.waiting.push_back(v);
+            }
+            (Some("control_request"), Some("initialize")) => {
+                say(json!({"type":"control_response","response":{"subtype":"success","request_id":v["request_id"],"response":{
+                "models":[{"value":"default","displayName":"Standard","description":"Opus"},{"value":"sonnet","displayName":"Sonnet","description":"Snabb"}],
+                "commands":[{"name":"build","description":"Gör en lös idé till tydliga punkter"},{"name":"survey","description":"Se över projektet"},{"name":"compact","description":"Korta ner samtalet"}],
+                "current_permission_mode":self.mode}}}))
+            }
+            (Some("control_request"), Some("cancel_async_message")) => {
+                let uuid = &v["request"]["message_uuid"];
+                let before = self.waiting.len();
+                self.waiting.retain(|m| m["uuid"] != *uuid);
+                if self.waiting.len() < before {
+                    say(json!({"type":"command_lifecycle","command_uuid":uuid,"state":"cancelled"}));
+                }
+            }
+            (Some("control_request"), Some("interrupt")) => return Err(Interrupted),
+            (Some("control_request"), Some("set_permission_mode")) => {
+                self.mode = v["request"]["mode"].as_str().unwrap_or("default").into();
+                say(json!({"type":"system","subtype":"status","status":null,"permissionMode":self.mode}));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn text(&mut self, text: &str) -> Step {
+        say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text","text":""}}}));
+        let mut left = text;
+        while !left.is_empty() {
+            let cut = left.char_indices().nth(6).map_or(left.len(), |(i, _)| i);
+            say(json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":&left[..cut]}}}));
+            left = &left[cut..];
+            self.wait(1)?;
+        }
+        say(json!({"type":"stream_event","event":{"type":"content_block_stop"}}));
+        say(json!({"type":"assistant","message":{"model":"fake","content":[{"type":"text","text":text}]}}));
+        Ok(())
+    }
+
+    fn tool(&mut self, name: &str, input: Value, output: &str, ms: u64) -> Step {
+        self.n += 1;
+        let id = format!("tool-{}-{}", std::process::id(), self.n);
+        say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":name}}}));
+        self.wait(3)?;
+        say(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}}));
+        if self.wait(ms).is_err() {
+            say(
+                json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":true,"content":"interrupted"}]}}),
+            );
+            return Err(Interrupted);
+        }
+        say(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":output}]}}));
+        // Real Claude Code hands over waiting messages here, between two steps.
+        while let Some(next) = self.waiting.pop_front() {
+            say(json!({"type":"command_lifecycle","command_uuid":next["uuid"],"state":"started"}));
+            self.text(&format!("Uppfattat: {}\n\n", words(&next)))?;
+            say(json!({"type":"command_lifecycle","command_uuid":next["uuid"],"state":"completed"}));
+        }
+        Ok(())
+    }
+
+    fn ask(&mut self, tool: &str, input: Value, more: Value) -> Step<Value> {
+        self.n += 1;
+        let id = format!("ask-{}-{}", std::process::id(), self.n);
+        let mut request = json!({"subtype":"can_use_tool","tool_name":tool,"input":input});
+        for (k, v) in more.as_object().into_iter().flatten() {
+            request[k] = v.clone();
+        }
+        say(json!({"type":"control_request","request_id":id,"request":request}));
+        loop {
+            match self.input.recv() {
+                Ok(v) if v["type"] == "control_response" && v["response"]["request_id"] == id => {
+                    return Ok(v["response"]["response"].clone());
+                }
+                Ok(v) => {
+                    if self.take(v).is_err() {
+                        say(json!({"type":"control_cancel_request","request_id":id}));
+                        return Err(Interrupted);
+                    }
+                }
+                Err(_) => std::process::exit(0),
+            }
+        }
+    }
+
+    fn turn(&mut self, m: &Value) -> Step {
+        let said = words(m);
+        let has = |w: &str| said.to_lowercase().contains(w);
+        say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}));
+        // Even the first wait handles incoming commands, including an immediate stop.
+        if has("döv") {
+            self.deaf = true;
+            loop {
+                self.wait(1000)?;
+            }
+        }
+        self.wait(10)?;
+        if has("kvar") {
+            // Something left in the background asks, and nobody waits for it before the turn is done.
+            self.n += 1;
+            let request = json!({"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git fetch"}});
+            say(json!({"type":"control_request","request_id":format!("ask-{}-{}", std::process::id(), self.n),"request":request}));
+            self.wait(10)?;
+        }
+        if has("krasch") {
+            eprintln!("fake crash");
+            std::process::exit(3);
+        }
+        if has("fel") {
+            return Ok(());
+        }
+        if has("långsamt") {
+            self.tool(
+                "Bash",
+                json!({"command":"npm run build","description":"Bygg projektet"}),
+                "klart",
+                if self.pace > 1 { 3000 } else { 8000 },
+            )?;
+        }
+        if has("lista") {
+            for (i, step) in ["Läs koden i kassan", "Byt namn på knappen", "Kör testerna"].iter().enumerate() {
+                self.tool("TaskCreate", json!({"subject":step}), &format!("Task #{} created successfully: {step}", i + 1), 5)?;
+            }
+            for i in 1..=3 {
+                self.tool("TaskUpdate", json!({"taskId":i.to_string(),"status":"in_progress"}), "ok", 5)?;
+                self.tool("Read", json!({"file_path":format!("C:\\proj\\src\\del{i}.ts")}), "1\tconst a = 1;", 250)?;
+                self.tool("TaskUpdate", json!({"taskId":i.to_string(),"status":"completed"}), "ok", 5)?;
+            }
+        }
+        if has("verktyg") {
+            self.text("Jag tittar på koden först.\n\n")?;
+            self.tool("Read", json!({"file_path":"C:\\proj\\src\\app.ts"}), "1\tconst a = 1;", 40)?;
+            self.tool("Grep", json!({"pattern":"openThread","path":"src"}), "src/app.ts\nsrc/list.ts", 40)?;
+            self.tool("Edit", json!({"file_path":"C:\\proj\\src\\app.ts","old_string":"const a = 1;\nconst b = 2;","new_string":"const a = 2;\nconst b = 2;\nconst c = 3;"}), "ok", 40)?;
+            self.tool("Bash", json!({"command":"npm test","description":"Kör testerna"}), "12 tester gick igenom", 60)?;
+        }
+        if has("fråga") {
+            let q = json!({"questions":[{"question":"Vilken färg ska knappen ha?","header":"Färg","multiSelect":false,"options":[{"label":"Röd","description":"Syns mest"},{"label":"Grön","description":"Lugnare"}]}]});
+            let got = self.ask("AskUserQuestion", q, json!({}))?;
+            self.text(&format!("Du valde {}.", got["updatedInput"]["answers"]["Vilken färg ska knappen ha?"].as_str().unwrap_or("inget")))?;
+            return Ok(());
+        }
+        if has("lov") {
+            let input = json!({"command":"git push origin min-gren","description":"Skicka grenen till GitHub"});
+            let rules = json!([{"type":"addRules","behavior":"allow","rules":[{"toolName":"Bash","ruleContent":"git push:*"}],"destination":"localSettings"}]);
+            self.n += 1;
+            let id = format!("tool-{}-{}", std::process::id(), self.n);
+            say(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":"Bash","input":input}]}}));
+            let got = self.ask("Bash", input, json!({"permission_suggestions":rules,"tool_use_id":id}))?;
+            let (no, out) = (got["behavior"] != "allow", got["message"].as_str().unwrap_or("min-gren -> min-gren"));
+            say(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":no,"content":out}]}}));
+            let kept = got["updatedPermissions"][0]["destination"].as_str().unwrap_or("-").to_string();
+            if self.pace > 1 {
+                return self.text(if no {
+                    "Då låter jag bli. Säg till när jag ska skicka den."
+                } else {
+                    "Grenen är uppe på GitHub."
+                });
+            }
+            self.text(&format!("Svar: {} {kept} {}", got["behavior"].as_str().unwrap_or("?"), got["message"].as_str().unwrap_or("")))?;
+            return Ok(());
+        }
+        if has("bild") {
+            self.n += 1;
+            let id = format!("tool-{}-{}", std::process::id(), self.n);
+            say(
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":"Read","input":{"file_path":"C:\\proj\\skarm.png"}}]}}),
+            );
+            // One lavender pixel.
+            let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNYuvrdfwAH0gOuVn5zCwAAAABJRU5ErkJggg==";
+            say(
+                json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}]}]}}),
+            );
+        }
+        if has("plan") {
+            let got = self.ask("ExitPlanMode", json!({"plan":"# Plan\n\n1. Läs koden\n2. Ändra knappen\n3. Kör testerna"}), json!({}))?;
+            self.text(if got["behavior"] == "allow" { "Planen är godkänd." } else { "Jag ändrar planen." })?;
+            return Ok(());
+        }
+        if has("lång") && !has("långsamt") {
+            let part = "Här är ett **stycke** med `kod` och en [länk](https://example.com).\n\n- första\n- andra\n\n```ts\nconst x = items.map((i) => i.id);\n```\n\n";
+            return self.text(&part.repeat(25));
+        }
+        if self.pace > 1 {
+            return self.text(SAMPLE);
+        }
+        self.text(&format!("Du skrev: {said}"))
+    }
+}
+
+fn words(m: &Value) -> String {
+    m["message"]["content"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(" ")
+}
+
+/// Its folder, or with `--worktree` a new one inside it, as the real one makes.
+fn cwd() -> String {
+    let mut dir = std::env::current_dir().unwrap_or_default();
+    if std::env::args().any(|a| a == "--worktree") {
+        dir = dir.join(".claude").join("worktrees").join(format!("kopia-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+    }
+    dir.to_string_lossy().into()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    let resumed = after("--resume");
+    if resumed.as_deref() == Some("borta") {
+        eprintln!("No conversation found with session ID: borta");
+        std::process::exit(1);
+    }
+    let (tx, input) = channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if tx.send(serde_json::from_str(&line).unwrap_or(Value::Null)).is_err() {
+                return;
+            }
+        }
+    });
+    let pace = std::env::var("FAKE_PACE").ok().and_then(|p| p.parse().ok()).unwrap_or(1);
+    let mut me = Fake {
+        input,
+        waiting: VecDeque::new(),
+        session: resumed.unwrap_or_else(|| format!("fake-{}", std::process::id())),
+        mode: after("--permission-mode").unwrap_or_else(|| "auto".into()),
+        cwd: cwd(),
+        n: 0,
+        pace,
+        deaf: false,
+    };
+    loop {
+        let Some(m) = me.waiting.pop_front() else {
+            match me.input.recv() {
+                // An interrupt with nothing to stop is nothing.
+                Ok(v) => drop(me.take(v)),
+                Err(_) => return,
+            }
+            continue;
+        };
+        say(json!({"type":"command_lifecycle","command_uuid":m["uuid"],"state":"started"}));
+        say(
+            json!({"type":"system","subtype":"init","session_id":me.session,"model":after("--model").unwrap_or_else(|| "claude-fake".into()),"permissionMode":me.mode,"cwd":me.cwd}),
+        );
+        say(json!({"type":"system","subtype":"status","status":"requesting"}));
+        // Hold the gap between turns open until the test withdraws the queued message.
+        if words(&m) == "vänta mellan turer" {
+            while me.waiting.is_empty() {
+                let Ok(v) = me.input.recv() else { return };
+                drop(me.take(v));
+            }
+            say(json!({"type":"result","subtype":"success","is_error":false,"result":"ok"}));
+            say(json!({"type":"command_lifecycle","command_uuid":m["uuid"],"state":"completed"}));
+            while !me.waiting.is_empty() {
+                let Ok(v) = me.input.recv() else { return };
+                drop(me.take(v));
+            }
+            continue;
+        }
+        let failed = words(&m).to_lowercase().contains("fel");
+        match me.turn(&m) {
+            Ok(()) if failed => {
+                say(json!({"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 529 overloaded"}))
+            }
+            Ok(()) => say(json!({"type":"result","subtype":"success","is_error":false,"result":"ok"})),
+            Err(Interrupted) => say(json!({"type":"result","subtype":"error_during_execution","is_error":true})),
+        }
+        say(json!({"type":"command_lifecycle","command_uuid":m["uuid"],"state":"completed"}));
+    }
+}

@@ -1,0 +1,416 @@
+//! Threads and what was said in them, in one SQLite file.
+use crate::model::{Body, Image, Item, Thread};
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+pub struct Store(Mutex<Connection>);
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT NOT NULL, data TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS items_by_thread ON items (thread, id);
+             CREATE INDEX IF NOT EXISTS pending_messages ON items (thread)
+                 WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued');
+             CREATE INDEX IF NOT EXISTS failed_messages ON items (thread)
+                 WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' = 'failed';
+             CREATE INDEX IF NOT EXISTS open_questions ON items (thread)
+                 WHERE json_valid(data) AND data ->> 'kind' = 'ask' AND data ->> 'status' = 'open';
+             CREATE TABLE IF NOT EXISTS sent (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY AUTOINCREMENT, media TEXT NOT NULL, bytes BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS trusted (folder TEXT PRIMARY KEY);
+             PRAGMA user_version = 1;",
+        )?;
+        Ok(Self(Mutex::new(db)))
+    }
+
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn threads(&self) -> Result<Vec<Thread>> {
+        let db = self.db();
+        let mut q = db.prepare("SELECT data FROM threads")?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+
+    /// A background question can reach disk before the thread changes from idle to waiting.
+    pub(crate) fn threads_with_open_questions(&self) -> Result<HashSet<String>> {
+        let db = self.db();
+        let mut query = db.prepare(
+            "SELECT DISTINCT thread FROM items INDEXED BY open_questions
+             WHERE json_valid(data) AND data ->> 'kind' = 'ask' AND data ->> 'status' = 'open'",
+        )?;
+        let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_thread(&self, t: &Thread) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO threads (id, data) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET data = ?2",
+            params![t.id, serde_json::to_string(t)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn items(&self, thread: &str) -> Result<Vec<Item>> {
+        let db = self.db();
+        let mut q = db.prepare_cached("SELECT id, data FROM items WHERE thread = ?1 ORDER BY id")?;
+        let rows = q.query_map([thread], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|r| {
+            let (id, data) = r?;
+            let mut item: Item = serde_json::from_str(&data)?;
+            item.id = id;
+            Ok(item)
+        })
+        .collect()
+    }
+
+    /// Adds an item and gives it its number.
+    pub fn add_item(&self, thread: &str, item: &mut Item) -> Result<()> {
+        Self::insert_item(&self.db(), thread, item)
+    }
+
+    fn insert_item(db: &Connection, thread: &str, item: &mut Item) -> Result<()> {
+        let added = db
+            .prepare_cached("INSERT INTO items (thread, data) VALUES (?1, ?2)")?
+            .execute(params![thread, serde_json::to_string(item)?])?;
+        anyhow::ensure!(added == 1, "Raden kunde inte sparas");
+        item.id = db.last_insert_rowid();
+        Ok(())
+    }
+
+    pub fn save_item(&self, item: &Item) -> Result<()> {
+        Self::update_item(&self.db(), item)
+    }
+
+    fn update_item(db: &Connection, item: &Item) -> Result<()> {
+        let changed =
+            db.prepare_cached("UPDATE items SET data = ?2 WHERE id = ?1")?.execute(params![item.id, serde_json::to_string(item)?])?;
+        anyhow::ensure!(changed == 1, "Raden kunde inte uppdateras");
+        Ok(())
+    }
+
+    pub fn delete_item(&self, id: i64) -> Result<()> {
+        let removed = self.db().prepare_cached("DELETE FROM items WHERE id = ?1")?.execute([id])?;
+        anyhow::ensure!(removed == 1, "Meddelandet togs inte bort");
+        Ok(())
+    }
+
+    /// Puts an item last in its thread, under a new number. All of it or nothing: when it fails the old one is still there.
+    pub fn move_last(&self, thread: &str, item: &Item) -> Result<Item> {
+        let mut moved = item.clone();
+        let mut db = self.db();
+        let all = db.transaction()?;
+        all.prepare_cached("DELETE FROM items WHERE id = ?1")?.execute([item.id])?;
+        Self::insert_item(&all, thread, &mut moved)?;
+        all.commit()?;
+        Ok(moved)
+    }
+
+    /// The newest text in each thread that holds these words, given in small letters, as (thread, text).
+    pub fn search(&self, words: &str) -> Result<Vec<(String, String)>> {
+        let db = self.db();
+        // Compared here and not by SQLite, which only knows that A and a are the same letter, not Å and å.
+        let mut q =
+            db.prepare_cached("SELECT thread, data ->> 'text' FROM items WHERE json_valid(data) AND data ->> 'kind' IN ('user', 'text') AND typeof(data ->> 'text') = 'text' ORDER BY id DESC")?;
+        let mut rows = q.query([])?;
+        let mut found = vec![];
+        let mut seen = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let (thread, text): (String, String) = (row.get(0)?, row.get(1)?);
+            if !seen.contains(&thread) && text.to_lowercase().contains(words) {
+                seen.insert(thread.clone());
+                found.push((thread, text));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Closing the last question removes the signal that an idle thread needs recovery.
+    /// Commit the notice and thread state with it so a failed restart can safely try again.
+    pub(crate) fn recover_interrupted(&self, thread: &mut Thread, closed: impl Iterator<Item = Item>, mut notice: Item) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for item in closed {
+            if matches!(item.body, Body::User { .. }) {
+                thread.archived = false;
+            }
+            Self::update_item(&tx, &item)?;
+        }
+        Self::insert_item(&tx, &thread.id, &mut notice)?;
+        thread.unsent = Self::count_unsent(&tx, &thread.id)?;
+        Self::update_thread(&tx, thread)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn update_thread(db: &Connection, thread: &Thread) -> Result<()> {
+        let changed = db.execute("UPDATE threads SET data = ?2 WHERE id = ?1", params![thread.id, serde_json::to_string(thread)?])?;
+        anyhow::ensure!(changed == 1, "Tråden kunde inte uppdateras");
+        Ok(())
+    }
+
+    /// A receipt can outlive the process even if the thread was still idle. Make those messages
+    /// available for manual retry and persist the list count in the same transaction.
+    pub(crate) fn recover_pending(&self, threads: &mut [Thread], interrupted: &HashSet<String>) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let affected = {
+            let mut update = tx.prepare(
+                "UPDATE items SET data = json_set(data, '$.status', 'failed')
+                 WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued')
+                   AND thread NOT IN (SELECT value FROM json_each(?1))
+                 RETURNING thread",
+            )?;
+            update
+                .query_map([serde_json::to_string(interrupted)?], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?
+        };
+        // A crash can also separate a failed insert or a withdrawal from its count.
+        // Read the failed-message index once. A missing entry means zero, even after the last failure was withdrawn.
+        let counts = {
+            let mut query = tx.prepare(
+                "SELECT thread, COUNT(*) FROM items
+                 WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' = 'failed'
+                 GROUP BY thread",
+            )?;
+            query
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize)))?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?
+        };
+        // Interrupted histories must be decoded in full before any of their rows change.
+        for thread in threads.iter_mut().filter(|t| !interrupted.contains(&t.id)) {
+            let unsent = counts.get(&thread.id).copied().unwrap_or_default();
+            if affected.contains(&thread.id) {
+                thread.archived = false;
+            } else if thread.unsent == unsent {
+                continue;
+            }
+            thread.unsent = unsent;
+            Self::update_thread(&tx, thread)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Messages in a thread that the agent never read.
+    pub fn unsent(&self, thread: &str) -> Result<usize> {
+        Self::count_unsent(&self.db(), thread)
+    }
+
+    fn count_unsent(db: &Connection, thread: &str) -> Result<usize> {
+        let count = "SELECT COUNT(*) FROM items WHERE thread = ?1 AND json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' = 'failed'";
+        Ok(db.prepare_cached(count)?.query_row([thread], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    /// Takes in a message with its pictures, all of it or nothing. False when it is here already: the window sent it twice.
+    pub fn take_message(&self, thread: &str, item: &mut Item, pictures: &[Image]) -> Result<bool> {
+        let mut db = self.db();
+        let all = db.transaction()?;
+        let Body::User { uuid, images, .. } = &mut item.body else { return Ok(false) };
+        if all.execute("INSERT OR IGNORE INTO sent (uuid, thread) VALUES (?1, ?2)", params![*uuid, thread])? == 0 {
+            return Ok(false);
+        }
+        for p in pictures {
+            images.push(Self::insert_image(&all, &p.media, &p.bytes)?);
+        }
+        Self::insert_item(&all, thread, item)?;
+        all.commit()?;
+        Ok(true)
+    }
+
+    /// Replace a failed message without a crash window. Keep both receipts and reuse the stored pictures.
+    pub(crate) fn retry_message(&self, thread: &str, old: i64, item: &mut Item) -> Result<usize> {
+        let Body::User { uuid, .. } = &item.body else { anyhow::bail!("Meddelandet finns inte") };
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO sent (uuid, thread) VALUES (?1, ?2)", params![uuid, thread])?;
+        Self::insert_item(&tx, thread, item)?;
+        let removed = tx.execute("DELETE FROM items WHERE thread = ?1 AND id = ?2", params![thread, old])?;
+        anyhow::ensure!(removed == 1, "Meddelandet finns inte längre");
+        let unsent = Self::count_unsent(&tx, thread)?;
+        tx.commit()?;
+        Ok(unsent)
+    }
+
+    pub fn trust(&self, folder: &str) -> Result<()> {
+        self.db().execute("INSERT OR IGNORE INTO trusted (folder) VALUES (?1)", [folder])?;
+        Ok(())
+    }
+
+    pub fn trusted(&self) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut q = db.prepare_cached("SELECT folder FROM trusted")?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn add_image(&self, media: &str, bytes: &[u8]) -> Result<i64> {
+        Self::insert_image(&self.db(), media, bytes)
+    }
+
+    fn insert_image(db: &Connection, media: &str, bytes: &[u8]) -> Result<i64> {
+        db.execute("INSERT INTO images (media, bytes) VALUES (?1, ?2)", params![media, bytes])?;
+        Ok(db.last_insert_rowid())
+    }
+
+    pub fn image(&self, id: i64) -> Result<Option<(String, Vec<u8>)>> {
+        Ok(self.db().query_row("SELECT media, bytes FROM images WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const SIZES: [usize; 4] = [100, 1_000, 10_000, 50_000];
+    const READS: usize = 30;
+    const WRITES: usize = 500;
+
+    /// A made-up turn of ten items: one message, six tool calls, two answers and the end of the turn.
+    fn item(n: usize) -> Item {
+        let body = match n % 10 {
+            0 => Body::User { uuid: format!("bench-{n}"), text: "Å fix this. ".repeat(16), images: vec![], status: "read".into() },
+            1..=6 => Body::Tool {
+                tool_id: format!("tool-{n}"),
+                name: "Bash".into(),
+                input: json!({ "command": "cargo test -p styrd", "description": "Run the tests" }),
+                output: "test result: ok. 16 passed\n".repeat(74),
+                status: "ok".into(),
+                ended: Some(1),
+                inside: None,
+                steps: 0,
+                images: vec![],
+            },
+            7 | 8 => Body::Text { text: "A synthetic answer. ".repeat(50), done: true },
+            _ => Body::Turn { ms: 1_000, result: "done".into(), error: None },
+        };
+        Item { id: 0, ts: n as i64, body }
+    }
+
+    /// Milliseconds each run took, fastest first.
+    fn time<T>(runs: usize, mut run: impl FnMut() -> T) -> Vec<f64> {
+        let mut took: Vec<f64> = (0..runs)
+            .map(|_| {
+                let start = Instant::now();
+                let out = black_box(run());
+                let ms = start.elapsed().as_secs_f64() * 1e3;
+                drop(out);
+                ms
+            })
+            .collect();
+        took.sort_by(f64::total_cmp);
+        took
+    }
+
+    fn report(size: usize, what: &str, took: &[f64]) {
+        let at = |share: f64| took[((took.len() - 1) as f64 * share).round() as usize];
+        println!("{size:>6}  {what:<22} median {:>9.3}  p95 {:>9.3}  max {:>9.3} ms", at(0.5), at(0.95), at(1.0));
+    }
+
+    fn rows(store: &Store, thread: &str) -> Vec<(i64, String)> {
+        let db = store.db();
+        let mut q = db.prepare_cached("SELECT id, data FROM items WHERE thread = ?1 ORDER BY id").unwrap();
+        q.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
+    /// Writes only to a temporary folder. Times are warm unless they say otherwise; "reopened" still has the system's file cache.
+    ///
+    /// cargo test --release --locked -p styrd --lib history_speed -- --ignored --nocapture
+    #[test]
+    #[ignore = "benchmark: prints timings and checks no limit"]
+    fn history_speed() -> Result<()> {
+        for size in SIZES {
+            let folder = tempfile::tempdir()?;
+            let path = folder.path().join("bench.db");
+            let store = Store::open(&path)?;
+            {
+                let mut db = store.db();
+                let all = db.transaction()?;
+                // Other threads share the table, their items in between the measured ones.
+                for n in 0..size.max(2_000) {
+                    if n < size {
+                        Store::insert_item(&all, "measured", &mut item(n))?;
+                    }
+                    if n < 2_000 {
+                        Store::insert_item(&all, &format!("other-{}", n % 20), &mut item(n))?;
+                    }
+                }
+                all.commit()?;
+            }
+            store.db().query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            drop(store);
+            println!("{size:>6}  database {:.1} MB", std::fs::metadata(&path)?.len() as f64 / 1e6);
+
+            let cold = time(READS, || Store::open(&path).unwrap().items("measured").unwrap());
+            report(size, "open + read, reopened", &cold);
+
+            let store = Store::open(&path)?;
+            let items = store.items("measured")?;
+            assert_eq!(items.len(), size);
+            assert!(items.windows(2).all(|two| two[0].id < two[1].id && two[0].ts < two[1].ts));
+            report(size, "items()", &time(READS, || store.items("measured").unwrap()));
+
+            // The parts of a read, and what api.rs does with it next: a copy of the handler's two steps, not the handler.
+            report(size, "  SQL, rows only", &time(READS, || rows(&store, "measured")));
+            let raw = rows(&store, "measured");
+            let parse = || raw.iter().map(|(_, data)| serde_json::from_str(data).unwrap()).collect::<Vec<Item>>();
+            report(size, "  JSON into Item", &time(READS, parse));
+            let into_value = || json!({ "rev": 0, "items": &items });
+            report(size, "reply: items to Value", &time(READS, into_value));
+            let value: Value = into_value();
+            report(size, "reply: Value to bytes", &time(READS, || serde_json::to_vec(&value).unwrap()));
+            println!("{size:>6}  reply {:.1} MB", serde_json::to_vec(&value)?.len() as f64 / 1e6);
+
+            report(size, "unsent()", &time(READS, || store.unsent("measured").unwrap()));
+
+            // Each new row is taken away again, untimed, so the history keeps its length.
+            for (what, n) in [("add_item(), text", 7), ("add_item(), tool", 1)] {
+                let mut took = vec![];
+                for _ in 0..WRITES {
+                    let mut new = item(n);
+                    took.extend(time(1, || store.add_item("measured", &mut new).unwrap()));
+                    store.delete_item(new.id)?;
+                }
+                took.sort_by(f64::total_cmp);
+                report(size, what, &took);
+            }
+            let mut took = vec![];
+            for n in 0..WRITES {
+                let mut new = item(0);
+                let Body::User { uuid, .. } = &mut new.body else { unreachable!() };
+                *uuid = format!("sent-{n}");
+                took.extend(time(1, || assert!(store.take_message("measured", &mut new, &[]).unwrap())));
+                store.delete_item(new.id)?;
+            }
+            took.sort_by(f64::total_cmp);
+            report(size, "take_message()", &took);
+
+            // What streaming does about once a second: rewrite the open answer.
+            // The answer grows each time: SQLite may skip a write that changes nothing.
+            let mut open = items.iter().rev().find(|i| matches!(i.body, Body::Text { .. })).unwrap().clone();
+            let mut took = vec![];
+            for _ in 0..WRITES {
+                let Body::Text { text, .. } = &mut open.body else { unreachable!() };
+                text.push_str("more ");
+                took.extend(time(1, || store.save_item(&open).unwrap()));
+            }
+            took.sort_by(f64::total_cmp);
+            report(size, "save_item(), text", &took);
+            assert_eq!(store.items("measured")?.len(), size);
+        }
+        Ok(())
+    }
+}
