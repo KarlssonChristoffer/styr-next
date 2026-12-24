@@ -2205,11 +2205,11 @@ impl Threads {
         let crashed = !ssh && code != Some(0) && live.unconfirmed > 0;
         let unheard =
             crashed || ssh && (live.thread.answer_unconfirmed || live.asks.values().any(|item| live.answering.contains_key(item)));
-        live.proc = None;
-        live.run = 0;
-        if ssh && !claude::ended_itself(code) {
+        if ssh && live.proc.take().is_some_and(|proc| !proc.is_clean()) {
             live.lost = Some(false);
         }
+        live.proc = None;
+        live.run = 0;
         live.background.clear();
         self.tell_background(live);
         if said.contains("No conversation found") {

@@ -1656,7 +1656,7 @@ async fn the_command_is_not_given_unasked_after_a_forced_stop_or_a_lost_connecti
             let why = styr.tell("terminal", json!({ "closed": closed })).await.err().context("the agent may still run")?.to_string();
             ensure!(why.contains(r#""unchecked":"agent""#), "{why}");
             if closed {
-                ensure!(why.contains("lost the connection"), "{why}");
+                ensure!(why.contains("connection to the other computer failed"), "{why}");
             }
         }
         styr.tell("terminal", json!({ "closed": true })).await?;

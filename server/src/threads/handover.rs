@@ -16,8 +16,8 @@ const STILL_RUNS: &str = "Something the agent started here still runs in the bac
 const STAYS: &str = "The agent here has not ended yet. Wait a moment, then try again.";
 const STAYS_THERE: &str = "The agent on the other computer has not ended yet, so it may still write in this conversation. Wait a moment, then \
                            try again. Go on only if you have checked on that computer that it has ended.";
-const LOST: &str = "Styr lost the connection to an agent on the other computer, or had to cut it, so that agent may still work in this \
-                    conversation. Go on only if you have checked on that computer that it has ended.";
+const LOST: &str = "A connection to the other computer failed, or Styr had to cut it, so an agent may still work in this conversation \
+                    there. Go on only if you have checked on that computer that it has ended.";
 const BUSY: &str = "The agent has begun something new, so nothing was stopped.";
 const STOPPED: &str = "You stopped what the agent had left running in the background.";
 /// Claude Code saves its last words a moment after it has told them.

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, ready};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub mod conversations;
@@ -93,7 +93,30 @@ pub struct Proc {
     pub(crate) copy_job: Option<Arc<crate::copy_job::CopyJob>>,
     input: mpsc::UnboundedSender<Outgoing>,
     ended: watch::Receiver<bool>,
-    clean: Arc<AtomicBool>,
+    end: Arc<End>,
+}
+
+/// How a program ended.
+#[derive(Default)]
+struct End {
+    /// By itself. For an `ssh` that also means that the agent over there did.
+    clean: AtomicBool,
+    /// Styr killed it. Windows gives such a program an ordinary exit code.
+    killed: AtomicBool,
+}
+
+/// Waits for a program to end. What is known of how is in `end` before anyone can hear of it.
+fn follow(mut child: Child, ending: watch::Sender<bool>, end: Arc<End>) -> tokio::task::JoinHandle<Option<i32>> {
+    tokio::spawn(async move {
+        let status = child.wait().await;
+        let code = status.as_ref().ok().and_then(|s| s.code());
+        // `ssh` gives 255 when the connection fails.
+        if code.is_some_and(|code| code != 255) && !end.killed.load(Ordering::Relaxed) {
+            end.clean.store(true, Ordering::Relaxed);
+        }
+        ending.send_replace(status.is_ok());
+        code
+    })
 }
 
 /// One that has been told to end, by a closed input or a kill, and may still be doing so.
@@ -103,8 +126,7 @@ pub struct Ending {
     #[cfg(windows)]
     copy_job: Option<Arc<crate::copy_job::CopyJob>>,
     ended: watch::Receiver<bool>,
-    /// The program ended by itself. For an `ssh` that also means that the agent over there did.
-    clean: Arc<AtomicBool>,
+    end: Arc<End>,
     /// The user has been told that it stays.
     told: Arc<AtomicBool>,
 }
@@ -121,12 +143,12 @@ impl Ending {
 
     /// Whether the end of an `ssh` was the agent's own, and not a lost connection or a kill.
     pub fn is_clean(&self) -> bool {
-        self.clean.load(Ordering::Relaxed)
+        self.end.clean.load(Ordering::Relaxed)
     }
 
     /// The user says that the agent over there has ended.
     pub fn vouch(&self) {
-        self.clean.store(true, Ordering::Relaxed);
+        self.end.clean.store(true, Ordering::Relaxed);
     }
 
     /// Whether a kill would also end the workers that may go on in a finished separate copy after it.
@@ -153,6 +175,7 @@ impl Ending {
             // Its number can belong to another program by now.
             return;
         }
+        self.end.killed.store(true, Ordering::Relaxed);
         #[cfg(windows)]
         end_now(self.pid, self.copy_job.as_deref());
         #[cfg(not(windows))]
@@ -184,15 +207,21 @@ impl Proc {
             pid: None,
             input,
             ended: watch::channel(true).1,
-            clean: Arc::new(true.into()),
+            end: Arc::new(End { clean: true.into(), ..End::default() }),
             #[cfg(windows)]
             copy_job: None,
         };
         (proc, line)
     }
 
+    /// As for `Ending`.
+    pub fn is_clean(&self) -> bool {
+        self.end.clean.load(Ordering::Relaxed)
+    }
+
     /// Ends it and everything it started.
     pub fn kill(&self) {
+        self.end.killed.store(true, Ordering::Relaxed);
         #[cfg(windows)]
         end_now(self.pid, self.copy_job.as_deref());
         #[cfg(not(windows))]
@@ -206,15 +235,10 @@ impl Proc {
             #[cfg(windows)]
             copy_job: self.copy_job,
             ended: self.ended,
-            clean: self.clean,
+            end: self.end,
             told: Arc::default(),
         }
     }
-}
-
-/// Whether an exit code proves that the program ended by itself. `ssh` gives 255 when the connection fails, and a killed one has none.
-pub fn ended_itself(code: Option<i32>) -> bool {
-    code.is_some_and(|code| code != 255)
 }
 
 fn end_now(pid: Option<u32>, #[cfg(windows)] job: Option<&crate::copy_job::CopyJob>) {
@@ -343,15 +367,8 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
     let stderr = child.stderr.take().context("no stderr")?;
 
     // Something it left running can hold its pipes open, so they do not tell when it ends.
-    let clean = Arc::new(AtomicBool::new(false));
-    let own = clean.clone();
-    let exit = tokio::spawn(async move {
-        let status = child.wait().await;
-        // Before anyone can hear that it has ended.
-        own.fetch_or(ended_itself(status.as_ref().ok().and_then(|s| s.code())), Ordering::Relaxed);
-        ending.send_replace(status.is_ok());
-        status.ok().and_then(|s| s.code())
-    });
+    let how = Arc::<End>::default();
+    let exit = follow(child, ending, how.clone());
     let (input, queue) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         tokio::select! {
@@ -399,7 +416,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         pid,
         input,
         ended: end,
-        clean,
+        end: how,
         #[cfg(windows)]
         copy_job,
     };
@@ -511,7 +528,7 @@ mod tests {
         let (input, queue) = mpsc::unbounded_channel();
         let proc = Proc {
             ended: watch::channel(true).1,
-            clean: Arc::new(true.into()),
+            end: Arc::new(End { clean: true.into(), ..End::default() }),
             pid: None,
             input,
             #[cfg(windows)]
@@ -602,6 +619,39 @@ mod tests {
         let said = heard(engine).await;
         assert_eq!(said.lines().count(), 2);
         assert!(said.contains("allow"));
+    }
+
+    /// What Styr killed never counts as ended by itself, also on Windows, where it has an ordinary exit code.
+    #[tokio::test]
+    async fn a_killed_program_did_not_end_by_itself() -> Result<()> {
+        for (killed, code) in [(true, 0), (false, 0), (false, 1), (false, 255)] {
+            let mut cmd = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+            let script = match (killed, cfg!(windows)) {
+                (true, true) => "ping -n 30 127.0.0.1".into(),
+                (true, false) => "sleep 30".into(),
+                _ => format!("exit {code}"),
+            };
+            cmd.args([if cfg!(windows) { "/C" } else { "-c" }, &script]).stdout(Stdio::null());
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+            let child = Command::from(cmd).spawn()?;
+            let (pid, end, (ending, ended)) = (child.id(), Arc::<End>::default(), watch::channel(false));
+            let exit = follow(child, ending, end.clone());
+            let proc = Proc {
+                pid,
+                input: mpsc::unbounded_channel().0,
+                ended,
+                end,
+                #[cfg(windows)]
+                copy_job: None,
+            };
+            if killed {
+                proc.kill();
+            }
+            let exit = tokio::time::timeout(std::time::Duration::from_secs(20), exit).await??;
+            assert_eq!(proc.is_clean(), !killed && code != 255, "{killed} {code} {exit:?}");
+        }
+        Ok(())
     }
 
     #[test]
