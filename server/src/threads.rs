@@ -6,7 +6,7 @@ use crate::store::Store;
 use crate::trust;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
 use std::time::Duration;
@@ -62,6 +62,8 @@ pub struct Live {
     /// Messages the engine is not known to have, by uuid, with the latest reply sent before each. It reads in order, so
     /// having the message means having those replies.
     after_reply: HashMap<String, u64>,
+    /// Those of them the engine has finished with all the same, oldest first. See `forget_finished`.
+    finished: VecDeque<String>,
     /// Messages the engine has not finished with, by uuid.
     sent: HashMap<String, i64>,
     /// Do not forward these to a replacement engine. Only withdraw can delete them.
@@ -134,6 +136,34 @@ impl Live {
     fn has_message(&mut self, uuid: &str) {
         if let Some(read) = self.after_reply.remove(uuid) {
             self.replies.retain(|_, reply| reply.number > read);
+            self.forget_finished();
+        }
+    }
+
+    /// The engine is done with this message. That alone is no receipt for the replies before it, but one can still come late.
+    fn finished_message(&mut self, uuid: &str) {
+        if self.after_reply.contains_key(uuid) && !self.finished.iter().any(|known| known == uuid) {
+            self.finished.push_back(uuid.into());
+            self.forget_finished();
+        }
+    }
+
+    /// Keeps a finished message only while a late receipt for it could free an ID, and only the newest of them, which tell
+    /// the most. Forgetting one never frees an ID: the reply stays remembered until the engine has a later message.
+    fn forget_finished(&mut self) {
+        let oldest = self.replies.values().map(|reply| reply.number).min();
+        let after_reply = &mut self.after_reply;
+        self.finished.retain(|uuid| {
+            let useful = after_reply.get(uuid).is_some_and(|read| oldest.is_some_and(|number| number <= *read));
+            if !useful {
+                after_reply.remove(uuid);
+            }
+            useful
+        });
+        while self.finished.len() > FINISHED_KEPT {
+            if let Some(uuid) = self.finished.pop_front() {
+                self.after_reply.remove(&uuid);
+            }
         }
     }
 
@@ -159,6 +189,7 @@ impl Live {
             replies: HashMap::new(),
             replied: 0,
             after_reply: HashMap::new(),
+            finished: VecDeque::new(),
             sent: HashMap::new(),
             withdrawn: HashSet::new(),
             background: HashSet::new(),
@@ -566,6 +597,7 @@ impl Threads {
         })?;
         live.replies.clear();
         live.after_reply.clear();
+        live.finished.clear();
         live.run = run;
         live.stale = false;
         live.proc = Some(proc);
@@ -1105,8 +1137,10 @@ impl Threads {
 
     fn on_message_state(&self, live: &mut Live, m: &Value) {
         let Some(uuid) = m["command_uuid"].as_str() else { return };
-        if matches!(m["state"].as_str(), Some("queued" | "started")) {
-            live.has_message(uuid);
+        match m["state"].as_str() {
+            Some("queued" | "started") => live.has_message(uuid),
+            Some("completed" | "cancelled") => live.finished_message(uuid),
+            _ => {}
         }
         let Some(&item) = live.sent.get(uuid) else { return };
         let read = matches!(live.open.get(&item).map(|i| &i.body), Some(Body::User { status, .. }) if status == "read");
