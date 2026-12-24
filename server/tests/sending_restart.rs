@@ -55,3 +55,42 @@ async fn a_message_saved_just_before_a_restart_can_be_recovered() -> Result<()> 
 async fn a_message_queued_between_turns_can_be_recovered_after_a_restart() -> Result<()> {
     restart_with("queued").await
 }
+
+#[tokio::test]
+async fn restart_keeps_the_picture_and_counts_only_unconfirmed_messages() -> Result<()> {
+    use styrd::model::Image;
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("test.db");
+    let folder = dir.path().to_string_lossy().into_owned();
+    let threads = Threads::new(Store::open(&db)?)?;
+    threads.trust(&folder)?;
+    let id = threads.create(&folder, None, None, false, "test").await?.id;
+    let mut ids = Vec::new();
+    for status in ["read", "failed", "sending", "queued"] {
+        let uuid = uuid::Uuid::now_v7().to_string();
+        let body = Body::User { uuid, text: status.into(), images: vec![], status: status.into() };
+        let mut item = Item { id: 0, ts: 1, body };
+        let pictures = [Image { media: "image/png".into(), bytes: status.as_bytes().to_vec() }];
+        assert!(threads.store.take_message(&id, &mut item, &pictures)?);
+        ids.push(item.id);
+    }
+    drop(threads);
+
+    for _ in 0..2 {
+        let threads = Threads::new(Store::open(&db)?)?;
+        let thread = threads.list().await.remove(0);
+        assert_eq!(thread.unsent, 3);
+        assert_eq!(thread.state, State::Idle);
+        assert!(!threads.has_engine(&id).await);
+        let (_, items) = threads.read(&id).await?;
+        assert_eq!(items.len(), ids.len());
+        for (item, expected) in items.iter().zip(&ids) {
+            assert_eq!(item.id, *expected);
+            let Body::User { text, images, status, .. } = &item.body else { anyhow::bail!("missing message") };
+            assert_eq!(status, if text == "read" { "read" } else { "failed" });
+            assert_eq!(images.len(), 1);
+            assert_eq!(threads.store.image(images[0])?, Some(("image/png".into(), text.as_bytes().to_vec())));
+        }
+    }
+    Ok(())
+}
