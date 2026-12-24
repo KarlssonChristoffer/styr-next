@@ -29,6 +29,9 @@ const LONG_TEXT: usize = 20_000;
 const LONG_OUTPUT: usize = 12_000;
 /// Finished messages still remembered while the engine is not known to have read a reply sent before them.
 const FINISHED_KEPT: usize = 32;
+// Never evict an old tool ID: a late duplicate would then look like the first use.
+const TOOL_IDS: usize = 4096;
+const TOOL_ID_BYTES: usize = 128;
 
 /// The latest reply under one request ID, from the user or from Styr itself. Only the engine knows when it has read it.
 struct Reply {
@@ -71,6 +74,8 @@ struct ToolUse {
     /// Results still to come.
     waiting: usize,
     shared: bool,
+    /// Only the first question of the first use in this process can rely on its result.
+    first_use: bool,
 }
 
 /// One thread while the server runs.
@@ -97,9 +102,10 @@ pub struct Live {
     /// What this engine has been told under each request ID. Kept when the ID is used again: without a receipt from the
     /// engine, a later cancellation can still mean that an earlier reply is unread.
     replies: HashMap<String, Reply>,
-    /// Engine tool ID to the one request its next result can confirm. None if several asked about it.
-    /// The window uses a separate row UUID, never an engine receipt.
-    tool_requests: HashMap<String, Option<String>>,
+    /// A duplicate result can arrive even after cancellation, another turn or a later message.
+    seen_tools: HashSet<String>,
+    /// Engine tool ID to the one request its first result can confirm. Independent of the window row UUID.
+    tool_requests: HashMap<String, String>,
     /// The number of the latest reply.
     replied: u64,
     /// Messages the engine is not known to have, by uuid, with the latest reply sent before each. It reads in order, so
@@ -186,10 +192,20 @@ impl Live {
         self.replies.insert(request.into(), Reply { proof, cancelled, number: self.replied });
     }
 
+    /// A new use revokes any previous evidence under this ID. Untracked IDs need a later message instead.
+    fn first_tool_use(&mut self, id: &str) -> bool {
+        self.tool_requests.remove(id);
+        id.len() <= TOOL_ID_BYTES && !id.trim().is_empty() && self.seen_tools.len() < TOOL_IDS && self.seen_tools.insert(id.into())
+    }
+
     /// Frees the ID of an answer that this result shows was read. Not after a cancellation: what the engine did then is unclear.
     fn has_result(&mut self, tool: &str, failed: bool, said: &str) {
         // Even a mismatched result ends this use. A second result cannot prove anything about it.
-        let Some(Some(request)) = self.tool_requests.remove(tool) else { return };
+        let Some(request) = self.tool_requests.remove(tool) else {
+            // Even a result with no preceding question rules out relying on this ID later.
+            self.first_tool_use(tool);
+            return;
+        };
         if let Some(reply) = self.replies.get(&request) {
             if !reply.cancelled && reply.proof.as_ref().is_some_and(|p| p.shown(failed, said)) {
                 self.replies.remove(&request);
@@ -208,8 +224,7 @@ impl Live {
     fn has_message(&mut self, uuid: &str) {
         if let Some(read) = self.after_reply.remove(uuid) {
             self.replies.retain(|_, reply| reply.number > read);
-            self.tool_requests
-                .retain(|_, request| request.as_ref().is_some_and(|r| self.asks.contains_key(r) || self.replies.contains_key(r)));
+            self.tool_requests.retain(|_, r| self.asks.contains_key(r) || self.replies.contains_key(r));
             self.forget_finished();
         }
     }
@@ -263,6 +278,7 @@ impl Live {
             asks: HashMap::new(),
             answering: HashMap::new(),
             replies: HashMap::new(),
+            seen_tools: HashSet::new(),
             tool_requests: HashMap::new(),
             replied: 0,
             after_reply: HashMap::new(),
@@ -824,6 +840,7 @@ impl Threads {
         }
         live.proc = Some(proc);
         live.replies.clear();
+        live.seen_tools.clear();
         live.tool_requests.clear();
         live.after_reply.clear();
         live.finished.clear();
@@ -1574,8 +1591,7 @@ impl Threads {
             match block["type"].as_str() {
                 Some("tool_use") => {
                     let (Some(tool_id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) else { continue };
-                    // A new use can never provide a receipt for a question about an earlier one.
-                    live.tool_requests.remove(tool_id);
+                    let first_use = live.first_tool_use(tool_id);
                     let mut row = None;
                     // Questions and plans show as a card of their own.
                     if !matches!(name, "AskUserQuestion" | "ExitPlanMode") {
@@ -1598,6 +1614,7 @@ impl Threads {
                         self.doing(live, "tool", Some(json!({ "name": name, "input": clip(&input, 300) })));
                     }
                     let used = live.tools.entry(tool_id.into()).or_default();
+                    used.first_use = first_use;
                     used.waiting += 1;
                     used.rows.extend(row);
                     if used.waiting > 1 {
@@ -1729,7 +1746,7 @@ impl Threads {
             Some(Stage::Waiting | Stage::TakenBack) | None => {}
         }
         live.asks.remove(request);
-        live.tool_requests.retain(|_, r| r.as_deref() != Some(request));
+        live.tool_requests.retain(|_, r| r != request);
         let how = if live.stopping { "stopped" } else { "gone" };
         self.edit(live, item, false, |b| {
             close(b, how);
@@ -1775,6 +1792,15 @@ impl Threads {
             "ExitPlanMode" => "plan",
             _ => "permission",
         };
+        // Some questions arrive without a tool start. Count those too, even if saving the question fails.
+        let receipt = q["tool_use_id"].as_str().filter(|id| {
+            if let Some(used) = live.tools.get_mut(*id) {
+                live.tool_requests.remove(*id);
+                std::mem::take(&mut used.first_use)
+            } else {
+                live.first_tool_use(id)
+            }
+        });
         // The window puts the decision on the row with this ID, so it names the one it is about or none.
         let tool_id = q["tool_use_id"].as_str().and_then(|id| match live.tools.get(id) {
             Some(used) if used.shared => None,
@@ -1804,8 +1830,8 @@ impl Threads {
             return;
         }
         self.announce(live, &item);
-        if let Some(id) = q["tool_use_id"].as_str().filter(|id| !id.trim().is_empty() && !live.tools.get(*id).is_some_and(|u| u.shared)) {
-            live.tool_requests.entry(id.into()).and_modify(|r| *r = None).or_insert_with(|| Some(request.into()));
+        if let Some(id) = receipt.filter(|_| m["parent_tool_use_id"].as_str().is_none()) {
+            live.tool_requests.insert(id.into(), request.into());
         }
         live.asks.insert(request.into(), item.id);
         live.open.insert(item.id, item);
@@ -2543,6 +2569,22 @@ mod tests {
         assert_eq!(left("before second", "started"), ["second"]);
         assert_eq!(left("last", "cancelled"), ["second"]);
         assert_eq!(left("last", "queued"), [""; 0]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tool_receipts_stop_at_the_limit_without_forgetting_old_ids() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_hub, handle, _) = with_waiting(&dir.path().join("test.db")).await?;
+        let mut live = handle.lock().await;
+        assert!(!live.first_tool_use(&"a".repeat(TOOL_ID_BYTES + 1)));
+        for i in 0..TOOL_IDS {
+            assert!(live.first_tool_use(&i.to_string()));
+        }
+        assert!(!live.first_tool_use("overflow"));
+        assert!(!live.first_tool_use("0"));
+        assert_eq!(live.seen_tools.len(), TOOL_IDS);
+        assert!(live.seen_tools.contains("0"));
         Ok(())
     }
 

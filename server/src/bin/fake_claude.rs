@@ -3,6 +3,9 @@
 //! Everything else is echoed. `FAKE_COPY` cuts off its start in a separate copy: "none" before it is made, "partial" halfway, "held"
 //! after, and "outlive" also when the server has gone.
 //! At the usual pace, the tool in "långsamt" runs until a file named `go` is in the agent's folder. With a pace above 1, for a while.
+//! Only as the whole message: "cancel and hold" asks with the ID "shared", reads nothing after the next message, cancels the question
+//! when there is a file named `cancel` in its folder, and never asks again. "hold half" does the same with a question so long that
+//! only the beginning of a yes gets through. "reuse request" asks twice with that ID.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -196,9 +199,12 @@ impl Fake {
         let mut told = Value::Null;
         for step in steps.split(", ") {
             match step.split_once(' ').unwrap_or((step, "")) {
-                ("ask", command) => say(
-                    json!({"type":"control_request","request_id":"shared","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":command,"input":{"command":command}}}),
-                ),
+                (kind @ ("ask" | "also" | "another"), command) => {
+                    let request = if kind == "ask" { "shared" } else { kind };
+                    say(json!({"type":"control_request","request_id":request,"request":{
+                        "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":command,"input":{"command":command}
+                    }}));
+                }
                 ("tool", command) => say(json!({"type":"assistant","message":{"content":[
                     {"type":"tool_use","id":command,"name":"Bash","input":{"command":command}}
                 ]}})),
@@ -327,6 +333,23 @@ impl Fake {
             let me = std::env::current_exe().expect("own path");
             drop(std::process::Command::new(me).arg("--left-behind").spawn().expect("a child"));
             std::process::exit(3);
+        }
+        if said == "cancel and hold" || said == "hold half" {
+            // Asks, reads no more, and cancels when told, without ever using the ID again. Only its end lets another agent do that.
+            BUSY.store(true, Ordering::Relaxed);
+            let command = if said == "hold half" { "x".repeat(2_000_000) } else { "echo OLD".into() };
+            // The replacement agent uses both IDs again. Neither record belongs to the new process.
+            say(json!({"type":"control_request","request_id":"shared","request":{
+                "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"FIRST","input":{"command":command}
+            }}));
+            while !std::path::Path::new("cancel").exists() {
+                self.wait(10)?;
+            }
+            say(json!({"type":"control_cancel_request","request_id":"shared"}));
+            self.text("cancelled")?;
+            loop {
+                self.wait(1000)?;
+            }
         }
         if said == "cancel queued" || said == "cancel partial" {
             BUSY.store(true, Ordering::Relaxed);
