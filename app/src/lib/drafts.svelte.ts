@@ -34,6 +34,38 @@ function update(id: string, { text, images }: Content) {
   pictures[id] = images;
 }
 
+// A conflict copy stays in this tab, outside the sendable draft and the outbox.
+export const localCopies = $state<Record<string, Content>>({});
+const copyKey = (id: string) => prefix + "copy:" + id;
+
+export function dismissCopy(id: string) {
+  try {
+    sessionStorage.removeItem(copyKey(id));
+    delete localCopies[id];
+  } catch {
+    // Leave the copy visible if the browser refuses to remove it.
+  }
+}
+
+function sameDraft(a: Content, b: Content) {
+  return a.text === b.text && a.images.length === b.images.length &&
+    a.images.every((p, i) => p.data === b.images[i].data && p.media === b.images[i].media);
+}
+
+export function preserveConflict(id: string) {
+  const draft = current(id);
+  const base = stored.get(id);
+  // A stale but unedited display may already have been sent in another window.
+  if ((!draft.text && !draft.images.length) || (base && sameDraft(draft, JSON.parse(base.raw)))) return true;
+  try {
+    if (localCopies[id]) return false;
+    sessionStorage.setItem(copyKey(id), JSON.stringify(draft));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function prepend(message: Content, draft: Content): Content {
   return { text: [message.text, draft.text].filter(Boolean).join("\n"), images: [...message.images, ...draft.images] };
 }
@@ -79,7 +111,10 @@ export function checkpointDrafts() {
     try {
       const key = prefix + id;
       const base = stored.get(id);
-      if (localStorage.getItem(key) !== (base?.raw ?? null)) continue;
+      if (localStorage.getItem(key) !== (base?.raw ?? null)) {
+        preserveConflict(id);
+        continue;
+      }
       const draft = id === "new" && creating ? prepend(creating, current(id)) : current(id);
       // Keep references to unchanged images, never a copy of the previous draft.
       const prior: Saved | undefined = base && JSON.parse(base.raw);
@@ -148,6 +183,11 @@ function resumeEdits() {
     try {
       const raw = sessionStorage.getItem(key);
       if (!raw || !id || Object.hasOwn(Object.prototype, id)) continue;
+      if (id.startsWith("copy:")) {
+        const copy = JSON.parse(raw);
+        if (valid(copy) && !Object.hasOwn(Object.prototype, id.slice(5))) localCopies[id.slice(5)] = copy;
+        continue;
+      }
       const { revision, text, images, incomplete: partial } = JSON.parse(raw);
       if (partial && typeof text === "string") {
         incomplete[id] = text;
@@ -216,13 +256,17 @@ export function draftChanged(id: string) {
 
 // Serialize competing windows and compare the entire last observed record under the lock.
 // Never let an old composer overwrite a newer draft, a pending withdrawal or its recovery.
-async function write(id: string, change: (waiting: Withdrawal[]) => boolean) {
+async function write(id: string, change: (waiting: Withdrawal[]) => boolean, publishing = false) {
   if (!prefix) return false;
   const key = prefix + id;
   const commit = () => {
     try {
       if (draftChanged(id)) return false;
-      return change(pending.get(id) ?? []);
+      const saved = change(pending.get(id) ?? []);
+      // Firefox may publish localStorage to other processes only at the end of this task.
+      // Keep the lock across that boundary when handing off a draft for delivery.
+      if (saved && publishing) return new Promise<boolean>(resolve => setTimeout(() => resolve(true), 0));
+      return saved;
     } catch {
       // Firefox also reports exceptions escaping a lock callback as window errors.
       return false;
@@ -258,6 +302,18 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
   return true;
 }
 
+// Consume one shared revision under the same lock as edits. Never wait for HTTP here.
+export function claimDraft(id: string, expected: Content, ready: () => boolean, dispatch: () => void) {
+  return write(id, waiting => {
+    if (!ready() || !sameDraft(current(id), expected)) return false;
+    const empty = { text: "", images: [] };
+    save(id, empty, waiting);
+    update(id, empty);
+    dispatch();
+    return true;
+  }, true);
+}
+
 export function keep(id: string, text: string, images: Picture[] = []) {
   const previous = pictures[id] ?? [];
   if (images.some((image, i) => image.data !== previous[i]?.data || image.media !== previous[i]?.media)) markEdit(id, "styrImages");
@@ -266,7 +322,7 @@ export function keep(id: string, text: string, images: Picture[] = []) {
   if (id === "new" && !creating && !text && !images.length) attempt = undefined;
   unsaved.add(id);
   if (!text && !images.length && stored.has(id) && !(id === "new" && creating)) markEdit(id, "styrCleared");
-  return write(id, waiting => save(id, current(id), waiting));
+  return write(id, waiting => save(id, current(id), waiting), id === "new" && !!creating);
 }
 
 // Only a digest, so the message is not stored twice. The UUID in it keeps equal messages from having equal digests.

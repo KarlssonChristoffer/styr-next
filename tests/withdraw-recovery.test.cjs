@@ -38,7 +38,7 @@ async function reloadWhileSaving(page, scenario, id, read) {
   }), { id, count: Number(scenario === "replace") });
   await page.evaluate(id => new Promise(resolve => {
     const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
-    navigator.locks.request(key, () => new Promise(() => resolve(true)));
+    navigator.locks.request(key, () => new Promise(done => { window.release = done; resolve(true); }));
   }), id);
   if (scenario === "crowded" || scenario === "exhausted") {
     const foreign = "thread-draft:" + "f".repeat(64) + ":" + id;
@@ -82,6 +82,9 @@ async function reloadWhileSaving(page, scenario, id, read) {
     await fillSession(page);
     const sent = page.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
     await box.press("Enter");
+    // The send itself must now wait for the draft lock, even with no checkpoint space.
+    assert.equal(posts, 0);
+    await page.evaluate(() => window.release());
     assert((await sent).ok());
     assert.equal((await read()).items.filter(i => i.text === "previous").length, 1);
   }
@@ -155,7 +158,8 @@ async function probe(browser, scenario, origin, token, api, cwd) {
     await page.waitForFunction(() => window.committed);
     if (stale) {
       await stale.locator("main .composer textarea").fill("stale edit");
-      await stale.locator("nav .toast").filter({ hasText: "Draft not saved" }).waitFor({ timeout: 5000 });
+      await stale.locator(".composer [role=alert]").filter({ hasText: "another window" }).waitFor();
+      await stale.waitForFunction(() => Object.keys(sessionStorage).some(k => k.includes(":copy:") && JSON.parse(sessionStorage[k]).text === "stale edit"));
       await stale.close();
     }
     if (scenario === "switch") {
@@ -581,11 +585,19 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
 async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
   const context = await browser.newContext();
   try {
-    const { id } = await api("threads", { cwd, text: "initial", images: [], uuid: crypto.randomUUID() });
+    const first = scenario === "first";
+    const { id } = first ? { id: "new" } : await api("threads", { cwd, text: "initial", images: [], uuid: crypto.randomUUID() });
     await serve(context, [origin]);
     let posts = 0;
-    context.on("request", r => { if (r.method() === "POST" && r.url().endsWith("/send")) posts++; });
-    const read = async () => (await api("threads/" + id)).items.filter(i => i.kind === "user").map(i => i.text);
+    context.on("request", r => { if (r.method() === "POST" && r.url().endsWith(first ? "/api/threads" : "/send")) posts++; });
+    async function checkHistory(expected) {
+      for (let i = 0; i < 80; i++) {
+        const rows = (await api("threads/" + id)).items.filter(i => i.kind === "user").map(i => i.text);
+        if (rows.length >= expected.length) return assert.deepEqual(rows, expected);
+        await sleep(25);
+      }
+      assert.fail("Message never reached the server");
+    }
     const box = page => page.locator("main .composer textarea");
     const saved = (page, text) => page.waitForFunction(({ id, text }) =>
       Object.keys(localStorage).some(k => k.endsWith(":" + id) && JSON.parse(localStorage[k]).text === text), { id, text });
@@ -593,11 +605,15 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
       const page = await context.newPage();
       page.setDefaultTimeout(5000);
       await page.addInitScript(id => {
-        localStorage.open = id;
+        if (id !== "new") localStorage.open = id;
         window.addEventListener("storage", e => { if (window.delayNotice) e.stopImmediatePropagation(); }, true);
       }, id);
+      await page.addInitScript(cwd => localStorage.folder = cwd, cwd);
       await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
-      await page.locator("main .row.mine").first().waitFor();
+      if (first) {
+        await page.locator("nav button.new").click();
+        await box(page).waitFor();
+      } else await page.locator("main .row.mine").first().waitFor();
       return page;
     }
     const a = await open();
@@ -605,7 +621,9 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
     await saved(a, "shared");
     const other = await open();
     assert.equal(await box(other).inputValue(), "shared");
-    if (scenario === "race") {
+    if (scenario === "race" || first) {
+      await Promise.all([a, other].map(p => p.locator("main button.send:enabled").waitFor()));
+      const before = (await api("state")).threads.length;
       // Both keys arrive before either page can commit its clear.
       await a.evaluate(id => new Promise(resolve => {
         const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
@@ -613,17 +631,24 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
       }), id);
       await Promise.all([box(a).press("Enter"), box(other).press("Enter")]);
       await a.evaluate(() => window.release());
+      if (first) {
+        await Promise.any([a, other].map(p => p.locator("main .row.mine").filter({ hasText: "shared" }).first().waitFor()));
+        await sleep(350);
+        assert.equal(posts, 1);
+        assert.equal((await api("state")).threads.length, before + 1);
+        return;
+      }
       await a.locator("main .row.mine").filter({ hasText: "shared" }).first().waitFor();
       await sleep(250);
       assert.equal(posts, 1, "Only one page may send the same saved revision");
-      assert.deepEqual(await read(), ["initial", "shared"]);
+      await checkHistory(["initial", "shared"]);
       await a.reload();
       await a.locator("main .row.mine").first().waitFor();
       assert.equal(await box(a).inputValue(), "");
       await box(a).fill("shared");
       await box(a).press("Enter");
       await a.locator("main .row.mine").filter({ hasText: "shared" }).nth(1).waitFor();
-      assert.deepEqual(await read(), ["initial", "shared", "shared"]);
+      await checkHistory(["initial", "shared", "shared"]);
       return;
     }
     await a.evaluate(() => window.delayNotice = true);
@@ -633,9 +658,17 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
     await box(a).press("Enter");
     await a.locator("main .composer [role=alert]").filter({ hasText: "another window" }).waitFor();
     assert.equal(posts, 0);
+    if (scenario === "quota") await fillSession(a);
     await box(a).fill("local version");
     await a.locator("main .composer input[type=file]").setInputFiles({ name: "local.gif", mimeType: "image/gif", buffer: Buffer.from(c, "base64") });
     await a.locator("main .composer img").waitFor();
+    if (scenario === "quota") {
+      await a.locator(".composer .recovery").filter({ hasText: "could not save" }).waitFor();
+      assert.equal(await box(a).inputValue(), "local version");
+      assert.equal(await box(other).inputValue(), "other version");
+      assert.equal(posts, 0);
+      return;
+    }
     for (let n = 0; n < 2; n++) {
       await a.reload();
       await a.locator("main .row.mine").first().waitFor();
@@ -643,6 +676,8 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
       const copy = a.locator(".composer .recovery").filter({ hasText: "local version" });
       assert.equal(await copy.count(), 1, "Keep unsaved text alongside the saved version");
       assert.equal(await copy.locator("img").getAttribute("src"), "data:image/gif;base64," + c);
+      await box(a).press("Enter");
+      assert(await a.locator("main button.send").isDisabled());
       assert.equal(posts, 0);
     }
     await a.getByRole("button", { name: "Dismiss local copy" }).click();
@@ -652,7 +687,7 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
     assert.equal(posts, 0);
     await box(a).press("Enter");
     await a.locator("main .row.mine").filter({ hasText: "other version" }).waitFor();
-    assert.deepEqual(await read(), ["initial", "other version"]);
+    await checkHistory(["initial", "other version"]);
   } finally { await context.close(); }
 }
 
@@ -697,7 +732,7 @@ async function runEngine(name, engine) {
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
         if (process.argv.includes("--drafts")) {
-          for (const scenario of ["race", "conflict"]) {
+          for (const scenario of ["race", "conflict", "quota", "first"]) {
             try {
               await competingDrafts(browser, server, cwd, scenario);
               console.log(name, scenario, "passed");
