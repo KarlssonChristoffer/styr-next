@@ -33,6 +33,19 @@ const raw = ({ raw }: { raw: string }) => escaped(raw);
 /** For a text the user says yes to: what markdown would leave out is shown as it is written. */
 const whole = new Marked({ renderer: { html: raw, def: raw, image: raw } });
 
+// A link to a file goes nowhere as an address, so it is taken away. What it said is kept, for whoever can open the file.
+// Tests without a page have no hooks.
+DOMPurify.addHook?.("uponSanitizeAttribute", (el, { attrName, attrValue }) => {
+  if (attrName !== "href" || el.nodeName !== "A" || SAFE.test(attrValue)) return;
+  let file = attrValue.replace(/#(?!L\d).*$/, "");
+  try {
+    file = decodeURIComponent(file);
+  } catch {
+    // A name with a lone % in it.
+  }
+  el.setAttribute("data-file", file);
+});
+
 /** Safe HTML for one block. `colour` waits until the code is all there. `exact` shows every character, also those that would not show. */
 export function html(block: string, colour: boolean, exact = false): string {
   const how = { async: false, gfm: true, breaks: true } as const;

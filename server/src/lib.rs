@@ -7,6 +7,7 @@ pub mod copy;
 #[cfg(windows)]
 mod copy_job;
 mod identity;
+mod look;
 pub mod model;
 pub mod private;
 mod repository;

@@ -57,6 +57,7 @@ pub fn router(app: App) -> Router {
         .route("/api/images/{id}", get(image))
         .route("/api/quit", post(quit))
         .merge(crate::changes::routes(app.threads.clone()))
+        .merge(crate::look::routes())
         .layer(DefaultBodyLimit::max(40 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), token_shown));
     Router::new()

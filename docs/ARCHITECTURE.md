@@ -202,6 +202,39 @@ Measured on 2026-12-24 with an optimized server on Linux with four cores and a f
 
 `server/tests/changes.rs` plants a program in every setting and hook that Git could run and fails if one does. Run `node tests/changes.test.cjs` separately for the whole path, with the built app, the debug server, `fake_claude`, Node 22.13 or later and `NODE_PATH` to Playwright. `CHROME` names a browser to use instead of Chrome, and `SHOTS` a prefix for screenshots. Give a case's name to run only that.
 
+## Opening files an agent named
+<!-- covers: server/src/look.rs, server/tests/open_files.rs, app/src/lib/files.svelte.ts, app/src/lib/files.test.ts, app/src/lib/named.ts, app/src/lib/named.test.ts, app/src/parts/FileView.svelte, app/src/parts/OpenFile.svelte, tests/open-files.test.cjs -->
+
+A file inside the thread's folder that a finished reply names, or that a Read, Write or Edit step used, opens in a view over the window. `named.ts` finds what could be a name in links, in words set as code and in ordinary words, with or without a line (`src/main.rs:42`, `#L42`). Blocks of code are left alone. Only the server knows whether the file exists, so nothing looks like a link before it has answered. The window asks only about finished replies on or near the screen, together in one question, and again about what was missing when the agent finishes or the connection returns. Marking a name changes its colour and underline, never the size of the row. Names do not become links in a question or plan that still waits, where Enter means something else.
+
+`POST /api/threads/{id}/named` takes up to 200 names and returns those that are files. `GET /api/threads/{id}/file?name=…` returns one as JSON, pictures as base64 in it. Both need the token. Every answer is `application/json` with `nosniff`, `Content-Disposition: attachment`, `no-store` and a content policy that allows nothing, so no file can be opened as a page. A picture is told by its first bytes (PNG, JPEG, GIF, WebP), never by its name. HTML and SVG are text. Markdown goes through the same renderer and sanitizer as replies, which drops pictures. A window with an older server gets 404 and shows plain names. An older window never asks.
+
+The rules are the server's alone. FileView.svelte is only the look and can be replaced. It goes by this format:
+
+- Every file has `kind`, `path` from the thread's folder with `/`, `folder` or null, `size`, `modified` in milliseconds and `stamp`, which differs after a change.
+- `kind` is `text` (`text`, `markdown`, `shortened`, `damaged`), `picture` (`media`, `data`), `other` (for a large picture also `too_large` and `limit` in bytes), `secret` or `gone`, which has nothing more.
+- `secret=true` is the user's yes to a `secret` file. `facts=true` gives the first fields only, with `kind` `facts` or `gone`, and never opens the file.
+- A refusal is 400 with `error` in words that may change and a `code` that stays: `remote`, `outside`, `untrusted`, `not_a_file`, `unreadable`, `no_thread`, `too_many` or `malformed`. A link that leads out gives `outside` whether or not anything is there.
+- At most four files are read at once, and the others wait. Questions about names and changes never wait for them.
+
+`look.rs` decides what may be read, in this order, for each request:
+
+1. An `ssh://` thread is refused before any path is looked at. The window says in the opened step that this is not available yet.
+2. The folder is resolved, must stay inside its project if it is a separate copy, and must be trusted now.
+3. The name is checked as text. An absolute path must begin with the thread's folder. `..` is refused even if it would stay inside. On Windows so are `:` (streams), wildcards, names that end with a dot or space, device names and `\\.\` paths. The Windows rules are tested on every system.
+4. The name is followed one step at a time without letting the system follow links. A link or junction that stays inside works. One that leads out is refused before anything outside is touched, which also keeps Windows from signing in to a share a link points to.
+5. The file is opened without waiting, so a pipe cannot hold it. The open file is then asked where it really is (`/proc/self/fd`, `F_GETPATH` or `GetFinalPathNameByHandleW`) and must be in the folder and an ordinary file. Only then is it read. This closes the gap between checking and opening. A file swapped in between can be opened for a moment, but nothing in it is read. A system without such a question opens nothing.
+
+A hard link cannot be told from the file itself, so one inside the folder shows a file that also has a name elsewhere. The checks protect against names and links in a project, not against a program that already runs as the user.
+
+Files that often hold secrets (`.env`, keys, `credentials.json` and similar, see `may_be_secret`) show only name and size until the user chooses Show contents. The server holds the text back until then, also when a link gives the file another name. This is a list of names, not a search for secrets.
+
+Text is shown up to 1 MB and 50,000 lines, pictures up to 10 MB. The view says when only a part is shown. UTF-8 and UTF-16 with a byte order mark are read. In other encodings unknown letters are replaced, and the view says so. Line numbers and text are two text blocks side by side, since a row per line would be slow. There are no syntax colours. Markdown over 100,000 characters is shown as source. While the view is open it asks every other second whether the file has changed or gone, without reading it. What the user reads stays until they ask for the new version. The header says if the file changed after the agent named it.
+
+While the view is open no key reaches the thread behind it. Esc closes the view, and the rest of a held or double Esc is ignored, since Esc in the thread stops the agent. Focus returns to the name that was opened. Show in folder uses the shell's `open_folder`, which opens folders only. The button is left out for a folder that macOS or Windows could start as something else.
+
+`node tests/open-files.test.cjs` tries this in Chrome with the built window, the real server and `fake_claude`, under the installed window's content policy.
+
 ## Stopping the server
 <!-- covers: shell/src/main.rs, shell/tests/quit.rs, shell/installer.nsh -->
 

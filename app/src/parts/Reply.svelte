@@ -1,5 +1,6 @@
 <!-- The agent's text. Drawn block by block, so only the last one changes while it writes. -->
 <script lang="ts">
+  import { links } from "../lib/files.svelte";
   import { blocks, html, settled } from "../lib/markdown";
   import { openUrl } from "../lib/native";
 
@@ -29,7 +30,7 @@
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class={["reply", { writing: !done }]} onclick={click}>
+<div class={["reply", { writing: !done }]} onclick={click} {@attach ended && links(said)}>
   {#each parts as part, i (i)}
     <!-- eslint-disable-next-line svelte/no-at-html-tags -- html() has made it safe -->
     <div class="block">{@html html(ended || i < parts.length - 1 ? part : settled(part), ended || i < parts.length - 1, exact)}</div>
@@ -52,6 +53,10 @@
   /* Where a link leads, when its text says something else, and for whoever comes to it with the keyboard. */
   .reply :global(a[data-to])::after, .reply :global(a:focus-visible:not([data-to]))::after { content: " (" attr(data-to) ")"; unicode-bidi: isolate; color: var(--muted); font-size: 0.87em; }
   .reply :global(a:focus-visible:not([data-to]))::after { content: " (" attr(title) ")"; }
+  .reply :global(a:not([href], .named)) { color: inherit; text-decoration: none; }
+  .reply :global(.named) { color: var(--accent); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: rgb(119 186 255 / 40%); }
+  .reply :global(:is(a, .named):hover) { text-decoration-color: currentcolor; }
+  .reply :global(.named code) { color: inherit; }
   .reply :global(strong) { font-weight: 600; }
   .reply :global(:not(pre) > code) { padding: 1px 4px; border-radius: 4px; background: var(--surface); }
   .reply :global(pre) { position: relative; margin: 0; padding: 12px 16px; border-radius: var(--r-m); background: var(--side); font-size: max(13px, 0.86em); line-height: 1.55; overflow-x: auto; }

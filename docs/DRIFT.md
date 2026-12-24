@@ -22,6 +22,8 @@ Over SSH, Styr looks for `claude` in `~/.local/bin` first, then in the existing 
 
 The server listens on 127.0.0.1, normally on port 7979. The health check shows the version. The API and WebSocket both require the local key. Keep the key, development links containing it and full error logs private. Other processes running under your account can read your files.
 
+You can open files from a thread's own folder in the window. Styr reads a file when you open it and does not save a copy. Files that often hold passwords or keys, such as `.env`, ask once more before they are read.
+
 Styr stores history and images locally in SQLite. The window may also store drafts and messages awaiting confirmation. Keep secrets out of both places. SSH sends text and attachments to the selected machine. Check the machine and folder in the header before sending anything private.
 
 If the connection drops during your first message, Styr restores the message. Send it again unchanged, with the same folder and settings, and Styr opens the thread if it was already created. If you change anything or empty the message box, check whether the thread already exists before sending. You may need to attach the files again. In an existing thread, **Try again** uses the same message ID. If you see a storage warning, keep the window open until Styr confirms receipt.
