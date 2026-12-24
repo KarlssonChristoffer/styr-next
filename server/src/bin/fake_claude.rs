@@ -29,7 +29,8 @@ struct Fake {
     deaf: bool,
 }
 
-/// Set when the agent no longer reads what it is sent, until a file named `go` is in its folder.
+/// Set when the agent no longer reads what it is sent, until a file named `go` is in its folder. One named `die`
+/// ends it instead.
 /// The answers it reads after that are listed in a file named `answered`.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -147,6 +148,7 @@ impl Fake {
         say(json!({"type":"control_request","request_id":id,"request":request}));
         loop {
             match self.input.recv() {
+                Ok(v) if v["type"] == "fail-turn" => return Err(Interrupted),
                 Ok(v) if v["type"] == "control_response" && v["response"]["request_id"] == id => {
                     return Ok(v["response"]["response"].clone());
                 }
@@ -197,6 +199,19 @@ impl Fake {
             let me = std::env::current_exe().expect("own path");
             drop(std::process::Command::new(me).arg("--left-behind").spawn().expect("a child"));
             std::process::exit(3);
+        }
+        if said == "cancel queued" || said == "cancel partial" {
+            BUSY.store(true, Ordering::Relaxed);
+            let command = if said == "cancel partial" { "x".repeat(2_000_000) } else { "FIRST".into() };
+            say(
+                json!({"type":"control_request","request_id":"shared","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":command}}}),
+            );
+            while !std::path::Path::new("cancel").exists() {
+                self.wait(10)?;
+            }
+            say(json!({"type":"control_cancel_request","request_id":"shared"}));
+            let second = self.ask_with_id("shared", "Bash", json!({"command":"SECOND"}), json!({}))?;
+            return self.text(if second["behavior"] == "allow" { "second allowed" } else { "second denied" });
         }
         if has("busy") {
             BUSY.store(true, Ordering::Relaxed);
@@ -330,8 +345,19 @@ fn main() {
                 return;
             }
             let since = std::time::Instant::now();
+            let mut failed = false;
             while BUSY.load(Ordering::Relaxed) && !std::path::Path::new("go").exists() {
+                // Fail the turn without reading the answer or cancelling its request.
+                if !failed && std::path::Path::new("fail-turn").exists() {
+                    failed = true;
+                    if tx.send(json!({"type":"fail-turn"})).is_err() {
+                        return;
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(20));
+                if std::path::Path::new("die").exists() {
+                    std::process::exit(3);
+                }
                 if since.elapsed() > Duration::from_secs(60) {
                     // The test that wanted this is gone.
                     std::process::exit(0);

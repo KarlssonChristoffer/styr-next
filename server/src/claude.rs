@@ -94,6 +94,13 @@ impl Proc {
         (answer, receipt)
     }
 
+    /// An engine that never reads: what is sent to it stays in line until the other half is dropped, as when it has ended.
+    #[cfg(test)]
+    pub(crate) fn never_reads() -> (Self, impl Send) {
+        let (input, line) = mpsc::unbounded_channel();
+        (Self { pid: None, input }, line)
+    }
+
     /// Ends it and everything it started.
     pub fn kill(&self) {
         let Some(pid) = self.pid else { return };
