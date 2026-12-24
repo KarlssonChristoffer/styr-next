@@ -146,10 +146,13 @@ async function outbox(browser, a, other, id) {
   assert.equal(await again.locator(".row.mine .bad").count(), 1);
   await again.getByText("private B", { exact: true }).waitFor();
   await again.getByRole("button", { name: "Ta bort", exact: true }).click();
+  await again.reload();
+  await again.locator("main .composer textarea").waitFor();
+  assert.equal(await again.locator(".row.mine .bad").count(), 0);
   await again.close();
   const back = await open(a);
   await back.getByText("private A", { exact: true }).waitFor();
-  assert.equal(await back.locator(".row.mine img").getAttribute("src"), "data:image/gif;base64," + b);
+  assert.equal(await back.locator(".row.mine button img").getAttribute("src"), "data:image/gif;base64," + b);
   assert.equal(await back.getByText("unknown owner").count(), 0);
   assert.equal(await back.evaluate(uuid => localStorage.getItem("outgoing:" + uuid), uuid), legacy);
   assert.equal(attempts, 2);

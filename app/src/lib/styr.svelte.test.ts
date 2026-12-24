@@ -8,6 +8,7 @@ afterEach(() => vi.unstubAllGlobals());
 const answer = (ok: boolean, body: object = {}) => vi.fn(async () => ({ ok, status: ok ? 200 : 400, json: async () => body }));
 
 test("the first message in a thread shows at once and is sent", async () => {
+  restore("fixture");
   const fetch = answer(true);
   vi.stubGlobal("fetch", fetch);
   styr.send("a", "hej", []);
