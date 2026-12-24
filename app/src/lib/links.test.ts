@@ -11,11 +11,11 @@ test("a link that shows the address it opens needs nothing beside it", () => {
 });
 
 test("words that are no address stay calm", () => {
-  for (const text of ["the docs", "Läs mer", "PR #12", "well-known", "don't", "and/or", "التوثيق", ""]) expect(beside(text, "https://outside.example/page")).toBeNull();
+  for (const text of ["the docs", "Läs mer", "PR #12", "well-known", "don't", "and/or", "Node.js", "v1.2.3", "src/app.ts", "src/main.rs", "styr.svelte.ts", "e.g. this", "at 10:30", "التوثيق", ""]) expect(beside(text, "https://outside.example/page")).toBeNull();
 });
 
 test("a text that reads as another address tells where it leads", () => {
-  for (const text of ["https://known.example/sign-in", "known.example", "Sign in at known.example now", "known\u200b.\u200bexample", "known。example", "known․example", "app.ts"]) {
+  for (const text of ["https://known.example/sign-in", "known.example", "Sign in at known.example now", "known\u200b.\u200bexample", "known。example", "known․example", "README.md"]) {
     expect(beside(text, "https://outside.example/page"), text).toBe("outside.example");
   }
   for (const text of [

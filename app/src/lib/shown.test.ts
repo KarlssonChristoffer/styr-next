@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { bare, pieces } from "./shown";
+import { bare, pieces, split } from "./shown";
 
 const codes = (text: string, line = false) => pieces(text, line).flatMap((p) => p.code ?? []);
 const c = String.fromCodePoint;
@@ -27,13 +27,28 @@ test("a joiner or a variation outside its place does not hide behind an emoji", 
 });
 
 test("nothing is lost, and a text can carry the name of a character without being one", () => {
-  const text = "\u202ea\r\n\r\nb\u200b\u200b";
+  const text = "\u202ea\r\n\r\n\nb\u200b\u200b";
   expect(pieces(text).map((p) => p.text).join("")).toBe(text);
-  expect(codes(text)).toEqual(["U+202E", "U+000D", "U+000D", "U+200B", "U+200B"]);
+  expect(codes(text)).toEqual(["U+202E", "U+000D", "U+000D", "U+200B ×2"]);
   expect(codes("U+202E")).toEqual([]);
 });
 
 test("a name on one line tells of breaks as well", () => {
   expect(codes("a\nb\tc\r", true)).toEqual(["U+000A", "U+0009", "U+000D"]);
   expect(pieces("a\nb", true).map((p) => p.text).join("")).toBe("a\nb");
+});
+
+test("very many hidden characters are counted instead of marked one by one", () => {
+  const all = split(["a\u200b".repeat(150), "👍🏽b\u202e".repeat(150)]);
+  expect(all.flat().filter((p) => p.code)).toHaveLength(201);
+  expect(all[1].at(-2)).toEqual({ text: "", code: "100 more hidden characters, not marked" });
+  // What is not marked is gone from the text as well, and nothing else is.
+  expect(all[1].at(-1)).toEqual({ text: "👍🏽b".repeat(99) });
+  expect(codes("\u200b".repeat(60_000))).toEqual(["U+200B ×60000"]);
+});
+
+test("Windows line endings are told once, and one that differs by itself", () => {
+  expect(codes("a\r\nb\r\n")).toEqual(["Windows line endings"]);
+  expect(codes("a\r\nb\nc")).toEqual(["U+000D"]);
+  expect(codes("a\rb\r\n")).toEqual(["U+000D", "Windows line endings"]);
 });

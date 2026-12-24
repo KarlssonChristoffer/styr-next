@@ -2,7 +2,7 @@ import DOMPurify from "dompurify";
 import hljs from "highlight.js/lib/common";
 import { Marked, marked } from "marked";
 import { address, destination } from "./links";
-import { pieces } from "./shown";
+import { split } from "./shown";
 
 /** Splits a text into its paragraphs, lists and code blocks, so a growing answer only redraws its last one. With `exact` as in `html`. */
 export function blocks(text: string, exact = false): string[] {
@@ -35,9 +35,24 @@ const whole = new Marked({ renderer: { html: raw, def: raw, image: raw } });
 
 /** Safe HTML for one block. `colour` waits until the code is all there. `exact` shows every character, also those that would not show. */
 export function html(block: string, colour: boolean, exact = false): string {
+  const page = drawn(block, colour, exact);
+  if (exact) reveal(page);
+  const box = document.createElement("div");
+  box.append(page);
+  return box.innerHTML;
+}
+
+/** Whether drawing a text leaves out any of its words, such as where a link leads. The number of a list item is drawn, and so is code in a known language. */
+export function leavesOut(text: string): boolean {
+  const words = (s: string) => s.replace(/[^\p{L}\p{N}]+/gu, "");
+  const source = text.replace(/^[ \t>]*\d{1,9}[.)](?=\s)/gm, "").replace(/^([ \t>]*(?:`{3,}|~{3,}))([\w+#-]+)[ \t]*$/gm, (all, fence, lang) => (hljs.getLanguage(lang) ? fence : all));
+  return words(source) !== words(blocks(text, true).map((b) => drawn(b, false, true).textContent).join(""));
+}
+
+function drawn(block: string, colour: boolean, exact: boolean): DocumentFragment {
   const how = { async: false, gfm: true, breaks: true } as const;
-  const drawn = exact ? whole.parse(block, how) : marked.parse(block, how);
-  const page = DOMPurify.sanitize(drawn, ONLY) as unknown as DocumentFragment;
+  const raw = exact ? whole.parse(block, how) : marked.parse(block, how);
+  const page = DOMPurify.sanitize(raw, ONLY) as unknown as DocumentFragment;
   // Only the language of a code block may stay: any other class could borrow the look of Styr's own buttons.
   for (const el of page.querySelectorAll("[class]")) if (!el.matches("pre > code") || !/^language-[\w+#-]+$/.test(el.className)) el.removeAttribute("class");
   for (const code of page.querySelectorAll("pre > code")) {
@@ -52,24 +67,21 @@ export function html(block: string, colour: boolean, exact = false): string {
     // Drawn beside the text by Reply.svelte, so that it is not part of what is copied or searched.
     if (tell) link.setAttribute("data-to", tell);
   }
-  if (exact) reveal(page);
-  const box = document.createElement("div");
-  box.append(page);
-  return box.innerHTML;
+  return page;
 }
 
 function reveal(page: DocumentFragment) {
   const walk = document.createTreeWalker(page, NodeFilter.SHOW_TEXT);
   const texts: Text[] = [];
   while (walk.nextNode()) texts.push(walk.currentNode as Text);
-  for (const text of texts) {
-    const all = pieces(text.data);
-    if (!all.some((p) => p.code)) continue;
-    text.replaceWith(...all.map((p) => {
+  const all = split(texts.map((t) => t.data));
+  texts.forEach((text, i) => {
+    if (!all[i].some((p) => p.code)) return;
+    text.replaceWith(...all[i].map((p) => {
       if (!p.code) return p.text;
       const mark = document.createElement("mark");
       mark.textContent = p.code;
       return mark;
     }));
-  }
+  });
 }

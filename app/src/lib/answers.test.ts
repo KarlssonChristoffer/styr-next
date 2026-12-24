@@ -115,3 +115,15 @@ test("words that cannot be given back yet stay saved", async () => {
   expect(await after.d.settleAnswers("a", ask("denied"))).toBe(true);
   expect(after.box.text).toBe("my words\nanother window");
 });
+
+test("own words in a shared answer to questions with the same words count as arrived", async () => {
+  const input = { questions: [{ question: "same" }, { question: "same" }] };
+  for (const [second, left] of [["two", ""], ["other", "one\ntwo"]]) {
+    vi.stubGlobal("localStorage", store());
+    const { d, box } = await open();
+    d.claimAnswer("a", { request: "r", given: { "same (question 1)": "one", "same (question 2)": "two" }, own: ["same (question 1)", "same (question 2)"] });
+    const [item] = ask("answered", { same: `Question 1: one\nQuestion 2: ${second}` });
+    await d.settleAnswers("a", [{ ...item, input } as Item], true);
+    expect(box.text).toBe(left);
+  }
+});
