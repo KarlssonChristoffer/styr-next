@@ -69,6 +69,14 @@ async function probe(page, name) {
   await page.keyboard.press("ArrowUp");
   assert.match(await page.locator(".ask .marked.main").innerText(), /Neka/);
   await page.keyboard.press("Escape");
+  // Wait past the card's accidental input guard before checking the actual decision.
+  await page.waitForTimeout(450);
+  await page.locator(".ask footer button").first().focus();
+  await page.keyboard.press("ArrowUp");
+  assert.match(await page.locator(".ask .marked").innerText(), /Neka/);
+  const sent = page.waitForRequest("**/answer");
+  await page.keyboard.press("Enter");
+  assert.equal((await sent).postDataJSON().choice, "deny");
   const selection = await style(row("review"), "backgroundColor");
   await row("running").click();
   assert.equal(await style(row("running"), "backgroundColor"), selection);

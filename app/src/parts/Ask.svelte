@@ -136,6 +136,10 @@
       }
       return;
     }
+    // Enter and Space activate the focused button, so move focus with the highlight.
+    if (!q && el instanceof HTMLButtonElement && mark >= 0) {
+      el.closest(".ask")?.querySelectorAll<HTMLButtonElement>("footer button")[mark]?.focus();
+    }
     e.preventDefault();
     e.stopPropagation();
   }
@@ -187,7 +191,8 @@
     </div>
     <footer>
       {#each acts as a, i (a.name)}
-        <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1 && (typing || mark !== i), marked: mark === i }]} disabled={sending} onclick={a.run}>{a.name}{#if !typing}<kbd>{i + 1}</kbd>{/if}</button>
+        <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1 && (typing || mark !== i), marked: mark === i }]} disabled={sending}
+          onfocus={() => (mark = i)} onblur={() => (mark = -1)} onclick={a.run}>{a.name}{#if !typing}<kbd>{i + 1}</kbd>{/if}</button>
       {/each}
       {#if typing}<span class="hint">Enter skickar ditt svar i stället</span>{:else if mark >= 0}<span class="hint">Enter väljer</span>{/if}
       {#if ask.what === "permission" && covers}<p class="covers">Hela tråden betyder: {covers}</p>{/if}
