@@ -102,6 +102,34 @@ async function readAll(t, check, texts) {
 }
 const sending = text => async t => { await t.write(text); await until("Beta on its way", () => t.release, Boolean); };
 
+// The same button can survive a new decision. Exercise both orders with each key on a fresh question.
+const decisionCases = {};
+for (const before of [true, false]) for (const key of ["Enter", "Space"]) {
+  const name = `a decision arriving ${before ? "before" : "after"} Beta stays open on ${key}`;
+  decisionCases[name] = [{ first: "shared tool: +echo hi;@decide;?echo hi" }, async (t, check) => {
+    if (!before) {
+      await t.queue("Beta");
+      check("focus before the decision", await t.focus(), command);
+    }
+    fs.writeFileSync(path.join(t.cwd, "decide"), "");
+    const ask = async () => (await t.items()).find(i => i.kind === "ask");
+    await until("the decision", ask, i => i?.status === "open");
+    await t.page.getByRole("button", { name: /^Deny/ }).waitFor();
+    if (before) await t.queue("Beta");
+    await t.settle();
+    check("focus", await t.focus(), "BODY");
+    const writes = [];
+    t.page.on("request", r => {
+      if (r.method() === "POST") writes.push(new URL(r.url()).pathname.split("/").pop());
+    });
+    check("requests", await t.quiet(key), []);
+    check("other actions", writes, []);
+    check("composer", await t.box.inputValue(), "");
+    check("decision", (await ask()).status, "open");
+    for (const text of ["Alpha", "Beta"]) check(text, (await t.find(text)).status, "queued");
+  }];
+}
+
 const cases = {
   "one queued message, Enter": [{}, async (t, check) => {
     await t.page.keyboard.press("Enter");
@@ -193,17 +221,7 @@ const cases = {
     check("requests after Enter", await t.quiet(), []);
     check("requests", t.acts, [stop]);
   }],
-  "a new decision is neither focused nor answered": [{ first: "shared tool: +echo hi;@decide;?echo hi" }, async (t, check) => {
-    fs.writeFileSync(path.join(t.cwd, "decide"), "");
-    const ask = async () => (await t.items()).find(i => i.kind === "ask");
-    await until("the decision", ask, i => i?.status === "open");
-    await t.page.getByRole("button", { name: /^Deny/ }).waitFor();
-    await t.queue("Beta");
-    check("focus", await t.focus(), "BODY");
-    check("requests after Enter", await t.quiet(), []);
-    check("requests after Space", await t.quiet("Space"), []);
-    check("decision", (await ask()).status, "open");
-  }],
+  ...decisionCases,
   "focus moved to the composer stays there": [{}, async (t, check) => {
     await t.box.focus();
     await t.queue("Beta");
