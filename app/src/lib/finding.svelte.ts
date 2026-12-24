@@ -11,6 +11,7 @@ export interface Page {
   draw(key: Row["key"], calm?: boolean): Promise<HTMLElement | null>;
   bring(to: Range | HTMLElement, always?: boolean): void;
   still(): (back: boolean) => Promise<void>;
+  chosen(): () => void;
 }
 
 /**
@@ -197,13 +198,19 @@ export function finding(thread: () => Thread, page: () => Page, focusComposer: (
   });
 
   let before: Element | null = null;
+  /** Makes focus given back count as never gone, and not as a new choice. */
+  let asBefore: (() => void) | undefined;
   let release: ((back: boolean) => Promise<void>) | undefined;
   const box = () => field?.closest("dialog");
   async function show() {
     const listing = styr.listing;
     if (listing) styr.show(false);
     // Asked for again from somewhere else: that is where the user is now, and where focus goes back to.
-    if (!box()?.contains(document.activeElement)) before = listing ? null : document.activeElement;
+    const focused = document.activeElement;
+    if (!open || (focused !== document.body && !box()?.contains(focused))) {
+      before = listing ? null : focused;
+      asBefore = page().chosen();
+    }
     if (!open) {
       const { rows, view } = page().searched();
       const drawn = view.querySelectorAll<HTMLElement>(".row[data-key]");
@@ -234,6 +241,7 @@ export function finding(thread: () => Thread, page: () => Page, focusComposer: (
     [here, told, counting] = [undefined, "", false];
     void release?.(back);
     if (!mine) return;
+    asBefore?.();
     if (before instanceof HTMLElement && before !== document.body && before.isConnected && !before.matches(":disabled")) before.focus({ preventScroll: true });
     else if (before !== document.body) focusComposer();
   }

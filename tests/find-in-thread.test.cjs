@@ -489,7 +489,8 @@ function heard(t) {
   const all = [];
   t.page.on("request", r => {
     const what = r.method() === "PATCH" ? "change" : /\/(answer|stop|send)$/.exec(new URL(r.url()).pathname)?.[1];
-    if (what) all.push(`${what} ${r.postData()}`);
+    // That a reply was seen is not something the user did.
+    if (what && r.postData() !== '{"seen":true}') all.push(`${what} ${r.postData()}`);
   });
   return all;
 }
@@ -565,6 +566,81 @@ for (const [width, height] of [[380, 240], [640, 400], [1100, 720]]) cases[`a do
   await t.page.mouse.click(at[0] - 300, at[1]);
   assert(await again, "a later click is not held back");
 }, { width, height }];
+for (const [way, key] of [["Escape", "Enter"], ["the mouse", "Enter"], ["the mouse", "Space"], ["Ctrl+F again and Escape", "Enter"]]) cases[`Interrupt and send reached from the box still asks after a new decision: ${way}, ${key}`] = ["write", async t => {
+  const acts = heard(t);
+  const send = text => t.api(`threads/${t.id}/send`, { text, images: [], uuid: crypto.randomUUID() });
+  await send("shared tool: +echo hi;@decide;?echo hi");
+  await until("it works", async () => (await t.api("threads/" + t.id)).items.some(i => i.kind === "tool"));
+  await send("Alpha");
+  const interrupt = button(t, "Interrupt and send");
+  await interrupt.waitFor();
+  await t.box.focus();
+  await t.find("alpha");
+  await interrupt.focus();
+  if (way.startsWith("Ctrl")) { await t.page.keyboard.press("Control+f"); await sleep(100); }
+  fs.writeFileSync(path.join(t.cwd, "decide"), "");
+  await t.page.locator("main .ask").waitFor();
+  await sleep(600);
+  if (way === "the mouse") await close(t).click();
+  else await t.page.keyboard.press("Escape");
+  await sleep(600);
+  assert(await interrupt.evaluate(el => el === document.activeElement), "focus is on the button");
+  await t.page.keyboard.press(key);
+  await sleep(300);
+  assert.deepEqual(acts, []);
+  assert.equal(await t.page.getByText("Press again to interrupt and deny").count(), 1);
+}];
+for (const early of [true, false]) {
+  const when = early ? "before" : "after";
+  /** Opens the box while the history is held back, and closes it with Escape before or after it comes. */
+  const escape = async (t, id, begin) => {
+    let hold = true;
+    await t.page.route("**/api/threads/" + id, async r => { while (hold && r.request().method() === "GET") await sleep(20); await r.continue(); });
+    await begin();
+    await sleep(200);
+    await t.page.keyboard.press("Control+f");
+    await t.field.waitFor();
+    if (early) await t.page.keyboard.press("Escape");
+    hold = false;
+    await t.view.locator(".row").first().waitFor();
+    await sleep(700);
+    if (!early) await t.page.keyboard.press("Escape");
+    await sleep(400);
+  };
+  cases[`Escape ${when} the thread is read leaves an unread reply at its start`] = ["write", async t => {
+    const unread = async () => (await t.api("state")).threads.find(x => x.id === t.id).unread;
+    await t.page.locator("nav .thread").filter({ hasText: "Thread letters" }).click();
+    await t.view.getByText("ÅNGSTRÖM på ön").waitFor();
+    await t.api(`threads/${t.id}/send`, { text: "lång okapi", images: [], uuid: crypto.randomUUID() });
+    await until("an unread reply", async () => (await t.api("state")).threads.some(x => x.id === t.id && x.state === "idle" && x.unread), Boolean, 60_000);
+    await escape(t, t.id, () => t.page.reload());
+    assert(await t.view.evaluate(v => v.scrollHeight - v.scrollTop - v.clientHeight) > 500, "the end has not been shown");
+    assert(await unread());
+  }];
+  cases[`Escape ${when} the thread is read keeps the old place, and draws no more than that part`] = ["letters", async t => {
+    await t.page.addInitScript(() => { window.lines = []; window.WebSocket = class extends WebSocket { constructor(...a) { super(...a); window.lines.push(this); } }; });
+    await t.page.reload();
+    const go = name => t.page.locator("nav .thread").filter({ hasText: "Thread " + name }).click();
+    await go("big");
+    await t.view.locator(".row").first().waitFor();
+    await t.find("quagga");
+    await t.lands("quagga");
+    await close(t).click();
+    await t.settle();
+    const place = async () => (await t.view.getByText("quagga").first().boundingBox())?.y;
+    const was = await place();
+    await go("letters");
+    await t.view.getByText("ÅNGSTRÖM på ön").waitFor();
+    // A new line to the server makes the window forget the history, but not the place in it.
+    await t.page.evaluate(() => window.lines.at(-1).close());
+    await until("a new line", () => t.page.evaluate(() => window.lines.length > 1 && window.lines.at(-1).readyState === 1));
+    await sleep(500);
+    await escape(t, "big", () => go("big"));
+    assert(Math.abs(await place() - was) < 4, "the place");
+    const rows = await t.rows();
+    assert(rows < 400, `${rows} rows drawn`);
+  }];
+}
 cases["a box opened while the thread is read shows the newest, and Escape goes on following"] = ["steps", async t => {
   let hold = true;
   await t.page.route("**/api/threads/big", async r => { while (hold) await sleep(20); await r.continue(); });

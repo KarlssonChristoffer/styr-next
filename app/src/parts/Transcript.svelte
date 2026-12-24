@@ -258,6 +258,8 @@
     watch.observe(row);
     return () => watch.disconnect();
   }
+  /** Where the thread opened, or nothing at the end. For a find box that was there before the text. */
+  let landed: typeof place;
   // Opens where there is something to read: at the start of an answer nobody has seen, else where the user left it.
   $effect(() => {
     if (!inner) return;
@@ -272,13 +274,16 @@
         if (anchor) {
           restoring = anchor;
           end = false;
+          landed = place;
           return restore(anchor);
         }
         align(place.top);
       } else if (quiet) view.scrollTop = view.scrollHeight; // The find box opened before there was anything to show.
       else return;
       top = view.scrollTop;
-      end = !quiet && view.scrollHeight - view.scrollTop - view.clientHeight < 48;
+      const last = view.scrollHeight - top - view.clientHeight < 48;
+      end = last && !quiet;
+      landed = last ? undefined : reading();
     });
   });
   let focused = $state(document.hasFocus());
@@ -347,12 +352,17 @@
   /** While the find box is open nothing but the user moves the text, not even at the end. `below` says that there is more. */
   let quiet = $state(false);
   let below = $state(false);
+  /** What the focused button was chosen for. The returned function says that it still is, once focus is given back. */
+  export function chosen() {
+    const was = held;
+    return () => void (held = was);
+  }
   /** Keeps the text still until the returned function goes `back` to where the reader is now, or stays. */
   export function still() {
     scrolled();
-    // Before the thread is read, its place is the one it will open at.
-    const from = !inner ? place : end ? undefined : reading();
-    const chosen = held, part = fraction;
+    const loading = !inner;
+    const start = end ? undefined : reading();
+    const part = fraction;
     const page = view.closest("main"), down = page?.scrollTop ?? 0;
     /** The box takes its height from the top of the text. What can be read stays on its line. */
     const steady = async (change: () => void) => {
@@ -363,19 +373,21 @@
     };
     void steady(() => { quiet = true; end = false; });
     return async (back: boolean) => {
-      // The box gives focus back to the button. That is not a new choice either.
-      held = chosen;
       if (!back) {
         await steady(() => (quiet = false));
         if (view) scrolled();
         return;
       }
       quiet = false;
+      // Not read yet. It opens as if there had been no box.
+      if (!inner) return void (end = true);
+      const from = loading ? landed : start;
       if (page) void tick().then(() => (page.scrollTop = down));
       if (!from) return toEnd();
       end = false; // Jump to bottom may have been used meanwhile.
       until = from.until;
-      most = Math.max(from.most, (until ?? rows.length) - rows.findIndex((r) => r.key === from.first));
+      const first = rows.findIndex((r) => r.key === from.first);
+      most = first < 0 ? from.most : Math.max(from.most, (until ?? rows.length) - first);
       await tick();
       const row = inner?.querySelector(`.row[data-key="${from.key}"]`);
       if (row) align(view.scrollTop + row.getBoundingClientRect().top - view.getBoundingClientRect().top - from.offset);
