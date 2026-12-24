@@ -83,20 +83,14 @@ fn outside(at: &Path) -> String {
 }
 
 /// The copy an earlier start left, or None when it never came to that and one can be made. An error means that neither is
-/// certain. Only looks, and never changes anything. `identity` is which project the thread was made in, when that is known.
-pub async fn left(project: &str, name: &str, copying: Option<Copying>, identity: Option<&str>) -> Result<Option<PathBuf>> {
+/// certain. Only looks, and never changes anything. `identity` is which project the thread was made in, as saved before the first start.
+pub async fn left(project: &str, name: &str, copying: Option<Copying>, identity: &str) -> Result<Option<PathBuf>> {
     let copies = Path::new(project).join(".claude").join("worktrees");
     let place = copies.join(name);
     is_own(project, name, identity)?;
     let found = match copying {
         Some(Copying::Started(pid)) => match ended(pid).await {
-            Ok(()) => match look(project, &place, name, true).await {
-                // It may be in the project that was here then.
-                Ok(None) if identity.is_none() => Err(anyhow::anyhow!(
-                    "There is no separate copy here, and Styr cannot be sure that this is still the project this thread was started in."
-                )),
-                found => found,
-            },
+            Ok(()) => look(project, &place, name, true).await,
             Err(why) => Err(why),
         },
         Some(Copying::Planned) => look(project, &place, name, false).await,
@@ -116,9 +110,9 @@ pub async fn left(project: &str, name: &str, copying: Option<Copying>, identity:
 }
 
 /// Another project at the same path says nothing about what was started, not even when it is a copy with everything in it.
-fn is_own(project: &str, name: &str, identity: Option<&str>) -> Result<()> {
+fn is_own(project: &str, name: &str, identity: &str) -> Result<()> {
     ensure!(
-        identity.is_none_or(|own| crate::identity::of(project).as_deref() == Some(own)),
+        crate::identity::of(project).as_deref() == Some(identity),
         "Nothing was started or removed. This is not the project this thread was started in: {project}. That one was moved or \
          replaced, and earlier work may be in its .claude/worktrees/{name}. Put it back and send again, or use a new thread."
     );

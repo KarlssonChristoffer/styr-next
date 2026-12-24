@@ -79,6 +79,14 @@ pub struct Live {
 }
 
 impl Live {
+    /// A failed spawn also leaves a planned copy. Never adopt the project now at that path.
+    fn copy_project(&self) -> Result<&str> {
+        self.thread.project.as_deref().context(
+            "Nothing was sent. Styr cannot be sure this is the original project. Check the folder and any earlier work in \
+             .claude/worktrees, then start a new thread.",
+        )
+    }
+
     /// Resolve a window decision only among this thread's open requests, under the thread lock.
     fn decision(&self, decision: &str) -> Option<(String, i64)> {
         self.asks.iter().find_map(|(engine_id, &id)| {
@@ -641,7 +649,7 @@ impl Threads {
             return Ok(None);
         }
         let name = copy::name(&live.thread.id);
-        if let Some(found) = copy::left(&live.thread.cwd, &name, live.thread.copying, live.thread.project.as_deref()).await? {
+        if let Some(found) = copy::left(&live.thread.cwd, &name, live.thread.copying, live.copy_project()?).await? {
             // From disk, since their locks may be held. One that is put away has no agent.
             let others = self.store.threads()?;
             if others.iter().any(|t| t.id != live.thread.id && !t.archived && copy::inside(&t.cwd, &found)) {
@@ -659,10 +667,6 @@ impl Threads {
             self.add(live, Body::Note { text: text.into() });
             self.changed(live);
             return Ok(None);
-        }
-        // From an older version, but never started. From here on it is this project.
-        if live.thread.project.is_none() {
-            live.thread.project = identity::of(&live.thread.cwd);
         }
         // On disk before anything runs, so a copy never exists that nobody knows was asked for.
         let before = live.thread.copying.replace(Copying::Starting);
@@ -767,6 +771,10 @@ impl Threads {
         let mut live = live.lock().await;
         self.still_open()?;
         let (item, body) = self.unread(id, uuid)?;
+        if live.thread.copy {
+            // Reject before replacing the original message and its receipt.
+            live.copy_project()?;
+        }
         let Body::User { text, images, .. } = body else { bail!("Message not found.") };
         let mut pictures = vec![];
         for &image in &images {
