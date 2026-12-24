@@ -207,6 +207,29 @@ const cases = {
     await sleep(500);
     assert.deepEqual([t.thread().archived, t.decisions()[1].status], [false, "open"], "one key press stopped the agent and archived the thread");
   },
+  "a held Ctrl+E or Enter on Archive only asks": async t => {
+    const { keyboard } = t.page;
+    const hold = async key => { for (let i = 0; i < 4; i++) await keyboard.down(key); await keyboard.up(key); };
+    for (const [n, act] of [
+      async () => { await keyboard.down("Control"); await hold("e"); await keyboard.up("Control"); },
+      async () => { await t.page.getByRole("button", { name: /^Archive/ }).focus(); await hold("Enter"); },
+    ].entries()) {
+      await asks(t, "lov " + n);
+      await act();
+      await t.page.getByRole("button", { name: /Archive anyway/ }).waitFor();
+      await sleep(300);
+      assert.deepEqual([t.thread().archived, t.decisions()[n].status], [false, "open"]);
+      await t.page.getByRole("button", { name: /^Allow once/ }).click();
+      await until("the turn ends", () => t.thread().state === "idle");
+    }
+  },
+  "Ctrl+E twice archives": async t => {
+    await asks(t, "lov");
+    await t.page.keyboard.press("Control+e");
+    await t.page.getByRole("button", { name: /Archive anyway/ }).waitFor();
+    await t.page.keyboard.press("Control+e");
+    await until("the thread is archived", () => t.thread().archived);
+  },
 };
 
 async function run(browser, name) {

@@ -26,6 +26,12 @@
   /** Asks once before putting away something that is not done. */
   let sure = $state(false);
   const loose = $derived(ask ? "The question will go unanswered." : thread.unsent ? "Check messages that need review before archiving." : "");
+  // The yes was about what was open then. Anything else has to be asked about again.
+  const about = $derived(loose && [...asks.map((a) => a.id), thread.unsent ?? 0].join());
+  $effect.pre(() => {
+    void about;
+    sure = false;
+  });
   const working = $derived(thread.state === "working" || (thread.state === "needs_you" && !ask));
   const placeholder = $derived(
     ask ? (ask.what === "question" ? "Or write your own answer" : ask.what === "plan" ? "Suggest a change" : "Give other instructions") : working ? "Guide the agent" : "Message the agent",
@@ -75,7 +81,7 @@
     if (!page && !(edge && e.ctrlKey)) return;
     e.preventDefault();
     transcript.scroll(page ?? 0, edge ?? 0);
-  }} onkeydown={(e) => e.ctrlKey && e.key === "e" ? (e.preventDefault(), finish()) : e.key === "Escape" && !e.defaultPrevented && (readyToSend || thread.state === "working") && thread.state !== "idle" && thread.state !== "failed" && styr.stop(thread.id)} />
+  }} onkeydown={(e) => e.ctrlKey && e.key === "e" ? (e.preventDefault(), e.repeat || finish()) : e.key === "Escape" && !e.defaultPrevented && (readyToSend || thread.state === "working") && thread.state !== "idle" && thread.state !== "failed" && styr.stop(thread.id)} />
 
 <header>
   <div class="names">
@@ -91,7 +97,7 @@
   {#if thread.archived}
     <button class="btn quiet" onclick={() => styr.change(thread.id, { archived: false })}>Archived<span class="back">Restore</span></button>
   {:else if thread.state !== "working"}
-    <button class="btn quiet" disabled={!readyToSend} onclick={finish} onblur={() => (sure = false)} title="Archive thread (Ctrl+E). Find it under Archived.">{#if sure && loose}<span class="loose">{loose}</span>Archive anyway{:else}Archive{/if}</button>
+    <button class="btn quiet" disabled={!readyToSend} onclick={finish} onkeydown={(e) => e.repeat && e.key === "Enter" && e.preventDefault()} onblur={() => (sure = false)} title="Archive thread (Ctrl+E). Find it under Archived.">{#if sure && loose}<span class="loose">{loose}</span>Archive anyway{:else}Archive{/if}</button>
   {/if}
 </header>
 
