@@ -40,6 +40,12 @@ const MODELS: [(&str, Download); 3] = [
         },
     ),
 ];
+/// Tells speech from other sounds (Silero, run by whisper.cpp). Without it the model makes words of a cough or a knock.
+const DETECTOR: Download = Download {
+    url: "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v5.1.2.bin",
+    size: 885_098,
+    sum: "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf",
+};
 /// whisper.cpp 1.9.2 for this kind of computer. None where its makers have no program ready to run.
 const PROGRAM: Option<Program> = if cfg!(all(windows, target_arch = "x86_64")) {
     Some(Program {
@@ -104,8 +110,8 @@ struct Program {
     sum: &'static str,
 }
 
-/// How a file looked when its sum was right. A big one is not read through again before every phrase.
-type Seen = Option<(u64, SystemTime)>;
+/// How the detector and the model looked when their sums were right. A big file is not read through again before every phrase.
+type Seen = Option<[(u64, SystemTime); 2]>;
 
 #[derive(Default)]
 struct Now {
@@ -120,6 +126,7 @@ pub struct Dictation {
     program: Option<Program>,
     name: &'static str,
     model: Download,
+    detector: Download,
     /// The system's own programs for fetching and unpacking.
     curl: PathBuf,
     tar: PathBuf,
@@ -145,6 +152,7 @@ impl Dictation {
             program: PROGRAM,
             name,
             model,
+            detector: DETECTOR,
             curl: system("curl"),
             tar: system("tar"),
             files: Default::default(),
@@ -161,6 +169,13 @@ impl Dictation {
     fn model_file(&self) -> PathBuf {
         self.dir.join(format!("{}.bin", self.name))
     }
+    fn detector_file(&self) -> PathBuf {
+        self.dir.join("detector.bin")
+    }
+    /// What is fetched besides the program, in this order.
+    fn models(&self) -> [(PathBuf, Download); 2] {
+        [(self.detector_file(), self.detector), (self.model_file(), self.model)]
+    }
     fn program_dir(&self) -> PathBuf {
         self.dir.join("program")
     }
@@ -173,14 +188,15 @@ impl Dictation {
         let mut said = json!({
             "state": "fetching",
             "model": self.name,
-            "size": program.archive.size + self.model.size,
+            "size": program.archive.size + self.detector.size + self.model.size,
             "from": [host(program.archive.url), host(self.model.url)],
         });
         if self.fetching() {
             let size = |file: &str| std::fs::metadata(self.dir.join(file)).map_or(0, |m| m.len());
+            let done: u64 = self.models().iter().filter(|(file, _)| file.exists()).map(|(_, what)| what.size).sum();
             // The program comes first, and its archive is gone once it is unpacked.
             let first = if self.program_dir().exists() { program.archive.size } else { size("program.part") };
-            said["got"] = json!(first + size("model.part"));
+            said["got"] = json!(first + done + size("model.part"));
             return said;
         }
         let ready = self.ready(&mut *self.files.lock().await).await;
@@ -196,14 +212,23 @@ impl Dictation {
     async fn ready(self: &Arc<Self>, seen: &mut Seen) -> Result<bool> {
         let (it, before) = (self.clone(), *seen);
         *seen = tokio::task::spawn_blocking(move || {
-            let (Some(program), Ok(model)) = (it.program, std::fs::metadata(it.model_file())) else { return Ok(None) };
-            if !it.program_dir().exists() {
+            let Some(program) = it.program else { return Ok(None) };
+            let models = it.models();
+            if !it.program_dir().exists() || models.iter().any(|(file, _)| !file.exists()) {
                 return Ok(None);
             }
             const CHANGED: &str = "The files for dictation have changed, so Styr will not run them. Download them again.";
             ensure!(folder_sum(&it.program_dir()).is_ok_and(|s| s == program.sum), CHANGED);
-            let looks = Some((model.len(), model.modified()?));
-            ensure!(looks == before || file_sum(&it.model_file())? == it.model.sum, CHANGED);
+            let look = |file: &Path| -> Result<_> {
+                let is = std::fs::metadata(file)?;
+                Ok((is.len(), is.modified()?))
+            };
+            let looks = Some([look(&models[0].0)?, look(&models[1].0)?]);
+            if looks != before {
+                for (file, what) in &models {
+                    ensure!(file_sum(file)? == what.sum, CHANGED);
+                }
+            }
             Ok(looks)
         })
         .await??;
@@ -276,12 +301,13 @@ impl Dictation {
             }
             std::fs::rename(&inside, &home)?;
         }
-        let model = self.model_file();
-        let (file, sum) = (model.clone(), self.model.sum);
-        if !tokio::task::spawn_blocking(move || file_sum(&file).is_ok_and(|s| s == sum)).await? {
-            let part = self.dir.join("model.part");
-            self.fetch(self.model, &part).await?;
-            std::fs::rename(part, model)?;
+        for (model, what) in self.models() {
+            let file = model.clone();
+            if !tokio::task::spawn_blocking(move || file_sum(&file).is_ok_and(|s| s == what.sum)).await? {
+                let part = self.dir.join("model.part");
+                self.fetch(what, &part).await?;
+                std::fs::rename(part, model)?;
+            }
         }
         Ok(())
     }
@@ -330,7 +356,12 @@ impl Dictation {
         // Half of the computer, so that the agents have the rest.
         let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 8));
         let mut cmd = whisper(&program, &dir);
+        // The detector takes four threads whatever `-t` says, and threads that wait by spinning make a phrase take minutes when
+        // the agents keep the processor busy.
+        cmd.env("OMP_WAIT_POLICY", "passive").env("OMP_THREAD_LIMIT", threads.to_string());
         cmd.arg("-m").arg(self.model_file());
+        // Short words count as speech too, and keep a little on each side.
+        cmd.arg("--vad").arg("-vm").arg(self.detector_file()).args(["-vspd", "100", "-vp", "100"]);
         cmd.args(["-l", LANGUAGE, "-nt", "-np", "-sns", "-bs", "5", "-t", &threads.to_string(), "-ac", &window(sound.len()).to_string()]);
         // With a name of its own the words come through the pipe. Without one the program takes "-" for a file name.
         cmd.args(["-of", "words", "-f", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -347,7 +378,9 @@ impl Dictation {
         };
         let done = tokio::time::timeout(PATIENCE, work).await.context("The dictation program took too long.")??;
         ensure!(done.status.success(), "The dictation program stopped working.");
-        Ok(String::from_utf8_lossy(&done.stdout).split_whitespace().collect::<Vec<_>>().join(" "))
+        let words = String::from_utf8_lossy(&done.stdout).split_whitespace().collect::<Vec<_>>().join(" ");
+        // For a sound without speech the model often writes only dots.
+        Ok(if words.contains(char::is_alphanumeric) { words } else { String::new() })
     }
 }
 

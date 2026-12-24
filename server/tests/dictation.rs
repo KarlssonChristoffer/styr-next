@@ -105,7 +105,10 @@ async fn sound_becomes_words_and_is_not_written_down() {
     assert_eq!(s.read("heard"), (sound.len() + 44).to_string());
     let args = s.read("args");
     assert!(args.contains("-l sv") && args.ends_with("-of words -f -"), "{args}");
-    assert!(!s.read("env").contains("GGML_BACKEND_PATH"));
+    assert!(args.contains("--vad -vm ") && args.contains("detector.bin"), "{args}");
+    let env = s.read("env");
+    assert!(!env.contains("GGML_BACKEND_PATH"));
+    assert!(env.contains("OMP_WAIT_POLICY=passive") && env.contains("OMP_THREAD_LIMIT="), "{env}");
     for f in files(s.dir.path()) {
         let bytes = std::fs::read(&f).unwrap();
         for never in [&b"NEVERONDISK!"[..], "Hej på dig".as_bytes()] {
@@ -185,7 +188,7 @@ async fn nothing_is_there_before_the_user_asks() {
 /// The real program and model, from the internet. Give the folder with sound as `SPEECH`: WAV files with 16 kHz mono speech.
 /// `SPEECH=… cargo test --release -p styrd --test dictation -- --ignored --nocapture`
 #[tokio::test]
-#[ignore = "downloads 184 MB"]
+#[ignore = "downloads 186 MB"]
 async fn real_download_and_speech() {
     let s = Server::start(false).await;
     assert_eq!(s.http.post(format!("{}dictation/install", s.base)).bearer_auth(&s.token).send().await.unwrap().status(), 200);
@@ -209,6 +212,18 @@ async fn real_download_and_speech() {
         let r: Value = s.say(sound).send().await.unwrap().json().await.unwrap();
         println!("{seconds:.1} s of speech took {:?}: {r}", began.elapsed());
         assert!(r["words"].as_str().is_some_and(|w| !w.is_empty()));
+    }
+    // Without the detector the model writes "Tack." for each of these.
+    let sounds: [(&str, fn(usize) -> f32); 3] = [
+        ("silence", |_| 0.0),
+        ("hum", |i| 900.0 * (i as f32 * 0.04).sin()),
+        ("clicks", |i| 9000.0 * (-((i % 4800) as f32) / 120.0).exp() * (i as f32 * 1.7).sin()),
+    ];
+    for (name, sound) in sounds {
+        let sound = (0..32_000).flat_map(|i| (sound(i) as i16).to_le_bytes()).collect();
+        let r: Value = s.say(sound).send().await.unwrap().json().await.unwrap();
+        println!("{name}: {r}");
+        assert_eq!(r["words"], "", "{name}");
     }
     assert_eq!(s.http.post(format!("{}dictation/remove", s.base)).bearer_auth(&s.token).send().await.unwrap().status(), 200);
     assert!(!s.file("home/dictation").exists());

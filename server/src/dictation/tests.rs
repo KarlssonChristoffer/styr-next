@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn every_download_is_exact_and_over_https() {
     let programs = PROGRAM.map(|p| p.archive);
-    for d in MODELS.iter().map(|(_, d)| *d).chain(programs) {
+    for d in MODELS.iter().map(|(_, d)| *d).chain([DETECTOR]).chain(programs) {
         assert!(
             d.url.starts_with("https://huggingface.co/")
                 || d.url.starts_with("https://github.com/ggml-org/whisper.cpp/releases/download/v")
@@ -92,6 +92,7 @@ cat > /dev/null; printf '\n  Byt namn\n på knappen \n'"#;
         let archive = site.join("program");
         assert!(Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&site).arg("bin").status().unwrap().success());
         std::fs::write(site.join("model"), "a model").unwrap();
+        std::fs::write(site.join("detector"), "a detector").unwrap();
         let curl = dir.path().join("curl");
         // Writes where it is told, as curl does, and notes what it was asked for.
         let log = dir.path().join("asked").display().to_string();
@@ -118,6 +119,7 @@ exit 0"#,
             program: Some(Program { archive: download("program"), inside: "bin", sum: String::leak(kept) }),
             name: "small",
             model: download("model"),
+            detector: download("detector"),
             curl,
             tar: "tar".into(),
             files: Default::default(),
@@ -138,12 +140,12 @@ exit 0"#,
         assert!(w.it.hear(sound()).await.is_err());
         assert!(!w.dir.path().join("asked").exists());
         assert_eq!(w.fetched().await["state"], "ready");
-        assert_eq!(w.kept(), ["program", "small.bin"]);
+        assert_eq!(w.kept(), ["detector.bin", "program", "small.bin"]);
         assert!(!w.it.program_dir().join("whisper-server").exists());
         assert_eq!(w.it.hear(sound()).await.unwrap(), "Byt namn på knappen");
         // What is already there and right is not fetched again.
         assert_eq!(w.fetched().await["state"], "ready");
-        assert_eq!(std::fs::read_to_string(w.dir.path().join("asked")).unwrap().lines().count(), 2);
+        assert_eq!(std::fs::read_to_string(w.dir.path().join("asked")).unwrap().lines().count(), 3);
         w.it.remove().await.unwrap();
         assert!(!w.it.dir.exists());
         assert_eq!(w.it.state().await["state"], "absent");
@@ -151,7 +153,7 @@ exit 0"#,
 
     #[tokio::test]
     async fn a_file_that_is_not_the_right_one_is_thrown_away() {
-        for file in ["program", "model"] {
+        for file in ["program", "detector", "model"] {
             let w = world(HEARS);
             // As long as the right one.
             let right = std::fs::read(w.site(file)).unwrap();
@@ -161,7 +163,7 @@ exit 0"#,
             let state = w.fetched().await;
             assert_eq!(state["state"], "absent", "{file}");
             assert!(state["error"].as_str().unwrap().contains("not the one Styr expects"), "{state}");
-            assert!(!w.kept().iter().any(|f| f != "program"), "{file}: {:?}", w.kept());
+            assert!(!w.kept().iter().any(|f| f != "program" && (file == "detector" || f != "detector.bin")), "{file}: {:?}", w.kept());
             assert!(w.it.hear(sound()).await.is_err());
             std::fs::write(w.site(file), right).unwrap();
             assert_eq!(w.fetched().await["state"], "ready", "{file} can be tried again");
@@ -180,7 +182,7 @@ exit 0"#,
         std::fs::write(w.it.dir.join("model.part"), "half").unwrap();
         std::fs::create_dir(w.it.dir.join("unpack")).unwrap();
         assert_eq!(w.fetched().await["state"], "ready");
-        assert_eq!(w.kept(), ["program", "small.bin"]);
+        assert_eq!(w.kept(), ["detector.bin", "program", "small.bin"]);
     }
 
     #[tokio::test]
@@ -201,11 +203,12 @@ exit 0"#,
     #[tokio::test]
     async fn a_changed_or_added_file_is_never_run() {
         type Change = fn(&Dictation);
-        let changes: [Change; 4] = [
+        let changes: [Change; 5] = [
             |d| std::fs::write(d.program_dir().join("libggml.so"), "Library").unwrap(),
             |d| std::fs::write(d.program_dir().join("libggml-cpu-new.so"), "").unwrap(),
             |d| script(&d.program_dir().join(NAME), "echo changed"),
             |d| std::fs::write(d.model_file(), "another").unwrap(),
+            |d| std::fs::write(d.detector_file(), "another").unwrap(),
         ];
         for change in changes {
             let w = world(HEARS);
@@ -227,6 +230,16 @@ exit 0"#,
         assert!(state["error"].as_str().unwrap().contains("cannot start"), "{state}");
         assert!(w.kept().is_empty());
         assert_eq!(std::fs::read_to_string(w.dir.path().join("asked")).unwrap().lines().count(), 1);
+    }
+
+    /// What the model writes for a sound without speech is often only dots.
+    #[tokio::test]
+    async fn signs_without_a_word_are_not_words() {
+        for (says, words) in [("..", ""), (" . \n ...", ""), ("35 mm.", "35 mm."), ("Å!", "Å!")] {
+            let w = world(&format!("case \"$*\" in *--version*) exit 0;; esac\ncat > /dev/null; printf '{says}'"));
+            w.fetched().await;
+            assert_eq!(w.it.hear(sound()).await.unwrap(), words, "{says}");
+        }
     }
 
     #[tokio::test]

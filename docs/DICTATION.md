@@ -3,16 +3,16 @@
 <!-- covers: app/src/lib/speech.ts, app/src/lib/speechSource.ts, app/src/lib/dictation.svelte.ts, app/src/lib/spoken.ts, app/src/lib/dictate.svelte.ts, app/src/parts/MicrophoneSign.svelte, app/src/parts/Microphone.svelte, app/src/lib/localSpeech.svelte.ts, app/src/lib/phrases.ts, app/src/parts/DictationSetup.svelte, server/src/dictation.rs, server/src/dictation/tests.rs, server/src/sha256.rs, server/tests/dictation.rs, tests/dictation.test.cjs, tests/pretend-speech.ts -->
 
 You can speak in the message box. The words come from a program on your own computer, whisper.cpp with the National Library of
-Sweden's small model. It is tried on Linux with public Swedish speech. It has not been tried on Windows yet, see [below](#only-a-windows-pc-can-show).
+Sweden's small model. A second, tiny model, Silero, tells speech from other sounds. It is tried on Linux with public Swedish speech. It has not been tried on Windows yet, see [below](#only-a-windows-pc-can-show).
 
 ## The choice
 
-You chose **Local** on 24 December 2026. That is a yes to downloading the program and the model once, to Styr running that program,
+You chose **Local** on 24 December 2026, and later the same day the speech detector. That is a yes to downloading the program and the two models once, to Styr running that program,
 and to the microphone. It is not a yes to any other program, to a cost, or to installing anything without you.
 
 ## Get it, use it, remove it
 
-1. Open the page for a new thread. Under the message box is a button: "Download dictation, 183 MB from github.com and huggingface.co".
+1. Open the page for a new thread. Under the message box is a button: "Download dictation, 184 MB from github.com and huggingface.co".
    Nothing is downloaded before you press it, and you can cancel.
 2. When it is done, a microphone button shows in every message box. Press Ctrl+D, or hold it, and speak. Your words come phrase by
    phrase, a few seconds after each pause. Change them as you like. Nothing is sent before you press Enter yourself.
@@ -29,9 +29,9 @@ Read on 24 December 2026, before the choice. The figures are other people's. Wha
 | Swedish mixed with English | Swedish is supported [1]. You choose one language at a time, through the keyboard language [1]. How well it takes English words inside Swedish is not stated | One language is set per recording [2]. Mixing is not stated | Only languages the computer reports as installed [3] | KBLab reports 7.3 % word errors for its small model on one Swedish test, against 20.6 % for OpenAI's model of the same size [4]. That is the full model. The compressed one that Styr downloads has no published figure. The old program noted that English words come out as spoken, but there is no figure for mixed speech |
 | What leaves the computer | The sound, to Microsoft [1][5]. Microsoft says it is not stored without your permission [5] | The sound, to Microsoft's servers [6] | The sound, for free dictation [7] | Nothing after the download |
 | Cost | None | None | None | None |
-| Installer | Unchanged | Unchanged | Styr would need another kind of package, see below | Unchanged. 8 MB program and 175 MB model on first use [8]. The medium model is 539 MB and the large 1081 MB |
+| Installer | Unchanged | Unchanged | Styr would need another kind of package, see below | Unchanged. 8 MB program and 175 MB model on first use [8], and 0.9 MB for the speech detector. The medium model is 539 MB and the large 1081 MB |
 | Speed | Follows the internet connection. Not measured | Follows the internet connection. Not measured | Follows the internet connection. Not measured | Seconds per phrase without a graphics card. Two reports for OpenAI's small model measure different things and cannot be compared: 1.4 to 4.8 s for one step only, the encoder, in 2022 [9], and 3.5 to 15.3 s for a whole 11 s recording on a fast laptop, with starting the program and loading the model. That laptop took 1.1 s with its Nvidia card [10] |
-| Licence | Part of Windows | Part of WebView2 | Part of Windows | MIT for the program [11], Apache 2.0 for the model [4] |
+| Licence | Part of Windows | Part of WebView2 | Part of Windows | MIT for the program [11] and the speech detector [13], Apache 2.0 for the model [4] |
 | Mac and Linux | No. Both have to rely on their own system's dictation | No. It is a different web engine there | No | The program runs on both [11]. Microphone access in Styr's window has to be tried on each |
 | Risk of breaking | Low for the text itself. Microsoft can change the commands at any time | High. A developer reports that it stopped working in WebView2 153. Microsoft could not repeat the fault, and the report is still open [6] | High. Microsoft lists it as needing a packaged app [12] | Low. The version is pinned and does not update itself. Styr has to look after a program and a download |
 
@@ -66,8 +66,8 @@ The words are ordinary text. They are saved in the draft as if you had typed the
   SHA-256 are in `server/src/dictation.rs`. The publishers show these sums themselves: GitHub on the release page and Hugging Face on
   each file's page. One more sum is Styr's own, over the unpacked files, worked out from the archive with the published sum.
 - A file that is cut short, broken or changed is removed and never run. The program's files are checked before every phrase, since
-  whisper.cpp loads any library with the right name from its folder. The model is read through once for each time the server starts,
-  and again if its size or date changes.
+  whisper.cpp loads any library with the right name from its folder. The models are read through once for each time the server starts,
+  and again if a size or date changes.
 - The program is started directly, without a shell, with arguments that are fixed apart from the number of threads and the phrase's
   length. It gets no settings from your environment, opens no port and uses half of the processor's threads, on Windows at low priority.
 - One program runs for each phrase, and one at a time. It is ended when you press Esc, when the window closes and when the server
@@ -76,6 +76,18 @@ The words are ordinary text. They are saved in the draft as if you had typed the
 
 There is a program ready to run for Windows and Linux on ordinary 64-bit Intel and AMD processors. whisper.cpp has none for the
 Mac, so no button shows there.
+
+## Sounds that are not speech
+
+The model writes words for almost any sound. Silence, a key press and a hum all came out as "Tack.". Three things stop that:
+
+- A sound that is over within a tenth of a second is not sent to the program.
+- The speech detector looks at the phrase before the model does. Of 24 public recordings of typing, mouse clicks, knocks and breathing
+  three still became a word, all of them "Ja" or "Tack". 18 recordings of a short English word all came through.
+- An answer without a letter or a digit counts as nothing.
+
+So a stray "Tack." can still land in the message box, though seldom. Nothing is sent by it. A whisper or a word far from the microphone
+may be taken for noise. That has not been measured.
 
 ## Speed
 
@@ -88,14 +100,21 @@ The sound is from the public FLEURS test. The times include starting the program
 | 11.7 s | 8.3 s |
 | 17.8 s | 8.7 s |
 
-These are single runs, and three clips say nothing certain about how many words are wrong. The longer two came out readable, with
+These are single runs without the speech detector, which adds a few tenths of a second when the computer is idle. With it, eight
+clips of 6 to 14 s took 5 to 10 s, and 11 of their 167 words were wrong.
+
+When agents keep every processor thread busy, a phrase of 6 s took 9 s. The detector takes four threads whatever it is told, so the
+program's threads are made to sleep while they wait. Without that the same phrase had not come after 22 s. This was measured on Linux
+only, and Windows has another library for it.
+
+Three clips say nothing certain about how many words are wrong. The longer two came out readable, with
 two unusual names misheard. Your computer is probably faster, but that has to be measured there. No graphics card is used.
 
 ### Compare the models in ten minutes
 
 Nobody has published how well any model takes Swedish mixed with English. The choice is one line, `MODEL` in `server/src/dictation.rs`,
 and it can be tried without building anything. Each model gets a Styr of its own, apart from your real one. The downloads are
-183, 547 and 582 MB, so start them before the ten minutes.
+184, 548 and 583 MB, so start them before the ten minutes.
 
 Run this in PowerShell, with the path to your `Styr.exe` in the first line:
 
@@ -179,6 +198,8 @@ The Windows code compiles and its files and sums were checked, but none of it ha
 - That Windows' own `curl` and `tar` fetch and unpack the files, and that the virus protection lets the program run.
 - Windows' question about the microphone in Styr's window, what happens when you say no, and whether it asks again every time.
 - Pulling out the microphone while speaking, and that its symbol in the taskbar goes away at once on every way of stopping.
+- **How long a phrase takes while agents work.** Let one compile something and dictate. If the words take much longer than on an idle
+  computer, the setting that makes waiting threads sleep does not work there.
 - That no black window blinks for each phrase, that the program ends when the window closes and when Styr stops, and that nothing else slows down.
 - How your microphone and room suit the way pauses are found. If words are missing or sentences are cut, that is the first thing to look at.
 - The time from the end of a phrase to its words, and which model is best.
@@ -197,5 +218,6 @@ The Windows code compiles and its files and sums were checked, but none of it ha
 10. [StarWhisper's measurements](https://starwhisper.ai/whisper-benchmark.html). From a company that sells a dictation program, on an i9-13980HX with an RTX 4090. The range covers several programs and settings
 11. [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
 12. [Microsoft: Windows functions in desktop programs](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/desktop-to-uwp-supported-api)
+13. [Silero VAD for whisper.cpp](https://huggingface.co/ggml-org/whisper-vad)
 
 The old program: [voice.ts](https://github.com/KarlssonChristoffer/styr/blob/main/app/src/lib/voice.ts), [voice.rs](https://github.com/KarlssonChristoffer/styr/blob/main/crates/hub-core/src/voice.rs) and [voice_config.rs](https://github.com/KarlssonChristoffer/styr/blob/main/crates/hub-core/src/voice_config.rs).

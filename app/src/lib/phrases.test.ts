@@ -60,7 +60,46 @@ test("the piece can be used again by the microphone, and loud sound does not wra
   const p = new Phrases();
   const piece = tone(2);
   p.add(piece);
+  p.add(piece);
   piece.fill(0);
   const out = p.end()!;
   expect([Math.min(...out), Math.max(...out)]).toEqual([-32767, 32767]);
+});
+
+test("one key press is not speech, and a short word is", () => {
+  const p = new Phrases();
+  feed(p, 0.001, 1);
+  expect([...feed(p, 0.1, 0.064), ...feed(p, 0.001, 2)]).toEqual([]);
+  feed(p, 0.1, 0.064);
+  expect(p.end(), "the key that turns the microphone off").toBeUndefined();
+  feed(p, 0.001, 1);
+  expect([...feed(p, 0.1, 0.2), ...feed(p, 0.001, 2)]).toHaveLength(1);
+});
+
+/** Samples louder than the room. */
+const spoken = (phrase: Int16Array | undefined) => phrase?.filter((x) => Math.abs(x) > 3000).length ?? 0;
+
+test("a cut in long speech loses nothing when the speaker is just pausing", () => {
+  const p = new Phrases();
+  feed(p, 0.001, 1);
+  const pieces = Math.round((24 * RATE) / PIECE);
+  let heard = 0;
+  for (let i = 0; i < pieces; i++) heard += spoken(p.add(tone(0.1)));
+  // The quietest piece comes first in the pause, so the cut falls right after the speech.
+  for (const level of [0.0005, ...Array(40).fill(0.001)]) {
+    const phrase = p.add(tone(level));
+    heard += spoken(phrase);
+    if (phrase) expect(spoken(phrase), "silence is not a phrase").toBeGreaterThan(0);
+  }
+  heard += spoken(p.end());
+  expect(heard).toBe(pieces * PIECE);
+});
+
+test("a phrase that begins right after a pause keeps its soft beginning", () => {
+  const p = new Phrases();
+  feed(p, 0.001, 1);
+  feed(p, 0.1, 1);
+  while (!p.add(tone(0.001)));
+  feed(p, 0.1, 1);
+  expect(p.end()!.length / RATE).toBeGreaterThan(1.25);
 });
