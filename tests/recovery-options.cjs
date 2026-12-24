@@ -12,6 +12,7 @@ module.exports = function select(args, { ENGINE, ROUNDS }) {
   return { mode, engines: ENGINE === undefined ? engines : [ENGINE] };
 };
 
+module.exports.modes = modes;
 module.exports.usage = `Usage: node tests/withdraw-recovery.test.cjs [${modes.join("|")}]
 ENGINE must be chrome, webkit or firefox when set. --response requires Chrome.
 ROUNDS must be a positive integer for --revision and --close.`;
