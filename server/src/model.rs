@@ -89,7 +89,8 @@ pub struct Item {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Body {
-    /// `status`: sending, queued (waits for the agent's next step), read, failed (not read), uncertain (no durable confirmation after restart).
+    /// `status`: sending, queued (waits for the agent's next step), read, failed (not read), uncertain (no
+    /// confirmation after a restart or a lost SSH connection).
     User {
         uuid: String,
         text: String,

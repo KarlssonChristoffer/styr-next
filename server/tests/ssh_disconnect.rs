@@ -561,7 +561,8 @@ async fn follow_up(read_there: bool, killed: bool) -> Result<Value> {
         let late = styr.tell("again", json!({ "uuid": old, "confirm_uncertain": confirm })).await;
         assert!(late.is_err(), "the same message was sent again twice");
     }
-    styr.waits_for_the_user(&lab).await?;
+    // The second connection stays open, so only what comes through it and a third one would tell.
+    tokio::time::sleep(QUIET).await;
     assert_eq!(second.messages(), ["nästa"]);
     assert_eq!(lab.links(), 2);
     // Read twice there if it was read before the cut. Nothing here can prevent it, which is why the error says to check.
