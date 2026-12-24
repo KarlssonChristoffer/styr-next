@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -9,7 +10,7 @@ const workflow = readFileSync(new URL("../.github/workflows/styr.yml", import.me
 // Run in workshop by tools/browser-probes.sh.
 const probes = ["window", "read-thread", "approval-style", "take-back", "reply-redraw"];
 
-// Not run by the window job. A new file in tests/, or a new test in tools/, belongs in its commands or here with a reason.
+// Not run by the window job. A new script in tests/, or a new test in tools/, belongs in its commands or here with a reason.
 const elsewhere = {
   "tests/deny-reflow.test.cjs": "opt-in: browsers",
   "tests/outbox-withdrawn.test.cjs": "opt-in: browsers and a private server",
@@ -25,12 +26,13 @@ const elsewhere = {
   "tools/test-server-windows.test.sh": "server job: Windows only",
 };
 
-// Read the folders, not Git, so this also works in a source archive.
-function filesIn(folder) {
+// Scripts only, hidden ones too. Read the folders, not Git, so this also works in a source archive.
+function scriptsIn(folder) {
   return readdirSync(folder, { withFileTypes: true }).flatMap(entry => {
-    if (entry.name.startsWith(".") || ["node_modules", "dist"].includes(entry.name)) return [];
+    if (["node_modules", "dist"].includes(entry.name)) return [];
     const file = folder + "/" + entry.name;
-    return entry.isDirectory() ? filesIn(file) : [file];
+    if (entry.isDirectory()) return scriptsIn(file);
+    return /[.](?:[cm]?[jt]sx?|sh|py|ps1)$/.test(file) ? [file] : [];
   });
 }
 
@@ -80,7 +82,7 @@ test("the window job checks the whole app and delivery workflow", () => {
 test("every script test runs in the window job or says why not", () => {
   const run = requiredJob("window").steps.flatMap(filesRunBy);
   const known = new Set([...run, ...probes.map(name => `tests/${name}.test.cjs`), ...Object.keys(elsewhere)]);
-  const files = [...filesIn("tests"), ...filesIn("tools").filter(isTest)];
+  const files = [...scriptsIn("tests"), ...scriptsIn("tools").filter(isTest)];
   assert.deepEqual(files.filter(file => !known.has(file)), [], "Run these in the window job, or give the reason in elsewhere");
   assert.deepEqual(Object.keys(elsewhere).filter(file => !files.includes(file)), [], "Remove missing files from elsewhere");
 });
@@ -90,7 +92,7 @@ test("only files a step really runs count, however the path is written", () => {
     ["node --test tests/a.test.mjs ./tests/b.test.cjs", "tests/a.test.mjs", "tests/b.test.cjs"],
     ["bash ./tools/a.test.sh # tests/b.test.cjs", "tools/a.test.sh"],
     ["python3 tools/test_a.py", "tools/test_a.py"],
-    ["bash tools/a.test.sh tools/b.test.sh"],
+    ["bash tools/unrelated.sh tests/a.test.cjs"],
     ["node --test tests/a.test.mjs || echo tests/b.test.cjs"],
     ["bash tools/a.test.sh\n        if: false"],
   ]) assert.deepEqual(filesRunBy("run: " + command), files, command);
@@ -101,6 +103,14 @@ test("Python test names count as tests, but runners do not", () => {
   assert.deepEqual(names.filter(isTest), names.slice(0, 3));
 });
 
+test("hidden scripts are found and documents are not", t => {
+  const folder = mkdtempSync(path.join(tmpdir(), "styr-delivery-"));
+  t.after(() => rmSync(folder, { recursive: true }));
+  mkdirSync(folder + "/.sub");
+  for (const name of ["README.md", ".a.test.cjs", ".sub/b.test.sh"]) writeFileSync(folder + "/" + name, "");
+  assert.deepEqual(scriptsIn(folder).sort(), [folder + "/.a.test.cjs", folder + "/.sub/b.test.sh"]);
+});
+
 const vitest = "app/node_modules/vitest/vitest.mjs";
 // CI must never skip this. Elsewhere it needs the installed packages.
 test("npm test finds every app test", { skip: !existsSync(vitest) && !process.env.CI && "First run npm ci --prefix app" }, () => {
@@ -108,7 +118,7 @@ test("npm test finds every app test", { skip: !existsSync(vitest) && !process.en
   const app = realpathSync("app");
   const listed = execFileSync(process.execPath, [realpathSync(vitest), "list", "--filesOnly", "--json"], { cwd: app, encoding: "utf8" });
   const found = new Set(JSON.parse(listed).map(({ file }) => "app/" + path.relative(app, file).replaceAll("\\", "/")));
-  const files = filesIn("app").filter(file => /[.](?:test|spec)(?:[.]svelte)?[.][cm]?[jt]sx?$/.test(file));
+  const files = scriptsIn("app").filter(file => /[.](?:test|spec)(?:[.]svelte)?[.][cm]?[jt]sx?$/.test(file));
   assert.ok(files.length, "No app tests");
   assert.deepEqual(files.filter(file => !found.has(file)), [], "npm test does not run these");
 });
