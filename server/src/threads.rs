@@ -141,8 +141,8 @@ pub struct Live {
     stale: bool,
     /// Stopped only to read what the user wrote meanwhile.
     read_now: bool,
-    /// The engine ended by itself and all it said got here. Over SSH a lost or closed connection is not that.
-    exited: bool,
+    /// The way the engine ended leaves no doubt about which messages it read. Over SSH a lost or closed connection does.
+    no_doubt: bool,
     /// Last sign of use, for `IDLE_STOP`.
     used: i64,
     /// Started ahead of its first message. Nobody sees it and nothing is saved until then.
@@ -301,7 +301,7 @@ impl Live {
             stops: 0,
             stale: false,
             read_now: false,
-            exited: false,
+            no_doubt: false,
             used: now(),
             spare: false,
         }
@@ -824,7 +824,10 @@ impl Threads {
                 }
                 match out {
                     Out::Line(line) => hub.on_line(&mut live, &line),
-                    Out::Gone(code, said) => hub.on_gone(&mut live, code, &said),
+                    Out::Gone(code, said, no_doubt) => {
+                        live.no_doubt = no_doubt;
+                        hub.on_gone(&mut live, code, &said);
+                    }
                 }
             })
         });
@@ -848,7 +851,7 @@ impl Threads {
         live.after_reply.clear();
         live.finished.clear();
         live.run = run;
-        live.exited = false;
+        live.no_doubt = false;
         live.stale = false;
         Ok(())
     }
@@ -1869,7 +1872,7 @@ impl Threads {
         let engine = live.proc.is_some();
         let waiting: HashSet<i64> = live.sent.values().copied().collect();
         // Without the connection nobody knows whether the agent there read them. It may even still be working on them.
-        let unsure = !engine && !live.exited && live.thread.cwd.starts_with("ssh://");
+        let unsure = !engine && !live.no_doubt && live.thread.cwd.starts_with("ssh://");
         let open: Vec<i64> = live.open.keys().copied().collect();
         for id in open {
             if engine && waiting.contains(&id) || live.unsaved.contains(&id) || live.asks.values().any(|a| *a == id) {
@@ -1933,7 +1936,6 @@ impl Threads {
         }
         live.proc = None;
         live.run = 0;
-        live.exited = !crate::ssh::lost(code);
         live.background.clear();
         if said.contains("No conversation found") {
             // Its memory of the talk is gone from disk; the next message starts a fresh one.

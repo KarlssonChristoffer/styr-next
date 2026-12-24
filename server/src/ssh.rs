@@ -70,6 +70,23 @@ impl Remote<'_> {
     }
 }
 
+/// Whether the end of `ssh` leaves no doubt about which messages the agent read. A code from the other computer comes after all the
+/// agent said. 255 is for errors of `ssh` itself, and only some say that it never got in. It says so last. The same words can come
+/// from a program over there, but then the connection is lost later, with other words, or something was `heard` first.
+pub(crate) fn no_doubt(code: Option<i32>, stderr: &str, heard: bool) -> bool {
+    let last = stderr.trim_end().lines().last().unwrap_or_default().trim_end();
+    let never_in = last == "Host key verification failed."
+        || last.starts_with("ssh: connect to host ")
+        || last.starts_with("ssh: Could not resolve hostname ")
+        || last.contains(": Permission denied (") && last.ends_with(").");
+    match code {
+        Some(255) => never_in && !heard,
+        // Something here ended it.
+        None => false,
+        Some(_) => true,
+    }
+}
+
 pub(crate) fn reason(code: Option<i32>, stderr: String) -> String {
     match code {
         Some(124) if stderr.lines().any(|line| line == MISSING_AGENT) => {
@@ -144,6 +161,27 @@ mod tests {
         assert!(reason(Some(255), "Permission denied".into()).contains("SSH key"));
         assert!(reason(Some(255), "Host key verification failed".into()).contains("host key"));
         assert_eq!(reason(Some(1), "No conversation found".into()), "No conversation found");
+    }
+
+    #[test]
+    fn only_some_ends_say_what_the_agent_read() {
+        let denied = "dev@dev-box: Permission denied (publickey).";
+        assert!(no_doubt(Some(0), "", true) && no_doubt(Some(124), "", false) && no_doubt(Some(1), denied, true));
+        for never_in in [
+            denied,
+            "Host key verification failed.\r",
+            "ssh: connect to host dev-box port 22: Connection refused\n",
+            "ssh: Could not resolve hostname dev-box: Name or service not known",
+        ] {
+            assert!(no_doubt(Some(255), never_in, false), "{never_in}");
+            assert!(!no_doubt(Some(255), never_in, true), "something came from there: {never_in}");
+            assert!(!no_doubt(None, never_in, false), "ended here: {never_in}");
+            assert!(!no_doubt(Some(255), &format!("{never_in}\nclient_loop: send disconnect: Broken pipe"), false), "{never_in}");
+        }
+        for unsure in ["", "Connection to dev-box closed by remote host.", "bash: x: Permission denied", "Timeout, server not responding."]
+        {
+            assert!(!no_doubt(Some(255), unsure, false), "{unsure}");
+        }
     }
 
     #[test]

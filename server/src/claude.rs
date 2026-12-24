@@ -29,8 +29,8 @@ pub struct Start<'a> {
 
 pub enum Out {
     Line(Value),
-    /// It ended, with its exit code and the last it wrote about errors.
-    Gone(Option<i32>, String),
+    /// It ended, with its exit code, the last it wrote about errors, and whether that leaves no doubt about which messages it read.
+    Gone(Option<i32>, String, bool),
 }
 
 /// How far an answer has come on its way to the engine.
@@ -260,7 +260,9 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
     tokio::spawn(async move {
         let mut stdout = BufReader::new(stdout);
         let mut line = vec![];
+        let mut heard = false;
         while stdout.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
+            heard = true;
             let said = serde_json::from_str(&String::from_utf8_lossy(&line));
             line.clear();
             // Anything that is not JSON is a stray print from a hook or a plugin.
@@ -272,8 +274,9 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         // Something it left running can hold the error pipe open.
         let said = tokio::time::timeout(std::time::Duration::from_secs(1), errors).await;
         let said = said.ok().and_then(Result::ok).unwrap_or_default();
+        let no_doubt = !via_ssh || crate::ssh::no_doubt(code, &said, heard);
         let reason = if via_ssh { crate::ssh::reason(code, said) } else { said };
-        out(Out::Gone(code, reason)).await;
+        out(Out::Gone(code, reason, no_doubt)).await;
     });
     let proc = Proc {
         pid,
