@@ -141,8 +141,10 @@ pub struct Live {
     stale: bool,
     /// Stopped only to read what the user wrote meanwhile.
     read_now: bool,
-    /// The way the engine ended leaves no doubt about which messages it read. Over SSH a lost or closed connection does.
-    no_doubt: bool,
+    /// The way the engine ended proves which messages it read. Over SSH it seldom does.
+    certain: bool,
+    /// Messages sent again over SSH with a yes, by uuid, until they are read. An earlier one may have been read, so they are never just unread.
+    repeats: HashSet<String>,
     /// Last sign of use, for `IDLE_STOP`.
     used: i64,
     /// Started ahead of its first message. Nobody sees it and nothing is saved until then.
@@ -156,6 +158,11 @@ impl Live {
             "Nothing was sent. Styr cannot be sure this is the original project. Check the folder and any earlier work in \
              .claude/worktrees, then start a new thread.",
         )
+    }
+
+    /// What to call a message that the engine did not get.
+    fn unread_status(&mut self, uuid: &str) -> &'static str {
+        if self.repeats.remove(uuid) { "uncertain" } else { "failed" }
     }
 
     /// Resolve a window decision only among this thread's open requests, under the thread lock.
@@ -301,7 +308,8 @@ impl Live {
             stops: 0,
             stale: false,
             read_now: false,
-            no_doubt: false,
+            certain: false,
+            repeats: HashSet::new(),
             used: now(),
             spare: false,
         }
@@ -824,8 +832,8 @@ impl Threads {
                 }
                 match out {
                     Out::Line(line) => hub.on_line(&mut live, &line),
-                    Out::Gone(code, said, no_doubt) => {
-                        live.no_doubt = no_doubt;
+                    Out::Gone(code, said, certain) => {
+                        live.certain = certain;
                         hub.on_gone(&mut live, code, &said);
                     }
                 }
@@ -851,7 +859,7 @@ impl Threads {
         live.after_reply.clear();
         live.finished.clear();
         live.run = run;
-        live.no_doubt = false;
+        live.certain = false;
         live.stale = false;
         Ok(())
     }
@@ -923,7 +931,8 @@ impl Threads {
         live.thread.archived = false;
         let cold = live.proc.is_none();
         if let Err(e) = self.ensure(live).await {
-            self.edit(live, item_id, false, |b| set_status(b, "failed"));
+            let status = live.unread_status(uuid);
+            self.edit(live, item_id, false, |b| set_status(b, status));
             self.add(live, Body::Turn { ms: 0, result: "failed".into(), error: Some(format!("{e:#}")) });
             live.thread.error = Some(clip_str(&format!("{e:#}"), 300));
             live.thread.unsent = self.store.unsent(&live.thread.id)?;
@@ -1006,6 +1015,9 @@ impl Threads {
         let body = Body::User { uuid: next.clone(), text: text.clone(), images, status: "sending".into() };
         let mut replacement = Item { id: 0, ts: now(), body };
         live.thread.unsent = self.store.retry_message(id, item, uuid, &mut replacement)?;
+        if status == "uncertain" && live.thread.cwd.starts_with("ssh://") {
+            live.repeats.insert(next.clone());
+        }
         live.left.retain(|pending| pending.id != item);
         self.say_in(&mut live, json!({ "t": "drop", "id": item }));
         self.deliver(&mut live, &next, &text, &pictures, replacement).await
@@ -1445,6 +1457,7 @@ impl Threads {
             Some("queued") if !read => self.edit(live, item, true, |b| set_status(b, "queued")),
             Some("started") if !read => {
                 live.engine_started = true;
+                live.repeats.remove(uuid);
                 self.edit(live, item, true, |b| set_status(b, "read"));
                 if live.turn.is_none() {
                     live.turn = Some(now());
@@ -1466,7 +1479,7 @@ impl Threads {
                         live.open.remove(&item);
                     }
                 } else if let Some(mut unread) = live.open.remove(&item) {
-                    set_status(&mut unread.body, "failed");
+                    set_status(&mut unread.body, live.unread_status(uuid));
                     self.put(live, &unread);
                     if live.turn.is_some() && live.first != item {
                         live.left.push(unread);
@@ -1872,14 +1885,17 @@ impl Threads {
         let engine = live.proc.is_some();
         let waiting: HashSet<i64> = live.sent.values().copied().collect();
         // Without the connection nobody knows whether the agent there read them. It may even still be working on them.
-        let unsure = !engine && !live.no_doubt && live.thread.cwd.starts_with("ssh://");
+        let unsure = !engine && !live.certain && live.thread.cwd.starts_with("ssh://");
+        let repeats = live.repeats.clone();
         let open: Vec<i64> = live.open.keys().copied().collect();
         for id in open {
             if engine && waiting.contains(&id) || live.unsaved.contains(&id) || live.asks.values().any(|a| *a == id) {
                 continue;
             }
             self.edit(live, id, false, |b| {
-                if unsure && matches!(b, Body::User { status, .. } if matches!(status.as_str(), "sending" | "queued")) {
+                if matches!(b, Body::User { uuid, status, .. }
+                    if (unsure || repeats.contains(uuid)) && matches!(status.as_str(), "sending" | "queued"))
+                {
                     return set_status(b, "uncertain");
                 }
                 close(b, if matches!(result, "stopped" | "interrupted") { "stopped" } else { "gone" });
@@ -1890,6 +1906,7 @@ impl Threads {
         }
         if !engine {
             live.sent.clear();
+            live.repeats.clear();
             live.withdrawn.clear();
         }
         live.thread.error = error.as_deref().map(|e| clip_str(e, 300));

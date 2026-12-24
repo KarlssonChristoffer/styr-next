@@ -9,7 +9,7 @@ When you start a thread, enter a folder such as `ssh://bygg/home/dev/projekt`. U
 - SSH must already recognize the host key and sign in without prompting. Verify the host key separately the first time. Styr disables SSH agent and port forwarding.
 - The remote machine needs a shell that understands standard Unix commands. Sign in to Claude Code there and make sure SSH can run `claude`. Styr searches `~/.local/bin` first, then the existing `PATH`. Avoid hosts that require a different startup command.
 - Files, the Git branch and Claude’s conversation stay on the remote machine. Styr stores the thread history locally. Keep using the same SSH name for the same machine. After a restart, the next message uses the same conversation ID.
-- If the connection drops, Styr does not reconnect by itself. Your next message, or sending an earlier one again, does. Messages the agent did not confirm reading are marked **Delivery uncertain**, because it may have read them anyway. Check what ran, then choose **Review retry** and **Send again anyway**. If SSH never connected, **Send now** works as usual. A forced stop closes SSH and may leave remote programs running.
+- If the connection drops, Styr does not reconnect by itself. Your next message, or sending an earlier one again, does. Messages the agent did not confirm reading are marked **Delivery uncertain**, because it may have read them anyway. Check what ran, then choose **Review retry** and **Send again anyway**. This also applies when SSH reports a refused connection or sign-in, because Styr cannot tell who wrote that. **Send now** remains when the remote folder or Claude Code is missing. A forced stop closes SSH and may leave remote programs running.
 
 <a name="prova"></a>
 

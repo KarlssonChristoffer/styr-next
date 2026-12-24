@@ -9,6 +9,7 @@ pub(crate) struct Remote<'a> {
 }
 
 const MISSING_AGENT: &str = "styr-ssh-missing-claude";
+const MISSING_FOLDER: &str = "styr-ssh-missing-folder";
 const FORMAT: &str = "Use ssh://host/absolute/path. Set the user and port in your SSH settings.";
 
 pub(crate) fn parse(cwd: &str) -> Result<Option<Remote<'_>>> {
@@ -55,7 +56,8 @@ impl Remote<'_> {
             "--",
             self.host,
         ]);
-        let mut script = format!("cd {} || exit 125; export PATH=\"$HOME/.local/bin:$PATH\"; ", quote(self.path));
+        let mut script =
+            format!("cd {} || {{ echo {MISSING_FOLDER} >&2; exit 125; }}; export PATH=\"$HOME/.local/bin:$PATH\"; ", quote(self.path));
         if program == "claude" {
             script.push_str(&format!("command -v claude >/dev/null || {{ echo {MISSING_AGENT} >&2; exit 124; }}; "));
         }
@@ -70,21 +72,12 @@ impl Remote<'_> {
     }
 }
 
-/// Whether the end of `ssh` leaves no doubt about which messages the agent read. A code from the other computer comes after all the
-/// agent said. 255 is for errors of `ssh` itself, and only some say that it never got in. It says so last. The same words can come
-/// from a program over there, but then the connection is lost later, with other words, or something was `heard` first.
-pub(crate) fn no_doubt(code: Option<i32>, stderr: &str, heard: bool) -> bool {
-    let last = stderr.trim_end().lines().last().unwrap_or_default().trim_end();
-    let never_in = last == "Host key verification failed."
-        || last.starts_with("ssh: connect to host ")
-        || last.starts_with("ssh: Could not resolve hostname ")
-        || last.contains(": Permission denied (") && last.ends_with(").");
-    match code {
-        Some(255) => never_in && !heard,
-        // Something here ended it.
-        None => false,
-        Some(_) => true,
-    }
+/// Whether the end of `ssh` proves that no agent started, so that none has read a message. Only Styr's own command over there can say
+/// so, before it starts one: with its own word last, its own code, and nothing `heard` from an agent. What `ssh` says about not getting
+/// in proves nothing, since any program there can write the same words, and 255 is also how a connection is lost after the work.
+pub(crate) fn never_started(code: Option<i32>, stderr: &str, heard: bool) -> bool {
+    let last = stderr.lines().last().unwrap_or_default();
+    !heard && matches!((code, last), (Some(124), MISSING_AGENT) | (Some(125), MISSING_FOLDER))
 }
 
 pub(crate) fn reason(code: Option<i32>, stderr: String) -> String {
@@ -92,12 +85,17 @@ pub(crate) fn reason(code: Option<i32>, stderr: String) -> String {
         Some(124) if stderr.lines().any(|line| line == MISSING_AGENT) => {
             "The remote computer cannot find claude. Check that the SSH user has Claude Code in ~/.local/bin or on PATH.".into()
         }
-        Some(125) => "The remote folder is missing or cannot be opened. Check the path.".into(),
+        Some(125) if stderr.lines().any(|line| line == MISSING_FOLDER) => {
+            "The remote folder is missing or cannot be opened. Check the path.".into()
+        }
         Some(126 | 127) => "The remote computer could not run Claude Code. Check the installation and file permissions.".into(),
         Some(255) if stderr.contains("Host key verification failed") => {
-            "SSH could not verify the remote computer. Check the host key in your terminal.".into()
+            "SSH could not verify the remote computer. Check the host key in your terminal, and whether the job is already running there."
+                .into()
         }
-        Some(255) if stderr.contains("Permission denied") => "SSH denied access. Check the username and SSH key in your settings.".into(),
+        Some(255) if stderr.contains("Permission denied") => {
+            "SSH denied access. Check the username and SSH key in your settings, and whether the job is already running there.".into()
+        }
         Some(255) => {
             "SSH failed or disconnected. Check whether the job is already running on the remote computer before you try again.".into()
         }
@@ -143,7 +141,7 @@ mod tests {
         assert!(args.windows(2).any(|a| a == ["-S", "none"]));
         assert_eq!(&args[args.len() - 3..args.len() - 1], ["--", "dev-box"]);
         let script = args.last().expect("shell command");
-        assert!(script.starts_with(r"cd '/tmp/Åsa'\''s folder' || exit 125;"));
+        assert!(script.starts_with(r"cd '/tmp/Åsa'\''s folder' || { echo styr-ssh-missing-folder >&2; exit 125; };"));
         assert!(script.contains("command -v claude") && script.contains(MISSING_AGENT));
         let git = target.command("git", &["status"])?;
         assert!(!git.get_args().last().expect("script").to_string_lossy().contains("claude"));
@@ -156,7 +154,8 @@ mod tests {
         assert_eq!(reason(Some(124), "timeout".into()), "timeout");
         assert!(reason(Some(124), MISSING_AGENT.into()).contains("cannot find claude"));
         assert!(reason(Some(255), String::new()).contains("already running"));
-        assert!(reason(Some(125), String::new()).contains("folder"));
+        assert!(reason(Some(125), MISSING_FOLDER.into()).contains("folder"));
+        assert_eq!(reason(Some(125), "from a wrapper".into()), "from a wrapper");
         assert!(reason(Some(127), String::new()).contains("Claude Code"));
         assert!(reason(Some(255), "Permission denied".into()).contains("SSH key"));
         assert!(reason(Some(255), "Host key verification failed".into()).contains("host key"));
@@ -164,23 +163,22 @@ mod tests {
     }
 
     #[test]
-    fn only_some_ends_say_what_the_agent_read() {
-        let denied = "dev@dev-box: Permission denied (publickey).";
-        assert!(no_doubt(Some(0), "", true) && no_doubt(Some(124), "", false) && no_doubt(Some(1), denied, true));
-        for never_in in [
-            denied,
-            "Host key verification failed.\r",
-            "ssh: connect to host dev-box port 22: Connection refused\n",
-            "ssh: Could not resolve hostname dev-box: Name or service not known",
-        ] {
-            assert!(no_doubt(Some(255), never_in, false), "{never_in}");
-            assert!(!no_doubt(Some(255), never_in, true), "something came from there: {never_in}");
-            assert!(!no_doubt(None, never_in, false), "ended here: {never_in}");
-            assert!(!no_doubt(Some(255), &format!("{never_in}\nclient_loop: send disconnect: Broken pipe"), false), "{never_in}");
+    fn only_styrs_own_command_proves_that_no_agent_started() {
+        assert!(never_started(Some(124), MISSING_AGENT, false));
+        assert!(never_started(Some(125), &format!("sh: cd: no such folder\n{MISSING_FOLDER}"), false));
+        for own in [MISSING_AGENT, MISSING_FOLDER] {
+            assert!(!never_started(Some(124), own, true) && !never_started(Some(125), own, true), "an agent was heard");
+            assert!([None, Some(0), Some(1), Some(255)].iter().all(|&code| !never_started(code, own, false)));
         }
-        for unsure in ["", "Connection to dev-box closed by remote host.", "bash: x: Permission denied", "Timeout, server not responding."]
-        {
-            assert!(!no_doubt(Some(255), unsure, false), "{unsure}");
+        assert!(!never_started(Some(124), MISSING_FOLDER, false) && !never_started(Some(125), MISSING_AGENT, false));
+        for words in [
+            "",
+            "ssh: connect to host dev-box port 22: Connection refused",
+            "ssh: Could not resolve hostname dev-box: Name or service not known",
+            "dev@dev-box: Permission denied (publickey).",
+            "Host key verification failed.",
+        ] {
+            assert!([None, Some(1), Some(124), Some(125), Some(127), Some(255)].iter().all(|&code| !never_started(code, words, false)));
         }
     }
 

@@ -29,7 +29,7 @@ pub struct Start<'a> {
 
 pub enum Out {
     Line(Value),
-    /// It ended, with its exit code, the last it wrote about errors, and whether that leaves no doubt about which messages it read.
+    /// It ended, with its exit code, the last it wrote about errors, and whether that proves which messages it read.
     Gone(Option<i32>, String, bool),
 }
 
@@ -274,9 +274,9 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         // Something it left running can hold the error pipe open.
         let said = tokio::time::timeout(std::time::Duration::from_secs(1), errors).await;
         let said = said.ok().and_then(Result::ok).unwrap_or_default();
-        let no_doubt = !via_ssh || crate::ssh::no_doubt(code, &said, heard);
+        let certain = !via_ssh || crate::ssh::never_started(code, &said, heard);
         let reason = if via_ssh { crate::ssh::reason(code, said) } else { said };
-        out(Out::Gone(code, reason, no_doubt)).await;
+        out(Out::Gone(code, reason, certain)).await;
     });
     let proc = Proc {
         pid,
