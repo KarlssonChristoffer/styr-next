@@ -115,3 +115,73 @@ test("words that cannot be given back yet stay saved", async () => {
   expect(await after.d.settleAnswers("a", ask("denied"))).toBe(true);
   expect(after.box.text).toBe("my words\nanother window");
 });
+
+test("words that could not be sent or saved come back once when the question closes", async () => {
+  const { d, box, say } = await open();
+  await say("one", "first");
+  await say("two", "second", { one: "first" }, ["one"]);
+  full = true;
+  // As the card and the message box do when the send fails.
+  if (!await d.returnAnswer("a", "r", "two")) await d.returnDraft("a", "second", []);
+  expect(box.text).toBe("second");
+  expect(d.isUnsaved("a")).toBe(true);
+  expect(await d.settleAnswers("a", ask("denied"))).toBe(false);
+  full = false;
+  expect(await d.settleAnswers("a", ask("denied"))).toBe(true);
+  expect(box.text).toBe("first\nsecond");
+  expect((await open()).box.text).toBe("first\nsecond");
+});
+
+test("words that could not be saved come back once after a reload", async () => {
+  const { d, say } = await open();
+  await say("one", "my words");
+  const local = localStorage as unknown as { setItem: (name: string, value: string) => void };
+  const setItem = local.setItem;
+  local.setItem = () => { throw new Error("QuotaExceededError"); };
+  if (!await d.returnAnswer("a", "r", "one")) await d.returnDraft("a", "my words", []);
+  d.checkpointDrafts();
+  local.setItem = setItem;
+  const after = await open();
+  await after.d.settleAnswers("a", ask("denied"));
+  expect(after.d.drafts.a).toBe("my words");
+  expect(after.d.answersTo("a", "r")).toBeUndefined();
+});
+
+test("a window opened partway can send after another window finishes the questions", async () => {
+  const a = await open();
+  await a.say("one", "my words");
+  const b = await open();
+  // The other window goes on, and the server confirms everything.
+  await a.d.keepAnswer("a", { request: "r", given: { one: "my words", two: "Yes" }, own: ["one"] });
+  expect(b.d.draftChanged("a")).toBe(false);
+  await a.d.settleAnswers("a", ask("answered", { one: "my words", two: "Yes" }));
+  expect(b.d.draftChanged("a")).toBe(false);
+  expect(b.d.answersTo("a", "r")).toBeUndefined();
+  await b.d.keep("a", "next");
+  expect(await b.d.claimDraft("a", { text: "next", images: [] }, () => true, () => true)).toBe(true);
+  expect(b.box.text).toBe("");
+});
+
+test("a draft changed in another window still stops this one, also beside answers", async () => {
+  const a = await open();
+  await a.say("one", "my words");
+  const b = await open();
+  await a.d.keep("a", "a draft in the first window");
+  expect(b.d.draftChanged("a")).toBe(true);
+  expect(await b.d.keep("a", "another")).toBe(false);
+  expect(b.d.answersTo("a", "r")).toBeDefined();
+});
+
+test("answering the same request in two windows never drops the words of either", async () => {
+  const a = await open();
+  const b = await open();
+  await a.say("one", "words from a");
+  // This window still shows the first question.
+  expect(await b.d.keepAnswer("a", { request: "r", given: { one: "Yes" }, own: [] })).toBe(false);
+  expect(await b.say("one", "words from b")).toBe(false);
+  expect(b.d.drafts.a).toBe("words from b");
+  const after = await open();
+  expect(after.d.answersTo("a", "r")!.given).toEqual({ one: "words from a" });
+  await after.d.settleAnswers("a", ask("answered", { one: "Yes" }));
+  expect(after.d.drafts.a).toBe("words from a\nwords from b");
+});
