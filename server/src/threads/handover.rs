@@ -187,8 +187,9 @@ impl Threads {
             drop(live);
 
             let (at, of) = (cwd.clone(), session.clone());
-            let look = move || conversations::latest(&conversations::home()?, &at, &of, known);
-            let found = tokio::task::spawn_blocking(look).await?;
+            let look = move |known| conversations::latest(&conversations::home()?, &at, &of, known);
+            let again = look.clone();
+            let found = tokio::task::spawn_blocking(move || look(known)).await?;
             // By the time, or by who wrote it: what a terminal adds during a turn is older than the end of the turn.
             let after = found.is_some_and(|f| f.said > told.max(updated + SETTLING));
             let typed = found.and_then(|f| f.typed.filter(|at| f.marked && *at > told));
@@ -203,6 +204,9 @@ impl Threads {
             }
 
             let mut there = elsewhere(&cwd, &session, pid).await;
+            // One can have written and closed while the list was asked for.
+            let stamp = found.map(|f| f.stamp);
+            let same = tokio::task::spawn_blocking(move || again(stamp)).await?.is_none();
             live = self.locked(&handle).await?;
             if live.at() != before {
                 continue;
@@ -210,7 +214,7 @@ impl Threads {
             // The user has been back once, no terminal has it, and all that was said since came from here. Then the agent knows
             // all of it, and the command no longer matters. Anything less than that leaves the mark.
             let free = there == Elsewhere::Free || there == Elsewhere::Unknown && closed;
-            let known = found.is_some_and(|f| f.marked) && !grown;
+            let known = found.is_some_and(|f| f.marked) && same && !grown;
             if matches!(what, For::Message { .. }) && marked && live.returned && free && known {
                 live.thread.terminal = false;
                 live.stamp = found.map(|f| f.stamp);

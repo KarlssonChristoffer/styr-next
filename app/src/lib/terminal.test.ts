@@ -24,6 +24,7 @@ beforeEach(() => {
     const { pathname } = new URL(url);
     calls.push({ path: pathname, body: init.body ? JSON.parse(String(init.body)) : null });
     if (pathname === "/api/state") return Response.json(state);
+    if (pathname.endsWith("/again") || pathname.endsWith("/send")) return Response.json({ error: "could not check", unchecked: "terminal" }, { status: 400 });
     return Response.json({ error: "stop here" }, { status: 400 });
   }));
 });
@@ -60,4 +61,14 @@ test("an older server is never asked about terminals", async () => {
   expect(styr.canMove).toBe(false);
   expect(await styr.earlier("/tmp/x")).toEqual({ conversations: [], more: false });
   expect(calls).toEqual([]);
+});
+
+test("only the user can say that a terminal is closed", async () => {
+  const styr = await boot();
+  await styr.again("t", "one");
+  expect(styr.unchecked.one).toBe(true);
+  await styr.again("t", "one", false, true);
+  await styr.create("/tmp/x", "new", [], null, null, false);
+  expect(calls.map(c => c.body.closed)).toEqual([undefined, true, undefined]);
+  expect(Object.keys(styr.unchecked)).toEqual(["one"]);
 });

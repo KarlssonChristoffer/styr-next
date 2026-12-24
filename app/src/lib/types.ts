@@ -32,6 +32,8 @@ export interface Thread {
   question?: string | null;
   /** Messages the agent never read. */
   unsent?: number;
+  /** The agent rests, but something it started still runs. */
+  background?: boolean;
   branch: string | null;
   /** Only `url` until GitHub has been asked. */
   pr: { url: string; number?: number; title?: string; state?: string; isDraft?: boolean; checks?: "running" | "passed" | "failed" | null } | null;

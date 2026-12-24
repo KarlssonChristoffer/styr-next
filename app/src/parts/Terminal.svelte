@@ -1,5 +1,6 @@
 <!-- How to go on with a thread in a terminal. Styr gives the command and never runs it. -->
 <script lang="ts">
+  import { onMount } from "svelte";
   import { styr } from "../lib/styr.svelte";
 
   let { thread, onclose }: { thread: string; onclose: () => void } = $props();
@@ -7,8 +8,8 @@
   let commands = $state<{ shell: string; command: string }[]>([]);
   let problem = $state("");
   let said = $state("");
-  // Asked for once, as it opens. The server lets go of the conversation then.
-  $effect(() => {
+  // Asked for once, as it opens, and not again each time the thread changes: the server lets go of the conversation then.
+  onMount(() => {
     let old = false;
     styr.terminal(thread).then((t) => old || (commands = t.commands), (e: Error) => old || (problem = e.message));
     return () => (old = true);
@@ -29,6 +30,8 @@
 <section aria-label="Continue in a terminal" onkeydown={(e) => e.key === "Escape" && (e.preventDefault(), e.stopPropagation(), onclose())}>
   {#if problem}
     <p role="alert">{problem}</p>
+  {:else if !commands.length}
+    <p role="status">Waiting for the agent here to end…</p>
   {:else}
     <p>Run one of these in your terminal. Use the conversation in one place at a time: messages can go missing if both work in it. Close it in the terminal before you write here again. The agent will then have what was said there, but Styr will not show it.</p>
     {#each commands as c, i (c.shell)}

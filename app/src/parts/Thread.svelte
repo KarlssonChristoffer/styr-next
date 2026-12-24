@@ -99,6 +99,7 @@
       {#if thread.pr}<button onclick={() => openUrl(thread.pr!.url)} title={thread.pr.title}>Pull request {thread.pr.number ?? thread.pr.url.split("/").pop()}{thread.pr.state === "MERGED" ? ", merged" : thread.pr.state === "CLOSED" ? ", closed" : thread.pr.isDraft ? ", draft" : ""}</button>
         {#if thread.pr.state === "OPEN" && thread.pr.checks}<span class={thread.pr.checks}>{TESTS[thread.pr.checks]}</span>{/if}{/if}
       {#if styr.canMove && thread.session && !atWork}<button bind:this={leave} aria-expanded={leaving} onclick={() => (leaving = !leaving)}>Continue in a terminal</button>{/if}
+      {#if thread.background && !atWork}<button onclick={() => styr.stop(thread.id)}>Stop background work</button>{/if}
     </p>
   </div>
   {#if thread.archived}
