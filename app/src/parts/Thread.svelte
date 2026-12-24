@@ -25,7 +25,7 @@
   const loose = $derived(ask ? "Frågan får inget svar." : thread.unsent ? "Ett meddelande är inte skickat." : "");
   const working = $derived(thread.state === "working" || (thread.state === "needs_you" && !ask));
   const placeholder = $derived(
-    ask ? (ask.what === "question" ? "Eller svara med egna ord" : ask.what === "plan" ? "Eller skriv vad som ska ändras i planen" : "Eller skriv vad agenten ska göra i stället") : working ? "Styr agenten medan den arbetar" : "Skriv till agenten",
+    ask ? (ask.what === "question" ? "Eller svara med egna ord" : ask.what === "plan" ? "Föreslå en ändring i planen" : "Ge en annan instruktion") : working ? "Styr agenten under arbetet" : "Skriv till agenten",
   );
 
   $effect(() => composer.focus());

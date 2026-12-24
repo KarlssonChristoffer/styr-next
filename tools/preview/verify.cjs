@@ -58,6 +58,23 @@ const origin="http://127.0.0.1:"+port;
      for(const issue of problems) failures.push(label+" "+stage+" "+issue);
     }
     if(name==="chrome" && width===390) await page.screenshot({path:"mobile.png"});
+    if(width<=430){
+     const choices=page.locator(".composer .trigger");
+     assert.equal(await choices.count(),2);
+     for(const trigger of await choices.all()){
+      assert(await trigger.evaluate(el=>[...el.querySelectorAll("span")].every(s=>s.scrollWidth<=s.clientWidth+1)),"Read the default choice");
+      await trigger.click();
+      const menu=page.locator(".composer .menu");
+      await menu.waitFor();
+      await page.keyboard.press("ArrowDown");
+      const bounds=await menu.boundingBox();
+      assert.equal(await page.evaluate(()=>window.scrollX),0,"Opening a menu must not pan the page");
+      assert(bounds.x>=7 && bounds.x+bounds.width<=width-7,"Keep both menu edges inside the screen");
+      await page.keyboard.press("Escape");
+      await menu.waitFor({state:"hidden"});
+      assert(await trigger.evaluate(el=>el===document.activeElement),"Return keyboard focus to the choice");
+     }
+    }
     const nav=page.locator("nav");
     if(width<=760) assert(await nav.isHidden());
     if(await nav.isHidden()) await page.locator("#switch").click();
@@ -67,6 +84,12 @@ const origin="http://127.0.0.1:"+port;
     await row.click();
     await page.locator("main .ask").waitFor();
     assert.equal(await page.locator(".ask pre").innerText(),"tail -n 20 backup.log");
+    const input=page.locator(".composer textarea");
+    assert(await input.evaluate(el=>{
+     const ctx=document.createElement("canvas").getContext("2d");
+     ctx.font=getComputedStyle(el).font;
+     return ctx.measureText(el.placeholder).width<=el.clientWidth;
+    }),label+" read the whole alternative to approval");
     // Styr ignores accidental answers for the first 400 ms.
     await page.waitForTimeout(500);
     await inspect("ask",[".view .answer .author",".view .answer p",".ask pre",".ask footer button:first-child",".ask footer button:last-child",".composer"]);

@@ -32,12 +32,12 @@
   </ol>
 {/if}
 <div class="now" role="status">
-  <Mark state={asks ? "you" : "working"} />
+  {#if !asks}<Mark state="working" />{/if}
   <span class="text">{said.text} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
   {#if since > 2000}<span class="time">{took(since)}</span>{/if}
   {#if a?.phase === "starting" && since > 15_000}<span class="time slow">Det tar längre än vanligt</span>{/if}
   {#if left}<button class="steps" onclick={() => (open = !open)} aria-expanded={open} title={at?.text ?? "Agentens lista"}>Steg {Math.min(list.length - left + 1, list.length)} av {list.length}</button>{/if}
-  <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} aria-label="Stoppa agenten" title="Stoppa agenten (Esc)">Stoppa<span> agenten <kbd>Esc</kbd></span></button>
+  <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} aria-label="Stoppa agenten" title="Stoppa agenten (Esc)">Stoppa<span>{" "}agenten <kbd>Esc</kbd></span></button>
 </div>
 
 <style>

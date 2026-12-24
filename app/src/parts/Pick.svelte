@@ -74,7 +74,14 @@
     };
   }
   const focus = (el: HTMLElement) => el.focus();
-  const into = (el: HTMLElement) => el.scrollIntoView({ block: "nearest" });
+  // Scroll only the options. Scrolling the document before fit() pans narrow windows.
+  function into(el: HTMLElement) {
+    const list = el.parentElement!;
+    const item = el.getBoundingClientRect();
+    const bounds = list.getBoundingClientRect();
+    if (item.top < bounds.top) list.scrollTop += item.top - bounds.top;
+    else if (item.bottom > bounds.bottom) list.scrollTop += item.bottom - bounds.bottom;
+  }
 </script>
 
 <svelte:window onpointerdown={(e) => open && !root.contains(e.target as Node) && (open = false)} />

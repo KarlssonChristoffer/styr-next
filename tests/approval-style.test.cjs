@@ -59,6 +59,19 @@ async function probe(page, name) {
   assert.notEqual(await style(page.locator(".ask .main"), "backgroundColor"), await style(page.locator(".ask .quiet"), "backgroundColor"));
   for (const [width, height] of sizes) {
     await page.setViewportSize({ width, height });
+    if (width >= 1360) {
+      const current = row("review");
+      const project = await current.locator(".project").boundingBox();
+      const status = await current.locator(".meta").boundingBox();
+      assert(Math.abs(project.y - status.y) < 3, "Short status fits beside its project");
+      const weight = id => style(row(id).locator(".title"), "fontWeight").then(Number);
+      assert(await weight("review") > await weight("draft"), "Selected title stands out without colour");
+      const left = await page.locator("main > header .names, .view .row.answer, .decision, .composer")
+        .evaluateAll(els => els.map(el => el.getBoundingClientRect().left));
+      assert.equal(left.length, 4);
+      assert(Math.max(...left) - Math.min(...left) <= 2, "One reading column");
+      assert.match(await page.locator(".now .stop").innerText(), /Stoppa agenten/);
+    }
     for (const id of ["review", "reply", "running"]) {
       const lamp = await row(id).locator(".signal").boundingBox();
       const bounds = await row(id).boundingBox();

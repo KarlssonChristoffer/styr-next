@@ -201,7 +201,7 @@
 
 <style>
   .composer { position: relative; border-radius: 16px; background: var(--surface); border: 1px solid var(--line-strong); transition: border-color 120ms; }
-  .composer:focus-within { border-color: var(--muted); }
+  .composer:focus-within { border-color: #828282; }
   .composer.over { border-color: var(--accent); background: var(--accent-bg); }
   textarea { display: block; width: calc(100% - 32px); min-height: 24px; margin: 14px 16px 10px; padding: 0; background: none; border: 0; resize: none; font-size: clamp(16px, 1.1vw, 19px); line-height: 24px; }
   textarea::placeholder { color: var(--muted); }
