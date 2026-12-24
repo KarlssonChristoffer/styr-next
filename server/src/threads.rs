@@ -29,40 +29,13 @@ const LONG_TEXT: usize = 20_000;
 const LONG_OUTPUT: usize = 12_000;
 /// Finished messages still remembered while the engine is not known to have read a reply sent before them.
 const FINISHED_KEPT: usize = 32;
-// Never evict an old tool ID: a late duplicate would then look like the first use.
-const TOOL_IDS: usize = 4096;
-const TOOL_ID_BYTES: usize = 128;
 
 /// The latest reply under one request ID, from the user or from Styr itself. Only the engine knows when it has read it.
 struct Reply {
-    /// What would show that the engine has read it. None for what Styr said by itself.
-    proof: Option<Proof>,
     /// The engine cancelled something under this ID after a reply, so it may never have taken that reply as read.
     cancelled: bool,
     /// Its place among the replies to this engine.
     number: u64,
-}
-
-/// How the result of a tool shows that the engine has read the user's answer about it.
-struct Proof {
-    /// The reason a refused tool gives back. None when the answer was yes, and the tool must have succeeded.
-    no: Option<String>,
-}
-
-impl Proof {
-    fn of(ask: &Body) -> Option<Self> {
-        let Body::Ask { tool_id: Some(_), answer: Some(answer), .. } = ask else { return None };
-        let why = answer["message"].as_str().filter(|m| !m.trim().is_empty()).unwrap_or(REFUSED);
-        Some(Self { no: (answer["choice"] == "deny").then(|| why.into()) })
-    }
-
-    /// An error after a yes proves nothing: the engine may have given up without reading.
-    fn shown(&self, failed: bool, said: &str) -> bool {
-        match &self.no {
-            Some(why) => failed && said.trim() == why.trim(),
-            None => !failed,
-        }
-    }
 }
 
 /// Tools running under one engine ID. Normally one. A result names only the ID, so once a second has joined, nobody can say
@@ -74,8 +47,6 @@ struct ToolUse {
     /// Results still to come.
     waiting: usize,
     shared: bool,
-    /// Only the first question of the first use in this process can rely on its result.
-    first_use: bool,
 }
 
 /// One thread while the server runs.
@@ -102,10 +73,6 @@ pub struct Live {
     /// What this engine has been told under each request ID. Kept when the ID is used again: without a receipt from the
     /// engine, a later cancellation can still mean that an earlier reply is unread.
     replies: HashMap<String, Reply>,
-    /// A duplicate result can arrive even after cancellation, another turn or a later message.
-    seen_tools: HashSet<String>,
-    /// Engine tool ID to the one request its first result can confirm. Independent of the window row UUID.
-    tool_requests: HashMap<String, String>,
     /// The number of the latest reply.
     replied: u64,
     /// Messages the engine is not known to have, by uuid, with the latest reply sent before each. It reads in order, so
@@ -186,45 +153,16 @@ impl Live {
         torn
     }
 
-    fn remember_reply(&mut self, request: &str, proof: Option<Proof>) {
+    fn remember_reply(&mut self, request: &str) {
         self.replied += 1;
         let cancelled = self.replies.get(request).is_some_and(|r| r.cancelled);
-        self.replies.insert(request.into(), Reply { proof, cancelled, number: self.replied });
-    }
-
-    /// A new use revokes any previous evidence under this ID. Untracked IDs need a later message instead.
-    fn first_tool_use(&mut self, id: &str) -> bool {
-        self.tool_requests.remove(id);
-        id.len() <= TOOL_ID_BYTES && !id.trim().is_empty() && self.seen_tools.len() < TOOL_IDS && self.seen_tools.insert(id.into())
-    }
-
-    /// Frees the ID of an answer that this result shows was read. Not after a cancellation: what the engine did then is unclear.
-    fn has_result(&mut self, tool: &str, failed: bool, said: &str) {
-        // Even a mismatched result ends this use. A second result cannot prove anything about it.
-        let Some(request) = self.tool_requests.remove(tool) else {
-            // Even a result with no preceding question rules out relying on this ID later.
-            self.first_tool_use(tool);
-            return;
-        };
-        if let Some(reply) = self.replies.get(&request) {
-            if !reply.cancelled && reply.proof.as_ref().is_some_and(|p| p.shown(failed, said)) {
-                self.replies.remove(&request);
-                self.forget_finished();
-            }
-        } else if let Some(item) = self.asks.get(&request)
-            && let Some(answer) = self.answering.get(item)
-            && answer.sent()
-            && self.open.get(item).and_then(|i| Proof::of(&i.body)).is_some_and(|p| p.shown(failed, said))
-        {
-            answer.read.set(()).ok();
-        }
+        self.replies.insert(request.into(), Reply { cancelled, number: self.replied });
     }
 
     /// The engine has this message, and so every reply that was sent before it. Their IDs are free again.
     fn has_message(&mut self, uuid: &str) {
         if let Some(read) = self.after_reply.remove(uuid) {
             self.replies.retain(|_, reply| reply.number > read);
-            self.tool_requests.retain(|_, r| self.asks.contains_key(r) || self.replies.contains_key(r));
             self.forget_finished();
         }
     }
@@ -260,7 +198,7 @@ impl Live {
     fn reply(&mut self, request: &str, message: Value) {
         if let Some(proc) = &self.proc {
             proc.send(message);
-            self.remember_reply(request, None);
+            self.remember_reply(request);
         }
     }
 
@@ -278,8 +216,6 @@ impl Live {
             asks: HashMap::new(),
             answering: HashMap::new(),
             replies: HashMap::new(),
-            seen_tools: HashSet::new(),
-            tool_requests: HashMap::new(),
             replied: 0,
             after_reply: HashMap::new(),
             finished: VecDeque::new(),
@@ -840,8 +776,6 @@ impl Threads {
         }
         live.proc = Some(proc);
         live.replies.clear();
-        live.seen_tools.clear();
-        live.tool_requests.clear();
         live.after_reply.clear();
         live.finished.clear();
         live.run = run;
@@ -1200,7 +1134,6 @@ impl Threads {
             bail!(failure);
         }
         live.asks.remove(&engine_id);
-        let proof = live.open.get(&item).and_then(|i| Proof::of(&i.body));
         self.edit(&mut live, item, false, |b| {
             if let Body::Ask { status: s, .. } = b {
                 *s = if arrived { status } else { "gone" }.into();
@@ -1209,8 +1142,8 @@ impl Threads {
         self.after_ask(&mut live);
         if arrived {
             // A cancellation may already have seen Written while we waited to regain the lock.
-            if live.run == run && mine.is_some_and(|a| a.read.get().is_none()) {
-                live.remember_reply(&engine_id, proof);
+            if live.run == run {
+                live.remember_reply(&engine_id);
             }
             return Ok(());
         }
@@ -1591,7 +1524,6 @@ impl Threads {
             match block["type"].as_str() {
                 Some("tool_use") => {
                     let (Some(tool_id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) else { continue };
-                    let first_use = live.first_tool_use(tool_id);
                     let mut row = None;
                     // Questions and plans show as a card of their own.
                     if !matches!(name, "AskUserQuestion" | "ExitPlanMode") {
@@ -1614,7 +1546,6 @@ impl Threads {
                         self.doing(live, "tool", Some(json!({ "name": name, "input": clip(&input, 300) })));
                     }
                     let used = live.tools.entry(tool_id.into()).or_default();
-                    used.first_use = first_use;
                     used.waiting += 1;
                     used.rows.extend(row);
                     if used.waiting > 1 {
@@ -1651,9 +1582,6 @@ impl Threads {
                 Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
                 _ => String::new(),
             };
-            if !live.tools.get(id).is_some_and(|u| u.shared) {
-                live.has_result(id, block["is_error"] == true, &said);
-            }
             let Some(used) = live.tools.get_mut(id) else { continue };
             used.waiting -= 1;
             if used.waiting > 0 {
@@ -1727,8 +1655,7 @@ impl Threads {
         let item = live.asks.get(request).copied();
         let stage = item.and_then(|item| live.answering.get(&item)).map(|answer| answer.take_back());
         if stage == Some(Stage::Written) {
-            let proof = item.and_then(|item| live.open.get(&item)).and_then(|i| Proof::of(&i.body));
-            live.remember_reply(request, proof);
+            live.remember_reply(request);
         }
         // Also when no question is open: the reply that closed it may be unread all the same.
         if let Some(reply) = live.replies.get_mut(request) {
@@ -1746,7 +1673,6 @@ impl Threads {
             Some(Stage::Waiting | Stage::TakenBack) | None => {}
         }
         live.asks.remove(request);
-        live.tool_requests.retain(|_, r| r != request);
         let how = if live.stopping { "stopped" } else { "gone" };
         self.edit(live, item, false, |b| {
             close(b, how);
@@ -1757,8 +1683,8 @@ impl Threads {
     fn on_ask(self: &Arc<Self>, live: &mut Live, m: &Value) {
         let Some(request) = m["request_id"].as_str() else { return };
         // The old reply may still be unread. Do not invite a second answer or claim the tool was stopped in time.
-        // That the reply is whole in its input says nothing about that. Only the result of the tool it was about or a later
-        // message the agent has read frees the ID.
+        // That the reply is whole in its input says nothing about that, and neither does any tool result: a tool can run or be
+        // refused without the reply. Only a later message the agent has read frees the ID.
         if let Some(reply) = live.replies.get(request) {
             let why = if reply.cancelled {
                 "The agent reused a cancelled question ID. Styr requested a stop. Check what ran before continuing."
@@ -1792,15 +1718,6 @@ impl Threads {
             "ExitPlanMode" => "plan",
             _ => "permission",
         };
-        // Some questions arrive without a tool start. Count those too, even if saving the question fails.
-        let receipt = q["tool_use_id"].as_str().filter(|id| {
-            if let Some(used) = live.tools.get_mut(*id) {
-                live.tool_requests.remove(*id);
-                std::mem::take(&mut used.first_use)
-            } else {
-                live.first_tool_use(id)
-            }
-        });
         // The window puts the decision on the row with this ID, so it names the one it is about or none.
         let tool_id = q["tool_use_id"].as_str().and_then(|id| match live.tools.get(id) {
             Some(used) if used.shared => None,
@@ -1830,9 +1747,6 @@ impl Threads {
             return;
         }
         self.announce(live, &item);
-        if let Some(id) = receipt.filter(|_| m["parent_tool_use_id"].as_str().is_none()) {
-            live.tool_requests.insert(id.into(), request.into());
-        }
         live.asks.insert(request.into(), item.id);
         live.open.insert(item.id, item);
         live.asked_at.get_or_insert(now());
@@ -2554,7 +2468,7 @@ mod tests {
         let mut live = handle.lock().await;
         for (step, name) in ["first", "second"].into_iter().enumerate() {
             live.after_reply.insert(format!("before {name}"), step as u64);
-            live.remember_reply(name, None);
+            live.remember_reply(name);
             hub.on_line(&mut live, &json!({ "type": "control_cancel_request", "request_id": name }));
         }
         live.after_reply.insert("last".into(), 2);
@@ -2572,43 +2486,68 @@ mod tests {
         Ok(())
     }
 
+    /// A tool ID a helper agent has used says nothing about a later question of the agent's own, even when the result has lost
+    /// its helper. Neither a success nor Styr's own refusal can then free the ID.
     #[tokio::test]
-    async fn tool_receipts_stop_at_the_limit_without_forgetting_old_ids() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (_hub, handle, _) = with_waiting(&dir.path().join("test.db")).await?;
-        let mut live = handle.lock().await;
-        assert!(!live.first_tool_use(&"a".repeat(TOOL_ID_BYTES + 1)));
-        for i in 0..TOOL_IDS {
-            assert!(live.first_tool_use(&i.to_string()));
+    async fn a_helpers_tool_cannot_confirm_an_answer() -> Result<()> {
+        for (choice, result) in [("allow", json!({ "content": "ran" })), ("deny", json!({ "is_error": true, "content": REFUSED }))] {
+            let dir = tempfile::tempdir()?;
+            let (hub, handle, _, _line) = with_silent_engine(&dir.path().join("test.db")).await?;
+            let mut live = handle.clone().lock_owned().await;
+            let asked = |request: &str| {
+                let asked = json!({ "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "tool", "input": {} });
+                json!({ "type": "control_request", "request_id": request, "request": asked })
+            };
+            let mut helper = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "tool", "name": "Bash", "input": {} }] } });
+            helper["parent_tool_use_id"] = "helper".into();
+            hub.on_line(&mut live, &helper);
+            if choice == "deny" {
+                let mut helper = asked("helper's");
+                helper["parent_tool_use_id"] = "helper".into();
+                hub.on_line(&mut live, &helper);
+            }
+            hub.on_line(&mut live, &asked("shared"));
+            let item = live.asks["shared"];
+            if let Some(Body::Ask { answer, .. }) = live.open.get_mut(&item).map(|i| &mut i.body) {
+                *answer = Some(json!({ "choice": choice }));
+            }
+            live.answering.insert(item, Arc::new(Answer::written()));
+            let (written, receipt) = oneshot::channel();
+            written.send(()).ok();
+            hub.clone().settle(live, "shared".into(), item, "allowed", receipt).await?;
+            let mut live = handle.lock().await;
+            let mut block = result;
+            block["type"] = "tool_result".into();
+            block["tool_use_id"] = "tool".into();
+            hub.on_line(&mut live, &json!({ "type": "user", "message": { "content": [block] } }));
+            assert!(live.replies.contains_key("shared"), "{choice}: a helper's result freed the ID");
+            hub.on_line(&mut live, &asked("shared"));
+            assert!(live.proc.is_none(), "{choice}: offered though the answer may be unread");
         }
-        assert!(!live.first_tool_use("overflow"));
-        assert!(!live.first_tool_use("0"));
-        assert_eq!(live.seen_tools.len(), TOOL_IDS);
-        assert!(live.seen_tools.contains("0"));
         Ok(())
     }
 
-    /// The result of the tool frees the ID only when it could not have come without the answer.
+    /// No result frees the ID, whatever it says. A tool can run, fail or repeat the words of a refusal without the answer.
     #[tokio::test]
-    async fn only_a_result_that_fits_the_answer_frees_the_id() -> Result<()> {
+    async fn no_result_frees_the_id() -> Result<()> {
         let failed = json!({ "is_error": true, "content": "gave up" });
         let ran = json!({ "content": "gave up" });
         let refused = json!({ "is_error": true, "content": [{ "type": "text", "text": REFUSED }] });
         let reason = json!({ "is_error": true, "content": "not now" });
-        // The answer, its reason, the result and whether that shows the answer was read.
         let cases = [
-            ("allow", None, &ran, true),
-            ("allow_thread", None, &ran, true),
-            ("allow", None, &failed, false),
-            ("deny", None, &refused, true),
-            ("deny", Some(" "), &refused, true),
-            ("deny", Some("not now"), &reason, true),
-            ("deny", Some("not now"), &refused, false),
-            ("deny", Some("up"), &failed, false),
-            ("deny", None, &failed, false),
-            ("deny", None, &ran, false),
+            ("allow", None, &ran),
+            ("allow_thread", None, &ran),
+            ("allow", None, &refused),
+            ("allow", None, &failed),
+            ("deny", None, &refused),
+            ("deny", Some(" "), &refused),
+            ("deny", Some("not now"), &reason),
+            ("deny", Some("not now"), &refused),
+            ("deny", Some("up"), &failed),
+            ("deny", None, &failed),
+            ("deny", None, &ran),
         ];
-        for (choice, why, result, frees) in cases {
+        for (choice, why, result) in cases {
             for (tool, cancelled, stage) in [
                 ("asked", false, Stage::Written),
                 ("other", false, Stage::Written),
@@ -2650,11 +2589,10 @@ mod tests {
                     if settled {
                         hub.on_line(&mut live, &heard);
                     }
-                    let free = frees && tool == "asked" && !cancelled && stage == Stage::Written;
-                    let case = format!("{choice} {why:?} {result} {tool}, cancelled: {cancelled}, settled: {settled}, free: {free}");
-                    assert_eq!(live.replies.is_empty(), free, "{case}");
+                    let case = format!("{choice} {why:?} {result} {tool}, cancelled: {cancelled}, settled: {settled}");
+                    assert!(live.replies.contains_key("shared"), "{case}");
                     hub.on_line(&mut live, &asked);
-                    assert_eq!((live.asks.len(), live.proc.is_some()), if free { (1, true) } else { (0, false) }, "{case}");
+                    assert!(live.asks.is_empty() && live.proc.is_none(), "{case}");
                 }
             }
         }

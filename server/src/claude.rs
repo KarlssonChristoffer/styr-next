@@ -48,13 +48,11 @@ pub struct Answer {
     stage: Mutex<Stage>,
     /// What closed this particular reply while its receipt was pending.
     pub(crate) failure: OnceLock<&'static str>,
-    /// Set when the tool's result shows that the engine has read it, which can be heard before the receipt.
-    pub(crate) read: OnceLock<()>,
 }
 
 impl Answer {
     pub(crate) fn waiting() -> Self {
-        Self { stage: Mutex::new(Stage::Waiting), failure: OnceLock::new(), read: OnceLock::new() }
+        Self { stage: Mutex::new(Stage::Waiting), failure: OnceLock::new() }
     }
 
     fn stage(&self) -> std::sync::MutexGuard<'_, Stage> {
@@ -66,11 +64,6 @@ impl Answer {
         let answer = Self::waiting();
         *answer.stage() = Stage::Written;
         answer
-    }
-
-    /// Whether the engine may have any of it.
-    pub(crate) fn sent(&self) -> bool {
-        matches!(*self.stage(), Stage::Begun | Stage::Written)
     }
 
     /// From now on no more of it is written, unless all of it already was. Says how far it had come. After `Begun` the
