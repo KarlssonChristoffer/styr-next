@@ -1587,11 +1587,11 @@ async function runEngine(name, engine) {
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
         if (process.argv.includes("--tab-pictures")) {
+          await competingDrafts(browser, server, cwd, "resume");
           for (const scenario of ["resaved", "full-3", "full-5", "pin-race", "pin-immediate"]) {
             console.log(name, scenario);
             await competingDrafts(browser, server, cwd, scenario);
           }
-          await competingDrafts(browser, server, cwd, "resume");
           await competingDrafts(browser, server, cwd, "large-copy");
           console.log(name, "tab picture recovery passed");
           return;
