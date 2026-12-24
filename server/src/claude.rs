@@ -70,6 +70,7 @@ pub enum Why {
 /// Its memory of the talk is gone.
 pub const NO_CONVERSATION: &str = "Claude Code can no longer find this conversation.";
 pub(crate) const CLOSED: &str = "it closed its input, so your messages could not reach it.";
+const SILENT: &str = "it closed its output, so Styr could not hear any more from it.";
 
 /// Errors a user can do something about, by words in them. The window knows some of the words here too, and says what to do.
 const KNOWN: [(&[&str], &str); 4] = [
@@ -109,7 +110,7 @@ pub(crate) fn without_its_words(error: &str) -> Option<String> {
     }
     let code = why.strip_prefix("exit code ").map(|rest| rest.strip_suffix(NOT_KEPT).map_or(rest, |code| code.trim_end_matches(". ")));
     let own = code.is_some_and(|code| code == "unknown" || code.parse::<i32>().is_ok())
-        || [REMOVED, CLOSED].contains(&why)
+        || [REMOVED, CLOSED, SILENT].contains(&why)
         || crate::ssh::REASONS.contains(&why)
         || KNOWN.iter().any(|(_, known)| *known == why);
     if own {
@@ -335,7 +336,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
     let (tell_deaf, mut heard_deaf) = oneshot::channel();
     let closed = closed(&stdin);
     #[cfg(windows)]
-    let job = copy_job.clone();
+    let (job, silent_job) = (copy_job.clone(), copy_job.clone());
     tokio::spawn(async move {
         // What is already in the pipe is lost without any write that fails.
         let watch = async {
@@ -373,7 +374,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         let mut stdout = BufReader::new(stdout);
         let mut line = vec![];
         let mut heard = false;
-        let (mut gone, mut asked_deaf) = (false, false);
+        let (mut gone, mut asked_deaf, mut silent) = (false, false, false);
         let (mut left, mut room) = (LEFT_OPEN, LEFT_IN_PIPE);
         loop {
             gone |= *exited.borrow();
@@ -425,8 +426,20 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
                 }
             }
             if !more {
+                // Nobody holds its output any more, so its turn could only end by a stop. One on its way out may go by itself.
+                silent = !gone && tokio::time::timeout(LEFT_OPEN, exited.wait_for(|exited| *exited)).await.is_err();
                 break;
             }
+        }
+        if silent {
+            #[cfg(windows)]
+            if let Some(job) = silent_job {
+                job.stop();
+            } else {
+                kill(pid);
+            }
+            #[cfg(not(windows))]
+            kill(pid);
         }
         let code = exit.await.ok().flatten();
         // Something it left running can hold the error pipe open.
@@ -435,6 +448,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         let certain = launch.as_ref().is_none_or(|launch| launch.never_started(code, &said, heard));
         let why = match launch {
             _ if deaf.load(Ordering::SeqCst) && said.trim().is_empty() => Why::Known(CLOSED),
+            _ if silent && said.trim().is_empty() => Why::Known(SILENT),
             Some(launch) => launch.reason(code, &said),
             None => Why::of(&said),
         };
@@ -771,7 +785,7 @@ mod tests {
             assert!(saved.len() < 300, "the list would cut it");
             assert_eq!(without_its_words(&saved), None, "a new error is taken for an old one");
         }
-        for own in crate::ssh::REASONS.iter().chain([&CLOSED, &"exit code unknown"]) {
+        for own in crate::ssh::REASONS.iter().chain([&CLOSED, &SILENT, &"exit code unknown"]) {
             assert_eq!(without_its_words(&format!("Claude Code did not start: {own}")), None);
         }
         for old in ["exit code 1 marker", "marker", "exit code marker", "marker\nERR: No conversation found"] {

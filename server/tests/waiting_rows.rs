@@ -12,7 +12,8 @@ use styrd::{store::Store, threads::Threads};
 /// The fake agent, except in a folder with a file named `leaves`. Then it says 400 lines at once, leaves a program behind that is in
 /// the file, with the agent's own output, and exits with an error. With a file named `closes`, it closes its input without having read
 /// anything as soon as there is one named `now`. With `reads-and-closes` it reads one message, closes its input and only then replies.
-/// With `talks-on` it does the same, tells so in a file named `closed`, and never stops talking.
+/// With `talks-on` it does the same, tells so in a file named `closed`, and never stops talking. With `falls-silent` it reads one
+/// message, closes its output and stays.
 #[cfg(unix)]
 static AGENT: LazyLock<PathBuf> = LazyLock::new(|| {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("waiting-rows-agent");
@@ -41,6 +42,14 @@ elif [ -f reads-and-closes ]; then
     exec 0<&-
     sleep 2.5
     printf '%s\n' '{{"type":"result","subtype":"success"}}'
+    exec sleep 60
+elif [ -f falls-silent ]; then
+    read -r init
+    read -r message
+    uuid=${{message#*uuid\":\"}}
+    printf '{{"type":"command_lifecycle","command_uuid":"%s","state":"started"}}\n' "${{uuid%%\"*}}"
+    echo $$ > pid
+    exec 1>&-
     exec sleep 60
 elif [ -f talks-on ]; then
     read -r init
@@ -517,6 +526,27 @@ async fn an_agent_that_closes_its_input_may_finish() -> Result<()> {
     assert_eq!(turns(&items), ["done"], "it was ended in the middle of its work: {:?}", styr.thread().await?.error);
     let message = styr.send("keep me").await?;
     styr.until("the message is given back", 5, |t, i| t.state == State::Failed && status(i, &message) == Some("failed")).await?;
+    Ok(())
+}
+
+/// Nothing more can be heard from an agent that has closed its output, so its turn would go on until the user stopped it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_that_closes_its_output_is_ended() -> Result<()> {
+    let styr = Styr::start().await?;
+    std::fs::write(styr.at("falls-silent"), "")?;
+    let message = styr.send("go").await?;
+    let waits = styr.send("keep me").await?;
+    let given_back = |i: &[Item]| status(i, &message) == Some("read") && status(i, &waits) == Some("failed");
+    let items = styr.until("the turn fails", 8, |t, i| t.state == State::Failed && given_back(i)).await?;
+    assert_eq!(turns(&items), ["failed"]);
+    assert!(styr.thread().await?.error.is_some_and(|e| e.contains("closed its output")));
+    let pid = std::fs::read_to_string(styr.at("pid"))?;
+    let alive = std::process::Command::new("kill").args(["-0", pid.trim()]).stderr(std::process::Stdio::null()).status()?;
+    assert!(!alive.success(), "the agent was left running");
+    std::fs::remove_file(styr.at("falls-silent"))?;
+    styr.threads.again(&styr.id, &waits).await?;
+    styr.until("the reply", 10, |t, _| t.state == State::Idle).await?;
     Ok(())
 }
 
