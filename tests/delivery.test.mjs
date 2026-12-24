@@ -35,6 +35,7 @@ const elsewhere = {
   "tests/upgrade-faults.test.mjs": "opt-in: known faults, so it fails until they are fixed; builds older versions and needs a browser",
   "tests/upgrade-kit.mjs": "helper: the upgrade tests",
   "tests/upgrade-window.test.mjs": "opt-in: builds older versions and windows and needs a browser",
+  "tests/undo.test.cjs": "opt-in: a browser, a built window and a private server",
   "tests/walkthrough.test.cjs": "opt-in: a browser, a built window and a private server",
   "tests/withdraw-recovery.test.cjs": "opt-in: browsers and a private server",
   "tools/preview/decisions.test.cjs": "opt-in: browsers and a prepared preview",
