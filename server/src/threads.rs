@@ -2838,6 +2838,38 @@ mod tests {
         json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": state })
     }
 
+    /// Before Styr tracked uncertain answers, marking a thread seen or renaming it rewrote its entire JSON.
+    #[tokio::test]
+    async fn an_older_server_saving_the_thread_cannot_hide_a_lost_answer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let (hub, handle, id, _line) = with_silent_engine(&path).await?;
+        {
+            let mut live = handle.lock().await;
+            live.thread.cwd = "ssh://example.invalid/tmp".into();
+            live.thread.answer_unconfirmed = true;
+            hub.changed(&mut live);
+        }
+        drop(hub);
+
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute(
+            "UPDATE threads SET data = json_set(json_remove(data, '$.answer_unconfirmed'), '$.title', 'renamed') WHERE id = ?1",
+            [&id],
+        )?;
+        for _ in 0..2 {
+            let store = Store::open(&path)?;
+            let hub = Threads::new(store)?;
+            let (_, items) = hub.read(&id).await?;
+            assert_eq!(items.iter().filter(|i| matches!(&i.body, Body::Note { text } if text == ANSWER_AT_RESTART)).count(), 1);
+            let thread = hub.get(&id)?.lock().await.thread.clone();
+            assert_eq!(thread.title, "renamed");
+            assert_eq!(thread.state, State::Failed);
+            assert!(!thread.answer_unconfirmed);
+        }
+        Ok(())
+    }
+
     /// An agent Styr lets go of at rest gets what is already in its input first. A later restart must not call that a lost answer.
     #[tokio::test]
     async fn an_agent_let_go_at_rest_leaves_no_answer_in_doubt() -> Result<()> {
