@@ -50,7 +50,7 @@ async function longCommand(page) {
   assert.deepEqual(failures, [], "Keep both buttons visible while reading the whole command at " + JSON.stringify(failures));
 }
 
-async function longRule(page) {
+async function openLongRule(page) {
   const rule = "test-" + "x".repeat(591) + "-end";
   const command = "echo " + "command/".repeat(75);
   await page.setViewportSize({ width: 1366, height: 820 });
@@ -66,6 +66,59 @@ async function longRule(page) {
   const buttons = page.locator(".ask footer button");
   await buttons.nth(2).waitFor();
   await page.evaluate(() => document.fonts.ready);
+  return { area, box, buttons, rule };
+}
+
+// The preview refuses thread-wide approval. Record attempts before it can reject one.
+async function confirmationKeys(page) {
+  const failures = [];
+  for (const [digit, key, choice] of [
+    ["2", "Enter", "allow_thread"],
+    ["3", "Space", "deny"],
+    ["3", "Enter", "deny"],
+  ]) {
+    await openLongRule(page);
+    await page.evaluate(() => {
+      const send = window.fetch;
+      window.choices = [];
+      window.fetch = (url, options) => {
+        if (String(url).endsWith("/answer")) window.choices.push(JSON.parse(options.body).choice);
+        return send(url, options);
+      };
+    });
+    const button = page.locator(".ask footer button").nth(Number(digit) - 1);
+    const keyboard = page.keyboard;
+    if (digit === "3" && key === "Enter") {
+      await page.locator(".composer textarea").focus();
+      await keyboard.press(digit);
+    } else {
+      await button.focus();
+    }
+    await page.setViewportSize({ width: 320, height: 300 });
+    await page.waitForTimeout(450); // The card ignores its first 400 ms.
+    const panel = page.locator(".decision");
+    await panel.evaluate(el => el.scrollTop = 0);
+    const hidden = () => button.evaluate(el => el.getBoundingClientRect().bottom > el.closest(".decision").getBoundingClientRect().bottom);
+    assert.ok(await hidden(), "Start with a clipped selection " + choice);
+    if (digit === "2") await keyboard.press("Control+Enter");
+    await keyboard.down(key);
+    await keyboard.down(key); // OS repeat, without releasing the original key.
+    await keyboard.up(key);
+    const choices = () => page.evaluate(() => window.choices);
+    const attempts = await choices();
+    if (attempts.length) {
+      failures.push([key, choice, attempts]);
+      continue;
+    }
+    assert.equal(await hidden(), false);
+    await keyboard.press(key);
+    assert.deepEqual(await choices(), [choice]);
+  }
+  assert.deepEqual(failures, [], "A hidden decision needs a fresh key press " + JSON.stringify(failures));
+}
+
+async function longRule(page) {
+  const { area, box, buttons, rule } = await openLongRule(page);
   const failures = [];
   for (const [width, height] of [[1366,820],[390,844],[430,932],[320,568],[390,420],[430,470],[320,300]]) {
     await page.setViewportSize({ width, height });
@@ -160,6 +213,7 @@ async function decisions(page) {
   }
   await longCommand(page);
   await longRule(page);
+  await confirmationKeys(page);
   assert.deepEqual(unexpected, []);
 }
 
