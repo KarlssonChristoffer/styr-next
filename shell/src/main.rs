@@ -13,6 +13,9 @@ fn home() -> PathBuf {
     std::env::var_os("STYR_HOME").map(PathBuf::from).unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".styr"))
 }
 
+/// How long one question may take, however the other end answers.
+const ASK_WAIT: Duration = Duration::from_millis(1500);
+
 /// One small question to the server, and all it answered.
 fn ask(port: u16, method: &str, path: &str, token: &str) -> Option<String> {
     let mut to = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)).ok()?;
@@ -22,19 +25,35 @@ fn ask(port: u16, method: &str, path: &str, token: &str) -> Option<String> {
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     )
     .ok()?;
-    let mut said = String::new();
-    to.read_to_string(&mut said).ok()?;
-    Some(said)
+    // The read timeout only limits the wait for the next bytes, so an answer that never ends needs a limit of its own.
+    let began = Instant::now();
+    let (mut said, mut some) = (Vec::new(), [0; 4096]);
+    loop {
+        match to.read(&mut some).ok()? {
+            0 => return String::from_utf8(said).ok(),
+            n => said.extend_from_slice(&some[..n]),
+        }
+        if began.elapsed() >= ASK_WAIT {
+            return None;
+        }
+    }
 }
 
-/// The port the server wrote down, when it runs and answers there.
+/// The port the server wrote down, when it runs and answers there. None can also mean that it was just replaced: look again.
 fn running(dir: &Path) -> Option<u16> {
-    // Styr's server holds this file. Without that, whatever answers on the port is something else.
-    if std::fs::File::options().write(true).open(dir.join("lock")).ok()?.try_lock().is_ok() {
-        return None;
-    }
-    let (port, _) = port_record(dir)?;
-    healthy(&ask(port, "GET", "/health", "")?).then_some(port)
+    find(dir, &ask_briefly)
+}
+
+fn find(dir: &Path, ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>) -> Option<u16> {
+    let record = port_record(dir)?;
+    let (port, _) = record;
+    // Checked again after the answer: the window gives its key to this port.
+    (still_there(dir, record) && healthy(&ask(port, "GET", "/health", "")?) && still_there(dir, record)).then_some(port)
+}
+
+/// Styr's server holds the lock, and the port is the one it wrote. Without both, whatever answers there is something else.
+fn still_there(dir: &Path, record: PortRecord) -> bool {
+    unheld(&dir.join("lock")) == Ok(false) && port_record(dir) == Some(record)
 }
 
 fn healthy(reply: &str) -> bool {
@@ -137,18 +156,18 @@ fn ask_to_stop(dir: &Path, record: PortRecord, ask: &dyn Fn(u16, &str, &str, &st
     let (to, _) = record;
     ask(to, "GET", "/health", "").filter(|reply| healthy(reply))?;
     let token = std::fs::read_to_string(dir.join("token")).ok().filter(|t| !t.trim().is_empty())?;
-    if !unheld(&dir.join("startup.lock")).ok()? || unheld(&dir.join("lock")).ok()? || port_record(dir)? != record {
+    if !unheld(&dir.join("startup.lock")).ok()? || !still_there(dir, record) {
         return None;
     }
     ask(to, "POST", "/api/quit", token.trim()).filter(|said| said.starts_with("HTTP/1.1 200 ")).map(|_| ())
 }
 
-/// `ask`, given up on after a while also when the other end keeps talking. The program ends soon after, and the thread with it.
+/// `ask`, given up on after a while also when the other end keeps talking. The thread ends by itself soon after.
 fn ask_briefly(port: u16, method: &str, path: &str, token: &str) -> Option<String> {
     let (tell, told) = std::sync::mpsc::channel();
     let (method, path, token) = (method.to_string(), path.to_string(), token.to_string());
     std::thread::spawn(move || tell.send(ask(port, &method, &path, &token)));
-    told.recv_timeout(Duration::from_millis(1500)).ok()?
+    told.recv_timeout(ASK_WAIT).ok()?
 }
 
 /// Where the window was when it closed, so it opens there again.
@@ -679,6 +698,51 @@ mod quit_tests {
         });
         assert!(stopped.is_err());
         assert_eq!(server.told_to_stop(), [1]);
+    }
+
+    #[test]
+    fn the_window_is_only_told_of_a_server_that_is_still_there_after_the_health_check() {
+        let look = |server: &Server, during: &dyn Fn()| {
+            find(&server.dir, &|port, method, path, token| {
+                assert_eq!((port, method, path, token), (1, "GET", "/health", ""), "only an open question to the port in the file");
+                during();
+                Some(STYR.into())
+            })
+        };
+        let server = Server::new("find", Some(1));
+        assert_eq!(look(&server, &|| {}), Some(1));
+        assert_eq!(look(&server, &|| server.rewrite_same_port()), None, "another server wrote the same port");
+        assert_eq!(look(&server, &|| server.write_port(2)), None, "the server has another port");
+        server.write_port(1);
+        assert_eq!(look(&server, &|| std::fs::remove_file(server.dir.join("port")).unwrap()), None, "a new server has not told its port");
+        server.write_port(1);
+        assert_eq!(look(&server, &|| server.let_go()), None, "the server ended");
+        assert_eq!(look(&server, &|| panic!("asked without a server")), None);
+        // The next look finds whoever is there then.
+        server.hold();
+        assert_eq!(look(&server, &|| {}), Some(1));
+    }
+
+    /// It answers often enough that no single read times out, and never finishes.
+    #[test]
+    #[ignore = "listens on loopback"]
+    fn a_program_that_never_finishes_its_answer_cannot_hold_the_window_up() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let server = Server::new("slow", Some(listener.local_addr().unwrap().port()));
+        // Ends by itself, so the test fails instead of hanging.
+        let slow = std::thread::spawn(move || {
+            let (mut to, _) = listener.accept().unwrap();
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_secs(6) && to.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            began.elapsed()
+        });
+        let began = Instant::now();
+        assert_eq!(running(&server.dir), None);
+        assert!(began.elapsed() < Duration::from_secs(3), "the window waited {:?}", began.elapsed());
+        let open = slow.join().unwrap();
+        assert!(open < Duration::from_secs(4), "the question was left open for {open:?}");
     }
 
     /// Two real servers after each other on one loopback port. The second is up before the first request returns, so no
