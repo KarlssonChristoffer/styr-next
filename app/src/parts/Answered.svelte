@@ -30,7 +30,7 @@
 {/if}
 
 <style>
-  .card { padding: 12px 16px; border: 1px solid var(--line); border-radius: var(--r-l); }
+  .card { padding-left: 14px; border-left: 2px solid var(--line-strong); }
   .card p { overflow-wrap: anywhere; }
   .said { margin-top: 4px; }
   .said + p { margin-top: 12px; }

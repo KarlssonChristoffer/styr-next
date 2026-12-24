@@ -221,14 +221,14 @@
   .older { display: flex; margin: 0 auto 16px; }
   .row { margin-top: 20px; }
   .author { display: none; }
-  .mine + .answer .author, .answer:first-child .author { display: block; font-size: 13px; font-weight: 550; color: var(--text-2); margin-bottom: 8px; }
+  .mine + .answer .author, .answer:first-child .author { display: block; font-size: 13px; font-weight: 500; color: var(--muted); margin-bottom: 4px; }
   .row:first-child { margin-top: 0; }
   .tools { margin-top: 8px; }
   .tools + .row { margin-top: 20px; }
   .answer:has(+ .tools) { color: var(--text-2); }
   .result { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; color: var(--text-2); font-size: 14px; font-weight: 550; }
   .result :global(svg) { color: var(--green); }
-  .result:first-child { font-size: 1.05em; }
+  .result::after { content: ""; flex: 1; height: 1px; background: var(--line); }
   .mine + .answer .result { display: none; }
   .mine { margin-top: 32px; }
   .mine button { color: var(--text-2); font-weight: 500; background: var(--surface); padding: 4px 8px; border-radius: var(--r-s); }
@@ -246,7 +246,7 @@
   .to-end { position: absolute; left: 50%; bottom: 12px; translate: -50%; display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px 0 8px; border-radius: 16px; font-size: 13px; background: var(--raised); border: 1px solid var(--line-strong); color: var(--text-2); }
   .to-end:hover { background: var(--hover); color: var(--text); }
   @media (max-height: 640px) {
-    .inner { padding: 12px 16px; }
+    .inner { max-width: calc(var(--column) + 32px); padding: 12px 16px; }
     .row { margin-top: 8px; }
     .answer .author { margin-bottom: 0; }
   }

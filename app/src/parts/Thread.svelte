@@ -115,31 +115,31 @@
 </div>
 
 <style>
-  header { display: flex; align-items: center; gap: 16px; padding: 12px 24px; border-bottom: 1px solid var(--line); }
+  header { display: flex; align-items: center; gap: 16px; padding: 12px max(24px, (100% - var(--column)) / 2); border-bottom: 1px solid var(--line); }
   .names { flex: 1; min-width: 0; }
   .title { display: block; max-width: 100%; height: 24px; margin-left: -6px; padding: 0 6px; border-radius: var(--r-s); }
   button.title:hover { background: var(--hover); }
-  input.title { width: 100%; background: var(--raised); border: 0; font-weight: 500; font-size: 15px; }
-  h1 { font-size: 16px; line-height: 24px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  input.title { width: 100%; background: var(--raised); border: 0; font-weight: 600; font-size: 16px; outline: 2px solid var(--accent); }
+  h1 { font-size: 17px; line-height: 24px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   header .btn { font-size: 13px; margin-right: -12px; }
-  header p { margin-top: 2px; display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; line-height: 16px; color: var(--muted); white-space: nowrap; overflow: hidden; }
+  header p { margin-top: 2px; display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; line-height: 16px; color: var(--muted); white-space: nowrap; overflow: hidden; }
   header p button { color: var(--accent); }
   header p button:hover { text-decoration: underline; }
-  header p > :first-child { color: var(--text-2); font-weight: 550; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  header p > :first-child { color: var(--text-2); font-weight: 500; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .branch { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
   .passed { color: var(--green); }
   .failed { color: var(--red); }
   .loose { color: var(--amber); }
   .back { color: var(--accent); }
   .talk { position: relative; display: flex; flex-direction: column; min-height: 0; }
-  .decision { flex: none; width: min(var(--column), 100% - 48px); margin: 0 auto; max-height: 44vh; overflow-y: auto; border-radius: var(--r-l); border: 1px solid var(--line-strong); }
-  @media (max-height: 640px) { .decision { width: calc(100% - 32px); } }
+  .decision { flex: none; width: min(var(--column), 100% - 48px); margin: 0 auto; max-height: 44vh; overflow-y: auto; border-radius: var(--r-l); border: 1px solid var(--line); }
+  @media (max-height: 640px) { .decision { width: min(var(--column), 100% - 32px); } }
   .decision + .foot :global(textarea) { max-height: 16vh; }
   .foot { flex: none; width: 100%; max-width: calc(var(--column) + 48px); margin: auto auto 0; padding: 0 24px 20px; }
   @media (max-height: 640px) {
-    header { padding: 8px 16px; }
+    header { padding: 8px max(16px, (100% - var(--column)) / 2); }
     header p { margin-top: 0; }
     h1 { font-size: 16px; }
-    .foot { padding: 0 16px 8px; }
+    .foot { max-width: calc(var(--column) + 32px); padding: 0 16px 8px; }
   }
 </style>

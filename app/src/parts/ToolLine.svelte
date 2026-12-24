@@ -63,7 +63,7 @@
 
 <style>
   .line { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 28px; padding: 4px 8px 4px 0; border-radius: var(--r-s); color: var(--muted); font-size: 13px; }
-  .line:hover { color: var(--text-2); }
+  .line:hover, .line[aria-expanded=true] { color: var(--text-2); }
   .sign { display: grid; place-items: center; width: 16px; flex: none; }
   .sign.failed, .bad { color: var(--red); }
   .turn { transition: transform 120ms; }
@@ -77,7 +77,7 @@
   .inner { padding: 0 0 4px 24px; font-size: 12px; line-height: 16px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .more { margin: 4px 0 8px 24px; border-radius: var(--r-m); background: var(--side); overflow: hidden; }
   .path { padding: 8px 12px; font-size: 12px; line-height: 16px; color: var(--muted); overflow-wrap: anywhere; }
-  pre { margin: 0; padding: 8px 12px; max-height: 360px; overflow: auto; font-size: 12px; line-height: 18px; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre { margin: 0; padding: 8px 12px; max-height: 360px; overflow: auto; font-size: 13px; line-height: 20px; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
   .command { color: var(--text); }
   .command + pre { border-top: 1px solid var(--line); }
   .plus, .minus { display: block; margin: 0 -12px; padding: 0 12px; }

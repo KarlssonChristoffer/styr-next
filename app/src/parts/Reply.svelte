@@ -34,9 +34,11 @@
 </div>
 
 <style>
-  .reply { font-size: clamp(16px, 1.15vw, 20px); line-height: 1.6; color: inherit; overflow-wrap: anywhere; }
+  .reply { font-size: clamp(16px, 1.15vw, 18px); line-height: 1.6; color: inherit; overflow-wrap: anywhere; }
   .block + .block { margin-top: 12px; }
-  .reply :global(:is(h1, h2, h3, h4)) { font-size: 1.1em; line-height: 1.5; font-weight: 600; margin: 1.4em 0 0; }
+  .reply :global(:is(h1, h2, h3, h4)) { font-size: 1em; line-height: 1.4; font-weight: 600; margin: 1.25em 0 0; }
+  .reply :global(h1) { font-size: 1.25em; }
+  .reply :global(h2) { font-size: 1.12em; }
   .block:first-child :global(:is(h1, h2, h3, h4)) { margin-top: 0; }
   .reply :global(p + p), .reply :global(li > p + *) { margin-top: 12px; }
   .reply :global(:is(ul, ol)) { padding-left: 24px; }
@@ -44,8 +46,9 @@
   .reply :global(li::marker) { color: var(--muted); }
   .reply :global(a) { color: var(--accent); text-underline-offset: 3px; text-decoration-color: rgb(119 186 255 / 40%); }
   .reply :global(strong) { font-weight: 600; }
-  .reply :global(:not(pre) > code) { padding: 2px 5px; border-radius: 4px; background: var(--raised); }
-  .reply :global(pre) { position: relative; margin: 0; padding: 12px 16px; border-radius: var(--r-m); background: var(--side); font-size: 13px; line-height: 20px; overflow-x: auto; }
+  .reply :global(:not(pre) > code) { padding: 1px 4px; border-radius: 4px; background: var(--surface); }
+  .reply :global(pre) { position: relative; margin: 0; padding: 12px 16px; border-radius: var(--r-m); background: var(--side); font-size: max(13px, 0.86em); line-height: 1.55; overflow-x: auto; }
+  .reply :global(pre code) { font-size: inherit; }
   .reply :global(pre::after) { content: "Kopiera"; position: absolute; top: 8px; right: 8px; padding: 2px 8px; border-radius: var(--r-s); background: var(--raised); color: var(--muted); font: 500 12px/20px var(--font); opacity: 0; cursor: pointer; transition: opacity 120ms; }
   .reply :global(pre:hover::after) { opacity: 1; }
   .reply :global(pre[data-copied]::after) { content: "Kopierat"; color: var(--green); }
