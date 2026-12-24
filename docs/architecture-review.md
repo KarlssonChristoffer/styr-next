@@ -2,6 +2,8 @@
 <!-- för: Christoffer -->
 <!-- covers: shell/src/main.rs, server/src/, server/tests/, app/src/, tests/ -->
 
+Det här är en ögonblicksbild av versionen nedan, och [ARCHITECTURE.md](ARCHITECTURE.md) beskriver hur Styr fungerar i dag.
+
 Granskad version [morning · 7600873](https://github.com/KarlssonChristoffer/styr-next/tree/760087375b56498fad6f2d592d7497c11a2f4c66). Filraderna nedan gäller den versionen.
 
 **Börja med att skydda redan mottagna meddelanden.** Ett nytt fönster kan läsa om serverns historik. Om servern tappar själva raden eller glömmer vem som ska agera hjälper ingen omläsning. Gör de två första ändringarna var för sig före ett längre prov med verkligt arbete.
