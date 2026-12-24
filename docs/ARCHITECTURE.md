@@ -74,7 +74,7 @@ The hook runs the installed `styr.exe --quit` and stops on any answer other than
 
 A person can choose to try again. Silent (`/S`) and passive (`/P`) runs abort without a question. The hook uses `WriteErrorToConsole` and `$PassiveMode` from Tauri's template, so check it when upgrading the Tauri CLI. A renamed macro fails the build. WebView2 may already have been installed when the hook stops. `tests/package.test.mjs` checks the source of the hook, not its behavior on Windows.
 
-Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The ordinary tests use private data folders without listening on ports. The two-process startup test above is opt-in.
+Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The ordinary tests use private data folders without listening on ports. The same job then runs only the ignored two-process startup test above on loopback. A failure or zero matching tests stops the upload.
 
 ## Evidence
 
