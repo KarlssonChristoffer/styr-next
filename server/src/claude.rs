@@ -118,7 +118,13 @@ impl Proc {
     #[cfg(test)]
     pub(crate) fn never_reads() -> (Self, impl Send) {
         let (input, line) = mpsc::unbounded_channel();
-        (Self { pid: None, input }, line)
+        let proc = Self {
+            pid: None,
+            input,
+            #[cfg(windows)]
+            copy_job: None,
+        };
+        (proc, line)
     }
 
     /// Ends it and everything it started.
