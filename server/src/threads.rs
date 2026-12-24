@@ -2613,6 +2613,28 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn only_the_first_65536_distinct_tool_results_can_show_success() -> Result<()> {
+        for prior in [65_535, 65_536] {
+            let (hub, handle, _) = with_waiting(std::path::Path::new(":memory:")).await?;
+            let mut live = handle.lock().await;
+            // Fill the set directly, excluding this result even if the random hash seed changes.
+            let stamp = live.results.hasher().hash_one(("tool", false, "passed"));
+            live.results.extend((0..).filter(|n| *n != stamp).take(prior));
+            hub.on_assistant(&mut live, &json!({"content": [{"type":"tool_use", "name":"Bash", "id":"tool", "input":{}}]}));
+            hub.on_results(&mut live, &json!([{"type":"tool_result", "tool_use_id":"tool", "content":"passed"}]));
+
+            let items = hub.store.items(&live.thread.id)?;
+            let Body::Tool { status, output, outcome_unknown, .. } = &items.last().context("missing tool")?.body else {
+                anyhow::bail!("expected a saved tool row");
+            };
+            let expected = if prior == 65_535 { ("ok", "passed", false) } else { ("stopped", "", true) };
+            assert_eq!((status.as_str(), output.as_str(), *outcome_unknown), expected, "{prior} prior results");
+            assert_eq!(live.results.len(), 65_536);
+        }
+        Ok(())
+    }
+
     /// No result frees the ID, whatever it says. A tool can run, fail or repeat the words of a refusal without the answer.
     #[tokio::test]
     async fn no_result_frees_the_id() -> Result<()> {
