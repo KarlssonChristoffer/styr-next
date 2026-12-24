@@ -31,6 +31,9 @@ pub struct Live {
     /// Counts the messages about this thread.
     rev: u64,
     proc: Option<Proc>,
+    // Outlives the agent if it leaves a worker in the copy.
+    #[cfg(windows)]
+    copy_job: Option<Arc<crate::copy_job::CopyJob>>,
     /// Which start of the engine this is; what an older one still says is ignored.
     run: u64,
     /// Items still changing. Newer here than on disk.
@@ -107,6 +110,8 @@ impl Live {
             thread,
             rev: 0,
             proc: None,
+            #[cfg(windows)]
+            copy_job: None,
             run: 0,
             open: HashMap::new(),
             writing: None,
@@ -553,6 +558,15 @@ impl Threads {
         if !self.trusts(&t.cwd)? {
             bail!("Approve the folder in New thread before continuing.");
         }
+        #[cfg(windows)]
+        if let Some(job) = &live.copy_job {
+            if job.active().context("Styr could not verify that the separate copy is free.")? {
+                bail!(
+                    "The previous agent or its worker may still be running in the separate copy. Wait until it has ended and send again."
+                );
+            }
+            live.copy_job = None;
+        }
         let copy = self.plan_copy(live).await?;
         let t = &live.thread;
         let run = self.runs.fetch_add(1, Ordering::Relaxed) + 1;
@@ -582,7 +596,12 @@ impl Threads {
             // Unless this is saved, a restart finds only that something was started, and starts nothing.
             saved(self.store.save_thread(&live.thread));
         }
-        live.proc = Some(proc?);
+        let proc = proc?;
+        #[cfg(windows)]
+        if let Some(job) = &proc.copy_job {
+            live.copy_job = Some(job.clone());
+        }
+        live.proc = Some(proc);
         live.run = run;
         live.stale = false;
         Ok(())

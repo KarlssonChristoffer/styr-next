@@ -75,6 +75,8 @@ struct Outgoing {
 /// A running Claude Code. Dropping it closes its input, which ends it.
 pub struct Proc {
     pub pid: Option<u32>,
+    #[cfg(windows)]
+    pub(crate) copy_job: Option<Arc<crate::copy_job::CopyJob>>,
     input: mpsc::UnboundedSender<Outgoing>,
 }
 
@@ -96,6 +98,11 @@ impl Proc {
 
     /// Ends it and everything it started.
     pub fn kill(&self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.copy_job {
+            job.stop();
+            return;
+        }
         let Some(pid) = self.pid else { return };
         #[cfg(windows)]
         let mut cmd = std::process::Command::new("taskkill");
@@ -179,6 +186,14 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
     let via_ssh = remote.is_some();
     let failure =
         if via_ssh { "SSH could not start. Check that OpenSSH is installed on this computer." } else { "Claude Code could not start." };
+    #[cfg(windows)]
+    let (mut child, copy_job) = if s.copy.is_some() && !via_ssh {
+        let (child, job) = crate::copy_job::CopyJob::spawn(&mut Command::from(cmd)).context(failure)?;
+        (child, Some(Arc::new(job)))
+    } else {
+        (Command::from(cmd).spawn().context(failure)?, None)
+    };
+    #[cfg(not(windows))]
     let mut child = Command::from(cmd).spawn().context(failure)?;
     let pid = child.id();
     let stdin = child.stdin.take().context("no stdin")?;
@@ -229,7 +244,12 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
         let reason = if via_ssh { crate::ssh::reason(code, said) } else { said };
         out(Out::Gone(code, reason)).await;
     });
-    let proc = Proc { pid, input };
+    let proc = Proc {
+        pid,
+        input,
+        #[cfg(windows)]
+        copy_job,
+    };
     proc.send(control("init", json!({ "subtype": "initialize" })));
     Ok(proc)
 }
@@ -336,7 +356,12 @@ mod tests {
         let length = yes.to_string().len() + 1;
         let (stdin, engine) = tokio::io::duplex(room(length));
         let (input, queue) = mpsc::unbounded_channel();
-        let proc = Proc { pid: None, input };
+        let proc = Proc {
+            pid: None,
+            input,
+            #[cfg(windows)]
+            copy_job: None,
+        };
         let (answer, receipt) = proc.deliver(yes);
         proc.send(control("stop", json!({ "subtype": "interrupt" })));
         tokio::spawn(write_all(stdin, queue));

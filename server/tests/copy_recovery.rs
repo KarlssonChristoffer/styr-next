@@ -251,6 +251,62 @@ async fn a_copy_that_was_never_made_is_made_once() -> Result<()> {
     styr.quit().await
 }
 
+/// The first agent exited before reporting its folder. Its worker still owns the copy.
+#[cfg(windows)]
+async fn interrupted_worker(dir: &Path) -> Result<(Styr, String, PathBuf, u32)> {
+    let styr = Styr::start(dir, "worker").await?;
+    let id = styr.begin(dir).await?;
+    let copy = place(dir, &id);
+    until("the worker and the failed start", async || {
+        (copy.join("worker").exists() && styr.thread().await.ok()?["state"] == "failed").then_some(())
+    })
+    .await?;
+    let pid = std::fs::read_to_string(copy.join("worker"))?.parse::<u32>()?;
+    Ok((styr, id, copy, pid))
+}
+
+#[cfg(windows)]
+async fn worker_gone(pid: u32) -> Result<()> {
+    until("the worker to exit", async || {
+        let list = styrd::threads::run(".", "tasklist", &["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]).await?;
+        (!list.contains(&format!("\"{pid}\""))).then_some(())
+    })
+    .await
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_worker_can_outlive_its_agent_without_sharing_the_copy() -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let (styr, id, copy, pid) = interrupted_worker(dir).await?;
+    let refused = styr.refused(&id, "may still be running").await;
+    std::fs::write(copy.join("go"), "")?;
+    until("the worker to finish", async || copy.join("finished").exists().then_some(())).await?;
+    worker_gone(pid).await?;
+    refused?;
+    styr.again(&id).await?;
+    styr.done(&id).await?;
+    assert_eq!(in_only_copy(&styr, dir).await?, copy);
+    assert_eq!(std::fs::read_to_string(copy.join("finished"))?, "work saved");
+    styr.quit().await
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn the_worker_ends_with_the_server_and_the_copy_can_resume() -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let (mut styr, id, copy, pid) = interrupted_worker(dir).await?;
+    styr.process.kill().await?;
+    worker_gone(pid).await?;
+    let restarted = Styr::start(dir, "").await?;
+    restarted.again(&id).await?;
+    restarted.done(&id).await?;
+    assert_eq!(in_only_copy(&restarted, dir).await?, copy);
+    restarted.quit().await
+}
+
 /// Windows ends every agent together with the server.
 #[cfg(unix)]
 #[tokio::test]

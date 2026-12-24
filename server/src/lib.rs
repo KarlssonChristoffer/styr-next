@@ -3,6 +3,8 @@
 pub mod api;
 pub mod claude;
 pub mod copy;
+#[cfg(windows)]
+mod copy_job;
 pub mod model;
 mod ssh;
 pub mod store;

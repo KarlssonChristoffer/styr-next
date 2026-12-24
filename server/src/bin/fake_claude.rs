@@ -312,8 +312,12 @@ fn cwd(input: &Receiver<Value>) -> String {
         if how == "partial" {
             git.arg("--no-checkout");
         }
-        let made = git.arg(&copy).stdout(std::process::Stdio::null()).status().expect("git");
+        let made = git.arg(&copy).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).status().expect("git");
         assert!(made.success(), "git worktree add: {made}");
+    }
+    #[cfg(windows)]
+    if how == "worker" {
+        leave_worker(&copy);
     }
     if !how.is_empty() {
         std::fs::write(dir.join("stuck"), "").expect("a file");
@@ -334,7 +338,43 @@ fn stuck(input: &Receiver<Value>, outlive: bool) -> ! {
     std::process::exit(0)
 }
 
+/// A background worker with no connection to the agent's pipes. The server sees the agent exit immediately.
+#[cfg(windows)]
+fn leave_worker(copy: &std::path::Path) -> ! {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Command, Stdio};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+    // SAFETY: clear HANDLE_FLAG_INHERIT only on this fake agent's three live standard handles.
+    for handle in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
+        assert_ne!(unsafe { SetHandleInformation(handle, 1, 0) }, 0);
+    }
+    let worker = Command::new(std::env::current_exe().unwrap())
+        .arg("--copy-worker")
+        .current_dir(copy)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Deliberately leave this child behind. It exits on the test's signal, a deadline or server shutdown.
+    drop(worker);
+    std::process::exit(3)
+}
+
 fn main() {
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("--copy-worker") {
+        let began = std::time::Instant::now();
+        std::fs::write("worker", std::process::id().to_string()).unwrap();
+        while !std::path::Path::new("go").exists() && began.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write("finished", "work saved").unwrap();
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--left-behind") {
         // Asks when its parent has had the time to end, so the test knows that nobody can hear the answer.
