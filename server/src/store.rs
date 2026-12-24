@@ -17,6 +17,8 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, data TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT NOT NULL, data TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS items_by_thread ON items (thread, id);
+             CREATE INDEX IF NOT EXISTS pending_messages ON items (thread)
+                 WHERE data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued');
              CREATE TABLE IF NOT EXISTS sent (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY AUTOINCREMENT, media TEXT NOT NULL, bytes BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS trusted (folder TEXT PRIMARY KEY);
@@ -108,10 +110,36 @@ impl Store {
         Ok(found)
     }
 
+    /// A receipt can outlive the process even if the thread was still idle. Make those messages
+    /// available for manual retry and persist the list count in the same transaction.
+    pub(crate) fn recover_pending(&self, threads: &mut [Thread]) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let affected = {
+            let mut update = tx.prepare(
+                "UPDATE items SET data = json_set(data, '$.status', 'failed')
+                 WHERE data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued')
+                 RETURNING thread",
+            )?;
+            update.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?
+        };
+        for thread in threads.iter_mut().filter(|t| affected.contains(&t.id)) {
+            thread.unsent = Self::count_unsent(&tx, &thread.id)?;
+            thread.archived = false;
+            tx.execute("UPDATE threads SET data = ?2 WHERE id = ?1", params![thread.id, serde_json::to_string(thread)?])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Messages in a thread that the agent never read.
     pub fn unsent(&self, thread: &str) -> Result<usize> {
+        Self::count_unsent(&self.db(), thread)
+    }
+
+    fn count_unsent(db: &Connection, thread: &str) -> Result<usize> {
         let count = "SELECT COUNT(*) FROM items WHERE thread = ?1 AND data ->> 'kind' = 'user' AND data ->> 'status' = 'failed'";
-        Ok(self.db().prepare_cached(count)?.query_row([thread], |r| r.get::<_, i64>(0))? as usize)
+        Ok(db.prepare_cached(count)?.query_row([thread], |r| r.get::<_, i64>(0))? as usize)
     }
 
     /// Takes in a message with its pictures, all of it or nothing. False when it is here already: the window sent it twice.

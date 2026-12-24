@@ -12,6 +12,8 @@ A send is accepted after one SQLite transaction for its UUID, pictures and item.
 
 The reactive outbox stores a per-record order. Old records without an order precede newer records. Ignore inherited object keys when restoring malformed storage. A successful manual retry can be a duplicate without a WebSocket notification, so reconcile the loaded thread after that receipt. If a revision is missing during snapshot replay, fetch once more before showing a synchronization error. See app/src/lib/outbox.test.ts and talk.test.ts.
 
+At server startup an indexed SQLite update marks user items still sending or queued as failed, even between turns in idle threads. The same transaction refreshes affected unsent counts and restores visibility. Only the user can retry or withdraw these items. Read messages and attachments stay in place. See server/tests/sending_restart.rs for two consecutive restarts without a listener or engine.
+
 The optional SQLite benchmark uses synthetic data. Run `cargo test --release --locked -p styrd --lib history_speed -- --ignored --nocapture`. It excludes HTTP, the webview and rendering.
 
 ## Reading the window

@@ -125,7 +125,9 @@ fn saved(result: Result<()>) {
 impl Threads {
     pub fn new(store: Store) -> Result<Arc<Self>> {
         let mut lives = HashMap::new();
-        for mut thread in store.threads()? {
+        let mut threads = store.threads()?;
+        store.recover_pending(&mut threads)?;
+        for mut thread in threads {
             // No engine survives the server, so whatever ran was cut off.
             let cut = matches!(thread.state, State::Working | State::NeedsYou);
             if cut {
