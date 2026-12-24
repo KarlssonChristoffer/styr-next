@@ -2797,3 +2797,22 @@ async fn overlap_receipts_replay_first_cannot_pass_failure_to_c() {
 async fn overlap_receipts_replay_last_cannot_pass_failure_to_c() {
     check_overlap_receipts("-from A;-old", "!from B", true).await;
 }
+
+/// The turn is stopped after the replay. A and B still owe a result each, and C runs before they come. When all three are in, the ID is
+/// good again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlap_receipts_survive_a_stop_and_recover_when_all_are_in() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("shared tool: +FIRST;-old;+A;+B;-old;?B").await;
+    styr.until(&t, "the question", |t, _| t["state"] == "needs_you").await;
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({})).await.0, 200);
+    styr.done(&t).await;
+    styr.send(&t, "shared tool: +C;-from A;!from B;-from C;+D;-own").await;
+    let items = styr.until(&t, "second turn", |_, i| of(i, "turn").len() == 2).await;
+    let rows = tool_rows(&items);
+    let unknown: Vec<_> = of(&items, "tool").iter().map(|r| r["outcome_unknown"] == true).collect();
+    assert_eq!(unknown, [false, true, true, true, false], "{rows:?}");
+    assert!(rows[1..4].iter().all(|r| r.1 == "stopped" && !r.2.contains("from ")), "{rows:?}");
+    assert_eq!((rows[0], rows[4]), (("FIRST", "ok", "old"), ("D", "ok", "own")));
+}

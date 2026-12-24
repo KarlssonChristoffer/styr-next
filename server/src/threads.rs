@@ -51,8 +51,9 @@ struct ToolUse {
     waiting: usize,
     /// A result under this ID can belong to another command: one of these, or an earlier one whose result never came.
     shared: bool,
-    /// More than one of these ran at the same time.
-    overlapped: bool,
+    /// Fingerprints of the results first heard while these ran. Commands that overlap can end with the same words, so only these may
+    /// repeat and still count. Anything older can be a replay.
+    heard: HashSet<u64>,
 }
 
 /// Results the engine still owes, by its tool ID. A turn can end without them, and one that comes late names only the ID, so it could
@@ -1655,7 +1656,6 @@ impl Threads {
                     let used = live.tools.entry(tool_id.into()).or_default();
                     used.waiting += 1;
                     used.rows.extend(row);
-                    used.overlapped |= used.waiting > 1;
                     if owed || used.waiting > 1 {
                         let known = std::mem::replace(&mut used.shared, true);
                         // Saved on the rows at once, so it also holds after a stop or a restart.
@@ -1702,14 +1702,16 @@ impl Threads {
                 continue;
             };
             used.waiting -= 1;
+            if fresh {
+                used.heard.insert(stamp);
+            } else if !used.heard.contains(&stamp) {
+                // It may be a replay from before these, and then one of theirs is still to come.
+                live.owed.add(id, 1);
+            }
             if used.waiting > 0 {
                 continue;
             }
             let Some(used) = live.tools.remove(id) else { continue };
-            if !fresh && !used.overlapped {
-                // It may be a replay, and then the one for this command is still to come.
-                live.owed.add(id, 1);
-            }
             if used.shared {
                 // All have ended, but how each of them did is not known.
                 for row in used.rows {
@@ -2818,6 +2820,94 @@ mod tests {
             assert!(!hub.has_engine(&id).await);
             assert!(!on_disk()?, "archive: {archive}");
         }
+        Ok(())
+    }
+
+    /// Every order of eight events under one tool ID: commands that start, their results, replays of results and the end of a
+    /// turn. A row with a known outcome must have the result of its own command. One case is left out, since nothing can tell it from
+    /// commands that end with the same words: a replay of a result first heard in the overlap that is still going on.
+    #[tokio::test]
+    async fn no_order_of_results_gives_a_command_the_result_of_another() -> Result<()> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Event {
+            Start,
+            Result(usize),
+            End,
+        }
+        let mut all = vec![];
+        let mut left: Vec<Vec<Event>> = vec![vec![]];
+        while let Some(events) = left.pop() {
+            // What has started and been heard, and what is waited for now.
+            let (mut started, mut waiting) = (0, 0);
+            let (mut heard, mut here) = (vec![], vec![]);
+            for event in &events {
+                match event {
+                    Event::Start => {
+                        if waiting == 0 {
+                            here.clear();
+                        }
+                        started += 1;
+                        waiting += 1;
+                    }
+                    Event::Result(n) => {
+                        if !heard.contains(n) {
+                            heard.push(*n);
+                            here.push(*n);
+                        }
+                        waiting = usize::saturating_sub(waiting, 1);
+                    }
+                    Event::End => waiting = 0,
+                }
+            }
+            if events.len() < 8 {
+                let mut next: Vec<_> = (0..started).filter(|n| waiting == 0 || !here.contains(n)).map(Event::Result).collect();
+                if started < 4 {
+                    next.push(Event::Start);
+                }
+                if waiting > 0 {
+                    next.push(Event::End);
+                }
+                left.extend(next.into_iter().map(|event| [events.clone(), vec![event]].concat()));
+            } else {
+                all.push(events);
+            }
+        }
+
+        let (hub, handle, _) = with_waiting(std::path::Path::new(":memory:")).await?;
+        let mut live = handle.lock().await;
+        for (case, events) in all.iter().enumerate() {
+            live.tools.clear();
+            live.results.clear();
+            live.owed = Owed::default();
+            let mut started = 0;
+            for event in events {
+                match event {
+                    Event::Start => {
+                        let tool = json!({ "type": "tool_use", "id": "shared", "name": "Bash", "input": { "command": format!("{case}-{started}") } });
+                        hub.on_assistant(&mut live, &json!({ "content": [tool] }));
+                        started += 1;
+                    }
+                    Event::Result(n) => {
+                        let said = json!([{ "type": "tool_result", "tool_use_id": "shared", "content": format!("{case}-{n}") }]);
+                        hub.on_results(&mut live, &said);
+                    }
+                    Event::End => hub.end_turn(&mut live, "done", None),
+                }
+            }
+        }
+        let mut known = HashSet::new();
+        for item in hub.store.items(&live.thread.id)? {
+            let Body::Tool { input, output, status, outcome_unknown, .. } = item.body else { continue };
+            if status == "ok" && !outcome_unknown {
+                let command = input["command"].as_str().unwrap_or_default().to_string();
+                assert_eq!(output, command, "a command got the result of another");
+                known.insert(command);
+            }
+        }
+        // Commands one after another, each with its own result, are all as usual.
+        let plain: Vec<_> = (0..4).flat_map(|n| [Event::Start, Event::Result(n)]).collect();
+        let case = all.iter().position(|events| *events == plain).context("the plain case")?;
+        assert!((0..4).all(|n| known.contains(&format!("{case}-{n}"))));
         Ok(())
     }
 
