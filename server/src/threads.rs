@@ -48,6 +48,9 @@ pub struct Live {
     answering: HashMap<i64, Arc<Answer>>,
     /// Messages the engine has not finished with, by uuid.
     sent: HashMap<String, i64>,
+    /// Messages the agent has read while the disk still says otherwise. They stay in `open` until that is saved: a restart
+    /// would offer them again, and the agent would do the same work twice.
+    unsaved: HashSet<i64>,
     /// Do not forward these to a replacement engine. Only withdraw can delete them.
     withdrawn: HashSet<String>,
     background: HashSet<String>,
@@ -119,6 +122,7 @@ impl Live {
             asks: HashMap::new(),
             answering: HashMap::new(),
             sent: HashMap::new(),
+            unsaved: HashSet::new(),
             withdrawn: HashSet::new(),
             background: HashSet::new(),
             turn: None,
@@ -315,8 +319,29 @@ impl Threads {
         let result = self.store.save_item(item);
         let kept = result.is_ok();
         saved(result);
+        if kept {
+            live.unsaved.remove(&item.id);
+        } else if matches!(&item.body, Body::User { status, .. } if status == "read") {
+            live.unsaved.insert(item.id);
+        }
         self.say_in(live, json!({ "t": "item", "item": item }));
         kept
+    }
+
+    /// Tries again to save what the agent has read. The windows know already.
+    fn save_read(&self, live: &mut Live) {
+        for id in live.unsaved.iter().copied().collect::<Vec<_>>() {
+            if let Some(item) = live.open.get(&id) {
+                if let Err(e) = self.store.save_item(item) {
+                    saved(Err(e));
+                    continue;
+                }
+                if !live.sent.values().any(|sent| *sent == id) {
+                    live.open.remove(&id);
+                }
+            }
+            live.unsaved.remove(&id);
+        }
     }
 
     fn add(&self, live: &mut Live, body: Body) -> Item {
@@ -342,6 +367,7 @@ impl Threads {
                 return item;
             }
         };
+        live.unsaved.remove(&item.id);
         // Told only now, when both are true on disk.
         self.say_in(live, json!({ "t": "drop", "id": item.id }));
         self.announce(live, &moved);
@@ -1091,6 +1117,7 @@ impl Threads {
         let all: Vec<_> = held(&self.lives).values().cloned().collect();
         for live in all {
             let mut live = live.lock().await;
+            self.save_read(&mut live);
             if live.proc.is_some()
                 && live.turn.is_none()
                 && live.background.is_empty()
@@ -1126,6 +1153,7 @@ impl Threads {
             let mut live = live.lock().await;
             // Under the same lock, so nothing more can be shown after the save.
             self.drop_engine(&mut live);
+            self.save_read(&mut live);
             if let Some(item) = live.writing.and_then(|(id, _)| live.open.get(&id)) {
                 saved(self.store.save_item(item));
             }
@@ -1218,7 +1246,10 @@ impl Threads {
                 live.sent.remove(uuid);
                 live.withdrawn.remove(uuid);
                 if read {
-                    live.open.remove(&item);
+                    self.save_read(live);
+                    if !live.unsaved.contains(&item) {
+                        live.open.remove(&item);
+                    }
                 } else if let Some(mut unread) = live.open.remove(&item) {
                     set_status(&mut unread.body, "failed");
                     self.put(live, &unread);
@@ -1513,6 +1544,7 @@ impl Threads {
 
     fn end_turn(self: &Arc<Self>, live: &mut Live, result: &str, error: Option<String>) {
         self.finish_text(live);
+        self.save_read(live);
         let waited = std::mem::take(&mut live.waited) + live.asked_at.take().map_or(0, |t| now() - t);
         live.engine_started = false;
         let ms = live.turn.take().map_or(0, |t| (now() - t - waited).max(0));
@@ -1528,7 +1560,7 @@ impl Threads {
         let waiting: HashSet<i64> = live.sent.values().copied().collect();
         let open: Vec<i64> = live.open.keys().copied().collect();
         for id in open {
-            if engine && waiting.contains(&id) || live.asks.values().any(|a| *a == id) {
+            if engine && waiting.contains(&id) || live.unsaved.contains(&id) || live.asks.values().any(|a| *a == id) {
                 continue;
             }
             self.edit(live, id, false, |b| {
