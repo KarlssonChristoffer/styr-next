@@ -12,6 +12,8 @@ let threads: Map<string, Request & { uuid: string }>;
 let posts: (Request & { uuid: string })[];
 let answer: "ok" | "lost" | "refused" | "never";
 let withdrawn: boolean;
+/** What the first thread holds once its first message is withdrawn. Another window can have sent it again. */
+let left: unknown[] | null;
 
 function memoryStore() {
   const values: Record<string, string> = {};
@@ -30,12 +32,14 @@ function resetWindow() {
   posts = [];
   answer = "ok";
   withdrawn = false;
+  left = [];
   vi.stubGlobal("navigator", { locks: { request: async (_: string, commit: () => boolean) => commit() } });
   vi.stubGlobal("localStorage", memoryStore());
   vi.stubGlobal("sessionStorage", memoryStore());
   vi.stubGlobal("window", { setTimeout: () => 0 });
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
     if (url.includes("/withdraw?")) return Response.json({ withdrawn });
+    if (withdrawn && init.method !== "POST" && url.endsWith("/thread-0")) return Response.json({ rev: 1, items: left });
     if (init.method !== "POST") {
       const first = [...threads.values()].find((_, i) => url.endsWith("/thread-" + i));
       return Response.json({ rev: 1, items: first ? [{ ...first, images: first.images.map((_, i) => i + 1), kind: "user", id: 1, status: "read" }] : [] });
@@ -277,6 +281,61 @@ test("a first message that was taken back is not mistaken for sent", async () =>
   const after = await boot();
   expect(await after.submit()).toBe(true);
   expect(ids()[2]).not.toBe(ids()[0]);
+});
+
+test.each(["first", "edited in the other window"])("a first message taken back and perhaps sent again is never called unsent: %s", async text => {
+  answer = "lost";
+  await (await boot()).submit();
+  answer = "ok";
+  withdrawn = true;
+  left = [{ kind: "user", id: 9, uuid: "from-another-window", status: "queued", text, images: [] }];
+  // The warning comes back after a reload, since the first one may never have been read.
+  let w = await boot();
+  for (let i = 0; i < 2; i++) {
+    w = await boot();
+    expect(await w.submit()).toBe(false);
+    expect(w.styr.toast?.text).toContain("may include it");
+    expect(w.styr.toast?.text).toContain("Nothing was sent now");
+    expect(w.styr.current).toBeNull();
+    expect(w.drafts.new).toBe("first");
+    expect(w.pictures.new).toEqual([gif]);
+  }
+  expect(new Set(ids()).size).toBe(1);
+  // Told in this window, the user's next try is a new message.
+  expect(await w.submit()).toBe(true);
+  expect(ids()[3]).not.toBe(ids()[0]);
+  expect(threads.size).toBe(2);
+});
+
+test("a warning about one first message does not cover the next", async () => {
+  const w = await boot();
+  answer = "lost";
+  await w.submit();
+  answer = "ok";
+  withdrawn = true;
+  left = [{ kind: "user", id: 9, uuid: "from-another-window", status: "queued", text: "first", images: [] }];
+  expect(await w.submit()).toBe(false);
+  answer = "lost";
+  expect(await w.submit({ text: "second" })).toBe(false);
+  expect(await w.submit({ text: "second" })).toBe(false);
+  expect(ids()[2]).not.toBe(ids()[0]);
+  expect(ids()[3]).toBe(ids()[2]);
+});
+
+test("a withdrawn first message whose thread cannot be read stays unconfirmed", async () => {
+  const w = await boot();
+  answer = "lost";
+  await w.submit();
+  answer = "ok";
+  withdrawn = true;
+  left = null;
+  for (let i = 0; i < 2; i++) {
+    expect(await w.submit()).toBe(false);
+    expect(w.styr.toast?.text).not.toContain("already took");
+    expect(w.drafts.new).toBe("first");
+    expect(w.pictures.new).toEqual([gif]);
+  }
+  expect(new Set(ids()).size).toBe(1);
 });
 
 test("an empty success response keeps the original text, picture and retry ID", async () => {

@@ -494,7 +494,7 @@ async function compareServers(home, a, cwd) {
 }
 
 // The server takes the first message, but its answer never arrives. Then the window is reloaded, or both start again.
-async function firstMessage(browser, home, cwd, { restart = false, change, withdraw = false, concurrent = false }) {
+async function firstMessage(browser, home, cwd, { restart = false, change, withdraw = false, concurrent = false, resent = false }) {
   // "egen tur" queues the first message until another client takes it back.
   const text = withdraw ? "egen tur" : "first message";
   let original, other;
@@ -568,6 +568,7 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
     if (withdraw) {
       const thread = "threads/" + original;
       const { uuid } = posts[0];
+      if (resent) return; // Closing the server leaves the message unread for window B.
       await server.api(thread + "/withdraw", { uuid });
       assert.equal((await messages(server, original)).length, 0);
     } else await answered(server.api, 1);
@@ -581,15 +582,92 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
       await page.locator("nav button.new").click();
     }
   };
+  // Window B takes the message back and sends it, a third client withdraws that send, and B sends it once more.
+  const resendInOther = async server => {
+    other = await context.newPage();
+    other.setDefaultTimeout(9000);
+    // Both ways B could hear of its send are lost.
+    let cut = false;
+    await other.routeWebSocket("**/ws", ws => {
+      const real = ws.connectToServer();
+      real.onMessage(m => { if (!cut) ws.send(m); });
+    });
+    await open(other, server);
+    await other.locator("nav button.thread").first().click();
+    const action = name => other.getByRole("button", { name, exact: true });
+    await action("Move to draft").click(); // The name of Take back after a restart.
+    await other.waitForFunction(t => document.querySelector("main .composer textarea")?.value === t, text);
+    assert.equal((await messages(server, original)).length, 0);
+    await other.route("**/send", async route => {
+      cut = true;
+      assert.equal((await route.fetch()).status(), 200);
+      await route.abort();
+    }, { times: 1 });
+    const lost = other.waitForEvent("requestfailed", r => r.url().endsWith("/send"));
+    await other.locator("main button.send:enabled").click();
+    await lost;
+    const [sent] = await messages(server, original);
+    await checkMessage(server, original, sent.uuid, text);
+    await server.api("threads/" + original + "/withdraw", { uuid: sent.uuid });
+    assert.equal((await messages(server, original)).length, 0);
+    cut = false;
+    await other.reload();
+    const accepted = other.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
+    await action("Send again").click();
+    assert.equal((await accepted).status(), 200);
+    const [last] = await messages(server, original);
+    assert.equal(new Set([posts[0].uuid, sent.uuid, last.uuid]).size, 3);
+    await checkMessage(server, original, last.uuid, text);
+    return last.uuid;
+  };
+  // A cannot know that B's message is its own. It must say so, keep the draft and send only when told again.
+  const checkResent = async (server, uuid) => {
+    const untouched = async () => {
+      await page.locator("main button.send:enabled").waitFor();
+      assert.equal(await box.inputValue(), text);
+      assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + b);
+      await checkMessage(server, original, uuid, text);
+      assert.equal((await server.api("state")).threads.length, 1);
+    };
+    for (const count of [2, 3]) {
+      await page.locator("main button.send:enabled").click();
+      await page.locator("nav .toast").filter({ hasText: "taken back" }).waitFor();
+      const words = await page.locator("nav .toast").innerText();
+      assert.match(words, /may include it[\s\S]*Nothing was sent now[\s\S]*Check that thread first/);
+      assert.equal(posts.length, count);
+      assert.equal(posts.at(-1).uuid, posts[0].uuid);
+      await untouched();
+      // The warning must come back after a reload, also when the message was tried before it.
+      if (count === 3) break;
+      await page.reload();
+      await page.locator("nav button.new").click();
+      await untouched();
+    }
+    // The way on: the user has been told and presses Send once more.
+    await page.locator("main button.send").click();
+    await page.locator("main .row.mine").getByText(text, { exact: true }).waitFor();
+    assert.equal(posts.length, 4);
+    assert.notEqual(posts[3].uuid, posts[0].uuid);
+    const current = await page.evaluate(() => localStorage.open);
+    assert.notEqual(current, original);
+    await checkMessage(server, current, posts[3].uuid, text);
+    await checkMessage(server, original, uuid, text);
+    assert.equal((await server.api("state")).threads.length, 2);
+    assert.equal(extra, 0, "No automatic send or retry");
+  };
   const again = async server => {
+    const last = resent && await resendInOther(server);
     if (restart) await open(page, server);
     else await page.reload();
+    // Both windows remember the open thread in the same place.
+    if (resent) await page.locator("nav button.new").click();
     await page.waitForFunction(value => document.querySelector("main .composer textarea")?.value === value, text);
     assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + b);
     await page.locator("main button.send:enabled").waitFor();
     await sleep(300);
     assert.equal(posts.length, 1, "Nothing is sent again by itself");
     lose = false;
+    if (resent) return checkResent(server, last);
     if (change) await box.fill(change);
     if (concurrent) {
       // Hold the real receipt until a second, independent draft is complete.
@@ -1788,6 +1866,7 @@ async function runEngine(name, engine) {
           for (const [what, how] of Object.entries({
             live: { concurrent: "live" }, concurrent: { restart: true, concurrent: true }, reload: {}, withdrawn: { withdraw: true },
             restart: { restart: true }, edited: { change: "edited message" }, "edited after restart": { restart: true, change: "edited message" },
+            resent: { restart: true, withdraw: true, resent: true },
           })) {
             const own = path.join(home, what.replaceAll(" ", "-"));
             fs.mkdirSync(own);
