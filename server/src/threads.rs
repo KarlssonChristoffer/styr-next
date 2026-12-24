@@ -451,15 +451,17 @@ impl Threads {
             bail!("Meddelandet är tomt");
         }
         let live = self.get(id)?;
-        self.send_in(&mut *live.lock().await, uuid, text, &images)
-    }
-
-    fn send_in(self: &Arc<Self>, live: &mut Live, uuid: &str, text: &str, images: &[Image]) -> Result<()> {
+        let mut live = live.lock().await;
         let body = Body::User { uuid: uuid.into(), text: text.into(), images: vec![], status: "sending".into() };
         let mut item = Item { id: 0, ts: now(), body };
-        if !self.store.take_message(&live.thread.id, &mut item, images)? {
+        if !self.store.take_message(&live.thread.id, &mut item, &images)? {
             return Ok(());
         }
+        self.deliver(&mut live, uuid, text, &images, item)
+    }
+
+    /// The receipt and item have committed before either the window or the agent sees them.
+    fn deliver(self: &Arc<Self>, live: &mut Live, uuid: &str, text: &str, images: &[Image], item: Item) -> Result<()> {
         let mut content = vec![];
         for image in images {
             use base64::Engine;
@@ -543,16 +545,17 @@ impl Threads {
         let (item, body) = self.unread(id, uuid)?;
         let Body::User { text, images, .. } = body else { bail!("Meddelandet finns inte") };
         let mut pictures = vec![];
-        for image in images {
+        for &image in &images {
             let (media, bytes) = self.store.image(image)?.context("Bilden finns inte längre")?;
             pictures.push(Image { media, bytes });
         }
-        self.send_in(&mut live, &uuid::Uuid::new_v4().to_string(), &text, &pictures)?;
-        // The old one goes last: whatever fails before this, the words are still there.
-        self.remove(&mut live, item);
-        live.thread.unsent = self.store.unsent(id)?;
-        self.changed(&mut live);
-        Ok(())
+        let next = uuid::Uuid::new_v4().to_string();
+        let body = Body::User { uuid: next.clone(), text: text.clone(), images, status: "sending".into() };
+        let mut replacement = Item { id: 0, ts: now(), body };
+        live.thread.unsent = self.store.retry_message(id, item, &mut replacement)?;
+        live.left.retain(|pending| pending.id != item);
+        self.say_in(&mut live, json!({ "t": "drop", "id": item }));
+        self.deliver(&mut live, &next, &text, &pictures, replacement)
     }
 
     fn unread(&self, thread: &str, uuid: &str) -> Result<(i64, Body)> {
