@@ -29,6 +29,13 @@ test("the server uses futures only in its tests", () => {
   assert.match(section("dev-dependencies"), /^futures\b/m);
 });
 
+test("the window leaves out Tauri's asset compression and keeps its other default features", () => {
+  const tauri = readFileSync("shell/Cargo.toml", "utf8").match(/^tauri = .*$/m)[0];
+  assert.match(tauri, /default-features = false/);
+  assert.deepEqual(tauri.match(/ features = \[([^\]]*)\]/)[1].match(/[\w-]+/g).sort(), ["common-controls-v6", "dbus", "dynamic-acl", "wry", "x11"]);
+  assert.doesNotMatch(readFileSync("Cargo.lock", "utf8"), /^name = "brotli/m);
+});
+
 test("the native folder button is registered and allowed only for a local folder", () => {
   assert.match(readFileSync("shell/build.rs", "utf8"), /"open_folder"/);
   assert.ok(json("shell/capabilities/window.json").permissions.includes("allow-open-folder"));
