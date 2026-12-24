@@ -1064,8 +1064,7 @@ impl Threads {
                 // An answer is stuck on its way and could still arrive after a no. Ending the engine takes a moment, in which
                 // it could read again.
                 live.stopping = true;
-                self.drop_engine(&mut live);
-                self.end_turn(&mut live, "stopped", None);
+                self.stop_engine(&mut live);
                 return Ok(());
             }
             // Something it left running asked. There is no turn to stop, only a question to say no to.
@@ -1120,13 +1119,17 @@ impl Threads {
         let kept = live.sent.iter().filter(|(uuid, _)| read && !live.withdrawn.contains(*uuid));
         let mut waiting: Vec<_> = kept.map(|(uuid, item)| (*item, uuid.clone())).collect();
         waiting.sort_unstable();
+        self.stop_engine(live);
+        waiting.into_iter().map(|(_, uuid)| uuid).collect()
+    }
+
+    fn stop_engine(self: &Arc<Self>, live: &mut Live) {
         self.drop_engine(live);
         // This stop discards the agent's exit event. Tell the user here if a local answer may still be in the pipe.
         if live.unconfirmed > 0 && !live.thread.cwd.starts_with("ssh://") {
             self.add(live, Body::Note { text: ANSWER_AT_CRASH.into() });
         }
         self.end_turn(live, "stopped", None);
-        waiting.into_iter().map(|(_, uuid)| uuid).collect()
     }
 
     async fn read_next(self: Arc<Self>, id: String, waiting: Vec<String>) {
