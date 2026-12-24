@@ -1,58 +1,60 @@
 # Styr
 
-**I en mening:** Styr är fönstret där jag startar, följer, styr och avslutar mina kodagenter, utan att behöva en terminal.
+**In one sentence:** Styr is the window where I start, follow, steer and finish my coding agents without needing a terminal.
 
-## Vad som är viktigt
+## What matters
 
-1. Chatten känns minst lika snabb och tydlig som Claude Code. Jag ser alltid vad som händer och vems tur det är.
-2. Inget försvinner. En tråd överlever att fönstret stängs, att Styr startar om och att datorn gör det.
-3. Hellre få saker som är riktigt bra än många som är halvklara.
+1. The chat feels at least as fast and clear as Claude Code. I can always see what is happening and whose turn it is.
+2. Nothing gets lost. A thread survives closing the window, restarting Styr and restarting the computer.
+3. A few things done really well are better than many half-finished ones.
 
-**Försöker inte vara:** övervakning, loggar, statistik, maskinhantering, nyckelvalv, granskning av pull requests eller ett eget
-sätt att ge agenter regler. Det finns redan på andra ställen. Styr använder `claude` som det är installerat, med dess
-regler, kommandon och inloggning.
+**Not trying to be:** monitoring, logs, statistics, machine management, a key vault, pull request review or a separate
+way to give agents rules. Those already exist elsewhere. Styr uses `claude` as installed, with its
+rules, commands and sign-in.
 
-## Vad den nya versionen ska klara
+## What the new version should be able to do
 
-Det här repot innehåller bara nya Styr. Gamla Hub ligger kvar i det publika repot.
+This repository contains only the new Styr. The old Hub remains in the public repository.
 
-- [ ] Starta en tråd: välj mapp, skriv, skicka.
-- [ ] Se direkt vad som händer: startar, tänker, skriver, kör ett kommando, väntar på mig.
-- [ ] Styra mitt i arbetet utan att avbryta det, och stoppa när jag vill.
-- [ ] Svara på frågor, godkänna eller neka, och läsa en plan innan den körs.
-- [ ] Se alla trådar efter vems tur det är: min tur, arbetar, klart.
-- [ ] Fortsätta en tråd efter att Styr eller datorn har startat om.
-- [ ] En riktig uppgift går från fråga till pull request på Windows.
-- [ ] Trådar på en annan maskin över vanlig SSH. Inget om en viss maskin eller ett visst nätverk skrivs in i koden.
-- [ ] Diktering.
+- [ ] Start a thread: choose a folder, write, send.
+- [ ] See right away what is happening: starting, thinking, writing, running a command, waiting for me.
+- [ ] Steer the work midway without interrupting it, and stop it when I want.
+- [ ] Answer questions, approve or deny, and read a plan before it runs.
+- [ ] See all threads by whose turn it is: my turn, working, done.
+- [ ] Continue a thread after Styr or the computer has restarted.
+- [ ] A real task goes from prompt to pull request on Windows.
+- [ ] Threads on another machine over regular SSH. Nothing about a particular machine or network is written into the code.
+- [ ] Dictation.
 
-**Lämnat med flit:** självuppdatering, delning av nycklar mellan maskiner, egna agenter i bakgrunden, statistik, teman, telefonappen.
+**Left out on purpose:** self-updating, sharing keys between machines, custom background agents, statistics, themes, the phone app.
 
-## Hur bra ser ut
+## What good looks like
 
-- Följ gränserna för server, fönster och skal i AGENTS.md.
-- En fil gör en sak. Ingen funktion byggs innan den behövs i listan ovan.
+- Follow the boundaries for the server, window and shell in AGENTS.md.
+- Each file does one thing. No feature is built before the list above needs it.
 
-## Bestämt
+## Decided
 
-- 2026-12-24: Styr pratar direkt med programmet `claude` (`stream-json`), inte genom ett mellanlager. Korta prov gav första
-  texten efter 1,2–2,2 s vid kall start och 0,6–0,7 s i en tråd som redan var igång. Gamla Styrs logg visade 8,8 och 3,7 s till
-  första livstecknet, med längre och riktiga frågor.
-- 2026-12-24: "Tillåt i den här tråden" använder Claude Codes egna regler. Styr tolkar inte kommandon själv.
-- 2026-12-24: En liten server håller trådarna och ett fönster visar dem, så att arbetet fortsätter när fönstret stängs.
+- 2026-12-24: Styr talks directly to the `claude` program (`stream-json`), not through an intermediate layer. Short trials produced the first
+  text after 1.2–2.2 s from a cold start and 0.6–0.7 s in a thread that was already running. The old Styr's log showed 8.8 and 3.7 s to
+  the first sign of life, with longer, real prompts.
+- 2026-12-24: "Allow in this thread" uses Claude Code's own rules. Styr does not interpret commands itself.
+- 2026-12-24: A small server holds the threads and a window shows them, so work continues when the window is closed.
 
-## Första arbetsveckan
+<a id="första-arbetsveckan"></a>
 
-[Så samordnar vi arbetet och lämnar över till nästa session](SAMORDNING.md).
+## First working week
 
-1. Börja med en lokal provuppgift från fråga till PR. Neka en åtgärd och kontrollera att den inte utförs. Prova sedan omstart och ett avbrott. Vänta med 1.0 tills installation, återställning och hela kedjan med en riktig agent har fungerat.
-2. Ha en verklig agent aktiv under arbetspasset. När du behöver byta till terminalen, anteckna exakt vad du försökte göra, vad du såg och vad du förväntade dig. Lämna inga privata konversationer i ett ärende.
-3. Mät tio lika frågor vid kall start och tio i en öppen tråd på samma dator, modell och mapp. Skilj tiden till synlig bekräftelse från tiden till agentens första text. Anteckna median och långsammaste försök. Jämför med samma uppgift direkt i Claude Code. Äldre siffror ovan kommer från olika frågor.
-4. Prioritera förlorat arbete, fel behörigheter, hängningar och återkommande friktion. Följ upp efter en vecka med hur ofta du behövde lämna Styr och varför. Låt övriga idéer vänta.
+[How we coordinate the work and hand over to the next session](SAMORDNING.md).
 
-## Provat i den privata versionen 0.3.0
+1. Start with a local trial task from prompt to PR. Deny an action and check that it is not carried out. Then try a restart and an interruption. Hold off on 1.0 until installation, recovery and the whole chain with a real agent have worked.
+2. Keep a real agent active during the work session. When you need to switch to the terminal, note exactly what you were trying to do, what you saw and what you expected. Do not leave private conversations in an issue.
+3. Time ten identical prompts from a cold start and ten in an open thread on the same computer, model and folder. Separate the time to visible confirmation from the time to the agent's first text. Note the median and the slowest attempt. Compare with the same task directly in Claude Code. The older figures above come from different prompts.
+4. Prioritize lost work, incorrect permissions, hangs and recurring friction. Follow up after a week on how often you had to leave Styr and why. Let other ideas wait.
 
-- [x] En riktig Claude-agent skapade en egen arbetskopia i ett tomt Git-projekt på Windows. Efter omstart av motorn och återöppning av databasen fortsatte den i samma katalog och mindes testordet.
-- [x] Godkännande av SSH-mapp och återställning av text provades i Firefox, Chrome och WebKit med simulerade serversvar.
-- [ ] Prova det installerade fönstret på PC:n med en verklig arbetsuppgift från fråga till PR. Testa även omstart av datorn.
-- [ ] Prova i workshop först när Claude kan startas via vanlig SSH.
+## Tested in private version 0.3.0
+
+- [x] A real Claude agent created its own working copy in an empty Git project on Windows. After the engine was restarted and the database reopened, it continued in the same directory and remembered the test word.
+- [x] SSH folder approval and text recovery were tested in Firefox, Chrome and WebKit with simulated server responses.
+- [ ] Try the installed window on the PC with a real work task from prompt to PR. Also test restarting the computer.
+- [ ] Try it in workshop only once Claude can be started over regular SSH.
