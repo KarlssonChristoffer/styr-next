@@ -113,24 +113,26 @@ fn rows(dir: &Path, table: &str) -> Result<i64> {
     Ok(db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)
 }
 
-#[tokio::test]
-async fn closing_while_a_thread_is_made_keeps_its_first_message() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let mut styr = Styr::start(dir.path()).await?;
-    let new = first(dir.path(), "lång");
+/// Closes the server while it makes a thread. False when the two never overlapped: the held write can also keep the
+/// server from hearing anything new.
+async fn close_while_creating(dir: &Path, new: &Value) -> Result<bool> {
+    let mut styr = Styr::start(dir).await?;
     // Holds the creation in its first write, with its thread locked, until shutdown waits in line for that thread.
-    let db = rusqlite::Connection::open(dir.path().join("home/styr.db"))?;
+    let db = rusqlite::Connection::open(dir.join("home/styr.db"))?;
     db.execute_batch("BEGIN IMMEDIATE")?;
-    let mut line = styr.create_unheard(&new).await?;
+    let mut line = styr.create_unheard(new).await?;
     tokio::time::timeout(Duration::from_secs(3), async {
         // The list waits for the locked thread. Until then it answers at once.
-        while tokio::time::timeout(Duration::from_secs(1), styr.threads()).await.is_ok() {
+        while tokio::time::timeout(Duration::from_millis(500), styr.threads()).await.is_ok() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .context("the creation never started")?;
-    ensure!(styr.post("/api/quit", &json!({})).await?.0 == 200);
+    let Ok(quit) = tokio::time::timeout(Duration::from_secs(1), styr.post("/api/quit", &json!({}))).await else {
+        return Ok(false);
+    };
+    ensure!(quit?.0 == 200);
     tokio::time::sleep(Duration::from_millis(200)).await;
     db.execute_batch("COMMIT")?;
     drop(db);
@@ -139,7 +141,22 @@ async fn closing_while_a_thread_is_made_keeps_its_first_message() -> Result<()> 
     let answer = String::from_utf8_lossy(&answer).lines().next().unwrap_or("no answer").to_string();
     let status = tokio::time::timeout(Duration::from_secs(10), styr.process.wait()).await??;
     ensure!(status.success(), "{status}");
-    println!("answer: {answer}, threads: {}, items: {}", rows(dir.path(), "threads")?, rows(dir.path(), "items")?);
+    println!("answer: {answer}, threads: {}, items: {}", rows(dir, "threads")?, rows(dir, "items")?);
+    Ok(true)
+}
+
+#[tokio::test]
+async fn closing_while_a_thread_is_made_keeps_its_first_message() -> Result<()> {
+    let mut tries = 0;
+    let (dir, new) = loop {
+        let dir = tempfile::tempdir()?;
+        let new = first(dir.path(), "lång");
+        if close_while_creating(dir.path(), &new).await? {
+            break (dir, new);
+        }
+        tries += 1;
+        ensure!(tries < 10, "shutdown never overlapped the creation");
+    };
 
     let styr = Styr::start(dir.path()).await?;
     let (id, message) = styr.only_message("lång").await?;
