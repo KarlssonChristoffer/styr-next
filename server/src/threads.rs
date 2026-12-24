@@ -125,8 +125,8 @@ pub struct Live {
     replies: HashMap<String, Reply>,
     /// The number of the latest reply.
     replied: u64,
-    /// The number of the latest answer given between two turns that the engine is not known to have, or 0. Over SSH it is also on
-    /// disk, as `Thread::answer_unconfirmed`.
+    /// The number of the latest answer given between two turns that the engine is not known to have, or 0.
+    /// A nonzero value is also recorded on disk as `Thread::answer_unconfirmed`.
     unconfirmed: u64,
     /// Messages the engine is not known to have, by uuid, with the latest reply sent before each. It reads in order, so
     /// having the message means having those replies.
@@ -324,6 +324,8 @@ const UNREADABLE: &str = "Styr cannot read the thread history. The thread is sti
 const ANSWER_AT_CRASH: &str = "The agent ended. Styr cannot tell if it got your answer and will not send it again. Check what ran before \
                                continuing.";
 const INTERRUPTED: &str = "Styr restarted while the agent was working. Type \"continue\" to resume.";
+const LOCAL_ANSWER_AT_RESTART: &str = "Styr restarted after you answered the local agent. Styr cannot tell if it got your answer and will not \
+                                      send it again. Check what ran before continuing.";
 const ANSWER_AT_RESTART: &str = "The SSH connection closed when Styr restarted. Styr cannot tell if the agent got your answer and will not \
                                  send it again. Check what ran on the remote computer before continuing.";
 
@@ -402,7 +404,14 @@ impl Threads {
                     }
                     close(&mut item.body, "gone").then_some(item)
                 });
-                let text = if answered.contains(&thread.id) { ANSWER_AT_RESTART } else { INTERRUPTED }.to_string();
+                let text = if !answered.contains(&thread.id) {
+                    INTERRUPTED
+                } else if thread.cwd.starts_with("ssh://") {
+                    ANSWER_AT_RESTART
+                } else {
+                    LOCAL_ANSWER_AT_RESTART
+                }
+                .to_string();
                 store.recover_interrupted(&mut thread, closed, Item { id: 0, ts: now(), body: Body::Note { text } })?;
             }
             lives.insert(thread.id.clone(), Arc::new(Mutex::new(Live::new(thread))));
@@ -1251,11 +1260,9 @@ impl Threads {
             if between {
                 // In a turn, losing the engine fails the turn. Here nothing else would tell.
                 live.unconfirmed = live.replied;
-                if live.thread.cwd.starts_with("ssh://") {
-                    // On disk before the answer reads as given.
-                    live.thread.answer_unconfirmed = true;
-                    saved(self.store.save_thread(&live.thread));
-                }
+                // On disk before the answer reads as given. Shutdown can kill even a local agent before it reads.
+                live.thread.answer_unconfirmed = true;
+                saved(self.store.save_thread(&live.thread));
             }
         }
         self.edit(&mut live, item, false, |b| {
@@ -1486,7 +1493,14 @@ impl Threads {
     fn on_message_state(&self, live: &mut Live, m: &Value) {
         let Some(uuid) = m["command_uuid"].as_str() else { return };
         match m["state"].as_str() {
-            Some("queued" | "started") => live.has_message(uuid),
+            Some("queued" | "started") => {
+                let marked = live.thread.answer_unconfirmed;
+                live.has_message(uuid);
+                // Even a late receipt with no remaining item can settle an answer.
+                if marked && !live.thread.answer_unconfirmed {
+                    saved(self.store.save_thread(&live.thread));
+                }
+            }
             Some("completed" | "cancelled") => live.finished_message(uuid),
             _ => {}
         }
@@ -2034,6 +2048,11 @@ impl Threads {
             });
             self.end_turn(live, if stopped { "stopped" } else { "failed" }, error);
         } else {
+            // The local agent itself exited successfully. A server shutdown never reaches this path.
+            if std::mem::take(&mut live.thread.answer_unconfirmed) {
+                live.unconfirmed = 0;
+                self.changed(live);
+            }
             self.forget_asks(live);
         }
     }

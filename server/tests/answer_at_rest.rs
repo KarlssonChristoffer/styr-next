@@ -297,7 +297,7 @@ async fn server_ends_before_the_answer_is_read(choice: &str, killed: bool) -> Re
     assert_eq!((styr.read("start")?, styr.read(choice)?), (1, 0));
     assert_eq!(back.asks(), answered.asks());
     assert!(back.items.starts_with(&answered.items));
-    assert!(!back.of("note").iter().any(|n| n["text"].as_str().is_some_and(|t| t.contains("SSH"))));
+    assert!(back.of("note").iter().any(|n| n["text"].as_str().is_some_and(|t| t.contains("local agent") && !t.contains("SSH"))));
     styr.goes_on(false, 1).await?;
     ensure!(
         back.state == "failed" && back.doubts() == 1,
