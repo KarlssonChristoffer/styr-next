@@ -16,7 +16,7 @@ beslutet öppet. Under tiden går andra, oberoende uppgifter vidare.
    Homelab och devkit anger hur vi arbetar. De ingår inte i kön med produktändringar.
 2. Jämför pågående Codex-trådar, Claude Code lokalt och i molnet, workshop och GitHub. Anteckna uppgift, ansvarig,
    länk, startversion, gren, berörda filer och nästa kontroll i chatten. Skriv okänd när en session inte går att nå.
-3. Prioritera förlorat arbete, felaktiga godkännanden och hinder för en fungerande Windows-prototyp. Följ sedan
+3. Prioritera förlorat arbete, felaktiga godkännanden, hängningar och hinder för en fungerande Windows-prototyp. Följ sedan
    projektmålen i ordning. Kontrollera att en äldre rapport fortfarande gäller i den senaste samlade versionen.
 4. Håll ett meningsfullt Claude Code-uppdrag igång när det finns ledigt arbete. Ge nästa agent en avgränsad uppgift,
    egen arbetskopia och gren, ett förväntat resultat och ett sätt att bevisa det. Sonnet tar tydliga uppgifter,
@@ -28,7 +28,7 @@ beslutet öppet. Under tiden går andra, oberoende uppgifter vidare.
 
 - Windows och den installerade appen provas på PC. Följ [driftreglerna](DRIFT.md).
 - Arbete som skickas till tincan går via workshop med en egen appsession över SSH per uppgift.
-  Kontrollera först att rätt projekt och Claude finns där. Använd aldrig en administratörsprofil.
+  Prova först att Claude verkligen startar över vanlig SSH i rätt projekt enligt [startkontrollen](STYR-SSH.md). Använd aldrig en administratörsprofil.
 - Claude Code i molnet passar för isolerade uppgifter i styr-next. Spara länken vid start. Läs slutrapporten
   i Claude-appen och jämför med GitHub. En skapad session bevisar bara att uppdraget tagits emot.
 - Den återkommande kontrollen körs i Codex på datorn. När datorn eller Codex är avstängd kan uppföljningen dröja.
@@ -59,9 +59,18 @@ Flytta aldrig en riktig agentserver eller privata trådar till webbsidan.
 Skriv upp frågor för Christoffer i chatten när beslutet gäller själva produkten, en ny kostnad, ett nytt beroende,
 inloggning, utökad åtkomst eller ingrepp på värddatorn. Beskriv vad det gäller, vem som påverkas och vad vi rekommenderar.
 Övriga uppgifter går vidare. Reglerna för installation och godkännande av ändringar på main gäller fortfarande.
+Administratörsjobb går via Countersign och review med separat administratörskonto enligt driftreglerna.
 Skriv aldrig ut nycklar eller hela agentloggar.
+
+Skriv **pausa** i Koordinator för att stoppa nya uppdrag och schemat. Pågående jobb lämnas i fred.
+Använd befintlig kvot. Starta inte betald extraanvändning. Vid kvotstopp väntar vi på återställning.
+Godkänn aldrig automatiskt. Alla jobb inklusive macOS, oberoende granskning och ditt ja ska gälla samma
+commit innan den går till main. Om den ändras behövs en ny kontroll och ett nytt ja.
 
 ## Om en ny chatt tar över
 
-Börja med senaste rapporten och öppna beslut. Läs om aktuella grenar och sessioner före nästa uppdrag.
+Bekräfta först att den förra samordnaren och dess schema har stannat. Läs bara tills det är säkert.
+Börja med den senaste rapporten i Koordinator och öppna beslut. Om chatten saknas, utgå från projektets
+öppna ändringsförslag på GitHub och jämför med agenternas pågående jobb. Varje överlämning ska ange
+ansvarig tråd, länk, gren, exakt version, provresultat och nästa steg. Läs om aktuella grenar och sessioner före nästa uppdrag.
 En gammal rapport är en ledtråd. Bekräfta dagens läge innan du markerar något klart eller startar om arbete.
