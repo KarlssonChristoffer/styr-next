@@ -84,6 +84,16 @@ const labels = (() => {
   say("Pending long file group"); tool("t14", "ok", "Read", { file_path: "/tmp/styr-next/kept.ts" });
   tool("t15", "running", "Write", { ...content, content: cut }); ask("t15", "open", null, "", { tool: "Write", input: content });
   say("Pending long command"); tool("t16", "running", "Bash", { command: "cat <<EOF\n" + cut.slice(10) }); ask("t16", "open", null, "cat <<EOF\n" + long.slice(10));
+  // A decision or question that came before another use of the same engine ID.
+  const overlap = (n, status, answer) => {
+    tool("o" + n, "stopped", "Bash", run); all.at(-1).outcome_unknown = true; ask("o" + n, status, answer);
+    tool("p" + n, "stopped", "Bash", run); all.at(-1).outcome_unknown = true;
+  };
+  say("Allowed, then overlap group"); overlap(1, "allowed", { choice: "allow" });
+  say("Denied, then overlap group"); overlap(2, "denied", { choice: "deny" });
+  say("Asked, then overlap group"); overlap(3, "open", null);
+  say("Every overlap group"); overlap(4, "allowed", { choice: "allow" }); overlap(5, "denied", { choice: "deny" }); overlap(6, "open", null);
+  tool("t17", "running", "Bash", run);
   say("Pending command"); tool("t13", "running", "Bash", run); ask("t13", "open", null);
   return all;
 })();
@@ -143,10 +153,18 @@ async function toolLabels(page) {
     "Pending long file group, opened": "Read kept.ts Write big.txt +2 −0 · not finished",
     "Pending long command": "Run cat <<EOF · not finished",
     "Pending long command, opened": "cat <<EOF " + "a".repeat(19990) + " … (1 more characters)",
+    "Allowed, then overlap group": "2 steps · you allowed 1 · 2 outcomes unknown",
+    "Allowed, then overlap group, opened": "Run npm test · outcome unknown · you allowed Run npm test · outcome unknown",
+    "Denied, then overlap group": "2 steps · you denied 1 · 2 outcomes unknown",
+    "Denied, then overlap group, opened": "Run npm test · outcome unknown · you denied Run npm test · outcome unknown",
+    "Asked, then overlap group": "2 steps · 1 waiting for you · 2 outcomes unknown",
+    "Asked, then overlap group, opened": "Run npm test · outcome unknown · waiting for you Run npm test · outcome unknown",
+    "Every overlap group": "7 steps · you allowed 1 · you denied 1 · 1 waiting for you · 6 outcomes unknown · 1 running",
+    "Every overlap group, opened": "Run npm test · outcome unknown · you allowed Run npm test · outcome unknown Run npm test · outcome unknown · you denied Run npm test · outcome unknown Run npm test · outcome unknown · waiting for you Run npm test · outcome unknown Running npm test",
     "Pending command": "Run npm test · waiting for you", "Pending command, opened": "npm test",
   });
-  // Only the last one is known to wait for the user, and none of them shows the ring for work.
-  assert.equal(await page.locator(".tool .mark.working").count(), 0);
+  // Only the one plain running tool shows the ring for work, none that waits or whose outcome is unknown.
+  assert.equal(await page.locator(".tool .mark.working").count(), 1);
   if (process.env.SHOTS) await page.screenshot({ path: process.env.SHOTS + "-labels.png" });
 }
 

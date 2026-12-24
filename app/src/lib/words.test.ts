@@ -25,6 +25,24 @@ test.each(["running", "stopped"] as const)("shared tool outcomes stay unknown wh
   expect(words.silent(pair[0])).toBe("Outcome unknown");
 });
 
+test.each(["running", "stopped"] as const)("a group keeps decisions made before an overlap while internally %s", status => {
+  const row = (id: number) => ({ ...use("t" + id, status), id, outcome_unknown: true });
+  const ask = (id: number, about: number, state: AskItem["status"], choice?: string) =>
+    ({ id, ts: 2000, kind: "ask", what: "permission", tool: "Bash", tool_id: "t" + about, input: { command: "npm test" }, status: state, answer: choice ? { choice } : null }) as AskItem;
+  const count = (...items: Item[]) => words.tally(items.filter((i) => i.kind === "tool"), words.decisions(items).beside);
+  const none = { allowed: 0, denied: 0, waiting: 0, failed: 0, stopped: 0, running: 0, unfinished: 0, unknown: 2 };
+  // The question came first, then a second use of the same engine ID.
+  expect(count(row(1), ask(2, 1, "denied", "deny"), row(3))).toEqual({ ...none, denied: 1 });
+  expect(count(row(1), ask(2, 1, "open"), row(3))).toEqual({ ...none, waiting: 1 });
+  expect(count(row(1), ask(2, 1, "allowed", "allow"), row(3))).toEqual({ ...none, allowed: 1 });
+  // A stop or a lost answer is no decision.
+  expect(count(row(1), ask(2, 1, "denied"), row(3))).toEqual(none);
+  expect(count(row(1), ask(2, 1, "gone", "deny"), row(3))).toEqual(none);
+  // Other steps in the group still count once each.
+  const others = [{ ...use("t4", "running"), id: 4 }, { ...use("t5", "failed"), id: 5 }];
+  expect(count(row(1), ask(2, 1, "denied", "deny"), row(3), ...others)).toEqual({ ...none, denied: 1, running: 1, failed: 1 });
+});
+
 test("a group claims only what finished", () => {
   const edit = (id: string, status: ToolItem["status"]) => use(id, status, "Edit", { file_path: "/a/" + id + ".ts" });
   expect(sum([edit("one", "ok"), edit("two", "failed"), use("b", "stopped"), use("c", "running")])).toBe("Edited one.ts");

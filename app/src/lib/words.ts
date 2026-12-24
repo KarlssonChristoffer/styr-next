@@ -164,15 +164,16 @@ export function outcome(tools: ToolItem[]): string {
   return last ? result(last) : "";
 }
 
-/** How the steps in a group stand, `leave` by item number, beside the sentence about those that finished. Only `allowed` overlaps the others. */
+/** How the steps in a group stand, `leave` by item number, beside the sentence about those that finished. `allowed` overlaps the others, and `unknown` overlaps every decision. */
 export function tally(tools: ToolItem[], leave: Map<number, string>) {
   const n = { allowed: 0, denied: 0, waiting: 0, failed: 0, stopped: 0, running: 0, unfinished: 0, unknown: 0 };
   for (const t of tools) {
     const said = leave.get(t.id) ?? "";
     if (said.startsWith("you allowed")) n.allowed++;
     if (t.outcome_unknown) n.unknown++;
-    else if (said === "you denied") n.denied++;
-    else if (t.status === "running" && said === "waiting for you") n.waiting++;
+    if (said === "you denied") n.denied++;
+    else if ((t.outcome_unknown || t.status === "running") && said === "waiting for you") n.waiting++;
+    else if (t.outcome_unknown) continue; // Its own status says nothing about what happened.
     else if (t.status === "running" && said === UNCLEAR) n.unfinished++;
     else if (t.status !== "ok") n[t.status]++;
   }
