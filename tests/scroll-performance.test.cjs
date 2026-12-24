@@ -4,7 +4,9 @@
 //
 //   npm ci --prefix app && npm run build --prefix app
 //   cargo build --release --locked -p styrd --bins
-//   node tests/scroll-performance.test.cjs
+//   node tests/scroll-performance.test.cjs --recent  # normal 120 rows
+//   node tests/scroll-performance.test.cjs           # all 10,000 rows
+//   node --test tests/scroll-frames.test.cjs        # negative controls
 //
 // Needs Node 22.13 or newer (node:sqlite) and a Playwright that Node can already resolve. Settings, all optional:
 //   STYR_SCROLL_BIN       folder with styrd and fake_claude (default target/release)
@@ -25,6 +27,7 @@ const ROOT = path.resolve(__dirname, "..");
 const DIST = path.join(ROOT, "app", "dist");
 const BIN = path.resolve(process.env.STYR_SCROLL_BIN || path.join(ROOT, "target", "release"));
 const EXE = process.platform === "win32" ? ".exe" : "";
+const recent = process.argv.includes("--recent");
 const TRIALS = Number(process.env.STYR_SCROLL_TRIALS || 10);
 const MINUTES = Number(process.env.STYR_SCROLL_MINUTES || 5);
 const MESSAGES = 10_000;
@@ -223,27 +226,67 @@ async function cleanUp() {
 
 // ---- In the page ----
 
+// Start on a real frame so a pause before the first wheel response is included too.
 function record() {
   const view = document.querySelector("main .view");
-  const frames = [];
-  let on = true;
-  const beat = (at) => {
-    if (!on) return;
-    frames.push([at, view ? view.scrollTop : 0]);
+  const frames = window.scrollFrames = [];
+  return new Promise(resolve => {
+    function beat(at) {
+      if (window.scrollFrames !== frames) return;
+      frames.push([at, view ? view.scrollTop : 0]);
+      if (frames.length === 1) resolve();
+      requestAnimationFrame(beat);
+    }
     requestAnimationFrame(beat);
-  };
-  requestAnimationFrame(beat);
-  window.scrollRecord = () => { on = false; return frames; };
+  });
+}
+
+function intervalOf(idle) {
+  const gaps = idle.slice(1).map(([at], i) => at - idle[i][0]).filter(ms => ms > 1 && ms < 50);
+  assert(gaps.length >= 30, "Too few valid frame intervals to calibrate: " + gaps.length);
+  return median(gaps);
+}
+
+// Deadlines run outside the page, even if its main thread stops responding.
+async function bounded(work, ms, reason) {
+  let timer;
+  const timeout = new Promise((_, no) => { timer = setTimeout(() => no(new Error(reason)), ms); });
+  try { return await Promise.race([work, timeout]); }
+  finally { clearTimeout(timer); }
+}
+
+async function finish(page, minimum, timeout = 10_000) {
+  return bounded(page.evaluate(async minimum => {
+    const frames = window.scrollFrames;
+    const start = frames.length;
+    for (;;) {
+      await new Promise(requestAnimationFrame);
+      if (frames !== window.scrollFrames) throw new Error("Recording replaced");
+      const last = frames.at(-1);
+      if (minimum === null ? frames.length >= 61 :
+        frames.length >= start + 3 && last[1] >= minimum &&
+        frames.at(-2)[1] === last[1] && frames.at(-3)[1] === last[1]) {
+        window.scrollFrames = null;
+        return frames;
+      }
+    }
+  }, minimum), timeout, minimum === null ? "Could not calibrate within the deadline" : "Scroll did not settle within " + timeout + " ms");
 }
 
 /** What a person would see: the message in the middle of the view, and how much the answer being written holds. */
-function look() {
+function look(previous) {
   const view = document.querySelector("main .view");
   const box = view.getBoundingClientRect();
-  let key = null;
-  for (let y = 0; y < 100 && !key; y += 10) key = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2 + y)?.closest("[data-key]")?.dataset.key ?? null;
+  let row;
+  for (let y = 0; y < 100 && !row; y += 10) row = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2 + y)?.closest("[data-key]");
+  if (!row) throw new Error("No visible message at the centre of the view");
+  const key = row.dataset.key;
+  const offset = box.top - row.getBoundingClientRect().top;
+  // Item IDs are shared across threads. Count actual rows, not skipped IDs.
+  const rows = [...view.querySelectorAll("[data-key]")];
+  const passed = rows.indexOf(row) - Math.max(0, rows.findIndex(r => r.dataset.key === previous));
   const last = [...view.querySelectorAll(".row.answer")].at(-1);
-  return { key: Number(key), top: view.scrollTop, height: view.scrollHeight, shown: view.clientHeight, answer: `${last.dataset.key}:${last.textContent.length}` };
+  return { key, offset, passed, top: view.scrollTop, height: view.scrollHeight, shown: view.clientHeight, answer: `${last.dataset.key}:${last.textContent.length}` };
 }
 
 function summary(trials, interval) {
@@ -302,28 +345,27 @@ async function measure(stop) {
   const searches = [];
   page.on("response", (r) => { const url = new URL(r.url()); if (url.pathname === "/api/search") searches.push([url.searchParams.get("q"), r.status()]); });
 
-  // How often this browser draws when it has nothing to do. Dropped frames are counted against this.
-  await page.evaluate(record);
-  await sleep(1000);
-  const idle = await page.evaluate(() => window.scrollRecord());
-  const interval = median(idle.slice(1).map(([at], i) => at - idle[i][0]));
-  assert(interval > 1 && interval < 50, `Unusable frame interval: ${interval}`);
-
   await page.goto(`${origin}/#port=${server.port}&token=${server.token}`);
   const list = page.locator("nav button.thread");
   await until("the thread list", async () => (await list.count()) === THREADS);
 
-  // Search opens the thread at its first message, which draws all of it.
+  // Calibrate on the loaded list, not an empty tab that may not be painting yet.
+  await bounded(page.evaluate(record), 10_000, "No initial frame to calibrate");
+  const interval = intervalOf(await finish(page, null));
+
   const field = page.getByLabel("Search threads");
-  await field.fill(FIRST);
-  await until("the first message found", async () => (await list.count()) === 1);
+  if (!recent) {
+    await field.fill(FIRST);
+    await until("the first message found", async () => (await list.count()) === 1);
+  }
   const opening = Date.now();
-  await list.click();
-  await page.waitForFunction((n) => document.querySelectorAll("main .view [data-key]").length >= n, MESSAGES);
+  await list.filter({ hasText: "Scroll test 0" }).click();
+  const rows = recent ? 120 : MESSAGES;
+  await page.waitForFunction((n) => document.querySelectorAll("main .view [data-key]").length === n, rows);
   const opened = Date.now() - opening;
   await field.fill("");
   await until("the whole list again", async () => (await list.count()) === THREADS);
-  say(`all ${MESSAGES} messages drawn in ${opened} ms`);
+  say(`${rows} rows drawn in ${opened} ms`);
 
   // Keeps the agents writing: whoever is done gets another message.
   const streaming = Array.from({ length: STREAMING }, (_, t) => id(t));
@@ -359,7 +401,7 @@ async function measure(stop) {
     // A picture of so long a page can take seconds, so only the first trial of each scenario is compared by its pixels.
     const picture = part === 0 && await pixels();
     const had = new Map(pieces), asked = searches.length, hadItems = items;
-    await page.evaluate(record);
+    await bounded(page.evaluate(record), 10_000, "No initial frame to record");
     const began = performance.now();
     // Like a real wheel, it does not wait for the page to keep up. What the page has not taken in yet queues in the browser.
     const wheel = (async () => {
@@ -379,18 +421,20 @@ async function measure(stop) {
       // A page that is behind searches late. The recording goes on until the whole word has its answer.
       if (search) await until("the search result", () => searches.some(([q], i) => i >= asked && q === word));
     })();
-    await Promise.all([wheel, typing]);
-    const frames = await page.evaluate(() => window.scrollRecord());
+    await bounded(Promise.all([wheel, typing]), 20_000, "Input or search did not complete in 20 s");
+    const frames = await finish(page, before.top + (to - from) * 0.9);
     const ms = performance.now() - began;
     const whole = items - hadItems;
     const wrote = streaming.map((t) => (pieces.get(t) ?? 0) - (had.get(t) ?? 0));
-    const after = await page.evaluate(look);
+    const after = await page.evaluate(look, before.key);
     const changed = part > 0 || picture !== await pixels();
     const name = `${search ? "search" : "plain"} trial ${part + 1}`;
     assert(frames.length > 3, `${name}: too few frames`);
     const gaps = frames.slice(1).map(([at], i) => at - frames[i][0]);
     const moved = frames.slice(1).filter(([, top], i) => top !== frames[i][1]).length;
-    assert(moved >= 2 && changed && after.key > before.key, `${name}: the view did not visibly scroll`);
+    // A long agent answer can fill more than a whole trial in the normal 120-row view.
+    const withinAnswer = after.key === before.key && after.offset > before.offset + shown / 2;
+    assert(moved >= 2 && changed && (after.passed > 0 || withinAnswer), `${name}: the view did not visibly scroll`);
     assert(after.top - before.top > (to - from) * 0.9, `${name}: scrolled ${Math.round(after.top - before.top)} of ${to - from} px`);
     assert(wrote.every((n) => n > 0) && after.answer !== before.answer, `${name}: an agent was not writing`);
     say(`${name}: ${frames.length} frames, worst gap ${Math.round(Math.max(...gaps))} ms, ${Math.round(ms)} ms, ${whole} whole items`);
@@ -404,7 +448,7 @@ async function measure(stop) {
       await until("the whole list again", async () => (await list.count()) === THREADS);
     }
     return { gaps, dropped: gaps.reduce((sum, g) => sum + Math.max(0, Math.round(g / interval) - 1), 0), moved, ms, wrote, whole, searches: found,
-      px: after.top - before.top, messages: after.key - before.key, tops: frames.map(([, top]) => top), height, shown, heap: await heap() };
+      px: after.top - before.top, messages: after.passed, tops: frames.map(([, top]) => top), height, shown, heap: await heap() };
   }
 
   const plain = [], searching = [];
@@ -431,7 +475,7 @@ async function measure(stop) {
   };
   return {
     system: { os: `${os.type()} ${os.release()} ${os.arch()}`, cpus: os.cpus().length, memory_gb: round(os.totalmem() / 1024 / MB), node: process.version, browser: `${channel || "chromium"} ${browser.version()}`, headless },
-    setup: { messages: MESSAGES, threads: THREADS, streaming: STREAMING, opened_whole_thread_ms: opened, page_heap_peak_mb: Math.round(Math.max(...[...plain, ...searching].map((t) => t.heap)) / MB) },
+    setup: { messages: MESSAGES, threads: THREADS, streaming: STREAMING, initial_rows: rows, opened_ms: opened, page_heap_peak_mb: Math.round(Math.max(...[...plain, ...searching].map((t) => t.heap)) / MB) },
     plain: { ...summary(plain, interval), ...proof(plain) },
     search: { ...summary(searching, interval), ...proof(searching) },
     // The scenarios meet different numbers of whole items by chance. Compare them where none arrived.
@@ -442,7 +486,8 @@ async function measure(stop) {
   };
 }
 
-(async () => {
+module.exports = { intervalOf, record, finish, summary };
+if (require.main === module) (async () => {
   const free = os.freemem();
   let lowest = free;
   let stop;
