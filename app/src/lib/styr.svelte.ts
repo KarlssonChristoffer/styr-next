@@ -417,6 +417,13 @@ class Styr {
     void this.call("POST", "/api/prepare", { cwd, model, mode }).catch(() => {});
   }
 
+  // Send now links each old ID directly to the latest one. Only its own receipt proves a take-back.
+  async #firstWithdrawn(id: string, uuid: string) {
+    const { withdrawn, replacement } = await this.#receipt(id, uuid);
+    if (withdrawn) return true;
+    return typeof replacement === "string" && !!replacement.trim() && await this.#withdrawn(id, replacement);
+  }
+
   async create(cwd: string, text: string, images: Picture[], model: string | null, mode: string | null, copy = false): Promise<boolean> {
     if (this.#creating) {
       this.say("Wait for the first thread to open before starting another.");
@@ -431,10 +438,11 @@ class Styr {
       }
       const receipt = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, copy, uuid: first.uuid });
       const id = receipt?.id;
-      const uncertain = "Styr could not confirm delivery. Check the thread list before sending again.";
+      const uncertain = "Styr could not confirm delivery. Check the original thread and its drafts before starting over. An unchanged retry uses the same ID.";
       if (typeof id !== "string" || !id.trim()) throw new Error(uncertain);
       // The thread can be there without the message, when the user has taken it back in the meantime.
-      if (first.known && await this.#withdrawn(id, first.uuid)) {
+      if ((first.known || receipt.replacement || receipt.withdrawn) &&
+          await this.#firstWithdrawn(id, first.uuid).catch(() => { throw new Error(uncertain); })) {
         endCreation(true);
         this.say("You already took this message back. Send it again to start a new thread.");
         return false;

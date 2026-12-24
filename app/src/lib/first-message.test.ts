@@ -274,6 +274,29 @@ test("a first message that was taken back is not mistaken for sent", async () =>
   expect(ids()[2]).not.toBe(ids()[0]);
 });
 
+test("an unreadable replacement receipt keeps one retryable draft until the server confirms the take-back", async () => {
+  answer = "lost";
+  await (await boot()).submit();
+  const id = "thread-0";
+  const replacement = crypto.randomUUID();
+  const retry = async (result: Response) => {
+    const w = await boot();
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.json({ id, replacement }))
+      .mockResolvedValueOnce(Response.json({ withdrawn: false, replacement }))
+      .mockResolvedValueOnce(result);
+    expect(await w.submit()).toBe(false);
+    expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining(`/threads/${id}/withdraw?uuid=${replacement}`), expect.anything());
+    expect(w.drafts.new).toBe(request.text);
+    expect(w.pictures.new).toEqual([gif]);
+    return w.styr.toast?.text;
+  };
+  expect(await retry(Response.json({}))).toContain("could not confirm");
+  expect(JSON.parse(record()!).attempt.uuid).toBe(ids()[0]);
+  expect(await retry(Response.json({ withdrawn: true }))).toContain("already took this message back");
+  expect(JSON.parse(record()!).attempt).toBeUndefined();
+});
+
 test("an empty success response keeps the original text, picture and retry ID", async () => {
   const w = await boot();
   vi.mocked(fetch).mockResolvedValueOnce(new Response(""));
@@ -294,6 +317,7 @@ test("an older server returning an empty thread on retry cannot confirm delivery
   vi.mocked(fetch).mockResolvedValueOnce(Response.json({ id: "empty" }));
   expect(await w.submit()).toBe(false);
   expect(w.styr.toast?.text).toContain("could not confirm");
+  expect(w.styr.toast?.text).toContain("Check the original thread");
   expect(w.styr.current).toBeNull();
   expect(w.drafts.new).toBe(request.text);
   expect(w.pictures.new).toEqual([gif]);
