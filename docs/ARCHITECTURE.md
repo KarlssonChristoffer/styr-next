@@ -139,7 +139,8 @@ the same exact name and its complement across all targets. The script waits for 
 timer result and returns a failing Cargo status from either run. With arguments it passes them directly to
 `cargo test --locked -p styrd`, so target and name filters still work. For example, use
 `bash tools/test-server.sh --test copy_decisions`. The window job checks the split, failure handling and cancellation offline.
-The server matrix uses `"$BASH"` for the suite and the Windows cancellation test. The test starts its runner the same way.
+The server matrix uses `"$BASH"` for the suite and the Windows cancellation test. The test starts its runner the same way,
+as does the Windows installer job when it runs `build.sh`.
 This keeps Git Bash on Windows even when another `bash` comes first on PATH. The test sends TERM and INT to the runner
 in separate runs. Each must stop both stand-in Cargo jobs and their children, leave an unrelated job running and exit
 with 143 for TERM or 130 for INT. Before sending a signal, including during cleanup, the test checks that the target
