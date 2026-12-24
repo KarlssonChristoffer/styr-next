@@ -3,6 +3,7 @@ import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
 import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft, settleAnswers } from "./drafts.svelte";
+import { Undo } from "./undo.svelte";
 import { byNeed, shelf, TESTS, wants } from "./words";
 
 export interface Picture {
@@ -48,6 +49,7 @@ class Styr {
   decisionIds = $state(false);
   /** An older server cannot tell what a thread changed. */
   changesKnown = $state(false);
+  undo = new Undo((method, path, body) => this.call(method, path, body));
   link = $state<"connecting" | "on" | "lost">("connecting");
   problem = $state<string | null>(null);
   /** The open thread. Null is the page for a new one. */
@@ -161,6 +163,7 @@ class Styr {
     this.hasClaude = s.claude;
     this.decisionIds = s.decision_ids === 1;
     this.changesKnown = s.changes === 1;
+    this.undo.start(s.undo === 1);
     // Kept on the screen until it is read again. No message follows on -1, so none is taken for old or added to it.
     const kept = this.current && this.talks[this.current];
     this.talks = this.current && kept ? { [this.current]: { rev: -1, items: kept.items } } : {};
@@ -255,6 +258,7 @@ class Styr {
     } else if (news.t === "limit") this.limit = news.data;
     else if (news.t === "thread" || news.t === "item" || news.t === "drop") {
       if (news.t === "thread") this.#changed(news.data);
+      if (news.t === "thread" && news.undo) this.undo.hear(news.thread, news.undo);
       this.#put(news);
     }
   }

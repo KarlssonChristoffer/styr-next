@@ -10,10 +10,13 @@
   import Mine from "./Mine.svelte";
   import Reply from "./Reply.svelte";
   import Tools from "./Tools.svelte";
+  import UndoHere from "./UndoHere.svelte";
 
   let { thread, ontakeback }: { thread: Thread; ontakeback: (message: UserItem) => void } = $props();
   const items = $derived(styr.talks[thread.id]?.items);
   const out = $derived(styr.outbox[thread.id] ?? []);
+
+  const marks = $derived(styr.undo.marks(thread.id, items ?? []));
 
   type Row = { key: number; item: Exclude<Item, ToolItem> } | { key: number; tools: ToolItem[] };
   /** How many rows a long thread shows before asking for more. */
@@ -413,6 +416,7 @@
                       {#if m.status === "uncertain"}<button onclick={() => reviewing = m}>Review retry</button>{/if}
                       {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>{m.status === "uncertain" ? "Move to draft" : "Take back"}</button>{/if}
                     {/if}{/snippet}</Mine>
+                {:else if marks.has(m.id)}<Mine text={m.text} images={m.images}>{#snippet receipt()}<UndoHere {thread} mark={marks.get(m.id)!} words={m.text} />{/snippet}</Mine>
                 {:else}<Mine text={m.text} images={m.images} />{/if}
               </div>
             {:else if row.item.kind === "text"}
@@ -427,7 +431,8 @@
             {:else if row.item.kind === "ask"}
               <div class="row" data-key={row.key}><Answered ask={row.item} alone={!decided.told.has(row.item.id)} /></div>
             {:else if row.item.kind === "note"}
-              <p class="row note" data-key={row.key}>{row.item.text}</p>
+              {const back = $derived(styr.undo.after(thread.id, row.item.id))}
+              <p class="row note" data-key={row.key}>{row.item.text}{#if back}{" "}<button disabled={thread.state === "working" || thread.state === "needs_you"} onclick={() => styr.undo.look(thread.id, back, null)}>Undo this</button>{/if}</p>
             {:else}
               {const t = $derived(row.item)}
               <div class="row turn" data-key={row.key}>
@@ -491,6 +496,8 @@
   .mine .interrupt { scroll-margin: 8px; }
   .bad { color: var(--red); }
   .note { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .note button { color: var(--text-2); font-weight: 500; }
+  .note button:hover:not(:disabled) { color: var(--text); text-decoration: underline; }
   .turn { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 24px; margin-top: 12px; font-size: 13px; color: var(--muted); }
   .turn button { display: grid; place-items: center; min-width: 24px; height: 24px; border-radius: 4px; }
   .turn button:hover { background: var(--hover); color: var(--text); }

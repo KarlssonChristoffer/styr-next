@@ -1,5 +1,6 @@
 <!-- One thread: its name, what has been said, and the message box with whatever the agent waits for above it. -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import { canPickFolder, openFolder, openUrl } from "../lib/native";
   import { styr, type Picture } from "../lib/styr.svelte";
   import type { AskItem, Thread, UserItem } from "../lib/types";
@@ -11,6 +12,7 @@
   import Icon from "./Icon.svelte";
   import Now from "./Now.svelte";
   import Transcript from "./Transcript.svelte";
+  import Undo from "./Undo.svelte";
 
   let { thread }: { thread: Thread } = $props();
   let transcript: Transcript;
@@ -39,6 +41,24 @@
   );
 
   $effect(() => composer.focus());
+
+  const noUndo = $derived(styr.undo.why(thread.id));
+  /** Files were being put back when Styr ended. */
+  const cut = $derived(styr.undo.cut(thread.id));
+  /** The message a point was saved for. None for one that was saved because files were put back. */
+  function wordsAt(point: string | null) {
+    const uuid = styr.undo.threads[thread.id]?.points.find((p) => p.id === point)?.uuid;
+    const message = uuid && styr.talks[thread.id]?.items.find((i): i is UserItem => i.kind === "user" && i.uuid === uuid);
+    return message ? message.text : null;
+  }
+  // Again after each reconnect, when the thread is read again.
+  const id = $derived(thread.id);
+  $effect(() => {
+    if (!readyToSend) return;
+    void id;
+    untrack(() => void styr.undo.load(id));
+    return () => styr.undo.close();
+  });
 
   function send(text: string, images: Picture[], uuid?: string): void | false | Promise<boolean> {
     if (ask && card && !images.length) return card.words(text);
@@ -78,7 +98,7 @@
 
 <svelte:window onkeydowncapture={(e) => {
     // Under the list nobody sees what these would do.
-    if (styr.listing || (e.target as Element).closest?.("dialog")) return;
+    if (styr.listing || styr.undo.looking || (e.target as Element).closest?.("dialog")) return;
     const page = { PageUp: -1, PageDown: 1 }[e.key];
     const edge = (e.target as HTMLTextAreaElement).value ? undefined : { Home: -1, End: 1 }[e.key];
     if (!page && !(edge && e.ctrlKey)) return;
@@ -95,6 +115,7 @@
       {#if thread.branch}<span class="branch"><Icon name="branch" size={12} />{thread.branch}</span>{/if}
       {#if thread.pr}<button onclick={() => openUrl(thread.pr!.url)} title={thread.pr.title}>Pull request {thread.pr.number ?? thread.pr.url.split("/").pop()}{thread.pr.state === "MERGED" ? ", merged" : thread.pr.state === "CLOSED" ? ", closed" : thread.pr.isDraft ? ", draft" : ""}</button>
         {#if thread.pr.state === "OPEN" && thread.pr.checks}<span class={thread.pr.checks}>{TESTS[thread.pr.checks]}</span>{/if}{/if}
+      {#if noUndo}<button class="no-undo" onclick={() => styr.say(noUndo)} title={noUndo}>No undo</button>{/if}
     </p>
   </div>
   {#if thread.archived}
@@ -123,6 +144,15 @@
       <button class="btn quiet" disabled={issue === "retrying" || styr.link !== "on"} onclick={() => styr.retryHistory(thread.id)}>Refresh history</button>
     </div>
   {/if}
+  {#if cut && readyToSend}
+    <div class="history" role="status">
+      <span>Putting files back was cut off halfway. Nothing is lost.</span>
+      <span class="ways">
+        <button class="btn quiet" disabled={working || !!ask} onclick={() => styr.undo.look(thread.id, cut.to!, wordsAt(cut.to))}>Finish it</button>
+        <button class="btn quiet" disabled={working || !!ask} onclick={() => styr.undo.look(thread.id, cut.id, null)}>Undo it</button>
+      </span>
+    </div>
+  {/if}
   {#if thread.state === "working" || (readyToSend && (working || ask))}<Now {thread} />{/if}
   <Changes {thread} />
   <Composer blocked={!readyToSend || needsUpdate} name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
@@ -131,6 +161,7 @@
     {/snippet}
   </Composer>
 </div>
+<Undo ondone={() => (transcript.toEnd(), composer.focus())} />
 
 <style>
   header { display: flex; align-items: center; gap: 16px; padding: 12px max(24px, (100% - var(--column)) / 2); border-bottom: 1px solid var(--line); }
@@ -142,6 +173,7 @@
   header .btn { font-size: 13px; margin-right: -12px; }
   header p { margin-top: 2px; display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; line-height: 16px; color: var(--muted); white-space: nowrap; overflow: hidden; }
   header p button { color: var(--accent); }
+  header p .no-undo { color: var(--muted); }
   header p button:hover { text-decoration: underline; }
   header p > :first-child { color: var(--text-2); font-weight: 500; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .branch { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
@@ -156,6 +188,7 @@
   .update { padding: 12px 16px; color: var(--text-2); }
   .decision + .foot :global(textarea) { max-height: 16vh; }
   .history { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; color: var(--text-2); font-size: 13px; }
+  .ways { flex: none; display: flex; flex-wrap: wrap; justify-content: flex-end; }
   .history button { flex: none; color: var(--accent); }
   .foot { flex: none; width: 100%; max-width: calc(var(--column) + 48px); margin: auto auto 0; padding: 0 24px 20px; }
   @media (max-height: 640px) {

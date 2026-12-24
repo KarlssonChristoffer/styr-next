@@ -52,6 +52,8 @@ pub fn router(app: App) -> Router {
         .route("/api/threads/{id}/v1/answer", post(answer))
         .route("/api/threads/{id}/withdraw", get(withdrawal_receipt).post(withdraw))
         .route("/api/threads/{id}/again", post(again))
+        .route("/api/threads/{id}/undo", get(undo_points))
+        .route("/api/threads/{id}/undo/{point}", get(undo_look).post(undo))
         .route("/api/search", get(search))
         .route("/api/files", get(files))
         .route("/api/images/{id}", get(image))
@@ -122,6 +124,7 @@ async fn state(State(app): State<App>) -> Json<Value> {
         "threads": threads,
         "decision_ids": 1,
         "changes": 1,
+        "undo": 1,
         "folders": folders,
         "engine": engine,
         "limit": limit,
@@ -411,6 +414,25 @@ async fn search(State(app): State<App>, Query(w): Query<Words>) -> Answer {
         (thread, if before > 16 { format!("…{cut}") } else { cut }.into())
     });
     Ok(Json(Value::Object(found.collect())))
+}
+
+async fn undo_points(State(app): State<App>, Path(id): Path<String>) -> Answer {
+    Ok(Json(app.threads.undo_points(&id).await?))
+}
+
+async fn undo_look(State(app): State<App>, Path((id, point)): Path<(String, String)>) -> Answer {
+    Ok(Json(app.threads.undo_look(&id, &point).await?))
+}
+
+#[derive(Deserialize)]
+struct Yes {
+    /// From the look the user said yes to.
+    seen: String,
+}
+
+async fn undo(State(app): State<App>, Path((id, point)): Path<(String, String)>, Json(yes): Json<Yes>) -> Answer {
+    let changes = to_the_end(async move { app.threads.undo(&id, &point, &yes.seen).await }).await?;
+    Ok(Json(json!({ "changes": changes })))
 }
 
 async fn warm(State(app): State<App>, Path(id): Path<String>) -> Answer {
