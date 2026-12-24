@@ -2546,28 +2546,27 @@ mod tests {
         Ok(())
     }
 
-    /// Only Styr's own words for a plain no free the ID. A tool can run, or be refused with the user's reason, without the answer.
+    /// No result frees the ID, whatever it says. A tool can run, fail or repeat the words of a refusal without the answer.
     #[tokio::test]
-    async fn only_a_result_that_fits_the_answer_frees_the_id() -> Result<()> {
+    async fn no_result_frees_the_id() -> Result<()> {
         let failed = json!({ "is_error": true, "content": "gave up" });
         let ran = json!({ "content": "gave up" });
         let refused = json!({ "is_error": true, "content": [{ "type": "text", "text": REFUSED }] });
         let reason = json!({ "is_error": true, "content": "not now" });
-        // The answer, its reason, the result and whether that shows the answer was read.
         let cases = [
-            ("allow", None, &ran, false),
-            ("allow_thread", None, &ran, false),
-            ("allow", None, &refused, false),
-            ("allow", None, &failed, false),
-            ("deny", None, &refused, true),
-            ("deny", Some(" "), &refused, true),
-            ("deny", Some("not now"), &reason, false),
-            ("deny", Some("not now"), &refused, false),
-            ("deny", Some("up"), &failed, false),
-            ("deny", None, &failed, false),
-            ("deny", None, &ran, false),
+            ("allow", None, &ran),
+            ("allow_thread", None, &ran),
+            ("allow", None, &refused),
+            ("allow", None, &failed),
+            ("deny", None, &refused),
+            ("deny", Some(" "), &refused),
+            ("deny", Some("not now"), &reason),
+            ("deny", Some("not now"), &refused),
+            ("deny", Some("up"), &failed),
+            ("deny", None, &failed),
+            ("deny", None, &ran),
         ];
-        for (choice, why, result, frees) in cases {
+        for (choice, why, result) in cases {
             for (tool, cancelled, stage) in [
                 ("asked", false, Stage::Written),
                 ("other", false, Stage::Written),
@@ -2609,11 +2608,10 @@ mod tests {
                     if settled {
                         hub.on_line(&mut live, &heard);
                     }
-                    let free = frees && tool == "asked" && !cancelled && stage == Stage::Written;
-                    let case = format!("{choice} {why:?} {result} {tool}, cancelled: {cancelled}, settled: {settled}, free: {free}");
-                    assert_eq!(live.replies.is_empty(), free, "{case}");
+                    let case = format!("{choice} {why:?} {result} {tool}, cancelled: {cancelled}, settled: {settled}");
+                    assert!(live.replies.contains_key("shared"), "{case}");
                     hub.on_line(&mut live, &asked);
-                    assert_eq!((live.asks.len(), live.proc.is_some()), if free { (1, true) } else { (0, false) }, "{case}");
+                    assert!(live.asks.is_empty() && live.proc.is_none(), "{case}");
                 }
             }
         }
