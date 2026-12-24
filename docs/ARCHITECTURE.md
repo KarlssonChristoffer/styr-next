@@ -301,9 +301,26 @@ With `STYR_TRIAL=signed-in` the same tests use the user's own Claude Code, setti
 
 `claude_tap` stands between the two and keeps what Claude Code said. A kind of message missing from `KNOWN` in `main.rs` fails the test: decide what Styr does with it first. `STYR_TRIAL_KEEP=1` keeps the folders and prints where they are, for reading what was said. Those files hold the conversation.
 
-`it_starts_with_the_users_rules_and_every_tool_styr_shows` fails the day `--bare` becomes the default for `claude -p`, which Anthropic has announced without a date. Claude Code would then skip the user's CLAUDE.md, hooks and subscription, and have no questions or plans.
+`it_starts_with_the_users_rules_and_every_tool_styr_shows` fails if Claude Code starts bare: without the user's CLAUDE.md, hooks and subscription, and with no questions or plans. Anthropic has announced that as the default for `claude -p`, without a date. Styr therefore starts it without `-p`, as Anthropic's own Agent SDK does. The stream options are enough.
 
 None of this exercises the window, Tauri, the installer, SSH or GitHub.
+
+## Work that goes on after the turn
+<!-- covers: server/src/claude.rs, server/src/threads.rs, server/src/model.rs, server/tests/background.rs, server/tests/real_claude/, app/src/parts/Now.svelte, app/src/parts/List.svelte, app/src/parts/Thread.svelte, app/src/lib/words.ts, tests/background.test.cjs -->
+
+Claude Code runs helpers in the background unless told otherwise, and commands when the agent asks for it. The turn ends while they work, and the thread is `idle`: the user can write as usual. `Thread::background` says what still runs, in the agent's words, without Claude Code's own housekeeping. The window shows it above the message box with a Stop of its own, and the list keeps the thread under Working unless it has something for the user.
+
+`background_tasks_changed` carries the whole list, so it replaces what was known. Older versions only tell when each task starts and ends. From the first whole list on those are ignored, since their order against it is not promised. See Background in server/src/claude.rs.
+
+A stop during a turn ends the turn and its helpers but leaves background commands, for example a dev server. The next stop ends those. Between turns Stop first sends an interrupt, which ends the helpers, and then `stop_task` for each task, which ends the commands. A helper ended with `stop_task` alone wakes the agent, which then goes on by itself. If a task still runs after the usual wait and no new turn has begun, the engine is replaced. Escape does not end background work.
+
+Archiving asks first, tells the engine to end the tasks and ends the engine two seconds later. An engine that ends by itself, or a server that closes, takes this work with it, and the thread says so. On Linux and macOS background commands have a session of their own, so killing the engine does not reach them. After a closed server, an ended agent or a replaced engine they can go on until they finish. On Windows `taskkill /T` ends the whole tree.
+
+Claude Code also says when another model takes over and gives warnings beside the reply. These become notes in the thread, and the same one is not repeated in a row. Its less important lines are left out. See told in server/src/claude.rs. A refused sign-in is retried for minutes, and the window says that it is the sign-in.
+
+"Allow in this thread" keeps the rules and folders that Claude Code suggests, never its suggestion to change the mode: a yes to one command would otherwise stop all questions about file edits. For an edit the mode is often all it suggests. Then the choice is not offered, and the user can pick Allow edits for the thread instead.
+
+Run `node tests/background.test.cjs` for the window.
 
 ## Sending the first message again
 <!-- covers: app/src/lib/drafts.svelte.ts, app/src/lib/styr.svelte.ts, app/src/lib/first-message.test.ts, tests/withdraw-recovery.test.cjs -->

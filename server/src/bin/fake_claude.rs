@@ -6,7 +6,8 @@
 //! Only as the whole message: "cancel and hold" asks with the ID "shared", reads nothing after the next message, cancels the question
 //! when there is a file named `cancel` in its folder, and never asks again. "hold half" does the same with a question so long that
 //! only the beginning of a yes gets through. "reuse request" asks twice with that ID. "too much: " and "deep", "long", "wide", "endless",
-//! "open" or "errors" says more than Styr can take in.
+//! "open" or "errors" says more than Styr can take in. "background: " starts one task for each name after it, separated by commas, and
+//! ends its turn. One named "stuck" does not hear a stop, "ambient" is no work, and with "old" first it says so the way older versions do.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -46,6 +47,8 @@ struct Fake {
     session: String,
     mode: String,
     cwd: String,
+    /// What it runs in the background.
+    tasks: Vec<String>,
     n: u32,
     /// Slows everything down to a human pace, for looking at the window.
     pace: u64,
@@ -115,6 +118,18 @@ impl Fake {
                 }
             }
             (Some("control_request"), Some("interrupt")) => return Err(Interrupted),
+            (Some("control_request"), Some("stop_task")) => {
+                let task = v["request"]["task_id"].as_str().unwrap_or("");
+                receipt(&format!("stop {task}"));
+                let runs = self.tasks.iter().any(|t| t == task);
+                let answer = if runs { "success" } else { "error" };
+                say(json!({"type":"control_response","response":{"subtype":answer,"request_id":v["request_id"],"error":"No such task"}}));
+                if runs && task != "stuck" {
+                    self.tasks.retain(|t| t != task);
+                    say(json!({"type":"system","subtype":"task_notification","task_id":task,"status":"stopped"}));
+                    self.tell_tasks();
+                }
+            }
             (Some("control_request"), Some("set_permission_mode")) => {
                 self.mode = v["request"]["mode"].as_str().unwrap_or("default").into();
                 say(json!({"type":"system","subtype":"status","status":null,"permissionMode":self.mode}));
@@ -122,6 +137,14 @@ impl Fake {
             _ => {}
         }
         Ok(())
+    }
+
+    fn tell_tasks(&self) {
+        if self.tasks.iter().any(|t| t == "old") {
+            return;
+        }
+        let tasks = self.tasks.iter().map(|t| json!({"task_id":t,"task_type":"local_bash","description":t,"ambient":t == "ambient"}));
+        say(json!({"type":"system","subtype":"background_tasks_changed","tasks":tasks.collect::<Vec<_>>()}));
     }
 
     fn text(&mut self, text: &str) -> Step {
@@ -384,6 +407,14 @@ impl Fake {
         }
         if let Some(how) = said.strip_prefix("too much: ") {
             return self.too_much(how);
+        }
+        if let Some(names) = said.strip_prefix("background: ") {
+            self.tasks = names.split(',').map(String::from).collect();
+            for task in &self.tasks {
+                say(json!({"type":"system","subtype":"task_started","task_id":task,"description":task,"is_backgrounded":true}));
+            }
+            self.tell_tasks();
+            return self.text("started");
         }
         if said == "reuse request" {
             let first = self.ask_with_id("shared", "Bash", json!({"command":"echo FIRST"}), json!({"tool_use_id":"FIRST"}))?;
@@ -699,6 +730,7 @@ fn main() {
         session: resumed.unwrap_or_else(|| format!("fake-{}", std::process::id())),
         mode: after("--permission-mode").unwrap_or_else(|| "auto".into()),
         cwd,
+        tasks: vec![],
         n: 0,
         pace,
         deaf: false,

@@ -1,6 +1,6 @@
 //! Runs the threads. One lock per thread: everything that changes a thread happens under it, is saved, and goes to the
 //! window as a numbered message, so a window that missed one notices and reads the thread again.
-use crate::claude::{self, Answer, Out, Proc, Stage, Start, Why};
+use crate::claude::{self, Answer, Background, Out, Proc, Stage, Start, Why};
 use crate::copy::{self, Copying};
 use crate::identity;
 use crate::model::{Activity, Body, Image, Item, State, Thread, clip, clip_str, last_question, now, title_of};
@@ -21,6 +21,8 @@ const FOLLOW_CHECKS: i64 = 6 * 60 * 60 * 1000;
 const IDLE_STOP: i64 = 30 * 60_000;
 /// How long Stop waits for the agent to stop by itself.
 const STOP_GRACE: Duration = Duration::from_secs(8);
+/// How long an engine that is let go has to end what it runs in the background.
+const RETIRE_GRACE: Duration = Duration::from_secs(2);
 /// How long an answer keeps the thread to itself. Getting it to the engine takes far less, unless the engine is not reading.
 const ANSWER_HOLD: Duration = Duration::from_millis(250);
 const REFUSED: &str = "The user said no to this. Do not try it another way; ask what they want instead.";
@@ -164,7 +166,9 @@ pub struct Live {
     interrupt_later: bool,
     /// Messages for the next engine, since this one had to be ended before it read them. A stop empties this.
     next: VecDeque<String>,
-    background: HashSet<String>,
+    background: Background,
+    /// The last thing Claude Code wanted the user to know. It can say the same at every attempt.
+    told: String,
     turn: Option<i64>,
     /// An engine turn outlives individual command completions until its result arrives.
     engine_started: bool,
@@ -206,6 +210,23 @@ impl Live {
         )
     }
 
+    /// Its engine is gone. True when that ended something the user could see.
+    fn forget_background(&mut self) -> bool {
+        self.background = Background::default();
+        self.told.clear();
+        self.background_stopped();
+        !std::mem::take(&mut self.thread.background).is_empty()
+    }
+
+    /// Nothing is left to stop between two turns, so the thread no longer says that it is stopping.
+    fn background_stopped(&mut self) -> bool {
+        let said = self.turn.is_none() && self.thread.activity.as_ref().is_some_and(|a| a.phase == "stopping");
+        if said {
+            self.thread.activity = None;
+        }
+        said
+    }
+
     /// What to call a message that the engine did not get.
     fn unread_status(&mut self, uuid: &str) -> &'static str {
         if self.repeats.remove(uuid) { "uncertain" } else { "failed" }
@@ -232,7 +253,7 @@ impl Live {
     /// About how much memory everything the engine has not finished takes.
     fn unfinished(&self) -> usize {
         let rows = self.open.values().map(|item| item.body.size());
-        let names = self.tools.keys().chain(self.asks.keys()).chain(self.replies.keys()).chain(&self.background);
+        let names = self.tools.keys().chain(self.asks.keys()).chain(self.replies.keys()).chain(self.background.ids());
         rows.chain(names.map(|name| name.len() + 200)).sum()
     }
 
@@ -363,7 +384,8 @@ impl Live {
             halted: HashSet::new(),
             interrupt_later: false,
             next: VecDeque::new(),
-            background: HashSet::new(),
+            background: Background::default(),
+            told: String::new(),
             turn: None,
             engine_started: false,
             first: 0,
@@ -461,7 +483,8 @@ impl Threads {
         saved(store.tidy());
         let mut threads = store.threads()?;
         let mut interrupted = store.threads_with_open_questions()?;
-        interrupted.extend(threads.iter().filter(|t| matches!(t.state, State::Working | State::NeedsYou)).map(|t| t.id.clone()));
+        let working = |t: &&Thread| matches!(t.state, State::Working | State::NeedsYou) || !t.background.is_empty();
+        interrupted.extend(threads.iter().filter(working).map(|t| t.id.clone()));
         // A later message or another open question can interrupt work while a previous answer is still in doubt.
         let mut recover = interrupted.clone();
         recover.extend(threads.iter().filter(|t| t.answer_unconfirmed).map(|t| t.id.clone()));
@@ -470,6 +493,7 @@ impl Threads {
             if recover.contains(&thread.id) {
                 thread.state = State::Failed;
                 thread.activity = None;
+                thread.background.clear();
                 thread.wants = None;
                 thread.unread = true;
                 if interrupted.contains(&thread.id) {
@@ -863,6 +887,7 @@ impl Threads {
             asked: false,
             unsent: 0,
             answer_unconfirmed: false,
+            background: vec![],
             branch: None,
             pr: None,
         }))
@@ -1312,12 +1337,18 @@ impl Threads {
             if !read {
                 self.halt_waiting(&mut live, one);
             }
+            if !read && one.is_none() {
+                self.stop_background(&mut live);
+            }
             return Ok(());
         }
         if live.turn.is_none() || live.stopping {
             // Already interrupted to read what waits, or about to begin with it. This stop came later, so it counts.
             if !read && (live.turn.is_none() || std::mem::take(&mut live.read_now)) {
                 self.halt_waiting(&mut live, one);
+            }
+            if !read && one.is_none() && live.turn.is_none() {
+                self.stop_background(&mut live);
             }
             return Ok(());
         }
@@ -1339,6 +1370,32 @@ impl Threads {
             proc.send(claude::control("stop", json!({ "subtype": "interrupt" })));
         }
         Ok(())
+    }
+
+    /// Ends what is left when no turn is running. A stop during a turn only ends that turn, as in Claude Code itself: what then
+    /// goes on in the background still shows, with a stop of its own.
+    fn stop_background(self: &Arc<Self>, live: &mut Live) {
+        let Some(proc) = live.proc.as_ref().filter(|_| !live.background.is_empty()) else { return };
+        let asked: Vec<String> = live.background.ids().cloned().collect();
+        live.background.stop().for_each(|m| proc.send(m));
+        live.thread.activity = Some(Activity { phase: "stopping".into(), since: now(), tool: None });
+        self.changed(live);
+        // A turn begun since then is not ended for this. What did not stop still shows after it.
+        self.replace_unless_done(live, move |live| live.turn.is_none() && live.background.ids().any(|id| asked.contains(id)));
+    }
+
+    /// Ends an engine that nobody waits for. What it runs in the background is not in its process group on every system, so it
+    /// is asked to end that first.
+    fn retire_engine(&self, live: &mut Live) {
+        let ask = !live.background.is_empty() && live.sent.is_empty() && !live.take_back_answers();
+        if let Some(proc) = if ask { live.proc.take() } else { None } {
+            live.background.stop().for_each(|m| proc.send(m));
+            tokio::spawn(async move {
+                tokio::time::sleep(RETIRE_GRACE).await;
+                proc.kill();
+            });
+        }
+        self.drop_engine(live);
     }
 
     /// The turn is to end, by itself or else with its engine.
@@ -1447,7 +1504,7 @@ impl Threads {
             proc.kill();
         }
         live.run = 0;
-        live.background.clear();
+        live.forget_background();
         live.halted.clear();
     }
 
@@ -1659,7 +1716,7 @@ impl Threads {
                 for row in live.waiting.values_mut() {
                     row.warning = false;
                 }
-                self.drop_engine(&mut live);
+                self.retire_engine(&mut live);
                 self.forget_asks(&mut live);
             }
         }
@@ -1780,7 +1837,7 @@ impl Threads {
                 drop(engine);
                 self.say(json!({ "t": "engine", "data": about }));
             }
-            "control_response" if m["response"]["subtype"] == "error" => {
+            "control_response" if m["response"]["subtype"] == "error" && m["response"]["request_id"] != claude::STOP_TASK => {
                 let why = m["response"]["error"].as_str().unwrap_or("unknown error");
                 let text = format!("Claude Code rejected a change: {}", clip_str(why, LONG_OUTPUT));
                 self.add(live, Body::Note { text });
@@ -1894,6 +1951,21 @@ impl Threads {
     }
 
     fn on_system(&self, live: &mut Live, m: &Value) {
+        if live.background.hear(m) {
+            return self.show_background(live);
+        }
+        if let Some(text) = claude::told(m) {
+            let text = clip_str(text, LONG_OUTPUT);
+            if let Some(model) = claude::fallback(m).filter(|t| t.len() <= LONG_NAME) {
+                live.thread.model_now = Some(model.into());
+                self.changed(live);
+            }
+            if live.told != text {
+                live.told.clone_from(&text);
+                self.add(live, Body::Note { text });
+            }
+            return;
+        }
         match m["subtype"].as_str().unwrap_or("") {
             "init" => {
                 // They are kept and sent with the thread each time it changes, so nothing but a name will do.
@@ -1931,15 +2003,16 @@ impl Threads {
                 let try_again = json!({ "attempt": m["attempt"], "of": m["max_retries"], "status": m["error_status"] });
                 self.doing(live, "retrying", Some(clip(&try_again, 300)));
             }
-            "task_started" if m["is_backgrounded"] == true => {
-                live.background.extend(m["task_id"].as_str().map(String::from));
-            }
-            "task_notification" => {
-                if let Some(id) = m["task_id"].as_str() {
-                    live.background.remove(id);
-                }
-            }
             _ => {}
+        }
+    }
+
+    fn show_background(&self, live: &mut Live) {
+        let shown = live.background.shown();
+        let stopped = live.background.is_empty() && live.background_stopped();
+        if stopped || shown != live.thread.background {
+            live.thread.background = shown;
+            self.changed(live);
         }
     }
 
@@ -2367,7 +2440,10 @@ impl Threads {
             crashed || ssh && (live.thread.answer_unconfirmed || live.asks.values().any(|item| live.answering.contains_key(item)));
         live.proc = None;
         live.run = 0;
-        live.background.clear();
+        if live.forget_background() {
+            self.add(live, Body::Note { text: "The agent ended while it had work running in the background.".into() });
+            self.changed(live);
+        }
         live.halted.clear();
         if why == Why::Known(claude::NO_CONVERSATION) {
             // Its memory of the talk is gone from disk; the next message starts a fresh one.

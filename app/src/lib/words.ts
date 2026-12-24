@@ -115,7 +115,7 @@ export function doing(a: Activity): { text: string; what: string; code?: boolean
     case "compacting":
       return { text: "Compacting conversation", what: "" };
     case "retrying":
-      return { text: "Anthropic is not responding. Retrying", what: a.tool?.attempt ? `(${a.tool.attempt} of ${a.tool.of ?? "?"})` : "" };
+      return { text: [401, 403].includes(a.tool?.status) ? "Anthropic refused your sign-in. Retrying" : "Anthropic is not responding. Retrying", what: a.tool?.attempt ? `(${a.tool.attempt} of ${a.tool.of ?? "?"})` : "" };
     case "stopping":
       return { text: "Stopping", what: "" };
     default:
@@ -352,7 +352,13 @@ export function unmarked(text: string): string {
 export function shelf(t: Thread): "you" | "working" | "rest" | "done" {
   if (t.archived) return "done";
   if (t.state === "needs_you" || t.state === "failed" || (t.state === "idle" && (t.unread || t.question || t.unsent))) return "you";
-  return t.state === "working" ? "working" : "rest";
+  return t.state === "working" || t.background?.length ? "working" : "rest";
+}
+
+/** What still runs when the turn is done. */
+export function leftRunning(t: Thread): { text: string; what: string } {
+  const names = t.background ?? [];
+  return { text: names.length > 1 ? `${names.length} running in the background:` : "Running in the background:", what: names.join(", ") };
 }
 
 /** The amber light in the list: the thread asks something of the user, not only to be read. */
@@ -378,6 +384,10 @@ export function status(t: Thread): string {
   if (t.unsent) return t.unsent > 1 ? `${t.unsent} messages need review` : "One message needs review";
   if (t.question && !t.archived) return t.question;
   if (t.unread) return "Unread reply";
+  if (t.background?.length && !t.archived) {
+    const left = leftRunning(t);
+    return `${left.text} ${left.what}`;
+  }
   return t.archived || t.pr?.state !== "OPEN" ? (t.pr?.state === "MERGED" ? "Merged" : "") : (TESTS[t.pr.checks ?? ""] ?? "Open pull request");
 }
 

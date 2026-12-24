@@ -55,7 +55,8 @@ This repository contains only the new Styr. The old Hub remains in the public re
   text after 1.2–2.2 s from a cold start and 0.6–0.7 s in a thread that was already running. The old Styr's log showed 8.8 and 3.7 s to
   the first sign of life, with longer, real prompts. This is how Styr reaches Claude Code. It doesn't make Styr
   [Claude only](#any-agent-any-harness).
-- 2026-12-24: "Allow in this thread" uses Claude Code's own rules. Styr does not interpret commands itself.
+- 2026-12-24: "Allow in this thread" uses Claude Code's own rules. Styr does not interpret commands itself. It never changes the
+  mode, so a yes to one command does not allow file edits.
 - 2026-12-24: A small server holds the threads and a window shows them, so work continues when the window is closed.
 
 <a id="första-arbetsveckan"></a>

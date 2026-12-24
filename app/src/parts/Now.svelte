@@ -1,10 +1,10 @@
-<!-- What the agent does this second, and the way to stop it. -->
+<!-- What the agent does this second, or left running when its turn was done, and the way to stop it. -->
 <script lang="ts">
   import { onMount } from "svelte";
   import { styr } from "../lib/styr.svelte";
   import { steps } from "../lib/steps";
   import type { Thread } from "../lib/types";
-  import { doing, took } from "../lib/words";
+  import { doing, leftRunning, took } from "../lib/words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
 
@@ -20,11 +20,13 @@
   });
   const a = $derived(thread.activity);
   const asks = $derived(thread.state === "needs_you");
-  const said = $derived(asks ? { text: "Waiting for your reply", what: "", code: false } : a ? doing(a) : { text: "Working", what: "", code: false });
+  /** The turn is done. Esc is for the agent, so it does not end these. */
+  const between = $derived(!asks && thread.state !== "working");
+  const said = $derived(asks ? { text: "Waiting for your reply", what: "", code: false } : a ? doing(a) : between ? { ...leftRunning(thread), code: false } : { text: "Working", what: "", code: false });
   const since = $derived(a ? now - a.since : 0);
 </script>
 
-{#if open && left}
+{#if open && left && !between}
   <ol>
     {#each list as s, i (i)}
       <li class={s.state}><span>{#if s.state === "completed"}<Icon name="check" size={14} />{:else if s.state === "in_progress"}<Mark state="working" />{:else}<i></i>{/if}</span>{s.text}</li>
@@ -36,8 +38,12 @@
   <span class="text">{said.text} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
   {#if since > 2000}<span class="time">{took(since)}</span>{/if}
   {#if a?.phase === "starting" && since > 15_000}<span class="time slow">Taking longer than usual</span>{/if}
-  {#if left}<button class="steps" onclick={() => (open = !open)} aria-expanded={open} title={at?.text ?? "Agent tasks"}>Step {Math.min(list.length - left + 1, list.length)} of {list.length}</button>{/if}
-  <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} aria-label="Stop agent" title="Stop agent (Esc)">Stop<span>{" "}agent <kbd>Esc</kbd></span></button>
+  {#if left && !between}<button class="steps" onclick={() => (open = !open)} aria-expanded={open} title={at?.text ?? "Agent tasks"}>Step {Math.min(list.length - left + 1, list.length)} of {list.length}</button>{/if}
+  {#if between}
+    <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} aria-label="Stop background work" title="Stop what runs in the background">Stop</button>
+  {:else}
+    <button class="stop" onclick={() => styr.stop(thread.id)} disabled={a?.phase === "stopping"} aria-label="Stop agent" title="Stop agent (Esc)">Stop<span>{" "}agent <kbd>Esc</kbd></span></button>
+  {/if}
 </div>
 
 <style>

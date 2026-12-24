@@ -43,7 +43,6 @@ const KNOWN: &[&str] = &[
     "system/background_tasks_changed",
     "system/compact_boundary",
     "system/init",
-    // Not shown. `nothing_new` prints what they say.
     "system/informational",
     "system/model_fallback",
     "system/status",
@@ -163,6 +162,12 @@ impl Trial {
         Ok(serde_json::from_str(&said)?)
     }
 
+    async fn change(&self, thread: &str, to: Value) -> Result<()> {
+        let at = format!("http://127.0.0.1:{}/api/threads/{thread}", self.port);
+        self.http.patch(at).bearer_auth(&self.token).json(&to).send().await?.error_for_status()?;
+        Ok(())
+    }
+
     async fn get(&self, path: &str) -> Result<Value> {
         let to = format!("http://127.0.0.1:{}{path}", self.port);
         Ok(self.http.get(to).bearer_auth(&self.token).send().await?.error_for_status()?.json().await?)
@@ -215,9 +220,6 @@ impl Trial {
             format!("{}{inner}", m["type"].as_str().unwrap_or("?"))
         };
         let tapes = self.tapes()?;
-        for m in tapes.iter().filter(|m| m["subtype"] == "informational" || m["subtype"] == "model_fallback") {
-            println!("Styr does not show this {}: {}", m["subtype"], m["content"]);
-        }
         let seen: BTreeSet<String> = tapes.iter().map(kind).collect();
         let new: Vec<&String> = seen.iter().filter(|k| !KNOWN.contains(&k.as_str())).collect();
         ensure!(new.is_empty(), "Claude Code says something new. Decide what Styr does with it, then add it to KNOWN: {new:?}");
@@ -380,19 +382,26 @@ async fn allow_in_this_thread_covers_the_command_until_the_agent_ends() -> Resul
     ensure!(talk.turns(1).await? == "done");
     talk.send(&same).await?;
     ensure!(talk.turns(2).await? == "done" && talk.all("ask").await?.len() == 1, "the same command asked again");
-    println!("After it the mode is {}", talk.thread().await?["mode_now"]);
+    // Claude Code also suggests to stop asking about file edits, which is more than the user said yes to.
+    ensure!(talk.thread().await?["mode_now"] == "default", "a yes to one command changed the mode");
+    let write = format!("Write: {} | hello", trial.project().join("notes.txt").display());
+    talk.send(&[&write, "Reply: FINISHED"]).await?;
+    let edit = talk.ask("permission").await?;
+    ensure!(!edit["rules"].to_string().contains("setMode"), "it offers to change the mode");
+    talk.answer(&edit, "allow", json!({})).await?;
+    ensure!(talk.turns(3).await? == "done" && talk.thread().await?["mode_now"] == "default");
     // Something else still asks.
     talk.send(&["Bash: git config trial.other yes", "Reply: FINISHED"]).await?;
     let other = talk.ask("permission").await?;
     talk.answer(&other, "deny", json!({})).await?;
-    ensure!(talk.turns(3).await? == "done");
+    ensure!(talk.turns(4).await? == "done");
     ensure!(!trial.has(".claude/settings.local.json"), "it was written to the project's settings");
     let id = talk.id.clone();
     trial.restart(false).await?;
     let talk = trial.talk(&id);
     talk.send(&same).await?;
     talk.allow().await?;
-    ensure!(talk.turns(4).await? == "done");
+    ensure!(talk.turns(5).await? == "done");
     trial.nothing_new()
 }
 
@@ -554,9 +563,7 @@ async fn mode_and_model_change_in_a_running_thread() -> Result<()> {
     let ask = talk.ask("permission").await?;
     talk.answer(&ask, "deny", json!({})).await?;
     ensure!(talk.turns(1).await? == "done" && !file.exists());
-    let to = format!("http://127.0.0.1:{}/api/threads/{}", trial.port, talk.id);
-    let change = json!({ "mode": "acceptEdits", "model": "haiku" });
-    trial.http.patch(to).bearer_auth(&trial.token).json(&change).send().await?.error_for_status()?;
+    trial.change(&talk.id, json!({ "mode": "acceptEdits", "model": "haiku" })).await?;
     talk.send(&[&write, "Reply: FINISHED"]).await?;
     ensure!(talk.turns(2).await? == "done" && file.exists(), "the mode did not change");
     let thread = talk.thread().await?;
@@ -576,6 +583,7 @@ async fn it_starts_with_the_users_rules_and_every_tool_styr_shows() -> Result<()
     let tapes = trial.tapes()?;
     let init = tapes.iter().find(|m| m["subtype"] == "init").context("no init")?;
     println!("Claude Code {}", init["claude_code_version"]);
+    ensure!(!tapes.iter().any(|m| m["type"] == "started" && m["args"].to_string().contains("\"-p\"")), "started with -p");
     let has = |tool: &str| init["tools"].as_array().is_some_and(|t| t.iter().any(|t| t == tool));
     for tool in ["AskUserQuestion", "ExitPlanMode", "Bash", "Edit", "Write"] {
         ensure!(has(tool), "Claude Code started without {tool}. Has --bare become the default?");
@@ -603,6 +611,9 @@ async fn trouble_with_the_service_is_told_and_passes() -> Result<()> {
         "{}",
         talk.thread().await?["error"]
     );
+    // It tried other models first, and the user has to know which one answers.
+    let notes = talk.all("note").await?;
+    ensure!(notes.iter().any(|n| n["text"].as_str().is_some_and(|t| t.contains("Switched to"))), "another model was not told: {notes:?}");
     // Claude Code tries again for minutes when the sign-in is refused.
     api.refuse.store(401, Ordering::SeqCst);
     talk.send(&["Reply: FINISHED"]).await?;
@@ -656,8 +667,74 @@ async fn work_left_in_the_background_starts_a_turn_of_its_own() -> Result<()> {
     talk.allow().await?;
     ensure!(talk.turns(1).await? == "done" && talk.replies("STARTED").await? == 1);
     talk.begun().await?;
+    ensure!(talk.thread().await?["background"] == json!(["A step of the trial"]), "nobody can see that it still works");
     std::fs::write(trial.project().join("go"), "")?;
-    ensure!(talk.turns(2).await? == "done" && talk.thread().await?["state"] == "idle");
+    ensure!(talk.turns(2).await? == "done");
+    let thread = talk.thread().await?;
+    ensure!(thread["state"] == "idle" && thread["background"].is_null(), "{thread}");
+    trial.nothing_new()
+}
+
+/// Grows for as long as something writes to it, at most for 20 seconds.
+const TICKS: &str = "for i in $(seq 200); do echo x >> ticks; sleep 0.1; done";
+
+async fn still_ticks(trial: &Trial) -> Result<bool> {
+    let ticks = || std::fs::metadata(trial.project().join("ticks")).map_or(0, |file| file.len());
+    let before = ticks();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    Ok(ticks() > before)
+}
+
+#[tokio::test]
+#[ignore = "needs Claude Code on this computer"]
+async fn a_stop_ends_what_runs_in_the_background() -> Result<()> {
+    for step in ["Bash in the background", "Agent that runs one command"] {
+        let trial = Trial::new().await?;
+        let talk = trial.open("default", &[&format!("{step}: {TICKS}"), "Reply: STARTED"]).await?;
+        talk.allow().await?;
+        ensure!(talk.turns(1).await? == "done");
+        talk.until("the first tick", async || Ok(trial.has("ticks"))).await?;
+        ensure!(talk.thread().await?["background"].as_array().is_some_and(|b| b.len() == 1), "{step} is not shown");
+        talk.act("stop", json!({})).await?;
+        talk.until("the end of it", async || Ok(talk.thread().await?["background"].is_null())).await?;
+        ensure!(!still_ticks(&trial).await?, "{step} goes on after a stop");
+        let thread = talk.thread().await?;
+        ensure!(thread["state"] == "idle" && thread["activity"].is_null() && talk.turns(1).await? == "done", "{thread}");
+        talk.send(&["Reply: AFTER"]).await?;
+        ensure!(talk.turns(2).await? == "done" && talk.replies("AFTER").await? == 1);
+        trial.nothing_new()?;
+    }
+    Ok(())
+}
+
+/// Stopping the agent mid-turn leaves its commands, for example a dev server, as in Claude Code itself. They still show.
+#[tokio::test]
+#[ignore = "needs Claude Code on this computer"]
+async fn a_stop_during_a_turn_leaves_the_command_for_the_next_stop() -> Result<()> {
+    let trial = Trial::new().await?;
+    let talk = trial.open("default", &[&format!("Bash in the background: {TICKS}"), "Count: 2000"]).await?;
+    talk.allow().await?;
+    talk.until("both", async || Ok(trial.has("ticks") && talk.thread().await?["activity"]["phase"] == "writing")).await?;
+    talk.act("stop", json!({})).await?;
+    ensure!(talk.turns(1).await? == "stopped");
+    ensure!(still_ticks(&trial).await? && talk.thread().await?["background"].as_array().is_some_and(|b| b.len() == 1));
+    talk.act("stop", json!({})).await?;
+    talk.until("the end of it", async || Ok(talk.thread().await?["background"].is_null())).await?;
+    ensure!(!still_ticks(&trial).await? && talk.turns(1).await? == "stopped");
+    trial.nothing_new()
+}
+
+#[tokio::test]
+#[ignore = "needs Claude Code on this computer"]
+async fn archiving_ends_what_runs_in_the_background() -> Result<()> {
+    let trial = Trial::new().await?;
+    let talk = trial.open("default", &[&format!("Bash in the background: {TICKS}"), "Reply: STARTED"]).await?;
+    talk.allow().await?;
+    ensure!(talk.turns(1).await? == "done");
+    talk.until("the first tick", async || Ok(trial.has("ticks"))).await?;
+    trial.change(&talk.id, json!({ "archived": true })).await?;
+    talk.until("the end of it", async || Ok(!still_ticks(&trial).await?)).await?;
+    ensure!(talk.thread().await?["background"].is_null() && std::fs::metadata(trial.project().join("ticks"))?.len() < 200);
     trial.nothing_new()
 }
 

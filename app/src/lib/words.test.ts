@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import type { AskItem, Item, Thread, ToolItem } from "./types";
 import * as words from "./words";
-import { inCopy, outcome, project, answered, byNeed, inside, leave, limit, plain, rule, status, shelf, sum, took, tool, unmarked, when } from "./words";
+import { doing, inCopy, leftRunning, outcome, project, answered, byNeed, inside, leave, limit, plain, rule, status, shelf, sum, took, tool, unmarked, when } from "./words";
 
 const ran = (name: string, input: object) => ({ kind: "tool", name, input, status: "ok" }) as unknown as ToolItem;
 
@@ -446,4 +446,20 @@ test("a copy is told by its project, and a pull request by its tests", () => {
   expect(status(t({ url: "x", state: "OPEN", checks: "failed" }))).toBe("Tests failed");
   expect(status(t({ url: "x", state: "OPEN" }))).toBe("Open pull request");
   expect(status(t({ url: "x", state: "MERGED" }))).toBe("Merged");
+});
+
+test("tells a refused sign-in from a service that does not answer", () => {
+  const retrying = (status: number | null) => doing({ phase: "retrying", since: 0, tool: { attempt: 2, of: 10, status } });
+  expect(retrying(401)).toEqual({ text: "Anthropic refused your sign-in. Retrying", what: "(2 of 10)" });
+  expect(retrying(403).text).toContain("sign-in");
+  for (const status of [529, 500, null]) expect(retrying(status).text).toBe("Anthropic is not responding. Retrying");
+});
+
+test("shows what still runs when the turn is done, after what the user has to do", () => {
+  const t = (over: Partial<Thread>) => ({ state: "idle", unread: false, archived: false, background: ["npm run dev"], pr: null, ...over }) as Thread;
+  expect([shelf(t({})), status(t({}))]).toEqual(["working", "Running in the background: npm run dev"]);
+  expect(leftRunning(t({ background: ["npm run dev", "Review"] }))).toEqual({ text: "2 running in the background:", what: "npm run dev, Review" });
+  expect([shelf(t({ unread: true })), status(t({ unread: true }))]).toEqual(["you", "Unread reply"]);
+  expect(shelf(t({ archived: true }))).toBe("done");
+  expect(shelf(t({ background: [] }))).toBe("rest");
 });

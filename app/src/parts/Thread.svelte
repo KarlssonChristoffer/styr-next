@@ -25,9 +25,10 @@
   const needsUpdate = $derived(!!ask && !styr.decisionIds);
   /** Asks once before putting away something that is not done. */
   let sure = $state(false);
-  const loose = $derived(ask ? "The question will go unanswered." : thread.unsent ? "Check messages that need review before archiving." : "");
+  const background = $derived(thread.background?.length ?? 0);
+  const loose = $derived(ask ? "The question will go unanswered." : thread.unsent ? "Check messages that need review before archiving." : background ? "This stops what runs in the background." : "");
   // The yes was about what was open then. Anything else has to be asked about again.
-  const about = $derived(loose && [...asks.map((a) => a.id), thread.unsent ?? 0].join());
+  const about = $derived(loose && [...asks.map((a) => a.id), thread.unsent ?? 0, background].join());
   $effect.pre(() => {
     void about;
     sure = false;
@@ -122,7 +123,7 @@
       <button class="btn quiet" disabled={issue === "retrying" || styr.link !== "on"} onclick={() => styr.retryHistory(thread.id)}>Refresh history</button>
     </div>
   {/if}
-  {#if thread.state === "working" || (readyToSend && (working || ask))}<Now {thread} />{/if}
+  {#if thread.state === "working" || (readyToSend && (working || ask || (background && !thread.archived)))}<Now {thread} />{/if}
   <Composer blocked={!readyToSend || needsUpdate} name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
     {#snippet choices()}
       <Choices model={thread.model} mode={thread.mode} modelNow={thread.model_now} modeNow={thread.mode_now} onmodel={(model) => styr.change(thread.id, { model })} onmode={(mode) => styr.change(thread.id, { mode })} />

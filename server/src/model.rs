@@ -77,6 +77,9 @@ pub struct Thread {
     /// The agent may not have read an answer given between turns before the server or connection ended.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answer_unconfirmed: bool,
+    /// What the agent has running although its turn may be done, in its own words: helpers and commands. Stop ends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<String>,
     pub branch: Option<String>,
     pub pr: Option<Value>,
 }

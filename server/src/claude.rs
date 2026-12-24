@@ -1,5 +1,6 @@
 //! Starts Claude Code and speaks its `stream-json` with it. Everything Styr knows about that format is here and in
 //! `threads::Live::on_line`.
+use crate::model::clip_str;
 use anyhow::{Context, Result};
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
@@ -255,7 +256,6 @@ pub fn find() -> Option<PathBuf> {
 
 fn arguments<'a>(s: &Start<'a>) -> Vec<&'a str> {
     let mut args = vec![
-        "-p",
         "--input-format",
         "stream-json",
         "--output-format",
@@ -620,15 +620,89 @@ pub fn refuse(request: &str, why: &str) -> Value {
     json!({ "type": "control_response", "response": { "subtype": "error", "request_id": request, "error": why } })
 }
 
+/// What an engine has running that can outlive its turn.
+#[derive(Default)]
+pub struct Background {
+    tasks: Vec<Task>,
+    /// It tells the whole list each time. Then the start and end of each says nothing more, and could come out of order.
+    whole: bool,
+}
+
+struct Task {
+    id: String,
+    /// None for housekeeping of its own.
+    text: Option<String>,
+}
+
+impl Background {
+    /// Whether this message was about them.
+    pub fn hear(&mut self, m: &Value) -> bool {
+        let task = |t: &Value| {
+            let text = t["description"].as_str().filter(|text| !text.trim().is_empty()).unwrap_or("A background task");
+            let text = (t["ambient"] != true).then(|| clip_str(text, 200));
+            Some(Task { id: t["task_id"].as_str()?.into(), text })
+        };
+        match m["subtype"].as_str() {
+            Some("background_tasks_changed") => {
+                self.tasks = m["tasks"].as_array().into_iter().flatten().filter_map(task).collect();
+                self.whole = true;
+            }
+            Some("task_started") if !self.whole && m["is_backgrounded"] == true => self.tasks.extend(task(m)),
+            Some("task_notification") if !self.whole => self.tasks.retain(|t| m["task_id"] != *t.id),
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &String> {
+        self.tasks.iter().map(|t| &t.id)
+    }
+
+    /// What ends all of them between two turns. The interrupt ends the helpers. One stopped by its ID would wake the agent, which
+    /// then goes on by itself. Commands do not hear the interrupt and do not wake it.
+    pub fn stop(&self) -> impl Iterator<Item = Value> {
+        let one = |id: &String| control(STOP_TASK, json!({ "subtype": "stop_task", "task_id": id }));
+        std::iter::once(control("stop", json!({ "subtype": "interrupt" }))).chain(self.ids().map(one))
+    }
+
+    /// The first of them, for the user. The thread carries these each time it changes.
+    pub fn shown(&self) -> Vec<String> {
+        self.tasks.iter().filter_map(|t| t.text.clone()).take(20).collect()
+    }
+}
+
+/// Goes back with the reply to `stop_task`. An error only means that the task had already ended.
+pub const STOP_TASK: &str = "stop-task";
+
+/// What Claude Code wants the user to know beside the reply: that another model answers, and its warnings. Its less important
+/// lines are left out, as in its own window.
+pub fn told(m: &Value) -> Option<&str> {
+    let tell = match m["subtype"].as_str()? {
+        "model_fallback" | "model_refusal_fallback" | "model_refusal_no_fallback" => true,
+        "informational" => matches!(m["level"].as_str(), Some("warning" | "suggestion")) || m["prevent_continuation"] == true,
+        _ => false,
+    };
+    m["content"].as_str().filter(|text| tell && !text.trim().is_empty())
+}
+
+/// The model that answers from now on, when it had to change. A helper's own change is not the thread's.
+pub fn fallback(m: &Value) -> Option<&str> {
+    let changed = matches!(m["subtype"].as_str(), Some("model_fallback" | "model_refusal_fallback")) && m["scope"] != "local";
+    m["fallback_model"].as_str().filter(|_| changed)
+}
+
 /// The rules Claude Code itself suggests for "do not ask again", kept to this conversation: nothing is written to the
-/// user's settings, and none may switch questions off altogether.
+/// user's settings. It also suggests another mode for the whole thread, which is more than the user was asked about.
 pub fn for_this_thread(suggestions: &Value) -> Vec<Value> {
     let Some(list) = suggestions.as_array() else { return vec![] };
     list.iter()
         .filter(|s| match s["type"].as_str() {
             Some("addRules") => s["behavior"] == "allow",
             Some("addDirectories") => true,
-            Some("setMode") => s["mode"] == "acceptEdits",
             _ => false,
         })
         .map(|s| {
@@ -804,7 +878,41 @@ mod tests {
             { "type": "removeRules", "behavior": "deny", "rules": [], "destination": "userSettings" }
         ]);
         let kept = for_this_thread(&asked);
-        assert_eq!(kept.len(), 2);
-        assert!(kept.iter().all(|k| k["destination"] == "session"));
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0]["type"] == "addRules" && kept[0]["destination"] == "session");
+    }
+
+    #[test]
+    fn the_whole_list_of_tasks_counts_over_the_start_and_end_of_each() {
+        let mut background = Background::default();
+        let start = |id: &str| json!({ "subtype": "task_started", "task_id": id, "description": id, "is_backgrounded": true });
+        assert!(background.hear(&start("one")) && background.hear(&start("two")));
+        assert!(!background.hear(&json!({ "subtype": "task_started", "task_id": "waited for" })));
+        background.hear(&json!({ "subtype": "task_notification", "task_id": "one" }));
+        assert_eq!(background.shown(), ["two"]);
+        let tasks = json!([{ "task_id": "three", "description": " " }, { "task_id": "own", "description": "own", "ambient": true }]);
+        background.hear(&json!({ "subtype": "background_tasks_changed", "tasks": tasks }));
+        assert_eq!((background.shown(), background.ids().count()), (vec!["A background task".to_string()], 2));
+        background.hear(&json!({ "subtype": "background_tasks_changed", "tasks": [] }));
+        // The start of one that has already ended.
+        background.hear(&start("three"));
+        assert!(background.is_empty());
+    }
+
+    #[test]
+    fn a_change_of_model_and_a_warning_are_told() {
+        let line = |level: &str| json!({ "subtype": "informational", "level": level, "content": "text" });
+        for (level, tell) in [("info", false), ("notice", false), ("suggestion", true), ("warning", true)] {
+            assert_eq!(told(&line(level)).is_some(), tell, "{level}");
+        }
+        let mut stopped = line("notice");
+        stopped["prevent_continuation"] = true.into();
+        assert!(told(&stopped).is_some());
+        assert_eq!(told(&json!({ "subtype": "hook_response", "content": "text" })), None);
+        let mut other = json!({ "subtype": "model_refusal_fallback", "fallback_model": "b", "content": "Switched" });
+        assert_eq!((told(&other), fallback(&other)), (Some("Switched"), Some("b")));
+        other["scope"] = "local".into();
+        assert_eq!((told(&other), fallback(&other)), (Some("Switched"), None));
+        assert_eq!(fallback(&json!({ "subtype": "model_refusal_no_fallback", "fallback_model": "b" })), None);
     }
 }
