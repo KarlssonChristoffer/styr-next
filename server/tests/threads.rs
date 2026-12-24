@@ -1500,6 +1500,54 @@ async fn stop_between_turns_ends_an_answer_that_never_got_through() {
     assert_eq!(of(&items, "ask")[0]["status"], "denied");
 }
 
+/// Two background questions, no turn. The first answer blocks the pipe, so nothing of the second is sent when Stop ends the
+/// engine. That window hears it was the Stop, and the Stop does not follow the thread into its next turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_between_turns_explains_an_unsent_answer_and_ends_with_it() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("kvar").await;
+    for (turns, next) in [(1, "kvar busy"), (2, "last one read")] {
+        styr.until(&t, "asks", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == turns).await;
+        styr.send(&t, next).await;
+    }
+    let items = styr.until(&t, "nothing runs", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 3).await;
+    let asks = of(&items, "ask");
+    assert_eq!(asks.len(), 2);
+    let answers = [
+        json!({ "request": asks[0]["request"], "choice": "deny", "message": "x".repeat(2_000_000) }),
+        json!({ "request": asks[1]["request"], "choice": "allow" }),
+    ];
+    let mut waiting = vec![];
+    for (n, answer) in answers.iter().enumerate() {
+        let call = styr.http.post(format!("{}/api/threads/{t}/answer", styr.base)).bearer_auth(TOKEN).json(answer);
+        waiting.push(tokio::spawn(async move {
+            let r = call.send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }));
+        // The choice is saved and handed to the writer under one lock, which Stop also needs.
+        styr.until(&t, "choice saved", |_, i| of(i, "ask")[n]["answer"]["choice"] == answer["choice"]).await;
+    }
+    assert!(waiting.iter().all(|call| !call.is_finished()), "both answers are still on their way");
+
+    assert_eq!(within(5, "the stop is answered", styr.post(&format!("/api/threads/{t}/stop"), json!({}))).await.0, 200);
+    let (status, body) = within(10, "the unsent answer is refused", waiting.remove(1)).await.unwrap();
+    assert_eq!((status, &body["error"]), (400, &json!("The agent was stopped before it got your answer.")));
+    assert_eq!(within(10, "the answer in the way is refused", waiting.remove(0)).await.unwrap().0, 400);
+    for ask in of(&styr.items(&t).await, "ask") {
+        assert_eq!((&ask["status"], &ask["answer"]), (&json!("denied"), &Value::Null));
+    }
+
+    // Were it still stopping, the next turn would refuse the answer and end as stopped.
+    styr.send(&t, "lov").await;
+    let request = open_ask(&styr.until(&t, "asks again", |_, i| open_ask(i).is_some()).await);
+    let (status, body) = styr.post(&format!("/api/threads/{t}/answer"), json!({ "request": request, "choice": "allow" })).await;
+    assert_eq!(status, 200, "{body}");
+    let items = styr.done(&t).await;
+    assert_eq!(of(&items, "ask")[2]["status"], "allowed");
+    assert_eq!(items.last().unwrap()["result"], "done");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_that_cannot_be_saved_is_not_sent_and_can_be_given_again() {
     let dir = TempDir::new().unwrap();
