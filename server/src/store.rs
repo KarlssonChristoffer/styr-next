@@ -46,7 +46,7 @@ impl Store {
     pub(crate) fn threads_with_open_questions(&self) -> Result<HashSet<String>> {
         let db = self.db();
         let mut query = db.prepare(
-            "SELECT DISTINCT thread FROM items
+            "SELECT DISTINCT thread FROM items INDEXED BY open_questions
              WHERE json_valid(data) AND data ->> 'kind' = 'ask' AND data ->> 'status' = 'open'",
         )?;
         let rows = query.query_map([], |row| row.get::<_, String>(0))?;
