@@ -241,9 +241,21 @@ The outgoing store keeps one entry per UUID. Reconnecting never replays unconfir
 ### Reused withdrawn IDs
 <!-- covers: tests/withdraw-recovery.test.cjs, tests/outbox-withdrawn.test.cjs, app/src/lib/outbox.ts, app/src/lib/styr.svelte.ts, app/src/parts/Transcript.svelte -->
 
-With the same isolated browser setup, run `node tests/withdraw-recovery.test.cjs --withdrawn-id`. Pair with server 769e001f. After a real withdrawal and server restart, the test forces a saved draft to reuse that ID. A same-thread 200 without an item and a different-thread 400 must both leave the text and exact GIF visibly unconfirmed across reload and another server restart. No automatic retry.
+Run one mode, chosen by the server under test. For the current server, use the isolated browser setup above and run from the root:
 
-With server b300a92 or its replacement receipt API, run the same command with --replacement instead. Both withdrawn IDs must be rejected. After an explicit Send now and restart, GET /api/threads/{id}/withdraw?uuid=... can identify the latest replacement. Confirm only a user item in this thread with the same text and exact ordered image media and bytes. A missing replacement on an older server leaves the outbox entry available for manual review.
+    cargo build --locked -p styrd --bins
+    node tests/withdraw-recovery.test.cjs --replacement
+
+| Server | Mode |
+| --- | --- |
+| Current (this checkout) | `--replacement` only. `--withdrawn-id` fails because the same-thread resend gets 400, not 200. |
+| Old, 769e001f | `--withdrawn-id` only. `--replacement` fails because this server does not mark the interrupted message uncertain. |
+
+For the old server, keep this checkout's test and built app. Build `styrd` and `fake_claude` from 769e001f into a separate target directory and set `CARGO_TARGET_DIR` to it when running the test. Server b300a92 passes neither mode of this test version.
+
+Both modes force a saved draft to reuse an ID after a real withdrawal and server restart. The text and exact GIF must stay visibly unconfirmed across reload and another restart, without an automatic retry. A different-thread resend gets 400. A same-thread resend gets 400 on the current server and 200 without an item on 769e001f.
+
+`--replacement` first sends an uncertain message again. After a restart, `GET /api/threads/{id}/withdraw?uuid=...` can identify the latest replacement. Confirm only a user item in this thread with the same text and exact ordered image media and bytes. A missing replacement on an older server leaves the outbox entry available for manual review.
 
 A lost send response can leave the sender's only copy in the outbox after another client takes back a queued follow-up. A positive withdrawal receipt identifies the ID in that thread but says nothing about the local text or pictures. Keep that content in place. Offer Send again only for a verified withdrawal without a replacement. Recheck when clicked and require a durable write before posting. Neither opening a thread nor receiving a receipt sends anything.
 
