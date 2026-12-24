@@ -376,7 +376,7 @@
     copied = rows[row].key;
     setTimeout(() => (copied = 0), 1400);
   }
-  let reviewing = $state<UserItem | null>(null);
+  let reviewing = $state.raw<UserItem | null>(null);
   const receipts = {
     sending: "Sending", queued: "Waiting", failed: "Unread by agent",
     uncertain: "Delivery uncertain. The agent may already have read this message. Check the work before sending again.",
