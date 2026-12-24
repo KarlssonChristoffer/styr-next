@@ -56,12 +56,14 @@ const cases = {
     act: t => t.page.getByRole("button", { name: "Stop agent" }).click() },
   "Stop agent with the decision in sight": { act: t => t.page.getByRole("button", { name: "Stop agent" }).click(), want: stopped },
   "a click on Interrupt and send with the decision in sight": { act: t => t.button.click(), want: interrupted },
+  // The press began before there was a question, so letting go cannot be about it. Room enough that the button stays under the mouse.
+  "a mouse press that began before the decision was shown": { press: true, height: 1000, act: t => t.page.mouse.up(), want: untouched },
   // An installed window that says nothing about decisions keeps working as before.
   [old]: { late: true, act: t => t.api(`threads/${t.id}/stop`, { read: true }), want: interrupted },
 };
 
 async function run(browser, name) {
-  const { late, two, act, want } = cases[name];
+  const { late, two, press, height = 700, act, want } = cases[name];
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "styr-decision-race-"));
   const cwd = path.join(home, "project");
   fs.mkdirSync(cwd);
@@ -98,7 +100,7 @@ async function run(browser, name) {
       };
     };
 
-    context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
+    context = await browser.newContext({ viewport: { width: 1000, height } });
     const page = await context.newPage();
     page.setDefaultTimeout(8000);
     let holding = false, heard;
@@ -134,6 +136,11 @@ async function run(browser, name) {
     if (two) await reach();
     await until("focus on Beta's button", focused, f => f === command);
 
+    const place = await button.boundingBox();
+    if (press) {
+      await page.mouse.move(place.x + place.width / 2, place.y + place.height / 2);
+      await page.mouse.down();
+    }
     holding = !!late;
     if (two) {
       const first = (await api("threads/" + id)).items.find(i => i.kind === "ask");
@@ -149,16 +156,19 @@ async function run(browser, name) {
       check("focus", await focused(), command);
     } else await deny.waitFor();
     check("before", seen(), start);
+    if (press) check("the button is still under the mouse", await button.boundingBox(), place);
 
     posts.length = 0;
     await act({ page, button, api, id });
-    if (name !== old) await until("the server answers the request", () => posts.length, Boolean);
+    // The window may keep this press to itself, so there is no answer to wait for.
+    if (name !== old && !press) await until("the server answers the request", () => posts.length, Boolean);
     // Wait for the outcome, then see that it stays. An untouched thread has nothing else to wait for.
     const open = want.decisions.includes("open");
     if (!open) await until("the outcome", seen, s => JSON.stringify(s) === JSON.stringify(want)).catch(() => {});
     await sleep(700);
     // Refused, not only without effect. The older request and a plain stop are never refused.
-    check("requests", posts, name === old ? [] : [["stop", open ? 400 : 200]]);
+    if (press) check("accepted requests", posts.filter(([, status]) => status === 200), []);
+    else check("requests", posts, name === old ? [] : [["stop", open ? 400 : 200]]);
     check("on disk", seen(), want);
     if (open && seen().decisions.includes("open")) {
       // The same agent still waits: the window now shows what waits, and an answer reaches it.
