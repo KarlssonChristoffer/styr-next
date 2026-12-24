@@ -1356,27 +1356,16 @@ impl Threads {
             self.end_turn(live, "failed", Some(why.into()));
             return;
         }
-        // An answer to this engine ID could now apply to either command. Retire the first
-        // decision and refuse the ambiguous request without offering a second approval.
-        if live.asks.get(request).is_some_and(|item| live.answering.contains_key(item)) {
-            // An answer is stuck on its way and could be read as meant for the new one. Only ending the engine stops it.
+        // Two open requests share this ID, whatever kind the new one is. An answer names only the ID, so even a no could
+        // settle either of them and leave the other for a later yes. Send none, and end the engine.
+        if let Some(item) = live.asks.get(request) {
+            let why = if live.answering.contains_key(item) {
+                "The agent reused the ID of a question while your answer was on its way. Styr requested a stop. Check what ran before continuing."
+            } else {
+                "The agent reused the ID of a question that was still open. Styr answered neither request and requested a stop. Check what ran before continuing."
+            };
             self.drop_engine(live);
-            let why = "The agent reused the ID of a question while your answer was on its way. Styr requested a stop. Check what ran before continuing.";
             self.end_turn(live, "failed", Some(why.into()));
-            return;
-        }
-        if let Some(item) = live.asks.remove(request) {
-            if let Some(proc) = &live.proc {
-                proc.send(claude::answer(
-                    request,
-                    json!({"behavior":"deny","message":"Styr refused overlapping requests with the same ID."}),
-                ));
-            }
-            self.edit(live, item, false, |body| {
-                close(body, "gone");
-            });
-            self.add(live, Body::Note { text: "Styr refused both questions because the agent used the same ID for both.".into() });
-            self.after_ask(live);
             return;
         }
         let q = &m["request"];
@@ -1999,36 +1988,43 @@ mod tests {
 
     /// Retire the engine on overlap. A stop cannot guarantee that an earlier reply was never read.
     #[tokio::test]
-    async fn an_overlapping_id_ends_an_engine_with_an_answer_on_its_way() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let hub = Threads::new(Store::open(&dir.path().join("test.db"))?)?;
-        let cwd = dir.path().to_string_lossy();
-        hub.trust(&cwd)?;
-        let id = hub.create(&cwd, None, None, false, "test").await?.id;
-        let ask = |command: &str| json!({ "request_id": "shared", "request": {"subtype":"can_use_tool","tool_name":"Bash","input":{"command":command}} });
-        let handle = hub.get(&id)?;
-        let mut live = handle.lock().await;
-        live.run = 7;
-        live.turn = Some(now());
-        hub.on_ask(&mut live, &ask("first"));
-        let first = live.asks["shared"];
-        let answer = Arc::new(Answer::waiting());
-        live.answering.insert(first, answer.clone());
-        hub.on_ask(&mut live, &ask("second"));
-        assert!(live.thread.error.as_deref().is_some_and(|why| why.contains("Check what ran")));
-        assert_eq!(answer.take_back(), Stage::TakenBack);
-        assert_eq!((live.run, live.thread.state), (0, State::Failed), "nothing more is heard from or sent to it");
-        assert!(live.asks.is_empty() && live.open.is_empty() && live.thread.wants.is_none());
-        let asks: Vec<String> = hub
-            .store
-            .items(&id)?
-            .into_iter()
-            .filter_map(|i| match i.body {
-                Body::Ask { status, .. } => Some(status),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(asks, ["gone"]);
+    async fn an_overlapping_id_ends_the_engine_and_closes_every_question() -> Result<()> {
+        let ask = |id: &str, subtype: &str| json!({ "request_id": id, "request": {"subtype":subtype,"tool_name":"Bash","input":{}} });
+        for turn in [true, false] {
+            for answered in [true, false] {
+                for second in ["can_use_tool", "hook_callback"] {
+                    let dir = tempfile::tempdir()?;
+                    let hub = Threads::new(Store::open(&dir.path().join("test.db"))?)?;
+                    let cwd = dir.path().to_string_lossy();
+                    hub.trust(&cwd)?;
+                    let id = hub.create(&cwd, None, None, false, "test").await?.id;
+                    let handle = hub.get(&id)?;
+                    let mut live = handle.lock().await;
+                    let (proc, _line) = Proc::never_reads();
+                    (live.run, live.proc, live.turn) = (7, Some(proc), turn.then(now));
+                    hub.on_ask(&mut live, &ask("other", "can_use_tool"));
+                    hub.on_ask(&mut live, &ask("shared", "can_use_tool"));
+                    let answer = Arc::new(Answer::waiting());
+                    if answered {
+                        let first = live.asks["shared"];
+                        live.answering.insert(first, answer.clone());
+                    }
+                    hub.on_ask(&mut live, &ask("shared", second));
+                    let why = live.thread.error.clone().context("no reason")?;
+                    assert!(why.ends_with("Check what ran before continuing."), "{why}");
+                    assert_eq!(why.contains("answered neither"), !answered, "{why}");
+                    assert_eq!(answer.take_back(), if answered { Stage::TakenBack } else { Stage::Waiting });
+                    assert!(live.proc.is_none());
+                    assert_eq!((live.run, live.thread.state), (0, State::Failed), "nothing more is heard from or sent to it");
+                    assert!(live.asks.is_empty() && live.open.is_empty() && live.thread.wants.is_none());
+                    let asks = hub.store.items(&id)?.into_iter().filter_map(|i| match i.body {
+                        Body::Ask { status, .. } => Some(status),
+                        _ => None,
+                    });
+                    assert_eq!(asks.collect::<Vec<_>>(), ["gone", "gone"]);
+                }
+            }
+        }
         Ok(())
     }
 
