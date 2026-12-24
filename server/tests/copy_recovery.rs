@@ -1,5 +1,6 @@
 //! A thread in a separate copy, when its agent goes away before it has told where the copy is. The whole program, with a fake
 //! agent and real Git, on a loopback port and a data folder of its own.
+mod common;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ impl Styr {
         let home = dir.join("home");
         // The one before this may have been killed and left its port behind.
         std::fs::remove_file(home.join("port")).ok();
-        let process = tokio::process::Command::new(env!("CARGO_BIN_EXE_styrd"))
+        let process = common::styrd()
             .env("STYR_HOME", &home)
             .env("HOME", dir)
             .env("USERPROFILE", dir)
@@ -26,7 +27,6 @@ impl Styr {
             .env("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude"))
             .env("FAKE_COPY", how)
             .env_remove("STYR_DEV_ORIGIN")
-            .kill_on_drop(true)
             .spawn()?;
         let port = until("the server", async || std::fs::read_to_string(home.join("port")).ok().and_then(|p| p.parse().ok())).await?;
         let token = std::fs::read_to_string(home.join("token"))?;
@@ -70,8 +70,8 @@ impl Styr {
     /// The user sends the only message again.
     async fn again(&self, id: &str) -> Result<()> {
         let (uuid, status) = self.message(id).await?;
-        ensure!(status == "failed", "nothing may be sent by itself, but the message is {status}");
-        self.post(&format!("/api/threads/{id}/again"), json!({ "uuid": uuid })).await?;
+        ensure!(matches!(status.as_str(), "failed" | "uncertain"), "nothing may be sent by itself, but the message is {status}");
+        self.post(&format!("/api/threads/{id}/again"), json!({ "uuid": uuid, "confirm_uncertain": status == "uncertain" })).await?;
         Ok(())
     }
 
@@ -206,7 +206,7 @@ async fn sending_again_after_a_shutdown_goes_on_in_the_same_copy() -> Result<()>
     let before = (git(&copy, &["rev-parse", "HEAD"])?, git(&copy, &["status", "--porcelain"])?);
 
     let styr = Styr::start(dir, "").await?;
-    assert_eq!(styr.message(&id).await?.1, "failed", "only the user sends it again");
+    assert_eq!(styr.message(&id).await?.1, "uncertain", "only the user sends it again");
     styr.again(&id).await?;
     styr.done(&id).await?;
     assert!(same(&in_only_copy(&styr, dir).await?, &copy)?);
@@ -226,7 +226,7 @@ async fn typing_after_each_restart_makes_no_more_copies() -> Result<()> {
         let styr = Styr::start(dir, "").await?;
         styr.post(&format!("/api/threads/{id}/warm"), json!({})).await?;
         assert_eq!(styr.thread().await?["copy"], true, "typing does not go into a copy either");
-        assert_eq!(styr.message(&id).await?.1, "failed", "typing sends nothing");
+        assert_eq!(styr.message(&id).await?.1, "uncertain", "typing sends nothing");
         styr.quit().await?;
     }
     assert_eq!(copies(dir)?.len(), 1);
@@ -390,7 +390,7 @@ async fn a_message_survives_a_window_that_leaves_while_it_is_sent() -> Result<()
     styr.thread().await?;
     assert!(since.elapsed() < Duration::from_secs(3), "typing took {:?}", since.elapsed());
     let again = styr.http.post(format!("http://127.0.0.1:{}/api/threads/{id}/again", styr.port)).bearer_auth(&styr.token);
-    let left = again.json(&json!({ "uuid": uuid })).timeout(Duration::from_millis(700)).send().await;
+    let left = again.json(&json!({ "uuid": uuid, "confirm_uncertain": true })).timeout(Duration::from_millis(700)).send().await;
     ensure!(left.is_err_and(|e| e.is_timeout()), "it was answered before the window left");
     let kept = async || {
         let sent_again = styr.message(&id).await.ok()?;

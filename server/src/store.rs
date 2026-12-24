@@ -19,8 +19,9 @@ impl Store {
              CREATE INDEX IF NOT EXISTS items_by_thread ON items (thread, id);
              CREATE INDEX IF NOT EXISTS pending_messages ON items (thread)
                  WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued');
-             CREATE INDEX IF NOT EXISTS failed_messages ON items (thread)
-                 WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' = 'failed';
+             DROP INDEX IF EXISTS failed_messages;
+             CREATE INDEX IF NOT EXISTS messages_to_review ON items (thread)
+                 WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' IN ('failed', 'uncertain');
              CREATE INDEX IF NOT EXISTS open_questions ON items (thread)
                  WHERE json_valid(data) AND data ->> 'kind' = 'ask' AND data ->> 'status' = 'open';
              CREATE TABLE IF NOT EXISTS sent (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL);
@@ -177,13 +178,13 @@ impl Store {
     }
 
     /// A receipt can outlive the process even if the thread was still idle. Make those messages
-    /// available for manual retry and persist the list count in the same transaction.
+    /// visible for review before any retry and persist the list count in the same transaction.
     pub(crate) fn recover_pending(&self, threads: &mut [Thread], interrupted: &HashSet<String>) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let affected = {
             let mut update = tx.prepare(
-                "UPDATE items SET data = json_set(data, '$.status', 'failed')
+                "UPDATE items SET data = json_set(data, '$.status', 'uncertain')
                  WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued')
                    AND thread NOT IN (SELECT value FROM json_each(?1))
                  RETURNING thread",
@@ -193,11 +194,11 @@ impl Store {
                 .collect::<rusqlite::Result<HashSet<_>>>()?
         };
         // A crash can also separate a failed insert or a withdrawal from its count.
-        // Read the failed-message index once. A missing entry means zero, even after the last failure was withdrawn.
+        // Read the review index once. A missing entry means zero, even after the last failure was withdrawn.
         let counts = {
             let mut query = tx.prepare(
                 "SELECT thread, COUNT(*) FROM items
-                 WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' = 'failed'
+                 WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' IN ('failed', 'uncertain')
                  GROUP BY thread",
             )?;
             query
@@ -219,13 +220,13 @@ impl Store {
         Ok(())
     }
 
-    /// Messages in a thread that the agent never read.
+    /// Messages needing review, including those without a durable read receipt.
     pub fn unsent(&self, thread: &str) -> Result<usize> {
         Self::count_unsent(&self.db(), thread)
     }
 
     fn count_unsent(db: &Connection, thread: &str) -> Result<usize> {
-        let count = "SELECT COUNT(*) FROM items WHERE thread = ?1 AND json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' = 'failed'";
+        let count = "SELECT COUNT(*) FROM items WHERE thread = ?1 AND json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' IN ('failed', 'uncertain')";
         Ok(db.prepare_cached(count)?.query_row([thread], |r| r.get::<_, i64>(0))? as usize)
     }
 
@@ -274,7 +275,7 @@ impl Store {
         Ok(true)
     }
 
-    /// Replace a failed message without a crash window. Keep both receipts and reuse the stored pictures.
+    /// Replace a reviewed message without a crash window. Keep both receipts and reuse the stored pictures.
     pub(crate) fn retry_message(&self, thread: &str, old: i64, item: &mut Item) -> Result<usize> {
         let Body::User { uuid, .. } = &item.body else { anyhow::bail!("Message not found.") };
         let mut db = self.db();
