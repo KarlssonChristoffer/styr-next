@@ -273,3 +273,29 @@ test("a later edit in this tab takes priority over an empty draft marker", async
   expect(after.drafts.a).toBe("replacement");
   expect(after.pictures.a).toEqual(b.images);
 });
+
+test("a partial image checkpoint can be copied but never replaces a newer draft", async () => {
+  const d = await boot();
+  await d.keep("a", "saved", c);
+  const other = await boot();
+  const locks = navigator.locks;
+  const store = sessionStorage.setItem;
+  sessionStorage.setItem = (key, value) => {
+    if (JSON.parse(value).images) throw new Error("full");
+    store(key, value);
+  };
+  vi.stubGlobal("navigator", { locks: { request: () => new Promise(() => {}) } });
+  void d.keep("a", "unsaved", b.images);
+  d.checkpointDrafts();
+  vi.stubGlobal("navigator", { locks });
+  await other.keep("a", "newer", c);
+  expect((await boot("other-server")).incomplete.a).toBeUndefined();
+  const resumed = await boot();
+  expect(resumed.incomplete.a).toBe("unsaved");
+  expect(resumed.drafts.a).toBe("newer");
+  expect(resumed.pictures.a).toEqual(c);
+  resumed.dismissIncomplete("a");
+  const after = await boot();
+  expect(after.incomplete.a).toBeUndefined();
+  expect(after.drafts.a).toBe("newer");
+});

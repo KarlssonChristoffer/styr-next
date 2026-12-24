@@ -35,6 +35,40 @@ function prepend(message: Content, draft: Content): Content {
   return { text: [message.text, draft.text].filter(Boolean).join("\n"), images: [...message.images, ...draft.images] };
 }
 
+// Only a warning, never a sendable draft. The empty string means even the
+// text did not fit. Keep content out of history, including when storage is full.
+export const incomplete = $state<Record<string, string>>({});
+
+// pagehide is too late to write history. A revision marker survives a full
+// session store without exposing message contents or changing shared storage.
+function markEdit(id: string, field: "styrImages" | "styrCleared", pending = true) {
+  if (typeof history === "undefined") return;
+  const key = prefix + id;
+  try {
+    const { [field]: previous = {}, ...rest } = history.state ?? {};
+    const revision = stored.get(id)?.revision ?? null;
+    if (pending ? previous[key] === revision : !Object.hasOwn(previous, key)) return;
+    const marks = { ...previous };
+    if (pending) marks[key] = revision;
+    else delete marks[key];
+    history.replaceState(Object.keys(marks).length ? { ...rest, [field]: marks } : rest, "");
+  } catch {
+    // The usual session checkpoint still runs when history is unavailable.
+  }
+}
+
+export function dismissIncomplete(id: string) {
+  delete incomplete[id];
+  markEdit(id, "styrImages", false);
+  try {
+    const key = prefix + id;
+    const raw = sessionStorage.getItem(key);
+    if (raw && JSON.parse(raw).incomplete) sessionStorage.removeItem(key);
+  } catch {
+    // The session store may be unavailable.
+  }
+}
+
 // A reload can cancel a queued Web Lock. Keep the last edit in this tab only,
 // without touching the shared record or granting ourselves the lock.
 export function checkpointDrafts() {
@@ -45,31 +79,24 @@ export function checkpointDrafts() {
       if (localStorage.getItem(key) !== (base?.raw ?? null)) continue;
       const draft = id === "new" && creating ? prepend(creating, current(id)) : current(id);
       // Keep references to unchanged images, never a copy of the previous draft.
-      const saved: Picture[] = base ? JSON.parse(base.raw).images : [];
+      const prior: Saved | undefined = base && JSON.parse(base.raw);
+      const saved = prior?.images ?? [];
       const images = draft.images.map(image => {
         const index = saved.findIndex(p => p.media === image.media && p.data === image.data);
         return index < 0 ? image : index;
       });
-      sessionStorage.setItem(key, JSON.stringify({ revision: base?.revision ?? null, text: draft.text, images }));
+      // Remounting the saved draft must not replace a still-visible recovery notice.
+      if (Object.hasOwn(incomplete, id) && draft.text === (prior?.text ?? "") &&
+        images.length === saved.length && images.every((image, i) => image === i)) continue;
+      const revision = base?.revision ?? null;
+      try {
+        sessionStorage.setItem(key, JSON.stringify({ revision, text: draft.text, images }));
+      } catch {
+        if (images.length) sessionStorage.setItem(key, JSON.stringify({ revision, text: draft.text, incomplete: true }));
+      }
     } catch {
       // Storage can be full or unavailable. Never evict another draft.
     }
-  }
-}
-
-// Even a tiny empty checkpoint may exceed sessionStorage quota. Mark the
-// cleared revision while this page is active (history writes during pagehide
-// are unreliable). Keep message contents out of browser history.
-function markCleared(id: string) {
-  const base = stored.get(id);
-  if (!base || typeof history === "undefined") return;
-  try {
-    const key = prefix + id;
-    if (history.state?.styrCleared?.[key] === base.revision) return;
-    const styrCleared = { ...history.state?.styrCleared, [key]: base.revision };
-    history.replaceState({ ...history.state, styrCleared }, "");
-  } catch {
-    // The usual session checkpoint still runs when history is unavailable.
   }
 }
 
@@ -95,6 +122,17 @@ function takeClears() {
 
 function resumeEdits() {
   const edits = takeClears();
+  // pagehide is too late to update history. A matching marker without a
+  // completed checkpoint means the tab could not save the image edit.
+  if (typeof history !== "undefined") {
+    for (const [key, revision] of Object.entries(history.state?.styrImages ?? {})) {
+      if (!key.startsWith(prefix)) continue;
+      const id = key.slice(prefix.length);
+      if (!id || Object.hasOwn(Object.prototype, id)) continue;
+      if (revision === (stored.get(id)?.revision ?? null)) incomplete[id] = "";
+      else markEdit(id, "styrImages", false);
+    }
+  }
   let keys: string[] = [];
   try {
     keys = Object.keys(sessionStorage);
@@ -106,15 +144,23 @@ function resumeEdits() {
     const id = key.slice(prefix.length);
     try {
       const raw = sessionStorage.getItem(key);
-      sessionStorage.removeItem(key);
       if (!raw || !id || Object.hasOwn(Object.prototype, id)) continue;
-      const { revision, text, images } = JSON.parse(raw);
+      const { revision, text, images, incomplete: partial } = JSON.parse(raw);
+      if (partial && typeof text === "string") {
+        incomplete[id] = text;
+        continue;
+      }
+      sessionStorage.removeItem(key);
       const base = stored.get(id);
       if (revision !== (base?.revision ?? null)) continue;
       const saved: Picture[] = base ? JSON.parse(base.raw).images : [];
       const draft = { text, images: images.map((p: Picture | number) => typeof p === "number" ? saved[p] : p) };
       // A later edit supersedes an earlier clear. Issue just one locked save.
-      if (valid(draft)) edits.set(id, draft);
+      if (valid(draft)) {
+        delete incomplete[id];
+        markEdit(id, "styrImages", false);
+        edits.set(id, draft);
+      }
     } catch {
       // Ignore a malformed checkpoint and retain the shared draft.
     }
@@ -190,15 +236,18 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
     stored.delete(id);
   }
   unsaved.delete(id);
+  if (!Object.hasOwn(incomplete, id)) markEdit(id, "styrImages", false);
   if (waiting.length) pending.set(id, waiting);
   else pending.delete(id);
   return true;
 }
 
 export function keep(id: string, text: string, images: Picture[] = []) {
+  const previous = pictures[id] ?? [];
+  if (images.some((image, i) => image.data !== previous[i]?.data || image.media !== previous[i]?.media)) markEdit(id, "styrImages");
   update(id, { text, images });
   unsaved.add(id);
-  if (!text && !images.length && !(id === "new" && creating)) markCleared(id);
+  if (!text && !images.length && stored.has(id) && !(id === "new" && creating)) markEdit(id, "styrCleared");
   return write(id, waiting => save(id, current(id), waiting));
 }
 

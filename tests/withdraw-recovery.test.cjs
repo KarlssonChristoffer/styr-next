@@ -12,6 +12,18 @@ const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe"
 const b = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
 const c = "R0lGODlhAQABAIAAAAD/AP///ywAAAAAAQABAAACAUwAOw==";
 
+async function fillSession(page) {
+  await page.evaluate(() => {
+    for (let size = 1024 * 1024; size > 0; size = Math.floor(size / 2)) {
+      try {
+        while (true) sessionStorage.setItem("fill-" + sessionStorage.length, "x".repeat(size));
+      } catch (e) {
+        if (e.name !== "QuotaExceededError") throw e;
+      }
+    }
+  });
+}
+
 async function reloadWhileSaving(page, scenario, id, read) {
   const box = page.locator("main .composer textarea");
   const picker = page.locator("main .composer input[type=file]");
@@ -28,6 +40,37 @@ async function reloadWhileSaving(page, scenario, id, read) {
     const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
     navigator.locks.request(key, () => new Promise(() => resolve(true)));
   }), id);
+  if (scenario === "crowded" || scenario === "exhausted") {
+    const foreign = "thread-draft:" + "f".repeat(64) + ":" + id;
+    const saved = JSON.stringify({ revision: null, text: "Other server", images: [{ media: "image/gif", data: large(b).buffer.toString("base64") }] });
+    await page.evaluate(({ foreign, saved }) => sessionStorage.setItem(foreign, saved), { foreign, saved });
+    if (scenario === "exhausted") await fillSession(page);
+    await box.fill("Latest edit");
+    await picker.setInputFiles(large(c));
+    await picture.waitFor();
+    const warning = page.locator("main .composer [role=alert]");
+    for (let i = 0; i < 2; i++) {
+      await page.reload();
+      await box.waitFor();
+      assert.equal(await box.inputValue(), "previous");
+      assert.equal(await picture.count(), 0);
+      assert(await warning.isVisible(), "Show a persistent warning in the affected composer");
+      assert.match(await warning.innerText(), /not saved/i);
+      assert.equal((await warning.innerText()).includes("Latest edit"), scenario === "crowded");
+      assert(await page.locator("main .composer .send").isDisabled());
+      await box.press("Enter");
+      assert.equal(await box.inputValue(), "previous");
+      assert(await page.evaluate(({ foreign, saved }) => sessionStorage.getItem(foreign) === saved, { foreign, saved }));
+    }
+    await warning.getByRole("button", { name: "Dismiss" }).click();
+    await page.reload();
+    await box.waitFor();
+    assert.equal(await warning.count(), 0);
+    assert(await page.evaluate(({ foreign, saved }) => sessionStorage.getItem(foreign) === saved, { foreign, saved }));
+    assert.equal((await read()).items.some(item => item.text === "previous" || item.text === "Latest edit"), false);
+    assert.equal(await box.inputValue(), "previous");
+    return;
+  }
   let posts = 0;
   page.on("request", r => { if (r.method() === "POST" && r.url().endsWith("/send")) posts++; });
   if (scenario === "replace") {
@@ -36,15 +79,7 @@ async function reloadWhileSaving(page, scenario, id, read) {
     await picker.setInputFiles(large(c));
     await picture.waitFor();
   } else {
-    await page.evaluate(() => {
-      for (let size = 1024 * 1024; size > 0; size = Math.floor(size / 2)) {
-        try {
-          while (true) sessionStorage.setItem("fill-" + sessionStorage.length, "x".repeat(size));
-        } catch (e) {
-          if (e.name !== "QuotaExceededError") throw e;
-        }
-      }
-    });
+    await fillSession(page);
     const sent = page.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
     await box.press("Enter");
     assert((await sent).ok());
@@ -101,7 +136,7 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   const pictures = page.locator("main .composer img");
   const take = page.getByRole("button", { name: "Take back", exact: true });
   await take.waitFor();
-  if (scenario === "replace" || scenario === "full") {
+  if (["replace", "full", "crowded", "exhausted"].includes(scenario)) {
     await reloadWhileSaving(page, scenario, id, () => api(thread));
     assert.deepEqual(errors, []);
     await context.close();
@@ -153,7 +188,7 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   await context.close();
 }
 
-async function run() {
+async function runEngine(name, engine) {
   const home = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "hub-styr-withdraw-"));
   const cwd = path.join(home, "project");
   fs.mkdirSync(cwd);
@@ -178,15 +213,13 @@ async function run() {
       return r.json();
     };
     await api("trust", { cwd });
-    for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) {
-      const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
-      try {
-        for (const scenario of ["replace", "full", "stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
-          console.log(name, scenario);
-          await probe(browser, scenario, origin, token, api, cwd);
-        }
-      } finally { await browser.close(); }
-    }
+    const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+    try {
+      for (const scenario of ["crowded", "exhausted", "replace", "full", "stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
+        console.log(name, scenario);
+        await probe(browser, scenario, origin, token, api, cwd);
+      }
+    } finally { await browser.close(); }
   } finally {
     windowServer.close();
     if (api) await api("quit", {}).catch(() => {});
@@ -195,6 +228,11 @@ async function run() {
     fs.rmSync(home, { recursive: true, force: true });
   }
 }
+// Do not carry outstanding fake turns or browser state between engines.
+async function run() {
+  for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) await runEngine(name, engine);
+}
+
 run().catch(error => {
   // A browser error can contain the bootstrap URL. Report the failing line only.
   console.error(error.name, error.stack.split("\n").filter(s => s.includes("withdraw-recovery.test.cjs:")).join("\n"));
