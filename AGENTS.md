@@ -35,3 +35,10 @@ is next. Keep the former Hub implementation outside this repository.
 - `main` gets a change through a pull request that Christoffer has said yes to. Nobody merges their own.
 - Ask before adding a dependency.
 - Tests use `fake_claude`. A change to how Claude Code is spoken with is also tried against the real one, in a scratch repo.
+
+## Change process
+
+- Read docs/PROJECT.md and docs/ARCHITECTURE.md. Keep the relevant sections and their covers current. Record user-visible proof and any unverified step in the PR.
+- Use one branch and worktree per task. Commit and push working steps. Write a failing regression test first. Check each exit code. Run devkit check and read check --rules. When Windows lacks the linters, verify the commit in a temporary workshop checkout. The shared fixer is not connected.
+- Use isolated scratch data. Ask before ports or system changes. Never print keys or full agent logs. Never use an administrator SSH profile. STYR_CLAUDE disables remote execution. No testing against live services.
+- Review independently against scope, tests, security and docs. Keep the PR in draft while incomplete. Wait for all jobs on the reviewed head, including macOS. No self-merge or automated approval.

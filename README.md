@@ -1,11 +1,32 @@
 # Styr
 
-Min privata arbetsmiljö för kodagenter på Windows. Första målet är en riktig uppgift från fråga till granskad pull request, med tråden kvar när fönstret öppnas igen.
+Ett fönster på min Windows-dator där jag startar en kodagent, ser vems tur det är och kan fortsätta i samma tråd. Första målet är en hel arbetsdag utan att behöva öppna en terminal för att förstå vad agenten gör.
 
-## Plan för första granskningen
+**Provversion 0.2.0.** [Min första arbetsdag](docs/PROJECT.md) · [Drift och säkerhet](docs/DRIFT.md) · [SSH](docs/STYR-SSH.md) · [För agenter](AGENTS.md)
 
-- Flytta endast den nya arbetsytan från ny-styr (57b54c8), inklusive server och fönster för SSH (b83224c och 0cd3c19). Bevara appens identitet, API, lagringsformat och låsta beroenden.
-- Gör bygg- och testsökvägar oberoende av gamla Hub. Kontrollera att fönster, server och Windows-paket byggs även om macOS står i kö.
-- Dokumentera ansvar, hot, återställning och mätningar. Devkit kontrollerar ändringar. Administratörsjobb går via Countersign. Ingen driftändring i homelab.
-- Prova felande kontroll före rättning, kör tester, bygg en installationsfil och låt en andra agent granska. Ingen automatisk publicering.
-- Prova själv genom att starta en uppgift i en provmapp, stänga och öppna fönstret och svara i samma tråd. Kontrollera att det syns vems tur det är och att inget svar försvunnit.
+## Prova på Windows
+
+1. Öppna den gröna körningen för rätt commit under Actions → styr. Hämta och packa upp `styr-windows`. Den finns i sju dagar. Paketet är osignerat.
+2. Avsluta pågående arbete före installationen. Den här versionen har samma appidentitet och datamapp som den tidigare **nya** Styr. [Säkerhetskopiera först](docs/DRIFT.md#återställning).
+3. Välj en lokal provmapp och be agenten läsa README, föreslå en förbättring och vänta. Stäng fönstret, öppna igen och svara. Kontrollera att du ser en enda tråd med både förslaget och ditt svar.
+
+## Första leveransen
+
+Den privata historiken börjar med en plan. Koden utgår från `ny-styr` vid `57b54c8`, SSH-servern `b83224c`, SSH-fönstret `0cd3c19` och uppföljningen `9c76242` i KarlssonChristoffer/styr. Gamla Hub ingår inte. Senare ändringar i det gamla repot förs inte över automatiskt.
+
+## Utveckling
+
+Node 24, npm, Rust med 2024 edition och Git Bash på Windows. Windows-bygget behöver MSVC, Windows SDK och WebView2. Kör från projektroten.
+
+```sh
+npm ci --prefix app
+node --test tests/package.test.mjs
+npm run check --prefix app
+npm test --prefix app
+cargo fmt --check -p styrd
+cargo clippy --locked -p styrd --all-targets -- -D warnings
+cargo test --locked -p styrd
+bash build.sh
+```
+
+Bygget lägger installationsfilen under `target/release/bundle/nsis/` i Cargos målmapp. [Testerna och gränserna mellan delarna](docs/ARCHITECTURE.md).
