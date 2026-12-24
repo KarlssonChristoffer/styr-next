@@ -37,7 +37,7 @@ export function headline(all: Changes): string {
   const what = all.since === "commit" ? "uncommitted file" : "changed file";
   if (!all.total) return `No ${what}s`;
   const mixed = all.files.filter((f) => f.mixed).length;
-  return some(all.total, what) + (mixed ? `, ${mixed} also changed before` : "");
+  return (all.more_new ? "At least " : "") + some(all.total, what) + (mixed ? `, ${mixed} also changed before` : "");
 }
 
 /** What is compared, then everything that is left out or uncertain. */

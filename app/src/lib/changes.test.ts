@@ -27,6 +27,7 @@ test("the quiet line", () => {
   expect(headline(all({ total: 1 }))).toBe("1 changed file");
   expect(headline(all({ total: 3, files: [file({ mixed: true })] }))).toBe("3 changed files, 1 also changed before");
   expect(headline(all({ total: 2, since: "commit" }))).toBe("2 uncommitted files");
+  expect(headline(all({ total: 2500, more_new: true }))).toBe("At least 2500 changed files");
 });
 
 test("says what is compared, and never that earlier work is the agent's", () => {
