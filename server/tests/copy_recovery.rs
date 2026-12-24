@@ -18,12 +18,13 @@ impl Styr {
         let home = dir.join("home");
         // The one before this may have been killed and left its port behind.
         std::fs::remove_file(home.join("port")).ok();
+        let agent = if how == "missing" { dir.join("missing-agent") } else { PathBuf::from(env!("CARGO_BIN_EXE_fake_claude")) };
         let process = tokio::process::Command::new(env!("CARGO_BIN_EXE_styrd"))
             .env("STYR_HOME", &home)
             .env("HOME", dir)
             .env("USERPROFILE", dir)
             .env("STYR_PORT", "0")
-            .env("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude"))
+            .env("STYR_CLAUDE", agent)
             .env("FAKE_COPY", how)
             .env_remove("STYR_DEV_ORIGIN")
             .kill_on_drop(true)
@@ -756,38 +757,89 @@ async fn a_moved_project_that_its_old_path_still_leads_to_goes_on() -> Result<()
     Ok(())
 }
 
-/// Earlier versions did not save which project it was. A copy that is there still proves itself. When there is none, it may
-/// just as well be in a project that was moved. Before the first start there is nothing to lose.
+/// A failed spawn leaves a planned copy, even though a message already belongs to that project.
+async fn failed_spawn(dir: &Path) -> Result<String> {
+    let styr = Styr::start(dir, "missing").await?;
+    let first = json!({
+        "cwd": project(dir), "copy": true, "uuid": uuid::Uuid::new_v4().to_string(), "text": "keep this",
+        "images": [{"media": "image/png", "data": "iVBORw0KGgo="}]
+    });
+    let id = styr.post("/api/threads", first).await?["id"].as_str().context("id")?.to_owned();
+    assert_eq!(styr.message(&id).await?.1, "failed");
+    styr.quit().await?;
+    Ok(id)
+}
+
 #[tokio::test]
-async fn a_thread_that_does_not_know_its_project_goes_on_only_when_that_is_safe() -> Result<()> {
-    for (how, replaced, goes_on) in [("held", false, true), ("none", false, false), ("held", true, false), ("planned", false, true)] {
-        let what = format!("{how}, replaced: {replaced}");
-        let dir = new_project()?;
-        let dir = dir.path();
-        let id = interrupted(dir, if how == "planned" { "none" } else { how }).await?;
-        let db = rusqlite::Connection::open(dir.join("home/styr.db"))?;
-        let data: String = db.query_row("SELECT data FROM threads", [], |r| r.get(0))?;
-        let mut thread: Value = serde_json::from_str(&data)?;
-        thread.as_object_mut().context("thread")?.remove("project");
-        if how == "planned" {
-            thread["copying"] = json!("planned");
-        }
-        db.execute("UPDATE threads SET data = ?1", [thread.to_string()])?;
-        drop(db);
-        if replaced {
-            replace(dir, "a fresh clone")?;
-        }
-        let before = copies(dir)?;
-        let styr = Styr::start(dir, "").await?;
-        if goes_on {
-            styr.again(&id).await?;
-            styr.done(&id).await.context(what.clone())?;
-            in_only_copy(&styr, dir).await.context(what)?;
-        } else {
-            styr.refused(&id, "cannot be sure").await.context(what.clone())?;
-            assert_eq!(copies(dir)?, before, "{what}");
-        }
-        styr.quit().await?;
+async fn a_failed_spawn_can_be_retried_with_the_original_project_back() -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let id = failed_spawn(dir).await?;
+    let moved = replace(dir, "another project")?;
+    let styr = Styr::start(dir, "").await?;
+    styr.refused(&id, "not the project").await?;
+    styr.quit().await?;
+    std::fs::rename(project(dir), dir.join("other"))?;
+    std::fs::rename(moved, project(dir))?;
+    let styr = Styr::start(dir, "").await?;
+    styr.again(&id).await?;
+    styr.done(&id).await?;
+    in_only_copy(&styr, dir).await?;
+    styr.quit().await
+}
+
+/// An older database names the path but not the project. Even the whole Git worktree can have been copied.
+async fn unknown_project(how: &str, replacement: Option<&str>) -> Result<()> {
+    let dir = new_project()?;
+    let dir = dir.path();
+    let id = if how == "planned" { failed_spawn(dir).await? } else { interrupted(dir, how).await? };
+    let db = rusqlite::Connection::open(dir.join("home/styr.db"))?;
+    assert_eq!(db.execute("UPDATE threads SET data = json_remove(data, '$.project') WHERE id = ?1", [&id])?, 1);
+    drop(db);
+    if let Some(with) = replacement {
+        replace(dir, with)?;
     }
-    Ok(())
+    let before = all_in(&project(dir))?;
+    let styr = Styr::start(dir, "").await?;
+    let history = format!("/api/threads/{id}");
+    let original = styr.get(&history).await?["items"].clone();
+    let why = styr.again(&id).await.expect_err("retry must not replace the message").to_string();
+    assert!(why.contains("400") && why.contains("cannot be sure"), "{why}");
+    styr.quit().await?;
+    let styr = Styr::start(dir, "").await?;
+    assert_eq!(styr.get(&history).await?["items"], original);
+    assert_eq!(styr.message(&id).await?.1, "failed");
+    assert_eq!(styr.thread().await?["unsent"], 1);
+    if how == "planned" {
+        let user = original.as_array().context("items")?.iter().find(|i| i["kind"] == "user").context("user")?;
+        let image = user["images"][0].as_i64().context("image")?;
+        let url = format!("http://127.0.0.1:{}/api/images/{image}", styr.port);
+        let response = styr.http.get(url).bearer_auth(&styr.token).send().await?.error_for_status()?;
+        assert_eq!(&response.bytes().await?[..], b"\x89PNG\r\n\x1a\n");
+    }
+    // A different message on the same thread cannot adopt today's project either.
+    let next = json!({"uuid": uuid::Uuid::new_v4().to_string(), "text": "next"});
+    styr.post(&format!("{history}/send"), next).await?;
+    let thread = styr.thread().await?;
+    assert_eq!(thread["unsent"], 2);
+    assert!(thread["error"].as_str().is_some_and(|s| s.contains("cannot be sure")));
+    assert!(all_in(&project(dir))? == before);
+    styr.quit().await
+}
+
+#[tokio::test]
+async fn unknown_project_after_failed_spawn() -> Result<()> {
+    unknown_project("planned", Some("another project")).await
+}
+
+#[tokio::test]
+async fn unknown_project_with_a_complete_duplicate() -> Result<()> {
+    unknown_project("held", Some("everything copied")).await
+}
+
+#[tokio::test]
+async fn unknown_project_is_not_inferred_from_what_remains() -> Result<()> {
+    unknown_project("held", None).await?;
+    unknown_project("none", None).await?;
+    unknown_project("held", Some("a fresh clone")).await
 }
