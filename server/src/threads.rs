@@ -1448,6 +1448,9 @@ impl Threads {
             self.edit(live, item, false, |b| {
                 close(b, how);
             });
+            if how == "gone" {
+                self.left_unanswered(live);
+            }
         }
     }
 
@@ -1566,6 +1569,9 @@ impl Threads {
                 *s = if recorded { status } else { "gone" }.into();
             }
         });
+        if !recorded {
+            self.left_unanswered(&mut live);
+        }
         self.after_ask(&mut live);
         if arrived {
             anyhow::ensure!(recorded, UNCONFIRMED);
@@ -2191,6 +2197,9 @@ impl Threads {
         self.edit(live, item, false, |b| {
             close(b, how);
         });
+        if how == "gone" {
+            self.left_unanswered(live);
+        }
         self.after_ask(live);
     }
 

@@ -24,6 +24,10 @@ const MARGIN: i64 = 30_000;
 const ROUNDS: u32 = 3;
 /// The longest limit known is a week. A time further away than this is not a time in seconds.
 const LONGEST: i64 = 32 * 24 * 3_600_000;
+/// How many limits are kept apart, and how long a name may be. The names come from the agent. The rest share one.
+const NAMES: usize = 32;
+const NAME: usize = 100;
+const OTHER: &str = "other";
 /// What the agent is told. `app/src/lib/words.ts` has the same words.
 const GO_ON: &str = "Continue where you left off.";
 
@@ -75,8 +79,15 @@ fn opens(info: &Value, now: i64) -> Option<i64> {
     (at > now as f64 && at <= (now + LONGEST) as f64).then_some(at as i64)
 }
 
-fn which(info: &Value) -> String {
-    info["rateLimitType"].as_str().unwrap_or("").into()
+fn which(info: &Value) -> &str {
+    info["rateLimitType"].as_str().map_or("", |name| if name.len() > NAME { OTHER } else { name })
+}
+
+/// Only what is used here, since it is kept for as long as the agent runs.
+fn short(info: &Value) -> Value {
+    let used = ["status", "resetsAt", "rateLimitType", "errorCode", "isUsingOverage", "overageInUse", "overageStatus", "overageEnabled"];
+    let small = |value: &Value| value.is_boolean() || value.is_number() || value.as_str().is_some_and(|s| s.len() <= NAME);
+    used.iter().filter(|field| small(&info[**field])).map(|field| (field.to_string(), info[*field].clone())).collect()
 }
 
 /// Whether going on uses more than the plan, by any of the ways Claude Code has of saying so.
@@ -332,21 +343,17 @@ impl Threads {
     }
 
     pub(super) fn hear_limit(self: &Arc<Self>, live: &mut Live, info: &Value) {
-        let which = which(info);
+        let mut which = which(info).to_string();
+        if !live.limits.told.contains_key(&which) && live.limits.told.len() >= NAMES {
+            which = OTHER.into();
+        }
         if info["status"] == "rejected" {
             live.limits.no = Some(which.clone());
         } else if live.limits.no.as_ref() == Some(&which) {
             live.limits.no = None;
         }
-        live.limits.told.insert(which.clone(), info.clone());
-        let until = paid(info).then(|| opens(info, now()).map_or((now() + LONGEST, false), |at| (at, true)));
-        let before = match until {
-            Some(until) => held(&self.paid).insert(which.clone(), until),
-            None => held(&self.paid).remove(&which),
-        };
-        if before != until {
-            saved(self.store.save_paid_usage(&which, until));
-        }
+        live.limits.told.insert(which.clone(), short(info));
+        self.hear_paid(which, paid(info).then(|| opens(info, now()).map_or((now() + LONGEST, false), |at| (at, true))));
         if live.limits.round == 0 || live.turn.is_none() || live.stopping || !paid(info) {
             return;
         }
@@ -356,6 +363,39 @@ impl Threads {
                     Whether to go on is up to you.";
         self.add(live, Body::Note { text: text.into() });
         saved(self.stop_now(live, false, None));
+    }
+
+    /// Remembers until when usage is paid past this limit, or that it is not.
+    fn hear_paid(&self, mut which: String, mut until: Option<(i64, bool)>) {
+        let mut all = held(&self.paid);
+        if !all.contains_key(&which) && all.len() >= NAMES {
+            which = OTHER.into();
+        }
+        let before = all.get(&which).copied();
+        if which == OTHER {
+            // It can be any of several, so none of them takes back what another said.
+            until = until.max(before);
+        }
+        if before == until {
+            return;
+        }
+        match until {
+            Some(until) => all.insert(which.clone(), until),
+            None => all.remove(&which),
+        };
+        // Still under the lock, so the disk never ends up with an older word than this.
+        saved(self.store.save_paid_usage(&which, until));
+    }
+
+    /// A question from the agent closed and it got no answer. "Continue" could be read as a yes to it.
+    pub(super) fn left_unanswered(&self, live: &mut Live) {
+        let Some(limit) = &mut live.thread.limit else { return };
+        limit.question = true;
+        if std::mem::take(&mut limit.wait) {
+            live.thread.unread = true;
+            let text = "A question from the agent closed without an answer, so Styr no longer waits. Whether to go on is up to you.";
+            self.add(live, Body::Note { text: text.into() });
+        }
     }
 
     pub(super) fn hear_refusal(live: &mut Live, message: &Value) {
@@ -423,6 +463,8 @@ impl Threads {
             )
         } else if limit.at.is_none() {
             Some("The usage limit stopped this thread again, and Claude Code did not say when it opens. Styr no longer waits.".into())
+        } else if limit.which.is_none() {
+            Some("The usage limit stopped this thread again, and Claude Code did not say which limit. Styr no longer waits. Choose again if you want it to.".into())
         } else if limit.which != chosen {
             Some("Another usage limit than the one you chose to wait for stopped this thread, so Styr no longer waits. Choose again if you want it to.".into())
         } else if limit.rounds >= ROUNDS {
@@ -863,6 +905,101 @@ mod tests {
         hub.on_line(&mut live, &event(&json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": at / 1000 })));
         hub.on_line(&mut live, &json!({ "type": "result", "subtype": "error_during_execution", "is_error": true }));
         assert_eq!(live.thread.limit, None);
+        Ok(())
+    }
+    /// One yes is for one kind of limit. Two without a name may be different ones.
+    #[tokio::test]
+    async fn a_limit_without_a_name_is_never_the_same_as_another() -> Result<()> {
+        for own in [true, false] {
+            let (hub, handle, id, _line) = working().await?;
+            let at = (now() / 1000 + 60) * 1000;
+            let stops = |at: i64| {
+                [
+                    event(&json!({ "status": "rejected", "resetsAt": at / 1000 })),
+                    json!({ "type": "result", "is_error": true, "result": "limit" }),
+                ]
+            };
+            for line in stops(at) {
+                hub.on_line(&mut *handle.lock().await, &line);
+            }
+            hub.wait_for_limit(&id, true, Some(at)).await?;
+            let mut live = handle.lock().await;
+            if !own {
+                // As when Styr has gone on.
+                live.thread.limit = None;
+                (live.limits.round, live.limits.chosen) = (1, None);
+            }
+            live.turn = Some(now());
+            for line in stops(at + HOUR) {
+                hub.on_line(&mut live, &line);
+            }
+            assert!(!live.thread.limit.as_ref().context("limit")?.wait, "own turn: {own}");
+            assert_eq!(notes(&hub, &id)?.matches("which limit").count(), 1);
+        }
+        Ok(())
+    }
+
+    /// A question card that closes without an answer is still a question, and "Continue" could be read as a yes to it.
+    #[tokio::test]
+    async fn a_question_that_closes_unanswered_ends_the_wait() -> Result<()> {
+        for how in ["cancelled", "ended", "limit"] {
+            let (hub, handle, at, _line) = waiting().await?;
+            let id = handle.lock().await.thread.id.clone();
+            let asked = json!({ "subtype": "can_use_tool", "tool_name": "Bash", "input": {} });
+            {
+                let mut live = handle.lock().await;
+                if how == "limit" {
+                    hub.on_line(&mut live, &json!({ "type": "system", "subtype": "init" }));
+                }
+                hub.on_line(&mut live, &json!({ "type": "control_request", "request_id": "one", "request": asked }));
+                match how {
+                    "cancelled" => hub.on_line(&mut live, &json!({ "type": "control_cancel_request", "request_id": "one" })),
+                    "ended" => hub.on_gone(&mut live, Some(0), crate::claude::Why::Silent),
+                    _ => hub.on_line(&mut live, &json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": "limit" })),
+                }
+                assert!(live.asks.is_empty());
+                assert_eq!(live.due(at + HOUR), None, "{how}");
+            }
+            assert_eq!(hub.carry_on(at + HOUR).await, None, "{how}");
+            assert_eq!(notes(&hub, &id)?.matches("closed without an answer").count(), 1, "{how}");
+            assert!(hub.wait_for_limit(&id, true, Some(at)).await.is_err(), "{how}");
+        }
+        Ok(())
+    }
+
+    /// What an agent says is not kept without end, and paid usage counts also when there are too many names to keep.
+    #[tokio::test]
+    async fn an_agent_cannot_fill_the_memory_with_limits() -> Result<()> {
+        let (hub, handle, ..) = working().await?;
+        let mut live = handle.lock().await;
+        let week = now() / 1000 + 5 * 86_400;
+        for n in 0..200 {
+            let info = json!({ "status": "allowed", "rateLimitType": format!("{n}{}", "x".repeat(n * 10)), "isUsingOverage": true,
+                "resetsAt": week, "more": "x".repeat(10_000) });
+            hub.on_line(&mut live, &event(&info));
+        }
+        let told: usize = live.limits.told.iter().map(|(name, info)| name.len() + info.to_string().len()).sum();
+        assert!(told < 20_000, "{told}");
+        assert!(held(&hub.paid).len() < 50 && hub.store.paid_usage()?.len() < 50);
+        for n in 0..200 {
+            let info = json!({ "status": "allowed", "rateLimitType": n.to_string(), "resetsAt": week });
+            hub.on_line(&mut live, &event(&info));
+        }
+        assert_eq!(hub.paid_after(now()), Some(true), "one of those that had no room may still be paid");
+        Ok(())
+    }
+
+    /// An ended engine left a message that the next one is about to read, so the thread is not at rest.
+    #[tokio::test]
+    async fn a_message_on_its_way_to_the_next_engine_comes_first() -> Result<()> {
+        let (_hub, handle, at, _line) = waiting().await?;
+        let mut live = handle.lock().await;
+        assert_eq!(live.due(at + HOUR), Some(at));
+        live.next.push_back("one".into());
+        assert_eq!(live.due(at + HOUR), None);
+        live.next.clear();
+        live.halted.insert("one".into());
+        assert_eq!(live.due(at + HOUR), None);
         Ok(())
     }
 }
