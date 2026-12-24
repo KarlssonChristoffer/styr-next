@@ -233,15 +233,35 @@ impl Store {
     pub fn take_message(&self, thread: &str, item: &mut Item, pictures: &[Image]) -> Result<bool> {
         let mut db = self.db();
         let all = db.transaction()?;
+        let new = Self::insert_message(&all, thread, item, pictures)?;
+        all.commit()?;
+        Ok(new)
+    }
+
+    /// Takes in a new thread with its first message, all of it or nothing. When the message is here already, nothing is
+    /// saved and the thread it went to is given back.
+    pub(crate) fn take_first_message(&self, thread: &Thread, item: &mut Item, pictures: &[Image]) -> Result<Option<String>> {
+        let Body::User { uuid, .. } = &item.body else { anyhow::bail!("Message not found.") };
+        let uuid = uuid.clone();
+        let mut db = self.db();
+        let all = db.transaction()?;
+        if !Self::insert_message(&all, &thread.id, item, pictures)? {
+            return Ok(Some(all.query_row("SELECT thread FROM sent WHERE uuid = ?1", [uuid], |r| r.get(0))?));
+        }
+        all.execute("INSERT INTO threads (id, data) VALUES (?1, ?2)", params![thread.id, serde_json::to_string(thread)?])?;
+        all.commit()?;
+        Ok(None)
+    }
+
+    fn insert_message(db: &Connection, thread: &str, item: &mut Item, pictures: &[Image]) -> Result<bool> {
         let Body::User { uuid, images, .. } = &mut item.body else { return Ok(false) };
-        if all.execute("INSERT OR IGNORE INTO sent (uuid, thread) VALUES (?1, ?2)", params![*uuid, thread])? == 0 {
+        if db.execute("INSERT OR IGNORE INTO sent (uuid, thread) VALUES (?1, ?2)", params![*uuid, thread])? == 0 {
             return Ok(false);
         }
         for p in pictures {
-            images.push(Self::insert_image(&all, &p.media, &p.bytes)?);
+            images.push(Self::insert_image(db, &p.media, &p.bytes)?);
         }
-        Self::insert_item(&all, thread, item)?;
-        all.commit()?;
+        Self::insert_item(db, thread, item)?;
         Ok(true)
     }
 

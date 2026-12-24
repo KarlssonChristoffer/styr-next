@@ -1,0 +1,155 @@
+//! Keeps a thread to one separate copy of its folder. The agent makes the copy as it starts, but tells where it is only when it
+//! reads the first message. A start that was cut off in between is found again here, or nothing is started at all.
+use crate::threads::run;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How long the next start waits for the agent before it to be gone.
+pub(crate) const ENDING: Duration = Duration::from_secs(3);
+
+/// How far a thread has come with its copy, saved before each step. A thread without it is from a version that did not say.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Copying {
+    /// Nothing has been started, so nothing with the name of the copy can be ours.
+    Planned,
+    /// An agent may have been started, but not known which.
+    Starting,
+    /// This process was started to make it.
+    Started(u32),
+}
+
+/// The name asked for: the random end of the thread's id. Short, since Windows has little room for paths. Should another thread
+/// ever have the same, the first start finds it taken.
+pub fn name(thread: &str) -> String {
+    format!("styr-{}", thread.rsplit('-').next().unwrap_or(thread))
+}
+
+/// The copy an earlier start left, or None when it never came to that and one can be made. An error means that neither is
+/// certain. Only looks, and never changes anything.
+pub async fn left(project: &str, name: &str, copying: Option<Copying>) -> Result<Option<PathBuf>> {
+    let copies = Path::new(project).join(".claude").join("worktrees");
+    let place = copies.join(name);
+    let found = match copying {
+        Some(Copying::Started(pid)) => match ended(pid).await {
+            Ok(()) => look(project, &place, name, true).await,
+            Err(why) => Err(why),
+        },
+        Some(Copying::Planned) => look(project, &place, name, false).await,
+        Some(Copying::Starting) => Err(anyhow::anyhow!("Styr cannot be sure that the agent from the interrupted start has ended.")),
+        None => Err(anyhow::anyhow!("Styr cannot be sure which separate copy an older version of it started for this thread.")),
+    };
+    // The older version let the agent choose the name.
+    let place = if copying.is_none() { &copies } else { &place };
+    found.map_err(|why| {
+        anyhow::anyhow!(
+            "Nothing was started or removed. {why:#} Look for earlier work in {}. To start over, use a new thread in the project.",
+            place.display()
+        )
+    })
+}
+
+/// `started` is whether an agent ever was, and has ended.
+async fn look(project: &str, place: &Path, name: &str, started: bool) -> Result<Option<PathBuf>> {
+    const UNSURE: &str = "Styr cannot be sure that what is there is this thread's own separate copy.";
+    let record = Path::new(project).join(".git").join("worktrees").join(name);
+    let branch = format!("refs/heads/worktree-{name}");
+    let taken = run(project, "git", &["for-each-ref", "--format=%(refname)", &branch]).await.context(UNSURE)?;
+    if !there(place)? && !there(&record)? && taken.is_empty() {
+        return Ok(None);
+    }
+    // Whatever was there before the first start is somebody else's.
+    ensure!(started, UNSURE);
+    // A link could lead anywhere.
+    ensure!(std::fs::symlink_metadata(place).is_ok_and(|m| m.is_dir()), UNSURE);
+    ensure!(points_to(place, &record).unwrap_or(false), UNSURE);
+    let list = run(project, "git", &["worktree", "list", "--porcelain"]).await.context(UNSURE)?;
+    let list = list.replace("\r\n", "\n");
+    let ours = list.split("\n\n").find(|one| {
+        let path = one.lines().find_map(|l| l.strip_prefix("worktree "));
+        path.is_some_and(|p| same(Path::new(p), place).unwrap_or(false))
+    });
+    let ours = ours.context(UNSURE)?;
+    ensure!(ours.lines().any(|l| l.strip_prefix("branch ") == Some(&branch)), UNSURE);
+    // Git writes the index when every file is in place, and holds a lock until then.
+    let whole = there(&record.join("index"))? && !there(&record.join("index.lock"))? && !ours.lines().any(|l| l == "locked initializing");
+    ensure!(whole, "The separate copy was not finished. Do not work in it, since missing files would count as deleted.");
+    Ok(Some(place.into()))
+}
+
+/// Whether a thread's folder is the copy or lies in it.
+pub fn inside(folder: &str, copy: &Path) -> bool {
+    Path::new(folder).canonicalize().is_ok_and(|f| copy.canonicalize().is_ok_and(|c| f.starts_with(c)))
+}
+
+fn there(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("Styr cannot be sure what is in {}:", path.display())),
+    }
+}
+
+fn same(a: &Path, b: &Path) -> std::io::Result<bool> {
+    Ok(a.canonicalize()? == b.canonicalize()?)
+}
+
+/// Whether the folder says itself that it belongs to this record of the project.
+fn points_to(place: &Path, record: &Path) -> std::io::Result<bool> {
+    let said = std::fs::read_to_string(place.join(".git"))?;
+    let Some(to) = said.trim().strip_prefix("gitdir: ") else { return Ok(false) };
+    same(&place.join(to), record)
+}
+
+/// Waits a moment for an agent and what it started to be gone.
+async fn ended(pid: u32) -> Result<()> {
+    let since = Instant::now();
+    while running(pid).await.context("Styr cannot be sure that the agent from the interrupted start has ended.")? {
+        ensure!(
+            since.elapsed() < ENDING,
+            "The agent from the interrupted start may still be running. Wait until it has ended and send again."
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+/// None when it cannot be told. A new process with an old number counts as running: better to wait than to have two in one copy.
+#[cfg(unix)]
+async fn running(pid: u32) -> Option<bool> {
+    // Every agent leads a process group of its own. One that has ended but is not yet cleaned up is a Z.
+    let all = run(".", "ps", &["-A", "-o", "pgid=", "-o", "stat="]).await.filter(|all| !all.is_empty())?;
+    let pid = pid.to_string();
+    Some(all.lines().any(|l| {
+        let mut words = l.split_whitespace();
+        words.next() == Some(&pid) && !words.next().is_some_and(|state| state.starts_with('Z'))
+    }))
+}
+
+#[cfg(windows)]
+async fn running(pid: u32) -> Option<bool> {
+    let found = run(".", "tasklist", &["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]).await?;
+    Some(found.contains(&format!("\"{pid}\"")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tells_a_running_agent_from_one_that_has_ended() {
+        let mut cmd = if cfg!(windows) { std::process::Command::new("ping") } else { std::process::Command::new("sleep") };
+        cmd.args(if cfg!(windows) { &["-n", "30", "127.0.0.1"][..] } else { &["30"][..] }).stdout(std::process::Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd.spawn().expect("a process");
+        assert_eq!(running(child.id()).await, Some(true));
+        child.kill().expect("kill");
+        #[cfg(unix)]
+        assert_eq!(running(child.id()).await, Some(false), "not yet cleaned up");
+        child.wait().expect("wait");
+        assert_eq!(running(child.id()).await, Some(false));
+    }
+}

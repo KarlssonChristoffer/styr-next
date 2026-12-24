@@ -1,6 +1,7 @@
 //! Pretends to be Claude Code, for tests and for trying the window without spending anything. It answers to words in the
 //! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar", "döv", "abandoned", "busy".
-//! Everything else is echoed.
+//! Everything else is echoed. `FAKE_COPY` cuts off its start in a separate copy: "none" before it is made, "partial" halfway, "held"
+//! after, and "outlive" also when the server has gone.
 //! At the usual pace, the tool in "långsamt" runs until a file named `go` is in the agent's folder. With a pace above 1, for a while.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -28,6 +29,8 @@ struct Fake {
     pace: u64,
     /// Queues messages but hears neither an interrupt nor a cancel, so only a kill ends it.
     deaf: bool,
+    #[cfg(windows)]
+    slow_exit: bool,
 }
 
 /// Set when the agent no longer reads what it is sent, until a file named `go` is in its folder.
@@ -183,6 +186,11 @@ impl Fake {
         let has = |w: &str| said.to_lowercase().contains(w);
         say(json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}));
         // Even the first wait handles incoming commands, including an immediate stop.
+        #[cfg(windows)]
+        if said == "copy worker" {
+            start_worker(std::path::Path::new(&self.cwd));
+            self.slow_exit = true;
+        }
         if has("döv") {
             self.deaf = true;
             loop {
@@ -304,17 +312,89 @@ fn words(m: &Value) -> String {
     m["message"]["content"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(" ")
 }
 
-/// Its folder, or with `--worktree` a new one inside it, as the real one makes.
-fn cwd() -> String {
+/// Its folder, or with `--worktree` a working copy inside it on a branch of its own, made by Git as the real one does. A name
+/// that is there already is opened again. `FAKE_COPY` makes it get no further than that; see `stuck`.
+fn cwd(input: &Receiver<Value>) -> String {
     let mut dir = std::env::current_dir().unwrap_or_default();
-    if std::env::args().any(|a| a == "--worktree") {
-        dir = dir.join(".claude").join("worktrees").join(format!("kopia-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).ok();
+    let mut args = std::env::args().skip_while(|a| a != "--worktree");
+    if args.next().is_none() {
+        return dir.to_string_lossy().into();
     }
+    let name = args.next().filter(|a| !a.starts_with('-')).unwrap_or_else(|| format!("kopia-{}", std::process::id()));
+    let how = std::env::var("FAKE_COPY").unwrap_or_default();
+    if how == "none" {
+        stuck(input, false);
+    }
+    let copy = dir.join(".claude").join("worktrees").join(&name);
+    if !copy.exists() {
+        let mut git = std::process::Command::new("git");
+        git.args(["worktree", "add", "--quiet", "-b", &format!("worktree-{name}")]);
+        if how == "partial" {
+            git.arg("--no-checkout");
+        }
+        let made = git.arg(&copy).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).status().expect("git");
+        assert!(made.success(), "git worktree add: {made}");
+    }
+    #[cfg(windows)]
+    if how == "worker" {
+        start_worker(&copy);
+        std::process::exit(3);
+    }
+    if !how.is_empty() {
+        std::fs::write(dir.join("stuck"), "").expect("a file");
+        stuck(input, how == "outlive");
+    }
+    dir = copy;
     dir.to_string_lossy().into()
 }
 
+/// Says nothing more until it is stopped or its input closes. One that outlives its server goes on until there is a file named
+/// `go` in its folder.
+fn stuck(input: &Receiver<Value>, outlive: bool) -> ! {
+    while input.recv().is_ok_and(|v| v["request"]["subtype"] != "interrupt") {}
+    let since = std::time::Instant::now();
+    while outlive && !std::path::Path::new("go").exists() && since.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::process::exit(0)
+}
+
+/// A background worker with no connection to the agent's pipes. The server sees the agent exit immediately.
+#[cfg(windows)]
+fn start_worker(copy: &std::path::Path) {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Command, Stdio};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+    // SAFETY: clear HANDLE_FLAG_INHERIT only on this fake agent's three live standard handles.
+    for handle in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
+        assert_ne!(unsafe { SetHandleInformation(handle, 1, 0) }, 0);
+    }
+    let worker = Command::new(std::env::current_exe().unwrap())
+        .arg("--copy-worker")
+        .current_dir(copy)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Deliberately leave this child behind. It exits on the test's signal, a deadline or server shutdown.
+    drop(worker);
+}
+
 fn main() {
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("--copy-worker") {
+        let began = std::time::Instant::now();
+        std::fs::write("worker", std::process::id().to_string()).unwrap();
+        while !std::path::Path::new("go").exists() && began.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write("finished", "work saved").unwrap();
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--left-behind") {
         // Asks when its parent has had the time to end, so the test knows that nobody can hear the answer.
@@ -353,22 +433,38 @@ fn main() {
         }
     });
     let pace = std::env::var("FAKE_PACE").ok().and_then(|p| p.parse().ok()).unwrap_or(1);
+    let cwd = cwd(&input);
     let mut me = Fake {
         input,
         waiting: VecDeque::new(),
         session: resumed.unwrap_or_else(|| format!("fake-{}", std::process::id())),
         mode: after("--permission-mode").unwrap_or_else(|| "auto".into()),
-        cwd: cwd(),
+        cwd,
         n: 0,
         pace,
         deaf: false,
+        #[cfg(windows)]
+        slow_exit: false,
     };
     loop {
         let Some(m) = me.waiting.pop_front() else {
             match me.input.recv() {
                 // An interrupt with nothing to stop is nothing.
                 Ok(v) => drop(me.take(v)),
-                Err(_) => return,
+                Err(_) => {
+                    #[cfg(windows)]
+                    if me.slow_exit {
+                        // A copy agent finishing its own cleanup after stdin closes.
+                        let dir = std::path::Path::new(&me.cwd);
+                        let since = std::time::Instant::now();
+                        std::thread::sleep(Duration::from_millis(350));
+                        while dir.join("hold-agent").exists() && since.elapsed() < Duration::from_secs(30) {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        std::fs::write(dir.join("agent-ended"), "").unwrap();
+                    }
+                    return;
+                }
             }
             continue;
         };

@@ -1322,11 +1322,37 @@ async fn a_restart_counts_what_was_never_read() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_thread_in_a_copy_of_its_own_stays_in_the_same_copy() {
+    follow_up_in_copy("idle").await;
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_up_in_copy_after_resetting_mode() {
+    follow_up_in_copy("renew").await;
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_up_in_copy_after_stop_and_read_now() {
+    follow_up_in_copy("stop").await;
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_up_in_copy_waits_for_the_agent_with_a_deadline() {
+    follow_up_in_copy("held").await;
+}
+
+async fn follow_up_in_copy(retire: &str) {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
     let (_, made) = styr.post("/api/threads", json!({ "cwd": styr.dir, "text": "hej", "uuid": id(), "copy": true })).await;
     assert!(made["error"].is_string(), "a folder without git has no copies");
-    std::fs::create_dir_all(styr.dir.join(".git/refs/heads/main")).unwrap();
+    for args in
+        [&["init", "--quiet"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "--allow-empty", "-m", "one"]]
+    {
+        assert!(std::process::Command::new("git").args(args).current_dir(&styr.dir).status().unwrap().success());
+    }
     let (_, made) = styr.post("/api/threads", json!({ "cwd": styr.dir, "text": "hej", "uuid": id(), "copy": true })).await;
     let t = made["id"].as_str().unwrap().to_string();
     styr.done(&t).await;
@@ -1340,10 +1366,63 @@ async fn a_thread_in_a_copy_of_its_own_stays_in_the_same_copy() {
         styr.dir.canonicalize().expect("test project"),
         "new threads start from the project, not the copy"
     );
-    styr.threads.stop_idle(-1).await;
-    styr.send(&t, "igen").await;
-    styr.until(&t, "two turns", |_, i| of(i, "turn").len() == 2).await;
+    #[cfg(windows)]
+    {
+        styr.send(&t, "copy worker").await;
+        styr.done(&t).await;
+        let worker = PathBuf::from(&copy).join("worker");
+        styr.until(&t, "a worker in the completed copy", |_, _| worker.exists()).await;
+    }
+    if retire == "stop" {
+        styr.send(&t, "döv").await;
+        styr.until(&t, "busy", |_, i| i.iter().any(|u| u["text"] == "döv" && u["status"] == "read")).await;
+        styr.send(&t, "igen").await;
+        styr.until(&t, "queued", |_, i| i.iter().any(|u| u["text"] == "igen" && u["status"] == "queued")).await;
+        assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await.0, 200);
+    } else {
+        let hold = PathBuf::from(&copy).join("hold-agent");
+        if retire == "held" {
+            std::fs::write(&hold, "").unwrap();
+        }
+        if retire == "renew" {
+            styr.patch(&t, json!({ "mode": "plan" })).await;
+            styr.patch(&t, json!({ "mode": null })).await;
+        } else {
+            styr.threads.stop_idle(-1).await;
+        }
+        assert!(!styr.threads.has_engine(&t).await);
+        let start = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(6), styr.send(&t, "igen")).await.unwrap();
+        if retire == "held" {
+            assert!(start.elapsed() >= Duration::from_secs(3));
+            assert_eq!(styr.thread(&t).await["state"], "failed");
+            let items = styr.items(&t).await;
+            let uuid = message_uuid(&items, "igen", "failed");
+            assert!(!said(&items).contains("Du skrev: igen"));
+            std::fs::remove_file(hold).unwrap();
+            let ended = PathBuf::from(&copy).join("agent-ended");
+            styr.until(&t, "agent ended", |_, _| ended.exists()).await;
+            assert_eq!(message_uuid(&styr.items(&t).await, "igen", "failed"), uuid);
+            assert_eq!(styr.post(&format!("/api/threads/{t}/again"), json!({ "uuid": uuid })).await.0, 200);
+        }
+    }
+    let items =
+        styr.until(&t, "follow-up", |t, i| t["state"] == "failed" || (t["state"] == "idle" && said(i).ends_with("Du skrev: igen"))).await;
+    assert_eq!(styr.thread(&t).await["state"], "idle");
+    message_uuid(&items, "igen", "read");
+    assert_eq!(said(&items).matches("Du skrev: igen").count(), 1);
     assert_eq!(styr.thread(&t).await["cwd"], copy.as_str());
+    #[cfg(windows)]
+    {
+        if retire == "stop" {
+            return;
+        }
+        let cwd = PathBuf::from(copy);
+        assert!(cwd.join("agent-ended").exists());
+        assert!(!cwd.join("finished").exists());
+        std::fs::write(cwd.join("go"), "").unwrap();
+        styr.until(&t, "worker finished", |_, _| cwd.join("finished").exists()).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

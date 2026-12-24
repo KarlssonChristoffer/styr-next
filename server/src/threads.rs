@@ -1,6 +1,7 @@
 //! Runs the threads. One lock per thread: everything that changes a thread happens under it, is saved, and goes to the
 //! window as a numbered message, so a window that missed one notices and reads the thread again.
 use crate::claude::{self, Answer, Out, Proc, Stage, Start};
+use crate::copy::{self, Copying};
 use crate::model::{Activity, Body, Image, Item, State, Thread, clip, clip_str, last_question, now, title_of};
 use crate::store::Store;
 use crate::trust;
@@ -30,6 +31,9 @@ pub struct Live {
     /// Counts the messages about this thread.
     rev: u64,
     proc: Option<Proc>,
+    // Outlives the agent if it leaves a worker in the copy.
+    #[cfg(windows)]
+    copy_job: Option<Arc<crate::copy_job::CopyJob>>,
     /// Which start of the engine this is; what an older one still says is ignored.
     run: u64,
     /// Items still changing. Newer here than on disk.
@@ -106,6 +110,8 @@ impl Live {
             thread,
             rev: 0,
             proc: None,
+            #[cfg(windows)]
+            copy_job: None,
             run: 0,
             open: HashMap::new(),
             writing: None,
@@ -390,6 +396,7 @@ impl Threads {
             title: String::new(),
             cwd: cwd.into(),
             copy: false,
+            copying: None,
             model,
             mode,
             model_now: None,
@@ -443,13 +450,13 @@ impl Threads {
         self.list_live(&id, &live)?;
         let mut l = live.lock().await;
         self.still_open()?;
-        self.ensure(&mut l)?;
+        self.ensure(&mut l).await?;
         drop(l);
         *held(&self.spare) = Some(id);
         Ok(())
     }
 
-    /// A new thread. With `copy` it gets a working copy of the folder, so it never meets another agent's changes.
+    /// A new thread without a message.
     pub async fn create(
         self: &Arc<Self>,
         cwd: &str,
@@ -458,6 +465,54 @@ impl Threads {
         copy: bool,
         title: &str,
     ) -> Result<Thread> {
+        let mut live = self.new_thread(cwd, model, mode, copy, title).await?;
+        self.changed(&mut live);
+        Ok(live.thread.clone())
+    }
+
+    /// A new thread and its first message, saved together before anyone sees them. Gives the thread's id. The same message
+    /// once more gives the thread it already went to, and starts nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin(
+        self: &Arc<Self>,
+        cwd: &str,
+        model: Option<String>,
+        mode: Option<String>,
+        copy: bool,
+        uuid: &str,
+        text: &str,
+        images: Vec<Image>,
+    ) -> Result<String> {
+        check_message(uuid, text, &images)?;
+        let mut live = self.new_thread(cwd, model, mode, copy, text).await?;
+        // Locked from here on, so shutdown either comes before all of it or finds the message saved.
+        let mut item = sending(uuid, text);
+        match self.store.take_first_message(&live.thread, &mut item, &images) {
+            Ok(None) => {}
+            other => {
+                // Nobody has seen this one.
+                live.spare = true;
+                self.drop_engine(&mut live);
+                held(&self.lives).remove(&live.thread.id);
+                return other?.context("Thread not found.");
+            }
+        }
+        let thread = json!(live.thread);
+        self.say_in(&mut live, json!({ "t": "thread", "data": thread }));
+        self.deliver(&mut live, uuid, text, &images, item).await?;
+        Ok(live.thread.id.clone())
+    }
+
+    /// Lists a new thread and keeps it locked. It is not saved or shown yet. With `copy` it gets a working copy of the
+    /// folder, so it never meets another agent's changes.
+    async fn new_thread(
+        self: &Arc<Self>,
+        cwd: &str,
+        model: Option<String>,
+        mode: Option<String>,
+        copy: bool,
+        title: &str,
+    ) -> Result<OwnedMutexGuard<Live>> {
         if copy && !can_copy(cwd) {
             bail!("Styr cannot make a separate copy of this folder. Choose the root folder of a Git project with at least one commit.");
         }
@@ -467,15 +522,15 @@ impl Threads {
             Some(ready) => ready,
             None => Arc::new(Mutex::new(self.new_live(cwd, model, mode)?)),
         };
-        let mut l = live.lock().await;
+        let mut l = live.clone().lock_owned().await;
         self.list_live(&l.thread.id, &live)?;
         l.spare = false;
         l.thread.copy = copy;
+        l.thread.copying = copy.then_some(Copying::Planned);
         l.thread.title = title_of(title);
         l.thread.created = now();
         l.thread.updated = now();
-        self.changed(&mut l);
-        Ok(l.thread.clone())
+        Ok(l)
     }
 
     /// Starts the engine when it is not running, so it is ready when the message comes.
@@ -486,10 +541,14 @@ impl Threads {
             return Ok(());
         }
         self.still_open()?;
-        self.ensure(&mut live)
+        if live.thread.copy {
+            // Its start was cut off. Finding the copy again can take a while, and only a message is worth that.
+            return Ok(());
+        }
+        self.ensure(&mut live).await
     }
 
-    fn ensure(self: &Arc<Self>, live: &mut Live) -> Result<()> {
+    async fn ensure(self: &Arc<Self>, live: &mut Live) -> Result<()> {
         live.used = now();
         if live.proc.is_some() {
             return Ok(());
@@ -499,9 +558,25 @@ impl Threads {
         if !self.trusts(&t.cwd)? {
             bail!("Approve the folder in New thread before continuing.");
         }
+        #[cfg(windows)]
+        if let Some(job) = &live.copy_job {
+            if !job.active().context("Styr could not verify that the separate copy is free.")? {
+                live.copy_job = None;
+            } else if live.thread.copy {
+                bail!(
+                    "The previous agent or its worker may still be running in the separate copy. Wait until it has ended and send again."
+                );
+            } else {
+                // Keep the job open for its workers, but do not wait for them in a confirmed copy.
+                job.wait_for_agent().await?;
+            }
+        }
+        let copy = self.plan_copy(live).await?;
+        let t = &live.thread;
         let run = self.runs.fetch_add(1, Ordering::Relaxed) + 1;
         let (hub, id) = (Arc::downgrade(self), t.id.clone());
-        let start = Start { cwd: &t.cwd, model: t.model.as_deref(), mode: t.mode.as_deref(), resume: t.session.as_deref(), copy: t.copy };
+        let start =
+            Start { cwd: &t.cwd, model: t.model.as_deref(), mode: t.mode.as_deref(), resume: t.session.as_deref(), copy: copy.as_deref() };
         let proc = claude::start(&start, move |out| {
             let (hub, id) = (hub.clone(), id.clone());
             Box::pin(async move {
@@ -516,31 +591,73 @@ impl Threads {
                     Out::Gone(code, said) => hub.on_gone(&mut live, code, &said),
                 }
             })
-        })?;
+        });
+        if copy.is_some() {
+            live.thread.copying = match &proc {
+                Ok(proc) => proc.pid.map_or(Some(Copying::Starting), |pid| Some(Copying::Started(pid))),
+                Err(_) => Some(Copying::Planned),
+            };
+            // Unless this is saved, a restart finds only that something was started, and starts nothing.
+            saved(self.store.save_thread(&live.thread));
+        }
+        let proc = proc?;
+        #[cfg(windows)]
+        if let Some(job) = &proc.copy_job {
+            live.copy_job = Some(job.clone());
+        }
+        live.proc = Some(proc);
         live.run = run;
         live.stale = false;
-        live.proc = Some(proc);
         Ok(())
     }
 
-    pub async fn send(self: &Arc<Self>, id: &str, uuid: &str, text: &str, images: Vec<Image>) -> Result<()> {
-        uuid::Uuid::parse_str(uuid).context("The message needs a valid ID.")?;
-        if text.trim().is_empty() && images.is_empty() {
-            bail!("The message is empty.");
+    /// The name of the copy the engine is to make, if any. When an earlier start already made it, the thread moves there.
+    async fn plan_copy(&self, live: &mut Live) -> Result<Option<String>> {
+        if !live.thread.copy {
+            return Ok(None);
         }
+        let name = copy::name(&live.thread.id);
+        if let Some(found) = copy::left(&live.thread.cwd, &name, live.thread.copying).await? {
+            // From disk, since their locks may be held. One that is put away has no agent.
+            let others = self.store.threads()?;
+            if others.iter().any(|t| t.id != live.thread.id && !t.archived && copy::inside(&t.cwd, &found)) {
+                bail!(
+                    "Nothing was started. Another thread already works in this thread's separate copy: {}. Go on there, or archive \
+                     that thread and send again.",
+                    found.display()
+                );
+            }
+            live.thread.cwd = found.to_string_lossy().into();
+            live.thread.copy = false;
+            live.thread.copying = None;
+            let text = "Styr continues in the separate copy from the interrupted start. The agent may already have worked there.";
+            self.add(live, Body::Note { text: text.into() });
+            self.changed(live);
+            return Ok(None);
+        }
+        // On disk before anything runs, so a copy never exists that nobody knows was asked for.
+        let before = live.thread.copying.replace(Copying::Starting);
+        if let Err(e) = self.store.save_thread(&live.thread) {
+            live.thread.copying = before;
+            return Err(e).context("Styr could not save that a separate copy is being made, so nothing was started.");
+        }
+        Ok(Some(name))
+    }
+
+    pub async fn send(self: &Arc<Self>, id: &str, uuid: &str, text: &str, images: Vec<Image>) -> Result<()> {
+        check_message(uuid, text, &images)?;
         let live = self.get(id)?;
         let mut live = live.lock().await;
         self.still_open()?;
-        let body = Body::User { uuid: uuid.into(), text: text.into(), images: vec![], status: "sending".into() };
-        let mut item = Item { id: 0, ts: now(), body };
+        let mut item = sending(uuid, text);
         if !self.store.take_message(&live.thread.id, &mut item, &images)? {
             return Ok(());
         }
-        self.deliver(&mut live, uuid, text, &images, item)
+        self.deliver(&mut live, uuid, text, &images, item).await
     }
 
     /// The receipt and item have committed before either the window or the agent sees them.
-    fn deliver(self: &Arc<Self>, live: &mut Live, uuid: &str, text: &str, images: &[Image], item: Item) -> Result<()> {
+    async fn deliver(self: &Arc<Self>, live: &mut Live, uuid: &str, text: &str, images: &[Image], item: Item) -> Result<()> {
         let mut content = vec![];
         for image in images {
             use base64::Engine;
@@ -559,7 +676,7 @@ impl Threads {
         live.thread.error = None;
         live.thread.archived = false;
         let cold = live.proc.is_none();
-        if let Err(e) = self.ensure(live) {
+        if let Err(e) = self.ensure(live).await {
             self.edit(live, item_id, false, |b| set_status(b, "failed"));
             self.add(live, Body::Turn { ms: 0, result: "failed".into(), error: Some(format!("{e:#}")) });
             live.thread.error = Some(clip_str(&format!("{e:#}"), 300));
@@ -633,7 +750,7 @@ impl Threads {
         live.thread.unsent = self.store.retry_message(id, item, &mut replacement)?;
         live.left.retain(|pending| pending.id != item);
         self.say_in(&mut live, json!({ "t": "drop", "id": item }));
-        self.deliver(&mut live, &next, &text, &pictures, replacement)
+        self.deliver(&mut live, &next, &text, &pictures, replacement).await
     }
 
     fn unread(&self, thread: &str, uuid: &str) -> Result<(i64, Body)> {
@@ -1120,6 +1237,7 @@ impl Threads {
                 if let (true, Some(cwd)) = (live.thread.copy, text("cwd")) {
                     live.thread.cwd = cwd;
                     live.thread.copy = false;
+                    live.thread.copying = None;
                 }
                 // The engine can start a turn of its own, when something it left running is done.
                 live.turn.get_or_insert(now());
@@ -1564,6 +1682,20 @@ pub fn can_copy(folder: &str) -> bool {
     let git = std::path::Path::new(folder).join(".git");
     let any = |d: &str| std::fs::read_dir(git.join(d)).is_ok_and(|mut d| d.next().is_some());
     git.is_dir() && (any("refs/heads") || git.join("packed-refs").is_file())
+}
+
+fn check_message(uuid: &str, text: &str, images: &[Image]) -> Result<()> {
+    uuid::Uuid::parse_str(uuid).context("The message needs a valid ID.")?;
+    if text.trim().is_empty() && images.is_empty() {
+        bail!("The message is empty.");
+    }
+    Ok(())
+}
+
+/// A message on its way to the agent. Its pictures get their numbers when it is saved.
+fn sending(uuid: &str, text: &str) -> Item {
+    let body = Body::User { uuid: uuid.into(), text: text.into(), images: vec![], status: "sending".into() };
+    Item { id: 0, ts: now(), body }
 }
 
 fn check_choice(model: Option<&str>, mode: Option<&str>) -> Result<()> {

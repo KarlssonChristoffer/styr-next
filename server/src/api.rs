@@ -215,11 +215,17 @@ struct New {
     first: Sent,
 }
 
+/// Goes on when the window that asked has left. A message is saved before its agent starts, and must not be stranded there.
+async fn to_the_end<T: Send + 'static>(work: impl Future<Output = anyhow::Result<T>> + Send + 'static) -> anyhow::Result<T> {
+    tokio::spawn(work).await?
+}
+
 async fn create(State(app): State<App>, Json(new): Json<New>) -> Answer {
-    let pictures = images(new.first.images)?;
-    let thread = app.threads.create(&new.cwd, new.model, new.mode, new.copy, &new.first.text).await?;
-    app.threads.send(&thread.id, &new.first.uuid, &new.first.text, pictures).await?;
-    Ok(Json(json!({ "id": thread.id })))
+    let first = new.first;
+    let pictures = images(first.images)?;
+    let begin = async move { app.threads.begin(&new.cwd, new.model, new.mode, new.copy, &first.uuid, &first.text, pictures).await };
+    let id = to_the_end(begin).await?;
+    Ok(Json(json!({ "id": id })))
 }
 
 #[derive(Deserialize)]
@@ -292,7 +298,7 @@ async fn read(State(app): State<App>, Path(id): Path<String>) -> Answer {
 
 async fn send(State(app): State<App>, Path(id): Path<String>, Json(m): Json<Sent>) -> Answer {
     let pictures = images(m.images)?;
-    app.threads.send(&id, &m.uuid, &m.text, pictures).await?;
+    to_the_end(async move { app.threads.send(&id, &m.uuid, &m.text, pictures).await }).await?;
     Ok(Json(json!({})))
 }
 
@@ -337,7 +343,7 @@ async fn withdraw(State(app): State<App>, Path(id): Path<String>, Json(w): Json<
 }
 
 async fn again(State(app): State<App>, Path(id): Path<String>, Json(w): Json<Which>) -> Answer {
-    app.threads.again(&id, &w.uuid).await?;
+    to_the_end(async move { app.threads.again(&id, &w.uuid).await }).await?;
     Ok(Json(json!({})))
 }
 
