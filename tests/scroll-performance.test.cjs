@@ -306,8 +306,7 @@ function summary(trials, interval) {
 async function measure(stop) {
   assert(Number.isInteger(TRIALS) && TRIALS >= 10, "STYR_SCROLL_TRIALS must be at least 10");
   for (const file of [path.join(DIST, "index.html"), path.join(BIN, "styrd" + EXE), path.join(BIN, "fake_claude" + EXE)]) assert(fs.existsSync(file), `Build first. Missing: ${path.relative(ROOT, file)}`);
-  let chromium;
-  try { ({ chromium } = require("playwright-core")); } catch { ({ chromium } = require("playwright")); }
+  const { chromium } = require("./setup.cjs").playwright();
 
   const dir = makeScratch();
   const origin = await serveWindow();
@@ -488,6 +487,7 @@ async function measure(stop) {
 
 module.exports = { intervalOf, record, finish, summary };
 if (require.main === module) (async () => {
+  require("./setup.cjs").engines(["chrome"]);
   const free = os.freemem();
   let lowest = free;
   let stop;

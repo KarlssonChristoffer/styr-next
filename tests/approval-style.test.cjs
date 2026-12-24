@@ -1,7 +1,7 @@
 // Port-free visual regression for the built approval window. Run from the repository root.
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const { chromium, firefox, webkit } = require("playwright-core");
+const { engines, launch } = require("./setup.cjs");
 
 const sizes = [[1360, 850], [3440, 1320], [760, 480]];
 const command = "tail -n 20 backup.log";
@@ -291,9 +291,8 @@ async function probe(page, name) {
 }
 
 (async () => {
-  for (const [name, engine] of Object.entries({ firefox, chrome: chromium, webkit })) {
-    if (process.argv[2] === "chrome" && name !== "chrome") continue;
-    const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+  for (const name of engines()) {
+    const browser = await launch(name);
     try {
       await probe(await browser.newPage(), name);
       await toolLabels(await browser.newPage());

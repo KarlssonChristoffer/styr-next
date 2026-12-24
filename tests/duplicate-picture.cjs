@@ -2,7 +2,7 @@
 // Requires full Chromium with unpacked extension support. A fresh headless
 // profile loads only this test worker, which invokes the browser's own
 // tabs.duplicate. No script copies or seeds session storage or history.
-const { chromium } = require("playwright-core");
+const { engines, playwright } = require("./setup.cjs");
 const { mkdtempSync, readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
@@ -594,6 +594,8 @@ async function run(order, dir, crowded) {
   } finally { await ctx.close(); }
 }
 
+engines(["chrome"]); // Only Chromium lets a worker duplicate a tab.
+const { chromium } = playwright();
 const orders = ["fresh", "clone-only", "original-only", "original-first", "clone-first", "reset",
   "address", "address-clone", "later", "live", "older-tab", "mixed", "mixed-back", "full", "full-new", "running", "running-two", "three", "cycles", "interrupted", "opened", "growth"];
 // Optional filters let independent cases run in separate processes.
@@ -608,12 +610,13 @@ if (wanted && needsOlder(wanted)) {
   process.exit(2);
 }
 (async () => {
-  for (const crowded of [false, true]) for (const order of orders) {
-    if ((wanted && order !== wanted) || (room && crowded !== (room === "crowded"))) continue;
-    if (needsOlder(order)) {
-      console.log("SKIPPED", order, "without OLDER_DIST");
-      continue;
-    }
+  const left = [false, true].flatMap(crowded => orders.map(order => [crowded, order]))
+    .filter(([crowded, order]) => (!wanted || order === wanted) && (!room || crowded === (room === "crowded")));
+  // Each case has a browser of its own.
+  await Promise.all(Array.from({ length: 3 }, async () => { while (left.length) await one(...left.shift()); }));
+  if (!process.exitCode) require("./probe-result.cjs")("duplicate-picture", "chrome");
+  async function one(crowded, order) {
+    if (needsOlder(order)) return console.log("SKIPPED", crowded ? "crowded" : "normal", order, "without OLDER_DIST");
     const dir = mkdtempSync(path.join(require("node:os").tmpdir(), "hub-styr-duplicate-"));
     console.log(crowded ? "crowded" : "normal", order);
     try { await run(order, dir, crowded); }

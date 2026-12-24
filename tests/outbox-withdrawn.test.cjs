@@ -9,6 +9,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { setTimeout: sleep } = require("node:timers/promises");
+const { engines, launch, port } = require("./setup.cjs");
 
 const dist = path.resolve("app/dist");
 const bin = path.resolve(process.env.CARGO_TARGET_DIR || "target", "debug");
@@ -17,10 +18,6 @@ const images = [{ media: "image/gif", data: "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQA
 const TAKEN = "Follow-up that is taken back", OTHER = "Another unsent follow-up", NEWER = "Newer edit", REUSED = "Text the server never got";
 const wrong = [];
 const check = (ok, what) => { console.log(ok ? "ok    " : "FAILED", what); if (!ok) wrong.push(what); };
-
-function loadPlaywright() {
-  try { return require("playwright-core"); } catch { return require("playwright"); }
-}
 
 async function until(what, test) {
   for (const end = Date.now() + 10_000; Date.now() < end; await sleep(50)) if (await test()) return;
@@ -203,7 +200,7 @@ async function reusedId(browser, server, thread) {
   await sender.context.close();
 }
 
-async function run() {
+async function run(name) {
   const home = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "styr-outbox-withdrawn-"));
   const cwd = path.join(home, "project");
   fs.mkdirSync(cwd);
@@ -223,8 +220,8 @@ async function run() {
     child = spawn(exe("styrd"), [], { stdio: "ignore", windowsHide: true, env });
     exited = new Promise(resolve => { child.once("exit", resolve); child.once("error", resolve); });
     const file = name => path.join(home, name);
-    await until("the server starts", () => fs.existsSync(file("port")) && fs.readFileSync(file("port"), "utf8").trim());
-    const origin = "http://127.0.0.1:" + fs.readFileSync(file("port"), "utf8").trim();
+    await until("the server starts", () => port(home));
+    const origin = "http://127.0.0.1:" + port(home);
     const token = fs.readFileSync(file("token"), "utf8").trim();
     api = async (url, data) => {
       const r = await fetch(origin + "/api/" + url, { method: data ? "POST" : "GET",
@@ -234,9 +231,7 @@ async function run() {
     };
     await api("trust", { cwd });
     const start = async text => (await api("threads", { cwd, text, images: [], uuid: crypto.randomUUID() })).id;
-    const name = process.argv[2] || "chrome";
-    const pw = loadPlaywright();
-    browser = name === "chrome" ? await pw.chromium.launch({ channel: "chrome" }) : await pw[name].launch();
+    browser = await launch(name);
     const server = { api, origin, token, window };
     await takenBackElsewhere(browser, server, await start("långsamt one"));
     if (!wrong.length) await reusedId(browser, server, await start("långsamt two"));
@@ -253,7 +248,18 @@ async function run() {
   }
 }
 
-run().then(() => { process.exitCode = wrong.length ? 1 : 0; }, error => {
+if (process.argv.length > 2) {
+  console.error("Name the browser in ENGINE instead");
+  process.exit(2);
+}
+(async () => {
+  for (const name of engines()) {
+    console.log(name);
+    await run(name);
+    if (wrong.length) return void (process.exitCode = 1);
+    require("./probe-result.cjs")("outbox-withdrawn", name);
+  }
+})().catch(error => {
   // A browser error can contain the address with the key. Report the kind and the failing lines only.
   console.error("Probe did not finish:", error.name, error.code ?? "", "\n" + String(error.stack).split("\n").filter(s => s.includes("outbox-withdrawn.test.cjs:")).join("\n"));
   process.exitCode = 2;

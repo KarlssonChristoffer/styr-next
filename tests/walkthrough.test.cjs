@@ -1,7 +1,6 @@
 // Faults found by using Styr as its user does. Each case also covers its fix. Name one to run only that.
-// Runs the built window in Chrome against a private loopback styrd and fake_claude for each case, with scratch data only.
+// Runs the built window against a private loopback styrd and fake_claude for each case, with scratch data only.
 // What happened is read from the database. Needs `cargo build -p styrd`, the built app and playwright-core on NODE_PATH.
-const { chromium } = require("playwright-core");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -9,6 +8,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { DatabaseSync } = require("node:sqlite");
 const { setTimeout: sleep } = require("node:timers/promises");
+const { engines, launch, port } = require("./setup.cjs");
 
 const fake = path.resolve(process.env.CARGO_TARGET_DIR || "target", "debug", "fake_claude");
 const styrd = path.join(path.dirname(fake), "styrd");
@@ -298,9 +298,9 @@ async function run(browser, name) {
   const exited = new Promise(resolve => { child.once("exit", resolve); child.once("error", resolve); });
   let context, db, api, failed;
   try {
-    await until("styrd starts", () => fs.existsSync(path.join(home, "port")) && fs.readFileSync(path.join(home, "port"), "utf8"));
-    const [port, token] = ["port", "token"].map(file => fs.readFileSync(path.join(home, file), "utf8").trim());
-    api = (url, data) => fetch(`http://127.0.0.1:${port}/api/${url}`, { method: "POST",
+    await until("styrd starts", () => port(home));
+    const at = port(home), token = fs.readFileSync(path.join(home, "token"), "utf8").trim();
+    api = (url, data) => fetch(`http://127.0.0.1:${at}/api/${url}`, { method: "POST",
       headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body: JSON.stringify(data) });
     assert.equal((await api("trust", { cwd })).status, 200);
     db = new DatabaseSync(path.join(home, "styr.db"), { readOnly: true });
@@ -309,7 +309,7 @@ async function run(browser, name) {
     const page = await context.newPage();
     page.setDefaultTimeout(8000);
     await page.addInitScript(folder => { localStorage.folder = folder; }, cwd);
-    const url = `${windowOrigin}/#port=${port}&token=${token}`;
+    const url = `${windowOrigin}/#port=${at}&token=${token}`;
     await page.goto(url);
     const box = page.locator("main .composer textarea");
     await page.getByRole("button", { name: "Choose folder" }).waitFor();
@@ -342,15 +342,19 @@ async function run(browser, name) {
   try {
     await new Promise(resolve => windowServer.listen(0, "127.0.0.1", resolve));
     windowOrigin = "http://127.0.0.1:" + windowServer.address().port;
-    browser = await chromium.launch({ channel: "chrome" });
-    console.log("Chrome", browser.version());
     const wanted = process.argv.slice(2);
     for (const name of wanted) assert.ok(cases[name], "Unknown case: " + name);
-    const left = wanted.length ? wanted : Object.keys(cases), failed = [];
-    await Promise.all(Array.from({ length: 3 }, async () => {
-      while (left.length) failed.push(await run(browser, left.shift()));
-    }));
-    assert.equal(failed.filter(Boolean).length, 0, "\n" + failed.filter(Boolean).join("\n"));
+    for (const name of engines()) {
+      browser = await launch(name);
+      console.log(name, browser.version());
+      const left = wanted.length ? [...wanted] : Object.keys(cases), failed = [];
+      await Promise.all(Array.from({ length: 3 }, async () => {
+        while (left.length) failed.push(await run(browser, left.shift()));
+      }));
+      assert.equal(failed.filter(Boolean).length, 0, "\n" + failed.filter(Boolean).join("\n"));
+      await browser.close();
+      require("./probe-result.cjs")("walkthrough", name);
+    }
   } finally {
     await browser?.close();
     windowServer.closeAllConnections();

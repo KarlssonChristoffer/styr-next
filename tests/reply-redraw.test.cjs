@@ -1,13 +1,13 @@
 // A whole-item update must redraw the reply it is about and leave the other replies alone. A new word may only redraw its own block.
 // Counts HTML parses, not time, so the result does not depend on how fast the computer is.
-const {chromium, firefox, webkit} = require("playwright-core");
+const {engines, launch} = require("./setup.cjs");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 // The first 120 visible rows start with a reply to the user on the group boundary.
 const REPLIES = 248;
 (async()=>{
-for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
- const browser = await engine.launch(name==="chrome" ? {channel:"chrome"} : {});
+for (const name of engines()) {
+ const browser = await launch(name);
  try {
  const page = await browser.newPage();
  page.setDefaultTimeout(4500);

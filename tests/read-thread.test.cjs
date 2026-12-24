@@ -1,7 +1,7 @@
 // Exercise the built window with isolated browser routes and no network listener.
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const { chromium, firefox, webkit } = require("playwright-core");
+const { engines, launch } = require("./setup.cjs");
 
 async function checkList(browser, native) {
   const page = await browser.newPage({ viewport: { width: 1000, height: 560 } });
@@ -79,9 +79,8 @@ async function checkList(browser, native) {
 }
 
 (async () => {
-  for (const [name, engine] of Object.entries({ firefox, chrome: chromium, webkit })) {
-    if (process.argv[2] === "chrome" && name !== "chrome") continue;
-    const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+  for (const name of engines()) {
+    const browser = await launch(name);
     try {
       const labels = [await checkList(browser, false), await checkList(browser, true)];
       assert.deepEqual(labels, ["project, Separate copy", "project, Separate copy"], "Browser and desktop folder labels");

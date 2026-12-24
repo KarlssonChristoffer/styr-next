@@ -6,14 +6,13 @@ if (!options) {
   process.exit(2);
 }
 const { mode, engines } = options;
-const { chromium, firefox, webkit } = require("playwright-core");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { setTimeout: sleep } = require("node:timers/promises");
+const { launch, port } = require("./setup.cjs");
 
-const browsers = { chrome: chromium, webkit, firefox };
 let windowOrigin;
 const bin = path.resolve(process.env.CARGO_TARGET_DIR || "target", "debug");
 const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe" : ""));
@@ -485,8 +484,7 @@ async function compareServers(home, a, cwd) {
   await withServer(copy, async other => {
     assert.ok(other.token !== a.token);
     for (const name of engines) {
-      const engine = browsers[name];
-      const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+      const browser = await launch(name);
       try { await outbox(browser, a, other, id); console.log(name, "outbox"); }
       finally { await browser.close(); }
     }
@@ -1768,9 +1766,9 @@ async function withServer(home, use) {
   const exited = new Promise(resolve => child.once("exit", resolve));
   let api;
   try {
-    for (let i = 0; i < 300 && !fs.existsSync(path.join(home, "port")); i++) await sleep(100);
+    for (let i = 0; i < 300 && !port(home); i++) await sleep(100);
     const read = file => fs.readFileSync(path.join(home, file), "utf8").trim();
-    const origin = "http://127.0.0.1:" + read("port"), token = read("token");
+    const origin = "http://127.0.0.1:" + port(home), token = read("token");
     api = async (url, data) => {
       const r = await fetch(origin + "/api/" + url, { method: data ? "POST" : "GET",
         headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body: JSON.stringify(data) });
@@ -1785,7 +1783,7 @@ async function withServer(home, use) {
   }
 }
 
-async function runEngine(name, engine) {
+async function runEngine(name) {
   const home = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "hub-styr-withdraw-"));
   const cwd = path.join(home, "project");
   fs.mkdirSync(cwd);
@@ -1797,7 +1795,7 @@ async function runEngine(name, engine) {
   windowOrigin = "http://127.0.0.1:" + windowServer.address().port;
   try {
     if (mode === "--withdrawn-id" || mode === "--replacement") {
-      const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+      const browser = await launch(name);
       try {
         if (mode === "--replacement") {
           await replacementReceipt(browser, home, cwd);
@@ -1816,7 +1814,7 @@ async function runEngine(name, engine) {
       const { api, origin, token } = server;
       await api("trust", { cwd });
       if (mode === "--outbox") return compareServers(home, server, cwd);
-      const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+      const browser = await launch(name);
       try {
         if (mode === "--tab-pictures") {
           await competingDrafts(browser, server, cwd, "resume");
@@ -1915,8 +1913,10 @@ async function runEngine(name, engine) {
 // Do not carry outstanding fake turns or browser state between engines.
 async function run() {
   console.log("Recovery probe", mode || "default", engines.join(", "));
-  if (mode === "--outbox") return runEngine();
-  for (const name of engines) await runEngine(name, browsers[name]);
+  if (mode === "--outbox") await runEngine();
+  else for (const name of engines) await runEngine(name);
+  // Some modes try every scenario and only set the exit code.
+  if (!process.exitCode) for (const name of engines) require("./probe-result.cjs")("withdraw-recovery" + mode.slice(1), name);
 }
 
 run().catch(error => {
