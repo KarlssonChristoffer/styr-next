@@ -1,5 +1,6 @@
 //! Pretends to be Claude Code, for tests and for trying the window without spending anything. It answers to words in the
-//! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar", "döv", "abandoned", "busy".
+//! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar", "döv", "abandoned", "busy",
+//! "skriv filer", which really writes in its folder.
 //! Everything else is echoed. `FAKE_COPY` cuts off its start in a separate copy: "none" before it is made, "partial" halfway, "held"
 //! after, and "outlive" also when the server has gone.
 //! At the usual pace, the tool in "långsamt" runs until a file named `go` is in the agent's folder. With a pace above 1, for a while.
@@ -474,6 +475,19 @@ impl Fake {
             self.tool("Grep", json!({"pattern":"openThread","path":"src"}), "src/app.ts\nsrc/list.ts", 40)?;
             self.tool("Edit", json!({"file_path":"C:\\proj\\src\\app.ts","old_string":"const a = 1;\nconst b = 2;","new_string":"const a = 2;\nconst b = 2;\nconst c = 3;"}), "ok", 40)?;
             self.tool("Bash", json!({"command":"npm test","description":"Kör testerna"}), "12 tester gick igenom", 60)?;
+        }
+        if has("skriv filer") {
+            // No model answers faster than this. Styr looks at the folder meanwhile.
+            self.wait(400)?;
+            let dir = std::path::PathBuf::from(&self.cwd);
+            let mut readme = std::fs::read_to_string(dir.join("README.md")).unwrap_or_default();
+            readme.push_str("\nSay hello with `greeting.txt`.\n");
+            let picture: &[u8] = b"\x89PNG\r\n\x1a\n\0";
+            for (name, text) in [("README.md", readme.as_bytes()), ("greeting.txt", b"Hello\nand welcome\n"), ("logo.png", picture)] {
+                std::fs::write(dir.join(name), text).expect("a file");
+                let input = json!({"file_path":dir.join(name),"content":String::from_utf8_lossy(text)});
+                self.tool("Write", input, "ok", 40)?;
+            }
         }
         if has("fråga") {
             let q = json!({"questions":[{"question":"Vilken färg ska knappen ha?","header":"Färg","multiSelect":false,"options":[{"label":"Röd","description":"Syns mest"},{"label":"Grön","description":"Lugnare"}]}]});

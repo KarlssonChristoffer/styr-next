@@ -68,7 +68,7 @@ impl Store {
         Ok(Self { search, db: Mutex::new(db), highest: AtomicI64::new(highest) })
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
         held(&self.db)
     }
 
