@@ -56,6 +56,7 @@ pub fn router(app: App) -> Router {
         .route("/api/files", get(files))
         .route("/api/images/{id}", get(image))
         .route("/api/quit", post(quit))
+        .merge(crate::changes::routes(app.threads.clone()))
         .layer(DefaultBodyLimit::max(40 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), token_shown));
     Router::new()
@@ -120,6 +121,7 @@ async fn state(State(app): State<App>) -> Json<Value> {
     Json(json!({
         "threads": threads,
         "decision_ids": 1,
+        "changes": 1,
         "folders": folders,
         "engine": engine,
         "limit": limit,

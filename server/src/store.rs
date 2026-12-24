@@ -58,7 +58,7 @@ impl Store {
         Ok(Self { search, db: Mutex::new(db) })
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
         held(&self.db)
     }
 

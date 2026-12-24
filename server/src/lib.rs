@@ -1,6 +1,7 @@
 //! Styr's server: threads that outlive the window. `threads` runs them, `claude` speaks with Claude Code,
 //! `store` keeps them on disk and `api` is the only way in.
 pub mod api;
+mod changes;
 pub mod claude;
 pub mod copy;
 #[cfg(windows)]
