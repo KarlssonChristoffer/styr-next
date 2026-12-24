@@ -1702,6 +1702,14 @@ mod tests {
         Ok(())
     }
 
+    async fn take_back(hub: &Arc<Threads>, handle: &Mutex<Live>, id: &str, uuid: &str) -> Result<()> {
+        let cancelled = async {
+            let mut live = handle.lock().await;
+            hub.on_line(&mut live, &json!({"type":"command_lifecycle", "command_uuid":uuid, "state":"cancelled"}));
+        };
+        tokio::join!(biased; hub.withdraw(id, uuid), cancelled).0
+    }
+
     #[tokio::test]
     async fn cancellation_without_result_only_releases_an_unread_first_message() -> Result<()> {
         for first in [true, false] {
@@ -1716,11 +1724,7 @@ mod tests {
                 hub.doing(&mut live, "waiting", None);
                 live.thread.id.clone()
             };
-            let cancelled = async {
-                let mut live = handle.lock().await;
-                hub.on_line(&mut live, &json!({"type":"command_lifecycle", "command_uuid":uuid, "state":"cancelled"}));
-            };
-            tokio::join!(biased; hub.withdraw(&id, &uuid), cancelled).0?;
+            take_back(&hub, &handle, &id, &uuid).await?;
             let live = handle.lock().await;
             let expected = if first { State::Idle } else { State::Working };
             assert_eq!(live.thread.state, expected);
@@ -1729,6 +1733,59 @@ mod tests {
             assert_eq!(live.thread.activity.is_none(), first);
             assert_eq!(live.thread.unsent, 0);
             assert!(kept(&path, &id)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_first_message_promotes_the_next_until_read_or_withdrawn() -> Result<()> {
+        for withdraw_next in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("test.db");
+            let (hub, handle, first) = with_waiting(&path).await?;
+            let next = uuid::Uuid::now_v7().to_string();
+            let (id, second) = {
+                let mut live = handle.lock().await;
+                live.first = live.sent[&first];
+                hub.doing(&mut live, "waiting", None);
+                let body = Body::User { uuid: next.clone(), text: "B".into(), images: vec![], status: "queued".into() };
+                let mut item = Item { id: 0, ts: now(), body };
+                assert!(hub.store.take_message(&live.thread.id, &mut item, &[])?);
+                let second = item.id;
+                live.sent.insert(next.clone(), second);
+                live.open.insert(second, item);
+                (live.thread.id.clone(), second)
+            };
+            take_back(&hub, &handle, &id, &first).await?;
+            {
+                let live = handle.lock().await;
+                assert_eq!(live.first, second);
+                assert!(live.turn.is_some());
+                assert_eq!(live.thread.state, State::Working);
+            }
+            if withdraw_next {
+                take_back(&hub, &handle, &id, &next).await?;
+            } else {
+                let mut live = handle.lock().await;
+                hub.on_line(&mut live, &json!({"type":"command_lifecycle","command_uuid":next,"state":"started"}));
+                hub.on_line(&mut live, &json!({"type":"result","subtype":"success"}));
+                hub.on_line(&mut live, &json!({"type":"command_lifecycle","command_uuid":next,"state":"completed"}));
+            }
+            assert!(handle.lock().await.turn.is_none());
+            drop(handle);
+            for threads in [hub, Threads::new(Store::open(&path)?)?] {
+                let t = threads.list().await.remove(0);
+                assert_eq!((t.state, t.unsent), (State::Idle, 0));
+                let (_, rows) = threads.read(&id).await?;
+                let expected = usize::from(!withdraw_next);
+                assert_eq!(rows.iter().filter(|i| matches!(i.body, Body::Turn { .. })).count(), expected);
+                let users: Vec<_> = rows.iter().filter(|i| matches!(i.body, Body::User { .. })).collect();
+                assert_eq!(users.len(), expected);
+                if !withdraw_next {
+                    assert!(matches!(&users[0].body, Body::User { uuid, text, status, .. }
+                        if uuid == &next && text == "B" && status == "read"));
+                }
+            }
         }
         Ok(())
     }
