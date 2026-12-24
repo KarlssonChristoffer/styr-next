@@ -1430,6 +1430,11 @@ impl Threads {
             let mut live = live.lock().await;
             // Under the same lock, so nothing more can be shown after the save.
             self.drop_engine(&mut live);
+            // drop_engine kept only complete writes. A late settle can save the choice, but no longer owns this run.
+            if live.asks.values().any(|id| live.answering.contains_key(id)) {
+                live.thread.answer_unconfirmed = true;
+                saved(self.store.save_thread(&live.thread));
+            }
             self.save_read(&mut live);
             if let Some(item) = live.writing.and_then(|(id, _)| live.open.get(&id)) {
                 saved(self.store.save_item(item));
