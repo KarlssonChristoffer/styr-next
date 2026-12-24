@@ -527,6 +527,11 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
     lose = false;
     if (owner) {
       other = await context.newPage();
+      let cut = false;
+      if (owner === "resent") await other.routeWebSocket("**/ws", ws => {
+        const real = ws.connectToServer();
+        real.onMessage(m => { if (!cut) ws.send(m); });
+      });
       other.setDefaultTimeout(9000);
       await open(other, server);
       await other.locator("nav button.thread").first().click();
@@ -542,10 +547,35 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
       await action("Take back").click();
       const target = other.locator("main .composer textarea");
       await other.waitForFunction(t => document.querySelector("main .composer textarea")?.value === t, text);
-      const resending = owner === "sent" || owner === "sentEdit";
+      const resending = owner === "sent" || owner === "sentEdit" || owner === "resent";
       const cleared = owner === "clear";
       if (owner === "edited" || owner === "sentEdit") await editOther("changed after take-back");
-      if (resending) {
+      if (owner === "resent") {
+        // Lose both confirmation channels. A third client takes back this send.
+        await other.route("**/send", async route => {
+          cut = true;
+          const response = await route.fetch();
+          assert.equal(response.status(), 200);
+          await route.abort();
+        }, { times: 1 });
+        const lost = other.waitForEvent("requestfailed", r => r.url().endsWith("/send"));
+        await other.locator("main button.send:enabled").click();
+        await lost;
+        const [firstSend] = await messages(server, original);
+        await checkMessage(server, original, firstSend.uuid, text);
+        await server.api(thread + "/withdraw", { uuid: firstSend.uuid });
+        assert.equal((await messages(server, original)).length, 0);
+        cut = false;
+        await other.reload();
+        const accepted = other.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
+        await action("Send again").click();
+        assert.equal((await accepted).status(), 200);
+        const [resent] = await messages(server, original);
+        assert.notEqual(resent.uuid, firstSend.uuid);
+        await checkMessage(server, original, resent.uuid, text);
+        await page.reload();
+        await page.locator("nav button.new").click();
+      } else if (resending) {
         const accepted = other.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
         await other.locator("main button.send:enabled").click();
         assert.equal((await accepted).status(), 200);
@@ -1728,6 +1758,7 @@ async function runEngine(name, engine) {
         }
         if (process.argv.includes("--first")) {
           for (const [what, how] of Object.entries({
+            resent: { restart: true, withdraw: true, owner: "resent" },
             sent: { restart: true, withdraw: true, owner: "sent" },
             sentEdit: { restart: true, withdraw: true, owner: "sentEdit" },
             clear: { restart: true, withdraw: true, owner: "clear" },
