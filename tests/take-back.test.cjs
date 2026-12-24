@@ -1,5 +1,5 @@
 // Exercise the built window with delayed withdrawals and competing notices, without opening a port.
-const { chromium, firefox, webkit } = require("playwright-core");
+const { engines, launch } = require("./setup.cjs");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const warning = "A message is waiting. Take it back or wait until the agent has read it.";
@@ -114,8 +114,8 @@ async function probe(page, name) {
 }
 
 (async () => {
-  for (const [name, engine] of Object.entries({ firefox, chrome: chromium, webkit })) {
-    const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+  for (const name of engines()) {
+    const browser = await launch(name);
     try { await probe(await browser.newPage(), name); }
     finally { await browser.close(); }
     require("./probe-result.cjs")("take-back", name);

@@ -2,7 +2,7 @@
 // A single width depends on the font. Sweep instead, so some widths have the last button only just wrapping.
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const { chromium, firefox, webkit } = require("playwright-core");
+const { engines, launch } = require("./setup.cjs");
 
 const origin = "http://127.0.0.1:1430";
 const now = Date.now();
@@ -84,9 +84,8 @@ async function press(page) {
 }
 
 (async () => {
-  for (const [name, engine] of Object.entries({ firefox, chrome: chromium, webkit })) {
-    if (process.argv[2] === "chrome" && name !== "chrome") continue;
-    const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+  for (const name of engines()) {
+    const browser = await launch(name);
     try {
       const results = await Promise.all([rules, []].map(async set => {
         const page = await open(browser, set);
@@ -95,5 +94,6 @@ async function press(page) {
       assert.deepEqual(results, [3, 2].map(buttons => ({ buttons, wraps: true, widths: [], answers: ["deny"] })));
       console.log(name, "Deny keeps its place and size when pressed, with two and three buttons");
     } finally { await browser.close(); }
+    require("./probe-result.cjs")("deny-reflow", name);
   }
 })();

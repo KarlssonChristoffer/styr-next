@@ -1,5 +1,5 @@
 // Run from the repository root after preparing the preview in app/dist. No listener or installed app.
-const { chromium, firefox, webkit } = require("playwright-core");
+const { engines, launch } = require("../../tests/setup.cjs");
 const { createHash } = require("node:crypto");
 const assert = require("node:assert/strict");
 const path = require("node:path");
@@ -32,15 +32,16 @@ async function resetHint(page) {
     const note = page.locator("#" + description);
     assert(await note.isVisible(), 'Show the Reset note at ' + width);
     assert.equal(await note.innerText(), hint);
-    assert(await note.evaluate(el => {
+    // Zoom gives the bar a fractional width, like 568 / 1.25 = 454.4. WebKit rounds its scrollWidth up and its clientWidth down.
+    assert(await note.evaluate((el, zoom) => {
       const bar = el.closest("#demo");
       const bounds = bar.getBoundingClientRect();
       const range = document.createRange();
       range.selectNodeContents(el);
-      return bar.scrollWidth <= bar.clientWidth && [...range.getClientRects()].every(r =>
+      return bar.scrollWidth <= Math.ceil(bounds.width / zoom) && [...range.getClientRects()].every(r =>
         r.left >= 0 && r.right <= innerWidth && r.top >= bounds.top && r.bottom <= bounds.bottom &&
         [r.left + 1, r.right - 1].every(x => el.contains(document.elementFromPoint(x, r.y + r.height / 2))));
-    }), "Read the entire Reset note at " + size);
+    }, zoom), "Read the entire Reset note at " + size);
     await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
     for (const target of ["#reset", ...(narrow ? ["#switch"] : []), "main .view", "main .composer textarea"]) {
       assert(await page.locator(target).evaluate(el => {
@@ -127,8 +128,8 @@ async function probe(page, reset) {
 }
 
 (async () => {
-  for (const [name, engine] of Object.entries({ firefox, chrome: chromium, webkit })) {
-    const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+  for (const name of engines()) {
+    const browser = await launch(name);
     try {
       for (const reset of [false, true]) {
         const page = await browser.newPage();
@@ -141,5 +142,6 @@ async function probe(page, reset) {
         } finally { await page.close(); }
       }
     } finally { await browser.close(); }
+    if (!process.exitCode) require("../../tests/probe-result.cjs")("preview-reset", name);
   }
 })();

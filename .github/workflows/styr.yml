@@ -25,6 +25,7 @@ jobs:
       - run: npm ci --prefix app
       - run: node --test tests/package.test.mjs tests/delivery.test.mjs
       - run: node --test tests/recovery-options.test.cjs
+      - run: node --test tools/browser-matrix.test.cjs
       - run: python3 tools/preview/switch.test.py
       - run: bash tools/browser-probes.test.sh
       - run: bash tools/test-server.test.sh

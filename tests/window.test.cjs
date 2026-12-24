@@ -1,4 +1,4 @@
-const {chromium, firefox, webkit} = require("playwright-core");
+const {engines, launch} = require("./setup.cjs");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 // Refusing must send one denial and never an approval. The "Deny" button leaves typed words in the box;
@@ -31,10 +31,10 @@ async function denials(page) {
  page.off("request", record);
 }
 (async()=>{
-for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
+for (const name of engines()) {
  let browser;
  try {
- browser = await engine.launch(name==="chrome" ? {channel:"chrome"} : {});
+ browser = await launch(name);
  const page=await browser.newPage();
  page.setDefaultTimeout(4500);
  const errors=[];

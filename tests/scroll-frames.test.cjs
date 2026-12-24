@@ -1,7 +1,10 @@
 // No server or project needed. Use the same Playwright and channel as the scrolling measurement.
 const assert = require("node:assert/strict");
 const test = require("node:test");
+const { engines, playwright } = require("./setup.cjs");
 const { intervalOf, record, finish, summary } = require("./scroll-performance.test.cjs");
+
+engines(["chrome"]); // The measurement it belongs to is for Chrome only.
 
 test("a handful of plausible intervals and invalid timestamps cannot calibrate a run", () => {
   const ticks = Array.from({ length: 31 }, (_, i) => [i * 16]);
@@ -11,8 +14,7 @@ test("a handful of plausible intervals and invalid timestamps cannot calibrate a
 });
 
 test("a scroll that has not arrived must time out, even when frames keep coming", async () => {
-  const { chromium } = require("playwright-core");
-  const browser = await chromium.launch({ channel: process.env.STYR_SCROLL_CHANNEL });
+  const browser = await playwright().chromium.launch({ channel: process.env.STYR_SCROLL_CHANNEL });
   try {
     const page = await browser.newPage();
     await page.setContent('<main><div class="view" style="overflow:auto;height:100px"><div style="height:1000px"></div></div></main>');
@@ -33,4 +35,5 @@ test("a scroll that has not arrived must time out, even when frames keep coming"
     const gaps = frames.slice(1).map(([time], i) => time - frames[i][0]);
     assert(summary([{ gaps, dropped: 0 }], 16).gap_worst_ms > 100);
   } finally { await browser.close(); }
+  require("./probe-result.cjs")("scroll-frames", "chrome");
 });
