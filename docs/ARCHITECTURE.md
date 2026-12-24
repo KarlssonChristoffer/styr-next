@@ -91,7 +91,8 @@ The script requires that exact HEAD, exports the committed app and tests into a 
 builds offline with the locked packages in workshop's npm cache and uses workshop's existing Playwright installation.
 Uncommitted edits are excluded. No server build, port or GitHub Actions job is involved.
 A SHA mismatch exits with code 2. A missing package or failed probe stops the run. The temporary directory is removed on exit.
-Run `bash tools/browser-probes.test.sh` to check the mismatch and a deliberately failing first probe in a scratch repository.
+Each probe must exit successfully and print exactly one `PROBE_OK <probe> <engine>` line for each of firefox, chrome and webkit after its assertions pass. A missing, repeated or unexpected result fails the run.
+Run `bash tools/browser-probes.test.sh` to check the SHA, early and late failures, missing WebKit, duplicate Chrome and a complete run in a scratch repository.
 
 All four probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebKit. Check all three results per file.
 

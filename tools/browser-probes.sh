@@ -19,6 +19,19 @@ RAYON_NUM_THREADS=2 npm run build --prefix app
 export NODE_PATH=/usr/local/lib/node_modules/@playwright/cli/node_modules
 for probe in window read-thread approval-style take-back; do
     echo "Running $probe"
-    node "tests/$probe.test.cjs"
+    node "tests/$probe.test.cjs" | tee "$scratch/results"
+    awk -v probe="$probe" '
+        $1 == "PROBE_OK" {
+            if (NF != 3 || $2 != probe || $3 !~ /^(firefox|chrome|webkit)$/) invalid = 1
+            seen[$3]++
+        }
+        END {
+            if (invalid || seen["firefox"] != 1 || seen["chrome"] != 1 || seen["webkit"] != 1) {
+                print probe ": expected one result per engine, got firefox=" seen["firefox"]+0 \
+                    ", chrome=" seen["chrome"]+0 ", webkit=" seen["webkit"]+0 > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' "$scratch/results"
 done
 echo "All four browser probes passed for $sha"
