@@ -1,4 +1,4 @@
-"""Bound one Linux browser probe and reap its descendants, including detached browsers."""
+"""Run one step, bound each browser probe and reap all descendants, including detached browsers."""
 
 import ctypes
 import os
@@ -27,23 +27,48 @@ def reap_descendants():
 
 
 def main():
-    # Linux reparents orphaned grandchildren to this single-purpose supervisor.
-    pr_set_child_subreaper = 36
-    if ctypes.CDLL(None).prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
+    # Only record the signal. An exception here could interrupt the cleanup below.
+    stopped = []
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, lambda received, _: stopped.append(received))
+
+    # Linux reparents orphaned grandchildren to this single-purpose supervisor
+    # and sends it SIGTERM if its own parent dies, even from SIGKILL.
+    pr_set_pdeathsig, pr_set_child_subreaper = 1, 36
+    parent = os.getppid()
+    libc = ctypes.CDLL(None)
+    if libc.prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0 or libc.prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0) != 0:
         raise RuntimeError("Cannot supervise browser descendants")
-    timeout = int(os.environ.get("PROBE_TIMEOUT_SECONDS", "120"))
-    if not 1 <= timeout <= 120:
-        raise ValueError("Probe timeout must be between 1 and 120 seconds")
-    child = subprocess.Popen(sys.argv[1:])
+    if os.getppid() != parent:
+        return 128 + signal.SIGTERM
+
+    command = sys.argv[1:]
+    deadline = None
+    if command[0] == "--no-timeout":
+        command = command[1:]
+    else:
+        timeout = int(os.environ.get("PROBE_TIMEOUT_SECONDS", "120"))
+        if not 1 <= timeout <= 120:
+            raise ValueError("Probe timeout must be between 1 and 120 seconds")
+        deadline = time.monotonic() + timeout
+
+    code = None
+    child = subprocess.Popen(command)
     try:
-        return child.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        print(f"Browser probe timed out after {timeout}s", file=sys.stderr)
-        return 124
+        while code is None and not stopped:
+            try:
+                code = child.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                if deadline is not None and time.monotonic() >= deadline:
+                    print(f"Browser probe timed out after {timeout}s", file=sys.stderr)
+                    code = 124
     finally:
         child.kill()
         child.wait()
         reap_descendants()
+    if stopped:
+        return 128 + stopped[0]
+    return 128 - code if code < 0 else code
 
 
 if __name__ == "__main__":
