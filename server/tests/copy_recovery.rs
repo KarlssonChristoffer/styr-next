@@ -835,12 +835,23 @@ async fn unknown_project(how: &str, replacement: Option<&str>) -> Result<()> {
     let styr = Styr::start(dir, "").await?;
     let history = format!("/api/threads/{id}");
     let original = styr.get(&history).await?["items"].clone();
+    let (uuid, status) = styr.message(&id).await?;
+    let receipt = format!("{history}/withdraw?uuid={uuid}");
+    let before_retry = styr.get(&receipt).await?;
+    if how != "planned" {
+        assert_eq!(status, "uncertain");
+        let err = styr.post(&format!("{history}/again"), json!({"uuid": uuid})).await.expect_err("unconfirmed retry");
+        assert!(err.to_string().contains("Delivery uncertain"));
+        assert_eq!(styr.get(&history).await?["items"], original);
+        assert_eq!(styr.get(&receipt).await?, before_retry);
+    }
     let why = styr.again(&id).await.expect_err("retry must not replace the message").to_string();
     assert!(why.contains("400") && why.contains("cannot be sure"), "{why}");
     styr.quit().await?;
     let styr = Styr::start(dir, "").await?;
     assert_eq!(styr.get(&history).await?["items"], original);
-    assert_eq!(styr.message(&id).await?.1, "failed");
+    assert_eq!(styr.message(&id).await?.1, if how == "planned" { "failed" } else { "uncertain" });
+    assert_eq!(styr.get(&receipt).await?, before_retry);
     assert_eq!(styr.thread().await?["unsent"], 1);
     if how == "planned" {
         let user = original.as_array().context("items")?.iter().find(|i| i["kind"] == "user").context("user")?;

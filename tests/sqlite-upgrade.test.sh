@@ -1,22 +1,23 @@
 #!/usr/bin/env bash
-# bash tests/sqlite-upgrade.test.sh (Linux, both commits and cached crates).
+# bash tests/sqlite-upgrade.test.sh (Linux, full history and cached crates).
 # No listener. Drafts and pending browser receipts are outside SQLite.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-old=ff3580e85c1a97cd3e7f7e3bb33f81e5829959d2
-new=8ef657fa61f207cdf695390c7827944f6947916b
+new=$(git rev-parse --verify HEAD)
+export CARGO_PROFILE_TEST_DEBUG=0
 scratch=$(mktemp -d /tmp/hub-styr-upgrade-XXXXXXXX)
 trap 'rm -rf -- "$scratch"' EXIT
-export STYR_HOME="$scratch/data" FAKE_PACE=1
-mkdir "$STYR_HOME" "$scratch/project"
+export FAKE_PACE=1
 
 cat > "$scratch/upgrade.rs" <<'RUST'
 //! Compile against each revision's own server and fake agent.
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{env, fs, path::PathBuf, time::Duration};
-use styrd::{model::{Body, Image, State}, store::Store, threads::Threads};
+use styrd::{model::{Body, Image, Item, State}, store::Store, threads::Threads};
 
+const SENDING: &str = "Missing receipt";
+const QUEUED: &str = "Interrupted queue";
 const FIRST: &str = "Snapshot Åäö\nSecond line 🐾";
 const NEXT: &str = "Follow-up";
 const FAILURE: &str = "fel"; // Old fake agent's failure trigger.
@@ -45,6 +46,16 @@ async fn seed(hub: &std::sync::Arc<Threads>, cwd: &str) -> Result<()> {
         }
         if archive {
             hub.patch(&thread.id, &json!({"archived": true})).await?;
+        } else {
+            // Old Store writes the exact rows left when read receipts never reached disk.
+            for (text, status) in [(SENDING, "sending"), (QUEUED, "queued")] {
+                let body = Body::User {
+                    uuid: uuid::Uuid::now_v7().to_string(), text: text.into(),
+                    images: vec![], status: status.into(),
+                };
+                let mut item = Item { id: 0, ts: 1, body };
+                ensure!(hub.store.take_message(&thread.id, &mut item, &pictures())?);
+            }
         }
     }
     Ok(())
@@ -56,6 +67,8 @@ async fn snapshot(hub: &std::sync::Arc<Threads>, retry: bool) -> Result<Value> {
     ensure!(threads.len() == 2 && threads[0].archived && !threads[1].archived);
     ensure!(threads[0].state == State::Idle && threads[1].state == State::Failed);
     ensure!(threads[1].error.as_ref().is_some_and(|s| !s.is_empty()));
+    let original = env::var("PHASE")? == "seed";
+    ensure!(threads[0].unsent == 0 && threads[1].unsent == if original { 0 } else { 2 });
     let mut history = vec![];
     for t in threads {
         let (_, items) = hub.read(&t.id).await?;
@@ -65,9 +78,18 @@ async fn snapshot(hub: &std::sync::Arc<Threads>, retry: bool) -> Result<Value> {
         for item in &items {
             match &item.body {
                 Body::User { uuid, text, images, status } => {
-                    ensure!(status == "read");
+                    let pending = matches!(text.as_str(), SENDING | QUEUED);
+                    if pending && original {
+                        ensure!(status == if text == SENDING { "sending" } else { "queued" });
+                    } else if pending {
+                        ensure!(status == "uncertain", "unconfirmed message was offered as {status}");
+                        let err = hub.again(&t.id, uuid).await.expect_err("ordinary retry must be refused");
+                        ensure!(err.to_string().contains("Delivery uncertain"));
+                    } else {
+                        ensure!(status == "read");
+                    }
                     prompts.push(text.as_str());
-                    let expected = if text == FIRST { pictures() } else { vec![] };
+                    let expected = if text == FIRST || pending { pictures() } else { vec![] };
                     ensure!(images.len() == expected.len());
                     for (id, image) in images.iter().zip(&expected) {
                         let (media, bytes) = hub.store.image(*id)?.expect("missing picture");
@@ -89,9 +111,20 @@ async fn snapshot(hub: &std::sync::Arc<Threads>, retry: bool) -> Result<Value> {
             ensure!(prompts == [FIRST, NEXT] && results == ["done", "done"]);
             ensure!(replies.len() == 2 && replies[0].contains(FIRST) && replies[1].contains(NEXT));
         } else {
-            ensure!(prompts == [FAILURE] && results == ["failed"]);
+            ensure!(prompts == [FAILURE, SENDING, QUEUED] && results == ["failed"]);
         }
-        history.push(json!([t, items]));
+        // The only allowed migration is pending -> uncertain and the matching list count.
+        let mut expected = json!([t, items]);
+        if original && !t.archived {
+            expected[0]["unsent"] = json!(2);
+            for row in expected[1].as_array_mut().expect("history") {
+                if matches!(row["status"].as_str(), Some("sending" | "queued")) {
+                    row["status"] = json!("uncertain");
+                }
+            }
+        }
+        ensure!(!retry || !hub.has_engine(&t.id).await, "unexpected agent start");
+        history.push(expected);
     }
     Ok(json!(history))
 }
@@ -117,13 +150,13 @@ async fn upgrade() -> Result<()> {
     hub.shut_down().await;
     drop(hub);
     let conn = rusqlite::Connection::open(db)?;
-    for (table, count) in [("sent", 3), ("images", 2), ("threads", 2)] {
+    for (table, count) in [("sent", 5), ("images", 6), ("threads", 2)] {
         let sql = format!("SELECT count(*) FROM {table}");
         ensure!(conn.query_row(&sql, [], |r| r.get::<_, i64>(0))? == count);
     }
     ensure!(conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? == "ok");
     fs::write(home.join(env::var("PHASE")?), "passed")?;
-    println!("{} passed: 2 threads, 3 messages, 2 pictures, SQLite integrity ok", env::var("PHASE")?);
+    println!("{} passed: 2 threads, 5 messages, 6 pictures, SQLite integrity ok", env::var("PHASE")?);
     Ok(())
 }
 RUST
@@ -143,7 +176,11 @@ run_phase() {
     )
     test -f "$STYR_HOME/$phase"
 }
-run_phase "$old" seed
-run_phase "$new" upgrade
-run_phase "$new" restart-1
-run_phase "$new" restart-2
+for old in ff3580e85c1a97cd3e7f7e3bb33f81e5829959d2 4aeaab57aa388b91b3d25eb30f0f72c9394f814e; do
+    export STYR_HOME="$scratch/$old-data/home"
+    mkdir -p "$STYR_HOME" "$STYR_HOME/../project"
+    run_phase "$old" seed
+    run_phase "$new" upgrade
+    run_phase "$new" restart-1
+    run_phase "$new" restart-2
+done
