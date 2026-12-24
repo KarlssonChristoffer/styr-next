@@ -183,13 +183,24 @@ impl Fake {
         }
     }
 
-    /// Requests under one ID, in the order the message says, and replies read only where it says `read`.
+    /// What Claude Code says when a tool it asked about has run or been refused. A refusal repeats the reason it was given.
+    fn decided(&self, tool: &str, reply: &Value) {
+        let no = reply["behavior"] != "allow";
+        let out = if no { reply["message"].clone() } else { json!("ok") };
+        say(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":tool,"is_error":no,"content":out}]}}));
+    }
+
+    /// Requests under one ID, in the order the message says, and replies read only where it says `read`. `result` ends the
+    /// command as the last reply it read says, `error` without having read any.
     fn one_id(&mut self, steps: &str) -> Step {
+        let mut told = Value::Null;
         for step in steps.split(", ") {
             match step.split_once(' ').unwrap_or((step, "")) {
                 ("ask", command) => say(
-                    json!({"type":"control_request","request_id":"shared","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":command}}}),
+                    json!({"type":"control_request","request_id":"shared","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":command,"input":{"command":command}}}),
                 ),
+                ("result", command) => self.decided(command, &told),
+                ("error", command) => self.decided(command, &json!({"behavior":"deny","message":"gave up"})),
                 ("hook", _) => say(json!({"type":"control_request","request_id":"shared","request":{"subtype":"hook_callback"}})),
                 ("cancel", _) => say(json!({"type":"control_cancel_request","request_id":"shared"})),
                 ("done", _) => say(json!({"type":"result","subtype":"success","is_error":false,"result":"ok"})),
@@ -210,7 +221,8 @@ impl Fake {
                             return Err(Interrupted);
                         }
                     };
-                    self.text(&format!("[{}]", reply["response"]["response"]["behavior"].as_str().unwrap_or("error")))?;
+                    told = reply["response"]["response"].clone();
+                    self.text(&format!("[{}]", told["behavior"].as_str().unwrap_or("error")))?;
                 }
                 _ => panic!("unknown step: {step}"),
             }
@@ -239,7 +251,8 @@ impl Fake {
             return self.one_id(steps);
         }
         if said == "reuse request" {
-            self.ask_with_id("shared", "Bash", json!({"command":"echo FIRST"}), json!({}))?;
+            let first = self.ask_with_id("shared", "Bash", json!({"command":"echo FIRST"}), json!({"tool_use_id":"FIRST"}))?;
+            self.decided("FIRST", &first);
             let second = self.ask_with_id("shared", "Bash", json!({"command":"echo SECOND"}), json!({}))?;
             return self.text(if second["behavior"] == "allow" { "second allowed" } else { "second denied" });
         }

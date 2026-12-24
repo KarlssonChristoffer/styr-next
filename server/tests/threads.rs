@@ -583,18 +583,23 @@ async fn sequential_approval_then_denial_with_the_same_engine_id() {
     assert!(said(&styr.done(&t).await).contains("second denied"));
 }
 
-/// The agent cancelled something under an ID that Styr has replied to, without having read the reply, and then asks again
-/// under that ID. The old reply may settle the new question, so it is never offered, and a restart does not offer it either.
-async fn unread_reply_then_reuse(steps: &str, stop: bool, kept: &[&str]) {
+/// The agent asks again under an ID that has had a reply, and nothing shows that it has read that reply. The old reply may
+/// settle the new question, so it is never offered, and a restart does not offer it either.
+async fn unread_reply_then_reuse(steps: &str, act: &str, kept: &[&str]) {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
     let t = styr.begin(&format!("one id: {steps}")).await;
     let mut old = vec![];
     if steps.starts_with("ask") {
+        let stop = act == "stop";
         let between = |t: &Value, i: &[Value]| open_ask(i).is_some() && (!stop || t["state"] == "needs_you" && !of(i, "turn").is_empty());
         let request = open_ask(&styr.until(&t, "first question", between).await).unwrap();
-        let (path, body) = if stop { ("stop", json!({})) } else { ("v1/answer", json!({ "request": request, "choice": "allow" })) };
+        let (path, body) =
+            if stop { ("stop", json!({})) } else { ("v1/answer", json!({ "request": request, "choice": act.split(' ').next() })) };
         assert_eq!(styr.post(&format!("/api/threads/{t}/{path}"), body).await.0, 200);
+        if act == "allow then stop" {
+            assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({})).await.0, 200);
+        }
         old.push(request);
     }
     std::fs::write(dir.path().join("go"), "").unwrap();
@@ -625,18 +630,18 @@ async fn unread_reply_then_reuse(steps: &str, stop: bool, kept: &[&str]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_no_from_stop_is_remembered_when_the_agent_cancels_and_reuses_the_id() {
-    unread_reply_then_reuse("ask FIRST, done, until go, cancel, ask SECOND, read", true, &["denied"]).await;
+    unread_reply_then_reuse("ask FIRST, done, until go, cancel, ask SECOND, read", "stop", &["denied"]).await;
 }
 
 /// Without a cancellation too: the old no would settle SECOND, and the yes meant for SECOND would run THIRD.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_no_from_stop_is_remembered_when_the_agent_reuses_the_id_without_cancelling() {
-    unread_reply_then_reuse("ask FIRST, done, until go, ask SECOND, read, until yes, ask THIRD, read", true, &["denied"]).await;
+    unread_reply_then_reuse("ask FIRST, done, until go, ask SECOND, read, until yes, ask THIRD, read", "stop", &["denied"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_hook_is_remembered_when_the_agent_reuses_the_id_without_cancelling() {
-    unread_reply_then_reuse("hook, ask SECOND, read", false, &[]).await;
+    unread_reply_then_reuse("hook, ask SECOND, read", "allow", &[]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -654,25 +659,35 @@ async fn a_no_after_a_failed_turn_is_remembered_when_the_agent_cancels_and_reuse
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_hook_is_remembered_when_the_agent_cancels_and_reuses_the_id() {
-    unread_reply_then_reuse("hook, cancel, ask SECOND, read", false, &[]).await;
+    unread_reply_then_reuse("hook, cancel, ask SECOND, read", "allow", &[]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hook_in_between_does_not_forget_a_written_approval() {
-    unread_reply_then_reuse("ask FIRST, until go, hook, cancel, ask SECOND, read", false, &["allowed"]).await;
+    unread_reply_then_reuse("ask FIRST, until go, hook, cancel, ask SECOND, read", "allow", &["allowed"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_question_in_between_does_not_forget_a_written_approval() {
-    unread_reply_then_reuse("ask FIRST, until go, ask MIDDLE, cancel, ask SECOND, read", false, &["allowed", "gone"]).await;
+async fn an_unread_answer_from_the_user_is_never_left_for_the_next_question() {
+    for (act, kept) in [("allow", "allowed"), ("deny", "denied")] {
+        unread_reply_then_reuse("ask FIRST, until go, ask SECOND, read", act, &[kept]).await;
+        // An error of the agent's own says nothing about the answer.
+        unread_reply_then_reuse("ask FIRST, until go, error FIRST, ask SECOND, read", act, &[kept]).await;
+    }
 }
 
-/// An agent that waits for the user's answer before it uses the ID again gets a decision of its own every time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unread_answer_from_the_user_is_remembered_after_the_turn() {
+    unread_reply_then_reuse("ask FIRST, until go, done, ask SECOND, read", "allow", &["allowed"]).await;
+    unread_reply_then_reuse("ask FIRST, until go, fail, ask SECOND, read", "allow then stop", &["allowed"]).await;
+}
+
+/// An agent whose tool results show that it read each answer gets a decision of its own every time it uses the ID again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn true_reuse_works_after_the_users_own_answers() {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
-    let t = styr.begin("one id: ask A, read, ask B, read, ask C, read").await;
+    let t = styr.begin("one id: ask A, read, result A, ask B, read, result B, ask C, read").await;
     for (command, choice) in [("A", "allow"), ("B", "deny"), ("C", "allow")] {
         let asked = |_: &Value, i: &[Value]| open_ask(i).is_some() && of(i, "ask").last().unwrap()["input"]["command"] == command;
         let request = open_ask(&styr.until(&t, command, asked).await);
@@ -712,7 +727,7 @@ async fn a_later_message_frees_the_id_after_every_reply_of_styrs_own() {
 async fn a_later_message_the_agent_has_read_frees_the_id() {
     let dir = TempDir::new().unwrap();
     let styr = Styr::start(&dir).await;
-    let t = styr.begin("one id: ask A, read, ask B, read").await;
+    let t = styr.begin("one id: ask A, read, result A, ask B, read").await;
     let request = open_ask(&styr.until(&t, "A", |_, i| open_ask(i).is_some()).await);
     assert_eq!(styr.post(&format!("/api/threads/{t}/v1/answer"), json!({ "request": request, "choice": "allow" })).await.0, 200);
     styr.until(&t, "B", |_, i| of(i, "ask").len() == 2).await;
