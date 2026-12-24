@@ -1227,4 +1227,20 @@ mod tests {
         assert_eq!(kinds(reopen(home.path()).await?.read(&id).await?.1).len(), now_shown.len() + 1);
         Ok(())
     }
+
+    /// It is kept as failed with a mark, for older versions. The agent may have read it, so sending it on is the user's to say.
+    #[tokio::test]
+    async fn a_held_message_that_became_uncertain_is_not_sent_on() -> Result<()> {
+        let (hub, handle, at, _line) = waiting().await?;
+        let id = handle.lock().await.thread.id.clone();
+        hub.send(&id, &uuid::Uuid::new_v4().to_string(), "one", vec![]).await?;
+        hub.store.db().execute("UPDATE items SET data = json_set(data, '$.uncertain', json('true')) WHERE data ->> 'text' = 'one'", [])?;
+        assert_eq!(hub.carry_on(at + HOUR).await, Some(id.clone()));
+        let one = hub.read(&id).await?.1.into_iter().find_map(|i| match i.body {
+            Body::User { text, status, .. } if text == "one" => Some(status),
+            _ => None,
+        });
+        assert_eq!(one.as_deref(), Some("uncertain"));
+        Ok(())
+    }
 }
