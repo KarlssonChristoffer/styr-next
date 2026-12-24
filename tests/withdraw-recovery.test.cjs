@@ -12,6 +12,90 @@ const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe"
 const b = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
 const c = "R0lGODlhAQABAIAAAAD/AP///ywAAAAAAQABAAACAUwAOw==";
 
+async function fillSession(page) {
+  await page.evaluate(() => {
+    for (let size = 1024 * 1024; size > 0; size = Math.floor(size / 2)) {
+      try {
+        while (true) sessionStorage.setItem("fill-" + sessionStorage.length, "x".repeat(size));
+      } catch (e) {
+        if (e.name !== "QuotaExceededError") throw e;
+      }
+    }
+  });
+}
+
+async function reloadWhileSaving(page, scenario, id, read) {
+  const box = page.locator("main .composer textarea");
+  const picker = page.locator("main .composer input[type=file]");
+  const picture = page.locator("main .composer img");
+  const large = data => ({ name: "large.gif", mimeType: "image/gif", buffer: Buffer.concat([Buffer.from(data, "base64"), Buffer.alloc(2 * 1024 * 1024)]) });
+  await box.fill("previous");
+  if (scenario === "replace") await picker.setInputFiles(large(b));
+  await page.waitForFunction(({ id, count }) => Object.keys(localStorage).some(k => {
+    if (!k.endsWith(":" + id)) return false;
+    const draft = JSON.parse(localStorage[k]);
+    return draft.text === "previous" && draft.images.length === count;
+  }), { id, count: Number(scenario === "replace") });
+  await page.evaluate(id => new Promise(resolve => {
+    const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
+    navigator.locks.request(key, () => new Promise(() => resolve(true)));
+  }), id);
+  if (scenario === "crowded" || scenario === "exhausted") {
+    const foreign = "thread-draft:" + "f".repeat(64) + ":" + id;
+    const saved = JSON.stringify({ revision: null, text: "Other server", images: [{ media: "image/gif", data: large(b).buffer.toString("base64") }] });
+    await page.evaluate(({ foreign, saved }) => sessionStorage.setItem(foreign, saved), { foreign, saved });
+    if (scenario === "exhausted") await fillSession(page);
+    await box.fill("Latest edit");
+    await picker.setInputFiles(large(c));
+    await picture.waitFor();
+    const warning = page.locator("main .composer [role=alert]");
+    for (let i = 0; i < 2; i++) {
+      await page.reload();
+      await box.waitFor();
+      assert.equal(await box.inputValue(), "previous");
+      assert.equal(await picture.count(), 0);
+      assert(await warning.isVisible(), "Show a persistent warning in the affected composer");
+      assert.match(await warning.innerText(), /not saved/i);
+      assert.equal((await warning.innerText()).includes("Latest edit"), scenario === "crowded");
+      assert(await page.locator("main .composer .send").isDisabled());
+      await box.press("Enter");
+      assert.equal(await box.inputValue(), "previous");
+      assert(await page.evaluate(({ foreign, saved }) => sessionStorage.getItem(foreign) === saved, { foreign, saved }));
+    }
+    await warning.getByRole("button", { name: "Dismiss" }).click();
+    await page.reload();
+    await box.waitFor();
+    assert.equal(await warning.count(), 0);
+    assert(await page.evaluate(({ foreign, saved }) => sessionStorage.getItem(foreign) === saved, { foreign, saved }));
+    assert.equal((await read()).items.some(item => item.text === "previous" || item.text === "Latest edit"), false);
+    assert.equal(await box.inputValue(), "previous");
+    return;
+  }
+  let posts = 0;
+  page.on("request", r => { if (r.method() === "POST" && r.url().endsWith("/send")) posts++; });
+  if (scenario === "replace") {
+    await page.locator(".composer .images button").click();
+    await box.fill("replacement");
+    await picker.setInputFiles(large(c));
+    await picture.waitFor();
+  } else {
+    await fillSession(page);
+    const sent = page.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
+    await box.press("Enter");
+    assert((await sent).ok());
+    assert.equal((await read()).items.filter(i => i.text === "previous").length, 1);
+  }
+  for (let i = 0; i < 2; i++) {
+    await page.reload();
+    await box.waitFor();
+    assert.equal(await box.inputValue(), scenario === "replace" ? "replacement" : "");
+    if (scenario === "replace") {
+      assert(await picture.evaluate((img, expected) => img.src.split(",")[1] === expected, large(c).buffer.toString("base64")));
+    }
+    assert.equal(posts, Number(scenario === "full"));
+  }
+}
+
 async function probe(browser, scenario, origin, token, api, cwd) {
   const context = await browser.newContext();
   const page = await context.newPage();
@@ -43,6 +127,12 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   const pictures = page.locator("main .composer img");
   const take = page.getByRole("button", { name: "Take back", exact: true });
   await take.waitFor();
+  if (["replace", "full", "crowded", "exhausted"].includes(scenario)) {
+    await reloadWhileSaving(page, scenario, id, () => api(thread));
+    assert.deepEqual(errors, []);
+    await context.close();
+    return;
+  }
   await box.fill("C");
   await page.locator("main .composer input[type=file]").setInputFiles({ name: "c.gif", mimeType: "image/gif", buffer: Buffer.from(c, "base64") });
   await pictures.first().waitFor();
@@ -222,7 +312,7 @@ async function withServer(home, use) {
   }
 }
 
-async function run() {
+async function runEngine(name, engine) {
   const home = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "hub-styr-withdraw-"));
   const cwd = path.join(home, "project");
   fs.mkdirSync(cwd);
@@ -237,21 +327,25 @@ async function run() {
       const { api, origin, token } = server;
       await api("trust", { cwd });
       if (process.argv.includes("--outbox")) return compareServers(home, server, cwd);
-      for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) {
-        const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
-        try {
-          for (const scenario of ["stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
-            console.log(name, scenario);
-            await probe(browser, scenario, origin, token, api, cwd);
-          }
-        } finally { await browser.close(); }
-      }
+      const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+      try {
+        for (const scenario of ["crowded", "exhausted", "replace", "full", "stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
+          console.log(name, scenario);
+          await probe(browser, scenario, origin, token, api, cwd);
+        }
+      } finally { await browser.close(); }
     });
   } finally {
     windowServer.close();
     fs.rmSync(home, { recursive: true, force: true });
   }
 }
+// Do not carry outstanding fake turns or browser state between engines.
+async function run() {
+  if (process.argv.includes("--outbox")) return runEngine();
+  for (const [name, engine] of Object.entries({ chrome: chromium, webkit, firefox })) await runEngine(name, engine);
+}
+
 run().catch(error => {
   // A browser error can contain the bootstrap URL. Report the failing line only.
   console.error(error.name, error.stack.split("\n").filter(s => s.includes("withdraw-recovery.test.cjs:")).join("\n"));

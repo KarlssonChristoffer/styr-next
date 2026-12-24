@@ -2,7 +2,7 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from "svelte";
   import { innerHeight, innerWidth } from "svelte/reactivity/window";
-  import { drafts, keep, pictures, receiveDraft, returnDraft } from "../lib/drafts.svelte";
+  import { dismissIncomplete, drafts, incomplete, keep, pictures, receiveDraft, returnDraft } from "../lib/drafts.svelte";
   import { styr, type Picture } from "../lib/styr.svelte";
   import { base } from "../lib/words";
   import Icon from "./Icon.svelte";
@@ -23,6 +23,7 @@
 
   let text = $state(untrack(() => drafts[name] ?? ""));
   let images = $state<Picture[]>(untrack(() => pictures[name] ?? []));
+  const recovery = $derived(incomplete[name]);
   let box: HTMLTextAreaElement;
   let picker: HTMLInputElement;
   let at = $state(0);
@@ -62,7 +63,7 @@
     void styr.files(cwd, q).then((f) => old || ((files = f), (at = 0)));
     return () => (old = true);
   });
-  const empty = $derived(!text.trim() && !images.length);
+  const cannotSend = $derived((!text.trim() && !images.length) || blocked || busy || recovery !== undefined);
 
   $effect(() => {
     void text;
@@ -107,7 +108,7 @@
   }
 
   async function send() {
-    if (empty || blocked || busy) return;
+    if (cannotSend) return;
     const [t, i] = [text.trim(), $state.snapshot(images)];
     text = "";
     images = [];
@@ -185,6 +186,18 @@
     </div>
   {/if}
   {@render top?.()}
+  {#if recovery !== undefined}
+    <div class="recovery" role="alert">
+      <strong>Latest draft not saved</strong>
+      {#if recovery}
+        <p>Copy this text before dismissing. Reattach the images before sending.</p>
+        <pre>{recovery}</pre>
+      {:else}
+        <p>Storage was full. Check the message and reattach any missing images.</p>
+      {/if}
+      <button class="btn" onclick={() => dismissIncomplete(name)}>Dismiss</button>
+    </div>
+  {/if}
   {#if images.length}
     <div class="images">
       {#each images as p, i (i)}
@@ -198,11 +211,14 @@
     <span class="gap"></span>
     <input bind:this={picker} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden onchange={() => (add(picker.files ?? []), (picker.value = ""))} />
     <button class="icon-btn" onclick={() => picker.click()} aria-label="Attach image" title="Attach or paste an image"><Icon name="image" /></button>
-    <button class="send" onclick={send} disabled={empty || blocked || busy} aria-label={sendLabel} title="{sendLabel} (Enter)"><Icon name="up" /></button>
+    <button class="send" onclick={send} disabled={cannotSend} aria-label={sendLabel} title="{sendLabel} (Enter)"><Icon name="up" /></button>
   </div>
 </div>
 
 <style>
+  .recovery { margin: 12px 16px; max-height: 28vh; overflow: auto; font-size: 14px; line-height: 1.4; }
+  .recovery p { margin: 4px 0 8px; color: var(--text-2); }
+  .recovery pre { margin: 8px 0; padding: 8px; background: var(--raised); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
   .composer { position: relative; border-radius: 16px; background: var(--surface); border: 1px solid var(--line-strong); transition: border-color 120ms; }
   .composer:focus-within { border-color: #828282; }
   .composer.over { border-color: var(--accent); background: var(--accent-bg); }

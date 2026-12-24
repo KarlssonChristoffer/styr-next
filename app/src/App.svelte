@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { checkpointDrafts } from "./lib/drafts.svelte";
   import { styr } from "./lib/styr.svelte";
   import { byNeed, shelf } from "./lib/words";
   import List from "./parts/List.svelte";
@@ -37,7 +38,7 @@
   }
 </script>
 
-<svelte:window onkeydown={key} />
+<svelte:window onkeydown={key} onpagehide={checkpointDrafts} />
 
 {#if styr.problem}
   <p class="problem">{styr.problem}</p>

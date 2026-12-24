@@ -3,7 +3,7 @@ import type { Item } from "./types";
 
 type Content = { text: string; images: Picture[] };
 type Withdrawal = Content & { uuid: string };
-type Saved = Content & { pending: Withdrawal[]; creating?: Content };
+type Saved = Content & { revision?: string; pending: Withdrawal[]; creating?: Content };
 
 export const pictures: Record<string, Picture[]> = Object.create(null);
 export const drafts = $state<Record<string, string>>({});
@@ -11,7 +11,8 @@ export let recoveredFirst = false;
 
 let prefix = "";
 let creating: Content | undefined;
-const stored = new Map<string, string>();
+const unsaved = new Set<string>();
+const stored = new Map<string, { raw: string; revision: string }>();
 const pending = new Map<string, Withdrawal[]>();
 const receivers = new Map<string, (text: string, images: Picture[]) => void>();
 
@@ -34,6 +35,141 @@ function prepend(message: Content, draft: Content): Content {
   return { text: [message.text, draft.text].filter(Boolean).join("\n"), images: [...message.images, ...draft.images] };
 }
 
+// Only a warning, never a sendable draft. The empty string means even the
+// text did not fit. Keep content out of history, including when storage is full.
+export const incomplete = $state<Record<string, string>>({});
+
+// pagehide is too late to write history. A revision marker survives a full
+// session store without exposing message contents or changing shared storage.
+function markEdit(id: string, field: "styrImages" | "styrCleared", pending = true) {
+  if (typeof history === "undefined") return;
+  const key = prefix + id;
+  try {
+    const { [field]: previous = {}, ...rest } = history.state ?? {};
+    const revision = stored.get(id)?.revision ?? null;
+    if (pending ? previous[key] === revision : !Object.hasOwn(previous, key)) return;
+    const marks = { ...previous };
+    if (pending) marks[key] = revision;
+    else delete marks[key];
+    history.replaceState(Object.keys(marks).length ? { ...rest, [field]: marks } : rest, "");
+  } catch {
+    // The usual session checkpoint still runs when history is unavailable.
+  }
+}
+
+export function dismissIncomplete(id: string) {
+  delete incomplete[id];
+  markEdit(id, "styrImages", false);
+  try {
+    const key = prefix + id;
+    const raw = sessionStorage.getItem(key);
+    if (raw && JSON.parse(raw).incomplete) sessionStorage.removeItem(key);
+  } catch {
+    // The session store may be unavailable.
+  }
+}
+
+// A reload can cancel a queued Web Lock. Keep the last edit in this tab only,
+// without touching the shared record or granting ourselves the lock.
+export function checkpointDrafts() {
+  for (const id of unsaved) {
+    try {
+      const key = prefix + id;
+      const base = stored.get(id);
+      if (localStorage.getItem(key) !== (base?.raw ?? null)) continue;
+      const draft = id === "new" && creating ? prepend(creating, current(id)) : current(id);
+      // Keep references to unchanged images, never a copy of the previous draft.
+      const prior: Saved | undefined = base && JSON.parse(base.raw);
+      const saved = prior?.images ?? [];
+      const images = draft.images.map(image => {
+        const index = saved.findIndex(p => p.media === image.media && p.data === image.data);
+        return index < 0 ? image : index;
+      });
+      // Remounting the saved draft must not replace a still-visible recovery notice.
+      if (Object.hasOwn(incomplete, id) && draft.text === (prior?.text ?? "") &&
+        images.length === saved.length && images.every((image, i) => image === i)) continue;
+      const revision = base?.revision ?? null;
+      try {
+        sessionStorage.setItem(key, JSON.stringify({ revision, text: draft.text, images }));
+      } catch {
+        if (images.length) sessionStorage.setItem(key, JSON.stringify({ revision, text: draft.text, incomplete: true }));
+      }
+    } catch {
+      // Storage can be full or unavailable. Never evict another draft.
+    }
+  }
+}
+
+function takeClears() {
+  const edits = new Map<string, Content>();
+  if (typeof history === "undefined" || !history.state?.styrCleared) return edits;
+  const { styrCleared, ...rest } = history.state;
+  const remaining = { ...styrCleared };
+  for (const [key, revision] of Object.entries(styrCleared)) {
+    if (!key.startsWith(prefix)) continue;
+    delete remaining[key];
+    const id = key.slice(prefix.length);
+    const base = stored.get(id);
+    if (base && revision === base.revision) edits.set(id, { text: "", images: [] });
+  }
+  try {
+    history.replaceState(Object.keys(remaining).length ? { ...rest, styrCleared: remaining } : rest, "");
+  } catch {
+    // A committed write changes the revision, making the marker obsolete.
+  }
+  return edits;
+}
+
+function resumeEdits() {
+  const edits = takeClears();
+  // pagehide is too late to update history. A matching marker without a
+  // completed checkpoint means the tab could not save the image edit.
+  if (typeof history !== "undefined") {
+    for (const [key, revision] of Object.entries(history.state?.styrImages ?? {})) {
+      if (!key.startsWith(prefix)) continue;
+      const id = key.slice(prefix.length);
+      if (!id || Object.hasOwn(Object.prototype, id)) continue;
+      if (revision === (stored.get(id)?.revision ?? null)) incomplete[id] = "";
+      else markEdit(id, "styrImages", false);
+    }
+  }
+  let keys: string[] = [];
+  try {
+    keys = Object.keys(sessionStorage);
+  } catch {
+    // A disabled session store must not block opening shared drafts.
+  }
+  for (const key of keys) {
+    if (!key.startsWith(prefix)) continue;
+    const id = key.slice(prefix.length);
+    try {
+      const raw = sessionStorage.getItem(key);
+      if (!raw || !id || Object.hasOwn(Object.prototype, id)) continue;
+      const { revision, text, images, incomplete: partial } = JSON.parse(raw);
+      if (partial && typeof text === "string") {
+        incomplete[id] = text;
+        continue;
+      }
+      sessionStorage.removeItem(key);
+      const base = stored.get(id);
+      if (revision !== (base?.revision ?? null)) continue;
+      const saved: Picture[] = base ? JSON.parse(base.raw).images : [];
+      const draft = { text, images: images.map((p: Picture | number) => typeof p === "number" ? saved[p] : p) };
+      // A later edit supersedes an earlier clear. Issue just one locked save.
+      if (valid(draft)) {
+        delete incomplete[id];
+        markEdit(id, "styrImages", false);
+        edits.set(id, draft);
+      }
+    } catch {
+      // Ignore a malformed checkpoint and retain the shared draft.
+    }
+  }
+  for (const [id, draft] of edits) {
+    if (localStorage.getItem(prefix + id) === (stored.get(id)?.raw ?? null)) void keep(id, draft.text, draft.images);
+  }
+}
+
 // Use a stable identifier across port changes. Unscoped legacy keys have no proven owner.
 export async function openDrafts(token: string) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
@@ -49,7 +185,10 @@ export async function openDrafts(token: string) {
       const data: Saved = JSON.parse(raw);
       if (!valid(data) || !Array.isArray(data.pending) || !data.pending.every(p => valid(p) && typeof p.uuid === "string")) continue;
       if (data.creating && (id !== "new" || !valid(data.creating))) continue;
-      stored.set(id, raw);
+      // Older records lack a revision. Identify them without rewriting another window's draft.
+      const revision = typeof data.revision === "string" ? data.revision :
+        Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw)))).join(".");
+      stored.set(id, { raw, revision });
       if (data.creating) recoveredFirst = true;
       update(id, data.creating ? prepend(data.creating, data) : data);
       if (data.pending.length) pending.set(id, data.pending);
@@ -57,6 +196,7 @@ export async function openDrafts(token: string) {
       // A damaged record must not prevent other threads opening or be silently overwritten.
     }
   }
+  resumeEdits();
   return scope;
 }
 
@@ -67,7 +207,7 @@ async function write(id: string, change: (waiting: Withdrawal[]) => boolean) {
   const key = prefix + id;
   const commit = () => {
     try {
-      if (localStorage.getItem(key) !== (stored.get(id) ?? null)) return false;
+      if (localStorage.getItem(key) !== (stored.get(id)?.raw ?? null)) return false;
       return change(pending.get(id) ?? []);
     } catch {
       // Firefox also reports exceptions escaping a lock callback as window errors.
@@ -85,20 +225,31 @@ async function write(id: string, change: (waiting: Withdrawal[]) => boolean) {
 function save(id: string, content: Content, waiting: Withdrawal[]) {
   const first = id === "new" ? creating : undefined;
   if (content.text || content.images.length || waiting.length || first) {
-    const raw = JSON.stringify({ ...content, pending: waiting, creating: first });
-    if (raw !== stored.get(id)) localStorage.setItem(prefix + id, raw);
-    stored.set(id, raw);
+    const previous = stored.get(id);
+    const data = { ...content, pending: waiting, creating: first };
+    if (!previous || JSON.stringify({ ...data, revision: previous.revision }) !== previous.raw) {
+      const revision = crypto.randomUUID();
+      const raw = JSON.stringify({ ...data, revision });
+      localStorage.setItem(prefix + id, raw);
+      stored.set(id, { raw, revision });
+    }
   } else {
     localStorage.removeItem(prefix + id);
     stored.delete(id);
   }
+  unsaved.delete(id);
+  if (!Object.hasOwn(incomplete, id)) markEdit(id, "styrImages", false);
   if (waiting.length) pending.set(id, waiting);
   else pending.delete(id);
   return true;
 }
 
 export function keep(id: string, text: string, images: Picture[] = []) {
+  const previous = pictures[id] ?? [];
+  if (images.some((image, i) => image.data !== previous[i]?.data || image.media !== previous[i]?.media)) markEdit(id, "styrImages");
   update(id, { text, images });
+  unsaved.add(id);
+  if (!text && !images.length && stored.has(id) && !(id === "new" && creating)) markEdit(id, "styrCleared");
   return write(id, waiting => save(id, current(id), waiting));
 }
 

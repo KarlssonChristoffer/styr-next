@@ -65,6 +65,32 @@ async function probe(page, name) {
     else assert.equal(await toast.innerText(), scenario === "new error" ? failure : warning);
     await page.evaluate(() => localStorage.clear());
   }
+  // Delay only the shared write. The browser releases its real lock on reload.
+  await page.goto("about:blank");
+  await page.goto("http://127.0.0.1:1430/#port=1430&token=fixture");
+  await open("Alfa");
+  const box = page.locator("main textarea");
+  await box.fill("before");
+  await page.waitForFunction(() => Object.keys(localStorage).some(k => k.endsWith(":Alfa") && localStorage[k].includes("before")));
+  await page.evaluate(() => new Promise(resolve => {
+    const key = Object.keys(localStorage).find(k => k.endsWith(":Alfa"));
+    navigator.locks.request(key, () => new Promise(() => resolve(true)));
+  }));
+  await box.fill("after");
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  await page.locator("main input[type=file]").setInputFiles({ name: "test.png", mimeType: "image/png", buffer: png });
+  const image = page.locator(".composer .images img");
+  await image.waitFor();
+  await open("Beta");
+  assert.equal(await box.inputValue(), "");
+  await open("Alfa");
+  assert.equal(await box.inputValue(), "after");
+  assert(await page.evaluate(async () => (await navigator.locks.query()).pending.some(lock => lock.name.endsWith(":Alfa"))));
+  await page.reload();
+  await page.locator("main h1").filter({ hasText: "Alfa" }).waitFor();
+  assert.equal(await box.inputValue(), "after");
+  assert.equal(await image.getAttribute("src"), "data:image/png;base64," + png.toString("base64"));
+  await page.waitForFunction(() => Object.keys(localStorage).some(k => k.endsWith(":Alfa") && JSON.parse(localStorage[k]).images.length === 1));
   console.log(name, "take back, last queued item and unrelated errors passed");
 }
 
