@@ -228,8 +228,12 @@ async fn wrong_parent_or_start_cannot_arm_cleanup() -> Result<()> {
     let mut child = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn()?;
     let server = Process::find(child.id().context("pid")?).context("missing child")?;
     let unexpected = |_: &Process| -> Result<Vec<Process>> { panic!("ownership must be checked first") };
-    let wrong_parent = Owned::watch(server, server.pid, unexpected).err().context("accepted wrong parent")?;
-    assert_eq!(wrong_parent.to_string(), format!("wrong parent for child {}", server.pid));
+    // Only one of the recorded and live parents should disagree with the expected parent at a time.
+    let changed = Process { parent: server.pid, ..server };
+    for parent in [std::process::id(), server.pid] {
+        let wrong_parent = Owned::watch(changed, parent, unexpected).err().context("accepted wrong parent")?;
+        assert_eq!(wrong_parent.to_string(), format!("wrong parent for child {}", server.pid));
+    }
     let stale = Process { began: server.began + 1, ..server };
     let wrong_start = Owned::watch(stale, std::process::id(), unexpected).err().context("accepted wrong start time")?;
     assert_eq!(wrong_start.to_string(), format!("wrong start time for child {}", server.pid));
