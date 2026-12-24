@@ -1,0 +1,183 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { forgetSaved, remember, restore } from "./outbox";
+import type { Outgoing } from "./styr.svelte";
+
+const CHECK_FIRST = "Kontrollera tråden innan du försöker igen";
+const said = (uuid: string, text = uuid): Outgoing => ({ uuid, text, images: [], error: null });
+
+/** Like a browser's: entries are own keys, and do not come back in the order they were written. */
+function storage() {
+  const kept = new Map<string, string>();
+  const methods: Record<string, unknown> = {
+    getItem: (k: string) => kept.get(k) ?? null,
+    setItem: (k: string, v: string) => void kept.set(k, String(v)),
+    removeItem: (k: string) => void kept.delete(k),
+  };
+  return new Proxy({} as Record<string, string>, {
+    get: (_, k) => methods[k as string] ?? kept.get(k as string),
+    set: (_, k, v) => (kept.set(k as string, String(v)), true),
+    ownKeys: () => [...kept.keys()].sort(),
+    getOwnPropertyDescriptor: (_, k) => (kept.has(k as string) ? { value: kept.get(k as string), enumerable: true, configurable: true } : undefined),
+  });
+}
+
+/** The window as it is after a reload: new modules, the same storage. */
+async function reload() {
+  vi.resetModules();
+  const { styr } = await import("./styr.svelte");
+  return { styr };
+}
+
+/** Runs `look` again whenever the window would draw again. Tests get the server's `svelte`, where nothing is followed, so
+ * this takes the same runtime as `$state` in the compiled `styr`. The name is a variable because it has no types. */
+async function watch(look: () => void): Promise<() => void> {
+  const runtime = "svelte/internal/client";
+  const { effect_root, render_effect } = await import(/* @vite-ignore */ runtime);
+  return effect_root(() => render_effect(look));
+}
+
+/** A server that takes in a message once per id, as the real one does. The first `lost` answers never arrive. */
+function server(lost: number) {
+  const items: Record<string, { uuid: string; text: string }[]> = {};
+  const posts: { thread: string; uuid: string }[] = [];
+  const fetch = vi.fn(async (url: string, init: { method: string; body?: string }) => {
+    const thread = url.split("/api/threads/")[1].split("/")[0];
+    const has = (items[thread] ??= []);
+    if (init.method === "POST") {
+      const { uuid, text } = JSON.parse(init.body!);
+      posts.push({ thread, uuid });
+      if (!has.some((i) => i.uuid === uuid)) has.push({ uuid, text });
+      if (lost-- > 0) throw new TypeError("connection lost");
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => ({ rev: 1, items: has.map((i, id) => ({ id, ts: 0, kind: "user", images: [], status: "read", ...i })) }) };
+  });
+  vi.stubGlobal("fetch", fetch);
+  return { items, posts };
+}
+
+beforeEach(() => vi.stubGlobal("localStorage", storage()));
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+test("the window is told when a message is sent, fails and is gone", async () => {
+  server(1);
+  const { styr } = await reload();
+  const seen: string[] = [];
+  const stop = await watch(() => void seen.push((styr.outbox.a ?? []).map((o) => `${o.text}:${o.error ? "failed" : "sending"}`).join()));
+  styr.send("a", "hej", []);
+  await vi.waitFor(() => expect(seen.at(-1)).toBe("hej:failed"));
+  await styr.deliver("a", styr.outbox.a[0].uuid);
+  await vi.waitFor(() => expect(seen.at(-1)).toBe(""));
+  expect(seen.slice(0, 3)).toEqual(["", "hej:sending", "hej:failed"]);
+  stop();
+});
+
+test("unconfirmed messages come back in the order they were written", () => {
+  vi.spyOn(Date, "now").mockReturnValue(1000);
+  for (const uuid of ["c", "a", "b"]) remember("t", said(uuid));
+  expect(restore().t.map((o) => o.uuid)).toEqual(["c", "a", "b"]);
+});
+
+test("what is written after a reload comes last, also when the clock has gone back", async () => {
+  const now = vi.spyOn(Date, "now").mockReturnValue(2000);
+  remember("t", said("b"));
+  vi.resetModules();
+  const next = await import("./outbox");
+  next.restore();
+  now.mockReturnValue(1000);
+  next.remember("t", said("a"));
+  expect(next.restore().t.map((o) => o.uuid)).toEqual(["b", "a"]);
+});
+
+test("a message saved by an earlier version is still restored, before newer ones", () => {
+  remember("t", said("a"));
+  localStorage.setItem("outgoing:z", JSON.stringify({ thread: "t", message: said("z", "gammalt") }));
+  expect(restore().t.map((o) => o.text)).toEqual(["gammalt", "a"]);
+});
+
+test("a lost confirmation, a reload and a retry give one message with the same id", async () => {
+  const { items, posts } = server(1);
+  const before = (await reload()).styr;
+  before.send("a", "en gång", []);
+  await vi.waitFor(() => expect(before.outbox.a[0].error).toBeTruthy());
+  const { uuid } = before.outbox.a[0];
+
+  const { styr } = await reload();
+  expect(styr.outbox.a).toEqual([{ ...said(uuid, "en gång"), error: CHECK_FIRST }]);
+  expect(posts).toHaveLength(1);
+  await styr.deliver("a", uuid);
+  expect(posts).toEqual([{ thread: "a", uuid }, { thread: "a", uuid }]);
+  expect(items.a).toEqual([{ uuid, text: "en gång" }]);
+  expect(styr.outbox.a).toEqual([]);
+  expect((await reload()).styr.outbox).toEqual({});
+});
+
+test("opening the thread after a reload clears what the server already has, without sending", async () => {
+  const { posts } = server(1);
+  const before = (await reload()).styr;
+  before.send("a", "framme", []);
+  await vi.waitFor(() => expect(before.outbox.a[0].error).toBeTruthy());
+
+  const { styr } = await reload();
+  styr.threads = { a: { id: "a", title: "a", state: "idle", archived: false, unread: false, updated: 1 } as any };
+  styr.open("a");
+  await vi.waitFor(() => expect(styr.outbox.a).toEqual([]));
+  expect(posts).toHaveLength(1);
+  expect(restore()).toEqual({});
+});
+
+test("a retry that fails again is still there after the next reload", async () => {
+  server(2);
+  remember("a", said("1"));
+  const { styr } = await reload();
+  await styr.deliver("a", "1");
+  expect(styr.outbox.a[0].error).toBeTruthy();
+  expect((await reload()).styr.outbox.a.map((o) => o.uuid)).toEqual(["1"]);
+});
+
+test("the same words in two threads stay apart through reload and retry", async () => {
+  const { posts } = server(0);
+  remember("a", said("1", "lika"));
+  remember("b", said("2", "lika"));
+  const { styr } = await reload();
+  await styr.deliver("b", "1");
+  expect(posts).toEqual([]);
+  await styr.deliver("a", "1");
+  expect(posts).toEqual([{ thread: "a", uuid: "1" }]);
+  expect(styr.outbox.b.map((o) => o.uuid)).toEqual(["2"]);
+  expect(Object.keys(restore())).toEqual(["b"]);
+});
+
+test("pictures come back whole, and forgetting takes only one message", () => {
+  const images = [{ media: "image/png", data: "AAEC" }];
+  remember("a", { ...said("1"), images });
+  remember("a", said("2"));
+  expect(restore().a[0].images).toEqual(images);
+  forgetSaved("1");
+  expect(restore().a.map((o) => o.uuid)).toEqual(["2"]);
+});
+
+test("a full storage says no, and keeps what was saved before", () => {
+  remember("a", said("1"));
+  const kept = localStorage;
+  const setItem = () => {
+    throw new DOMException("full", "QuotaExceededError");
+  };
+  vi.stubGlobal("localStorage", { setItem });
+  expect(remember("a", said("2"))).toBe(false);
+  vi.stubGlobal("localStorage", kept);
+  expect(restore().a.map((o) => o.uuid)).toEqual(["1"]);
+});
+
+test("damaged records and other keys are passed over", () => {
+  remember("a", said("1"));
+  localStorage.setItem("draft:a", "utkast");
+  localStorage.setItem("outgoing:x", "{");
+  localStorage.setItem("outgoing:y", "null");
+  localStorage.setItem("outgoing:z", JSON.stringify({ thread: "b", message: said("another") }));
+  expect(Object.keys(restore())).toEqual(["a"]);
+  expect(restore().a.map((o) => o.uuid)).toEqual(["1"]);
+});
