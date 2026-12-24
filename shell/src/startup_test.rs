@@ -2,7 +2,6 @@
 use super::{home, quit, running, server};
 use std::net::TcpListener;
 use std::process::Command;
-use std::sync::Barrier;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[test]
@@ -12,6 +11,13 @@ fn simultaneous_starts() {
     if exe.file_name().is_some_and(|name| name == "startup-probe.exe") {
         assert!(std::env::var_os("STYR_HOME").is_some());
         assert_eq!(exe.parent(), Some(home().as_path()));
+        if let Ok(index) = std::env::var("STYR_TEST_CALLER") {
+            std::fs::write(home().join(format!("ready-{index}")), []).expect("ready");
+            wait_for(|| home().join("go").exists());
+            let expected: u16 = std::env::var("STYR_PORT").expect("test port").parse().expect("port number");
+            assert!(server().is_ok_and(|s| s["port"] == expected && s["token"].as_str().is_some_and(|t| t.len() >= 64)));
+            return;
+        }
         check_startup();
         std::fs::write(home().join("passed"), []).expect("record completed probe");
         return;
@@ -32,6 +38,7 @@ fn simultaneous_starts() {
         .env("STYR_PORT", port.to_string())
         .env("STYR_CLAUDE", dir.join("unused.exe"))
         .env_remove("STYR_DEV_ORIGIN")
+        .env_remove("STYR_TEST_CALLER")
         .current_dir(&dir)
         .status();
     let passed = dir.join("passed").is_file();
@@ -44,6 +51,14 @@ fn simultaneous_starts() {
     assert!(result.expect("start probe").success() && passed);
 }
 
+fn wait_for(ready: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !ready() {
+        assert!(began.elapsed() < Duration::from_secs(15), "timed out waiting for startup");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn check_startup() {
     let port: u16 = std::env::var("STYR_PORT").expect("test port").parse().expect("port number");
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("occupy test port");
@@ -51,16 +66,19 @@ fn check_startup() {
     drop(listener);
     assert!(failed, "a real port collision should explain the failure");
 
-    let gate = Barrier::new(2);
-    let launch = || {
-        gate.wait();
-        server().is_ok_and(|s| s["port"] == port && s["token"].as_str().is_some_and(|t| t.len() >= 64))
+    let caller = |index: &str| {
+        Command::new(std::env::current_exe().expect("probe"))
+            .args(["--ignored", "--exact", "startup_test::simultaneous_starts", "--nocapture"])
+            .env("STYR_TEST_CALLER", index)
+            .spawn()
+            .expect("start window caller")
     };
-    let (a, b) = std::thread::scope(|scope| {
-        let first = scope.spawn(launch);
-        let second = launch();
-        (first.join().expect("first caller"), second)
-    });
+    let mut first = caller("1");
+    let mut second = caller("2");
+    wait_for(|| home().join("ready-1").exists() && home().join("ready-2").exists());
+    std::fs::write(home().join("go"), []).expect("release both callers");
+    let a = first.wait().expect("first caller").success();
+    let b = second.wait().expect("second caller").success();
 
     // The broken version can report two failures while its winning server is still starting.
     let began = Instant::now();

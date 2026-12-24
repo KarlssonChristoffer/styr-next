@@ -105,45 +105,69 @@ fn start() -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| format!("Styr could not start the server ({}). {e}", program.display()))
 }
 
-// Serialize cold starts across windows. Only the launcher holding this handle may
-// clear or interpret error.txt. The server's lifetime lock stays independent.
-fn server_port(dir: &Path) -> Result<u16, String> {
-    if let Some(port) = running(dir) {
-        return Ok(port);
-    }
-    std::fs::create_dir_all(dir).map_err(|e| format!("Styr could not create its data folder. {e}"))?;
-    let guard = std::fs::File::options()
+// None means another process holds the lock. A file error must not look like contention.
+fn try_guard(path: &Path) -> Result<Option<std::fs::File>, String> {
+    let file = std::fs::File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("startup.lock"))
-        .map_err(|e| format!("Styr could not open its startup lock. {e}"))?;
-    let began = Instant::now();
-    let timeout = Duration::from_secs(15);
+        .open(path)
+        .map_err(|e| format!("Styr could not open {}. {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("Styr could not lock {}. {e}", path.display())),
+    }
+}
+
+// Only the launcher holding startup.lock may clear or interpret error.txt.
+// Keep the handle until the server answers or this attempt fails.
+fn server_port(dir: &Path) -> Result<u16, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Styr could not create its data folder. {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
     let poll = Duration::from_millis(50);
-    loop {
-        match guard.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < timeout => std::thread::sleep(poll),
-            Err(std::fs::TryLockError::WouldBlock) => return Err("Another Styr window is still starting the server.".into()),
-            Err(std::fs::TryLockError::Error(e)) => return Err(format!("Styr could not lock its startup file. {e}")),
+    let timeout = "The Styr server is not responding.";
+    let _guard = loop {
+        if let Some(guard) = try_guard(&dir.join("startup.lock"))? {
+            break guard;
         }
+        if Instant::now() >= deadline {
+            return Err("Another Styr window is still starting the server.".into());
+        }
+        std::thread::sleep(poll);
+    };
+
+    // A previous launcher may have exited while its server was opening the database.
+    // Probe the lifetime lock briefly and release it before spawning styrd.
+    while try_guard(&dir.join("lock"))?.is_none() {
+        if let Some(port) = running(dir) {
+            return Ok(port);
+        }
+        if Instant::now() >= deadline {
+            return Err(timeout.into());
+        }
+        std::thread::sleep(poll);
     }
-    if let Some(port) = running(dir) {
-        return Ok(port);
+    if Instant::now() >= deadline {
+        return Err(timeout.into());
     }
-    std::fs::remove_file(dir.join("error.txt")).ok();
+    let note = dir.join("error.txt");
+    if let Err(e) = std::fs::remove_file(&note)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("Styr could not clear the previous startup error. {e}"));
+    }
     start()?;
-    while began.elapsed() < timeout {
+    while Instant::now() < deadline {
         std::thread::sleep(poll);
         if let Some(port) = running(dir) {
             return Ok(port);
         }
-        if let Ok(why) = std::fs::read_to_string(dir.join("error.txt")) {
+        if let Ok(why) = std::fs::read_to_string(&note) {
             return Err(format!("The Styr server did not start. {why}"));
         }
     }
-    Err("The Styr server is not responding.".into())
+    Err(timeout.into())
 }
 
 /// Where the server is and the key to it. Starts it first when it is not running.
