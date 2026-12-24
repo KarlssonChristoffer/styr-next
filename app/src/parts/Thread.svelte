@@ -100,7 +100,7 @@
 <div class="foot">
   {#if working || ask}<Now {thread} />{/if}
   <Composer name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
-    {#snippet top()}{#if ask}{#key ask.id}<Ask {ask} thread={thread.id} more={asks.length - 1} type={(t) => composer.type(t)} onanswer={() => composer?.focus()} bind:this={card} />{/key}{/if}{/snippet}
+    {#snippet top()}{#if ask}{#key ask.id}<Ask {ask} thread={thread.id} cwd={thread.cwd} more={asks.length - 1} type={(t) => composer.type(t)} onanswer={() => composer?.focus()} bind:this={card} />{/key}{/if}{/snippet}
     {#snippet choices()}
       <Choices model={thread.model} mode={thread.mode} modelNow={thread.model_now} modeNow={thread.mode_now} onmodel={(model) => styr.change(thread.id, { model })} onmode={(mode) => styr.change(thread.id, { mode })} />
     {/snippet}

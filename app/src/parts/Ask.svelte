@@ -11,13 +11,14 @@
   import { drafts } from "../lib/drafts.svelte";
   import { styr } from "../lib/styr.svelte";
   import type { AskItem } from "../lib/types";
-  import { base, rule } from "../lib/words";
+  import { base, project, rule } from "../lib/words";
   import Icon from "./Icon.svelte";
   import Reply from "./Reply.svelte";
 
-  let { ask, thread, more, type, onanswer }: {
+  let { ask, thread, cwd, more, type, onanswer }: {
     ask: AskItem;
     thread: string;
+    cwd: string;
     more: number;
     /** Puts text in the message box, for digits that turned out to be the start of a sentence. */
     type: (text: string) => void;
@@ -165,6 +166,7 @@
   {:else}
     <header>
       <h2>{title}</h2>
+      <span class="place" title={cwd}>{project(cwd)}</span>
       {#if more}<span>{more} till väntar</span>{/if}
     </header>
     <div class="what">
@@ -197,6 +199,8 @@
   header { display: flex; align-items: flex-start; gap: 12px; padding: 16px 16px 12px; }
   h2 { flex: 1; color: var(--amber); font-size: 16px; line-height: 20px; font-weight: 500; }
   header span { color: var(--muted); font-size: 12px; }
+  .place { max-width: 46%; overflow-wrap: anywhere; color: var(--text-2); }
+  footer .quiet { border: 1px solid var(--line-strong); color: var(--text); }
   .options { display: grid; gap: 4px; padding: 0 8px 12px; }
   .options button { display: flex; gap: 12px; padding: 8px; border-radius: var(--r-m); }
   .options button:hover:not(:disabled), .options button[aria-pressed="true"] { background: var(--hover); }

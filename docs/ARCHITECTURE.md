@@ -11,7 +11,7 @@ A send is accepted after one SQLite transaction for its UUID, pictures and item.
 ## Reading the window
 <!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs -->
 
-Thread rows put project and time above the title, leaving the next line for the activity or question. The selected row has a leading stripe. Pending approvals use amber and retain their question text. Short conversations start below the header. Long conversations keep the existing scroll and follow rules. The composer stays at the bottom with decisions above the input and settings below it.
+Thread rows put project and time above the title, leaving the next line for the activity or question. The selected row has a leading stripe. Pending approvals show the thread project beside the request. The folder trust prompt shows its path once and explains why sending is disabled. On short windows section headings scroll with the list. Short conversations start below the header. Long conversations keep the existing scroll and follow rules. The composer stays at the bottom with decisions above the input and settings below it.
 
 ## Evidence
 

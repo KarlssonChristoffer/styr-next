@@ -138,7 +138,8 @@
   .search kbd { font-size: 11px; }
   .thread.waiting { background: rgb(243 188 112 / 6%); }
   .thread.waiting.here { background: var(--amber-bg); box-shadow: inset 3px 0 var(--amber); }
-  .new:hover, .thread:hover { background: var(--hover); }
+  .new:hover { background: var(--hover); }
+  .thread:hover { background: rgb(255 255 255 / 4%); }
   .new.here, .thread.here, .thread.at { background: var(--accent-bg); box-shadow: inset 3px 0 var(--accent); }
   .search { border: 1px solid var(--line); border-radius: var(--r-m); background: var(--surface); display: flex; align-items: center; gap: 12px; height: 36px; padding: 0 12px; color: var(--muted); }
   .search input { flex: 1; min-width: 0; background: none; border: 0; color: var(--text); }
@@ -147,6 +148,7 @@
   .head { display: flex; align-items: center; gap: 6px; padding: 21px 10px 9px; font-size: 13px; line-height: 16px; font-weight: 500; color: var(--muted); }
   /* A heading stays in sight, at the edge its threads are beyond. */
   h2.head { position: sticky; top: 0; bottom: 0; z-index: 1; background: var(--side); }
+  @media (max-height: 640px) { h2.head { position: static; } }
   .head.you { color: var(--amber); }
   .head i { font: 11px/18px var(--mono); background: var(--surface); padding: 0 6px; border-radius: 6px; }
   .head kbd { margin-left: auto; font-size: 11px; font-weight: 400; color: var(--muted); }

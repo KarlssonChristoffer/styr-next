@@ -114,7 +114,10 @@
         {/if}
       {/snippet}
     </Composer>
-    {#if folder && !editing}<p title={folder}>{folder}</p>{/if}
+    {#if folder && !editing}
+      {#if trusted === false}<p>Du behöver godkänna mappen innan du kan skicka.</p>
+      {:else}<p title={folder}>{folder}</p>{/if}
+    {/if}
     {#if !editing && recent.length}
       <div class="recent">
         {#each recent as f (f)}<button onclick={() => choose(f)} title={f}><Icon name="folder" size={14} />{base(f)}</button>{/each}
