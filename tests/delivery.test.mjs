@@ -29,6 +29,7 @@ const elsewhere = {
   "tests/sqlite-upgrade.test.sh": "opt-in: builds older versions from the full history",
   "tests/walkthrough.test.cjs": "opt-in: a browser, a built window and a private server",
   "tests/withdraw-recovery.test.cjs": "opt-in: browsers and a private server",
+  "tools/gui/pictures.test.mjs": "opt-in: a browser and private servers",
   "tools/gui/reload.test.mjs": "opt-in: a browser and a private server",
   "tools/preview/decisions.test.cjs": "opt-in: browsers and a prepared preview",
   "tools/preview/reset.test.cjs": "opt-in: browsers and a prepared preview",

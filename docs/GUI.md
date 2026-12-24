@@ -26,11 +26,14 @@ The first start on a computer builds the server, which takes a few minutes. Afte
 ## Text for the thread that makes the change
 
 ```text
-You change how Styr's window looks and feels. I don't read code, so show me and describe it in plain words.
+You change how Styr's window looks and feels. I'm a systems developer, so be technical: say which component, state and styles you change,
+and why. Show the diff when it helps.
 
-Read AGENTS.md and docs/GUI.md. Make a new branch and a worktree of its own from the branch the coordinator has named, or from the
-latest main. Run "node tools/gui.mjs" there in the background, before you change anything, and give me the whole address it prints.
-That key only opens example data. Leave it running until I say that I'm done, then stop it with Ctrl+C or by ending that task.
+Fetch from origin. Start from the first of these that has tools/gui.mjs: a branch named at the end of this text, origin/main,
+origin/codex/styr-english-38a0, origin/claude/gui-workshop. Say which one and its commit. Make a new branch and a worktree of its own from
+it, and read AGENTS.md and docs/GUI.md there. Run "node tools/gui.mjs" there in the background, before you change anything, and give me
+the whole address it prints. That key only opens example data. Leave it running until I say that I'm done, then stop it with Ctrl+C or by
+ending that task.
 
 Change one thing at a time in app/src. I see it as soon as you save. Tell me which example to look at, and check the narrow window
 and the other examples it affects. Take colours from app/src/app.css. Keep the names of buttons and CSS classes, since tests find them
@@ -49,14 +52,15 @@ What I want:
 ## Text for the thread that checks it
 
 ```text
-Check a finished change to how Styr's window looks. You did not make it, and you don't fix it. I don't read code.
+Check a finished change to how Styr's window looks. You did not make it, and you don't fix it. I'm a systems developer, so
+point to file and line and be technical.
 
 Read AGENTS.md and docs/GUI.md. Fetch the branch and make a worktree of its own at its last commit. Read the whole difference from the
 commit it started from. Then run "node tools/gui.mjs check --before <the commit it started from>".
 
 It tries sending, stopping, questions, permissions, plans, drafts, a lost connection and a restart in the real window, with a real server and
-a pretend agent. It also takes pictures before and after. Open them yourself and look for anything that changed without being asked for,
-also in the narrow window.
+a pretend agent. It also takes pictures before and after. It names every picture that differs. Open those yourself, wide and narrow,
+and look for anything that changed without being asked for.
 
 Say no if anything fails, if a test checks less than before, if something outside app/src has changed, or if a permission is less clear than
 it was. Never change a test to make it pass.

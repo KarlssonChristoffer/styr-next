@@ -39,8 +39,18 @@ function quiet(command, options) {
   });
 }
 
-/** One picture of every example in every size, from the same page as Christoffer looks at. */
-async function photograph({ browser, app, home, programs, wanted, folder, looks }) {
+/** Runs in the window. Seconds that count and the folder of the examples differ each time, and would hide what a change did. */
+function still([home, seconds]) {
+  const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) {
+    const text = texts.currentNode, same = text.data.replaceAll(home, "/examples").replace(new RegExp(seconds, "g"), "0");
+    if (same !== text.data) text.data = same;
+  }
+}
+const SECONDS = String.raw`\b\d+(?= s\b)`;
+
+/** One picture of every example in every size, from the same page as Christoffer looks at. `only` names some of the examples. */
+export async function photograph({ browser, app, home, programs, wanted, folder, looks, only }) {
   mkdirSync(folder, { recursive: true });
   mkdirSync(home, { recursive: true });
   const key = "c".repeat(64);
@@ -63,12 +73,13 @@ async function photograph({ browser, app, home, programs, wanted, folder, looks 
         await page.getByRole("button", { name: look === "light" ? "Light" : "Dark" }).click();
         const frame = page.locator("#window");
         await frame.evaluate((el, [width, height]) => { document.body.style.display = "block"; Object.assign(el.style, { width: width + "px", height: height + "px" }); }, [width, height]);
-        for (const { id } of examples.list) {
+        for (const { id } of examples.list.filter(({ id }) => !only || only.includes(id))) {
           await page.evaluate(() => delete document.body.dataset.shown);
           await page.locator("#scene").evaluate((el, id) => { el.value = id; el.dispatchEvent(new Event("change")); }, id);
           await page.waitForFunction(id => document.body.dataset.shown === id, id, { timeout: 30_000 });
           // Pictures and fonts arrive after the text, and a lost line is told about after a moment.
           await page.waitForTimeout(id === "offline" ? 1900 : 250);
+          await (await (await frame.elementHandle()).contentFrame()).evaluate(still, [home, SECONDS]);
           await frame.screenshot({ path: path.join(folder, `${id}-${size}-${look}.png`), animations: "disabled" });
         }
       }
@@ -81,13 +92,16 @@ async function photograph({ browser, app, home, programs, wanted, folder, looks 
   }
 }
 
-/** How much of two pictures differs, in per cent. Clocks and seconds always differ a little. */
-async function differences(browser, folder, names) {
+/** More differing pixels than this is a change. What differs by itself is made still first, so one small sign is enough. */
+const FEW = 8;
+
+/** How many pixels differ between the pictures in `before` and `after`, for those where it is a change. */
+export async function differences(browser, folder, names) {
   const page = await browser.newPage();
   const data = (when, name) => `data:image/png;base64,${readFileSync(path.join(folder, when, name)).toString("base64")}`;
   const found = {};
   for (const name of names) {
-    found[name] = await page.evaluate(async sources => {
+    const count = await page.evaluate(async sources => {
       const [a, b] = await Promise.all(sources.map(async source => {
         const image = await createImageBitmap(await (await fetch(source)).blob());
         const canvas = new OffscreenCanvas(image.width, image.height).getContext("2d");
@@ -96,8 +110,10 @@ async function differences(browser, folder, names) {
       }));
       let changed = 0;
       for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 24) changed++;
-      return changed / (a.length / 4) * 100;
+      // Another size is a change of the whole picture.
+      return a.length === b.length ? changed : Math.max(a.length, b.length) / 4;
     }, [data("before", name), data("after", name)]);
+    if (count > FEW) found[name] = count;
   }
   await page.close();
   return found;
@@ -106,9 +122,9 @@ async function differences(browser, folder, names) {
 function comparison(list, looks, differ, about) {
   const text = words => words.replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
   const shots = looks.flatMap(look => SIZES.flatMap(([size, width]) => list.map(scene => ({ ...scene, size, width, look, file: `${scene.id}-${size}-${look}.png` }))));
-  // The clearest changes first. Below this it is mostly clocks.
-  shots.sort((a, b) => (differ[b.file] >= 0.15) - (differ[a.file] >= 0.15));
-  const row = s => `<section class="${differ[s.file] >= 0.15 ? "changed" : "same"} ${s.size}"><h2>${text(s.name)} <small>${s.size}${looks.length > 1 ? `, ${s.look}` : ""} · ${differ[s.file] >= 0.15 ? "changed" : "about the same"}</small></h2>
+  // The clearest changes first.
+  shots.sort((a, b) => (differ[b.file] ?? 0) - (differ[a.file] ?? 0));
+  const row = s => `<section class="${differ[s.file] ? "changed" : "same"} ${s.size}"><h2>${text(s.name)} <small>${s.size}${looks.length > 1 ? `, ${s.look}` : ""} · ${differ[s.file] ? `changed, ${differ[s.file]} pixels` : "the same"}</small></h2>
 <div><figure><figcaption>Before</figcaption><img loading="lazy" src="before/${s.file}" alt="Before"></figure><figure><figcaption>After</figcaption><img loading="lazy" src="after/${s.file}" alt="After"></figure></div></section>`;
   return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Before and after</title>
 <style>:root{color-scheme:dark;font:15px/1.5 system-ui,sans-serif;background:#0d1726;color:#dbe5f3}body{margin:0 auto;max-width:1900px;padding:20px}h2{font-size:17px;margin:32px 0 8px}small{font-weight:400;color:#8ea3c0}
@@ -175,7 +191,7 @@ export default async function check(args) {
       const list = pictures[1].value;
       const names = looks.flatMap(look => SIZES.flatMap(([size]) => list.map(({ id }) => `${id}-${size}-${look}.png`)));
       const differ = await differences(browser, out, names);
-      const different = names.filter(n => differ[n] >= 0.15);
+      const different = names.filter(n => differ[n]);
       const page = path.join(out, "index.html");
       writeFileSync(page, comparison(list, looks, differ, `Before is ${before.slice(0, 10)}. After is ${git("branch", "--show-current") || git("rev-parse", "--short", "HEAD")} as it is now. The same examples from a real server with the pretend agent.`));
       console.log(`\nok      ${names.length} pairs of pictures, ${different.length} changed. Open ${page}`);
