@@ -24,6 +24,7 @@ jobs:
         with: { node-version: 24, cache: npm, cache-dependency-path: app/package-lock.json }
       - run: npm ci --prefix app
       - run: node --test tests/package.test.mjs tests/delivery.test.mjs
+      - run: python3 tools/preview/switch.test.py
       - run: npm run check --prefix app
       - run: npm test --prefix app
       - run: npm run build --prefix app
