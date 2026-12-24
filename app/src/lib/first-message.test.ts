@@ -32,7 +32,10 @@ beforeEach(() => {
   vi.stubGlobal("window", { setTimeout: () => 0 });
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
     if (url.includes("/withdraw?")) return Response.json({ withdrawn });
-    if (init.method !== "POST") return Response.json({ rev: 1, items: [] });
+    if (init.method !== "POST") {
+      const first = [...threads.values()].find((_, i) => url.endsWith("/thread-" + i));
+      return Response.json({ rev: 1, items: first ? [{ ...first, kind: "user", id: 1, status: "read" }] : [] });
+    }
     const post = JSON.parse(String(init.body));
     posts.push(post);
     if (answer === "refused") return Response.json({ error: "refused" }, { status: 400 });
@@ -229,6 +232,81 @@ test("a first message that was taken back is not mistaken for sent", async () =>
   const after = await boot();
   expect(await after.submit()).toBe(true);
   expect(ids()[2]).not.toBe(ids()[0]);
+});
+
+test("an empty success response keeps the original text, picture and retry ID", async () => {
+  const w = await boot();
+  vi.mocked(fetch).mockResolvedValueOnce(new Response(""));
+  expect(await w.submit()).toBe(false);
+  expect(w.styr.toast?.text).toContain("could not confirm");
+  expect(w.styr.current).toBeNull();
+  const next = await boot();
+  expect(next.drafts.new).toBe(request.text);
+  expect(next.pictures.new).toEqual([gif]);
+  expect(JSON.parse(record()!).attempt.uuid).toBeTruthy();
+});
+
+test("an older server returning an empty thread on retry cannot confirm delivery", async () => {
+  const w = await boot();
+  answer = "lost";
+  await w.submit();
+  answer = "ok";
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ id: "empty" }));
+  expect(await w.submit()).toBe(false);
+  expect(w.styr.toast?.text).toContain("could not confirm");
+  expect(w.styr.current).toBeNull();
+  expect(w.drafts.new).toBe(request.text);
+  expect(w.pictures.new).toEqual([gif]);
+  expect(JSON.parse(record()!).attempt.uuid).toBe(posts[0].uuid);
+});
+
+test.each([false, true])("a retry preserves another window's draft after restart (new edits: %s)", async edits => {
+  answer = "lost";
+  await (await boot()).submit();
+  const other = await boot();
+  await other.keep("thread-0", "existing", [png]);
+  const w = await boot();
+  answer = "ok";
+  const sent = w.submit();
+  if (edits) await w.keep("new", "next", [gif]);
+  expect(await sent).toBe(true);
+  const reopened = await boot();
+  expect(reopened.drafts["thread-0"]).toBe("existing");
+  expect(reopened.pictures["thread-0"]).toEqual([png]);
+  expect(reopened.drafts.new).toBe(edits ? "next" : undefined);
+  if (edits) expect(reopened.pictures.new).toEqual([gif]);
+  expect(posts).toHaveLength(2);
+  expect(threads.size).toBe(1);
+});
+
+test("a full destination leaves the next draft separate from the confirmed message", async () => {
+  const w = await boot();
+  const set = localStorage.setItem;
+  localStorage.setItem = (key, value) => {
+    if (key.endsWith(":thread-0")) throw new Error("full");
+    set(key, value);
+  };
+  const sent = w.submit();
+  await w.keep("new", "next", [png]);
+  expect(await sent).toBe(true);
+  const reopened = await boot();
+  expect(reopened.drafts.new).toBe("next");
+  expect(reopened.pictures.new).toEqual([png]);
+  expect(JSON.parse(record()!).attempt).toBeUndefined();
+  expect(posts).toHaveLength(1);
+});
+
+test("a pending withdrawal is preserved when a draft moves into its thread", async () => {
+  const w = await boot();
+  await w.prepareWithdrawal("thread-0", { text: "pending", images: [gif], uuid: "pending" });
+  await w.transferNewDraft("thread-0");
+  await w.keep("new", "next", [png]);
+  await w.transferNewDraft("thread-0");
+  const next = await boot();
+  expect(next.hasWithdrawals("thread-0", "pending")).toBe(true);
+  await next.settleWithdrawal("thread-0", "pending", true);
+  expect(next.drafts["thread-0"]).toBe("pending\nnext");
+  expect(next.pictures["thread-0"]).toEqual([gif, png]);
 });
 
 test("the message is stored once, and what was edited away is not kept", async () => {

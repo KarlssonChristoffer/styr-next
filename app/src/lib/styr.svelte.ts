@@ -394,7 +394,10 @@ class Styr {
         this.say("Could not save your message. Check other windows and available space.");
         return false;
       }
-      const { id } = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, copy, uuid: first.uuid });
+      const receipt = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, copy, uuid: first.uuid });
+      const id = receipt?.id;
+      const uncertain = "Styr could not confirm delivery. Check the thread list before sending again.";
+      if (typeof id !== "string" || !id.trim()) throw new Error(uncertain);
       // The thread can be there without the message, when the user has taken it back in the meantime.
       if (first.known && await this.#withdrawn(id, first.uuid)) {
         endCreation(true);
@@ -403,16 +406,26 @@ class Styr {
       }
       const generation = this.#generation;
       await this.#read(id);
-      const had = !!this.talks[id];
+      const talk = this.talks[id];
+      // Older servers can return a new, empty thread for a repeated UUID.
+      if (first.known && !talk?.items.some(item => item.kind === "user" && item.uuid === first.uuid)) {
+        throw new Error(uncertain);
+      }
       this.held = id;
-      // What was written while the thread was being made belongs in it.
       endCreation(true);
-      if (!await transferNewDraft(id)) this.say("Could not move the draft. Check other windows and available space.");
+      const transfer = await transferNewDraft(id);
+      if (transfer === "separate") this.say("Your next draft is under New thread. The existing draft was kept.");
+      if (transfer === "unsaved") this.say("Message sent. Check New thread and keep this window open. The draft could not be saved.");
       this.fresh = null;
       this.current = id;
       // A reconnect may have left that read behind or dropped its history. A read that failed is not repeated.
-      if (!this.talks[id] && (had || generation !== this.#generation)) void this.#read(id);
-      localStorage.open = id;
+      if (!this.talks[id] && (talk || generation !== this.#generation)) void this.#read(id);
+      try {
+        localStorage.open = id;
+      } catch {
+        // A full store cannot turn a confirmed message back into an unsent draft.
+        if (transfer === "done") this.say("Message sent. Styr could not remember the open thread.");
+      }
       this.folders = [cwd, ...this.folders.filter((f) => f !== cwd)];
       return true;
     } catch (e) {

@@ -294,13 +294,20 @@ export function endCreation(settled = false) {
 // Read the latest text and pictures inside the destination lock. A keystroke can arrive
 // between the server's acknowledgement and this lock being granted.
 export async function transferNewDraft(id: string) {
-  const saved = await write(id, waiting => {
+  const moved = await write(id, waiting => {
     const draft = current("new");
+    if (!draft.text && !draft.images.length) return true;
+    // A retry can reopen an existing thread. Never combine unrelated unsent messages.
+    const destination = current(id);
+    if (destination.text || destination.images.length || incomplete[id] !== undefined) return false;
     save(id, draft, waiting);
     update(id, draft);
     return true;
   });
-  return saved && await keep("new", "");
+  // Even when the destination is full or changed, retire the confirmed first message.
+  const next = current("new");
+  if (moved || (!next.text && !next.images.length)) return await keep("new", "") ? "done" : "unsaved";
+  return await keep("new", next.text, next.images) ? "separate" : "unsaved";
 }
 
 export function prepareWithdrawal(id: string, entry: Withdrawal) {
