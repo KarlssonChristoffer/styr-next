@@ -213,7 +213,14 @@ async fn send_now_receipt_follows_a_first_message_through_two_restarts() {
         styr.server.abort();
         styr.threads.shut_down().await;
         styr = Styr::start(&dir).await;
-        assert_eq!(styr.post(&format!("{path}/again"), json!({"uuid": current})).await.0, 200);
+        let before = styr.items(t).await;
+        assert_eq!(of(&before, "user")[0]["status"], "uncertain");
+        let receipt = format!("{path}/withdraw?uuid={current}");
+        let saved = styr.get(&receipt).await;
+        assert_eq!(styr.post(&format!("{path}/again"), json!({"uuid": current})).await.0, 400);
+        assert_eq!(styr.items(t).await, before);
+        assert_eq!(styr.get(&receipt).await, saved);
+        assert_eq!(styr.post(&format!("{path}/again"), json!({"uuid": current, "confirm_uncertain":true})).await.0, 200);
         let items = styr.items(t).await;
         let users = of(&items, "user");
         assert_eq!(users.len(), 1);

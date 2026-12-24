@@ -1057,7 +1057,7 @@ async function largeFollowups(browser, server, cwd) {
   } finally { await context.close(); }
 }
 
-// A failed original is sent manually under a new ID while another window is closed.
+// A queued original loses its read confirmation at restart. Only a confirmed retry may replace it.
 async function replacementReceipt(browser, home, cwd) {
   const uuid = crypto.randomUUID();
   const text = "egen tur";
@@ -1075,7 +1075,9 @@ async function replacementReceipt(browser, home, cwd) {
   fs.rmSync(path.join(home, "port"), { force: true });
   const thread = "threads/" + id;
   await withServer(home, async ({ api }) => {
-    await api(thread + "/again", { uuid });
+    const original = (await api(thread)).items.find(i => i.uuid === uuid);
+    assert.equal(original.status, "uncertain");
+    await api(thread + "/again", { uuid, confirm_uncertain: true });
   });
   fs.rmSync(path.join(home, "port"), { force: true });
   await withServer(home, async server => {
