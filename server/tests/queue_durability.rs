@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
-/// Where in the move SQLite says no.
+/// Where SQLite says no.
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     /// Before the old row is taken away.
@@ -20,8 +20,11 @@ enum Fault {
     Insert,
     /// When both are done, and only the commit is left.
     Commit,
+    /// Not in a move: when a message is marked as read.
+    Status,
 }
 
+/// Those in a move.
 const FAULTS: [Fault; 3] = [Fault::Delete, Fault::Insert, Fault::Commit];
 
 impl Fault {
@@ -34,6 +37,10 @@ impl Fault {
             }
             Self::Insert => {
                 "CREATE TRIGGER queue_fault BEFORE INSERT ON items WHEN NEW.data ->> 'kind' = 'user'
+                 BEGIN SELECT RAISE(ABORT, 'queue_fault'); END;"
+            }
+            Self::Status => {
+                "CREATE TRIGGER queue_fault BEFORE UPDATE ON items WHEN NEW.data ->> 'kind' = 'user'
                  BEGIN SELECT RAISE(ABORT, 'queue_fault'); END;"
             }
             // A deferred foreign key is only looked at by COMMIT.
@@ -568,4 +575,59 @@ async fn given_back_by_a_stop_is_kept_and_can_be_sent_again() -> Result<()> {
         Ok(())
     })
     .await
+}
+
+/// The agent reads the message that starts a turn and one that waits, and neither can be marked as read. Offering them again
+/// would make the agent do the same work twice.
+async fn read_but_not_saved_as_read(quit: bool) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let (one, two) = (Wrote::new("långsamt", "image/png", 1), Wrote::new("two", "image/gif", 2));
+    let styr = Styr::start(dir).await?;
+    let t = styr.begin("hej").await?;
+    styr.until_done(&t, 1).await?;
+    let mut window = styr.window(&t).await?;
+    Fault::Status.begin(dir)?;
+    styr.send(&t, &one).await?;
+    styr.until_tool(&t).await?;
+    styr.send(&t, &two).await?;
+    let line = |i: &Value| i["uuid"] == two.uuid.as_str() && i["status"] == "queued";
+    styr.until(&t, "queued", |_, items| items.iter().any(line)).await?;
+    std::fs::write(dir.join("go"), "")?;
+    let items = styr.until_done(&t, 2).await?;
+    window.catch_up(&styr).await?;
+
+    ensure!(Fault::refused(dir)? >= 2, "nothing was refused");
+    ensure!([&one, &two].iter().all(|m| heard_by_agent(&items, &m.text) == 1), "not read exactly once");
+    for message in [&one, &two] {
+        let shown = items.iter().find(|i| i["uuid"] == message.uuid.as_str()).context("message")?;
+        ensure!(shown["status"] == "read", "read by the agent, but shown as {}", shown["status"]);
+        let again = styr.post(&format!("/api/threads/{t}/again"), json!({ "uuid": message.uuid })).await;
+        ensure!(again.is_err(), "it could be sent once more");
+    }
+
+    // The disk works again. What was read is saved when the server closes, or with the next turn.
+    Fault::end(dir)?;
+    let styr = if quit {
+        styr.quit_and_start().await?
+    } else {
+        styr.post(&format!("/api/threads/{t}/send"), json!({ "text": "hej", "uuid": uuid::Uuid::new_v4().to_string() })).await?;
+        styr.until_done(&t, 3).await?;
+        styr.crash_and_start().await?
+    };
+    let id = |message: &Wrote| items.iter().find(|i| i["uuid"] == message.uuid.as_str()).and_then(|i| i["id"].as_i64());
+    let kept = [(&one, id(&one).context("one")?, "read"), (&two, id(&two).context("two")?, "read")];
+    styr.holds(&t, if quit { 1 } else { 2 }, &kept).await?;
+    ensure!((rows(dir, "sent")?, rows(dir, "images")?) == (if quit { 3 } else { 4 }, 2), "receipts or pictures were added or lost");
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_but_not_saved_as_read_is_saved_when_the_server_closes() -> Result<()> {
+    read_but_not_saved_as_read(true).await
+}
+
+#[tokio::test]
+async fn read_but_not_saved_as_read_is_saved_with_the_next_turn() -> Result<()> {
+    read_but_not_saved_as_read(false).await
 }
