@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { createHash } from "node:crypto";
 import { duringTest } from "./test-window";
 import type { Picture } from "./styr.svelte";
 
 // Closing the window right after Enter can keep the outbox record but lose the removal of the draft it came from.
 vi.mock("./native", () => ({ server: async () => ({ port: 1, token: "test-server" }), notify: async () => {} }));
 
-const scope = createHash("sha256").update("test-server").digest("hex");
+const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("test-server"));
+const scope = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
 const draftKey = `thread-draft:${scope}:a`;
 const uuid = "11111111-1111-4111-8111-111111111111";
 const outKey = `server-outgoing:${scope}:${uuid}`;

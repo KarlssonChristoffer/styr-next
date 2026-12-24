@@ -50,7 +50,7 @@ export function dismissCopy(id: string) {
   }
 }
 
-function sameDraft(a: Content, b: Content) {
+export function sameDraft(a: Content, b: Content) {
   return a.text === b.text && a.images.length === b.images.length &&
     a.images.every((p, i) => p.data === b.images[i].data && p.media === b.images[i].media);
 }
@@ -340,6 +340,23 @@ export async function claimDraft(id: string, expected: Content, ready: () => boo
     update(id, empty);
     return true;
   }, true);
+}
+
+/**
+ * Closing right after Enter can keep the outbox record but lose the removal of its draft. Clears that draft only while it
+ * is still the very revision that was sent. Any later edit is a new message and stays.
+ */
+export function retireSent(id: string, uuid: string, sent: Content) {
+  return write(id, waiting => {
+    const draft = current(id);
+    const text = draft.text.trim();
+    if (incomplete[id] !== undefined || !sameDraft({ ...draft, text }, sent) || savedId(id, { ...draft, text }) !== uuid) return false;
+    const empty = { text: "", images: [] };
+    save(id, empty, waiting);
+    update(id, empty);
+    receivers.get(id)?.("", []);
+    return true;
+  });
 }
 
 export function keep(id: string, text: string, images: Picture[] = []) {

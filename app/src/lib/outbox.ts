@@ -20,6 +20,10 @@ export function remember(thread: string, message: Outgoing): boolean {
   }
 }
 
+export function isSaved(uuid: string): boolean {
+  return !!prefix && localStorage.getItem(prefix + uuid) !== null;
+}
+
 export function forgetSaved(uuid: string) {
   if (prefix) localStorage.removeItem(prefix + uuid);
 }
