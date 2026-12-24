@@ -713,6 +713,14 @@ impl Threads {
     pub async fn patch(self: &Arc<Self>, id: &str, patch: &Value) -> Result<()> {
         let live = self.get(id)?;
         let mut live = live.lock().await;
+        // A result can arrive before the next queued message starts or the previous read is acknowledged.
+        if patch["archived"] == true
+            && live.sent.values().any(|id| {
+                matches!(live.open.get(id).map(|item| &item.body), Some(Body::User { status, .. }) if status == "sending" || status == "queued")
+            })
+        {
+            bail!("Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.");
+        }
         let choice = |key: &str| patch.get(key).map(|v| v.as_str().map(String::from));
         let (model, mode) = (choice("model"), choice("mode"));
         check_choice(model.as_ref().and_then(|m| m.as_deref()), mode.as_ref().and_then(|m| m.as_deref()))?;

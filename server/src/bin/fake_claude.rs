@@ -283,6 +283,20 @@ fn main() {
             json!({"type":"system","subtype":"init","session_id":me.session,"model":after("--model").unwrap_or_else(|| "claude-fake".into()),"permissionMode":me.mode,"cwd":me.cwd}),
         );
         say(json!({"type":"system","subtype":"status","status":"requesting"}));
+        // Hold the gap between turns open until the test withdraws the queued message.
+        if words(&m) == "vänta mellan turer" {
+            while me.waiting.is_empty() {
+                let Ok(v) = me.input.recv() else { return };
+                drop(me.take(v));
+            }
+            say(json!({"type":"result","subtype":"success","is_error":false,"result":"ok"}));
+            say(json!({"type":"command_lifecycle","command_uuid":m["uuid"],"state":"completed"}));
+            while !me.waiting.is_empty() {
+                let Ok(v) = me.input.recv() else { return };
+                drop(me.take(v));
+            }
+            continue;
+        }
         let failed = words(&m).to_lowercase().contains("fel");
         match me.turn(&m) {
             Ok(()) if failed => {
