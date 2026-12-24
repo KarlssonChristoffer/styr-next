@@ -102,9 +102,18 @@
       e.stopImmediatePropagation();
     }
   }
+  /** Nor may a picture dropped or pasted here, which would be attached unseen. */
+  function dropped(e: DragEvent | ClipboardEvent) {
+    if (!view && !box?.open) return;
+    e.stopImmediatePropagation();
+    if (!(e instanceof DragEvent)) return;
+    // Otherwise the browser opens it in place of the window.
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+  }
 </script>
 
-<svelte:window onkeydowncapture={key} />
+<svelte:window onkeydowncapture={key} ondragovercapture={dropped} ondropcapture={dropped} onpastecapture={dropped} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 <dialog bind:this={box} aria-labelledby="file-name" onclose={close} onpointerdown={(e) => (outside = e.target === box)} onclick={(e) => outside && e.target === box && box.close()}>

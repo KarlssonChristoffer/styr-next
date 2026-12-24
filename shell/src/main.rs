@@ -328,15 +328,33 @@ fn close_windows() {
 #[tauri::command]
 fn open_folder(path: String) -> Result<(), String> {
     let path = std::fs::canonicalize(&path).ok().filter(|p| p.is_dir()).ok_or("Styr could not find the folder.")?;
-    let path = path.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-    let program = if cfg!(windows) {
+    let mut command = std::process::Command::new(if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
-    };
-    std::process::Command::new(program).arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+    });
+    // A Mac starts a folder that is a program. Such a folder is pointed out in the one it is in instead.
+    if cfg!(target_os = "macos") && path.extension().is_some() {
+        command.arg("-R");
+    }
+    command.arg(short_path(&path.to_string_lossy())).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Without the long form that Windows gives a whole path, which the file manager does not understand.
+fn short_path(path: &str) -> String {
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).into(),
+    }
+}
+
+#[test]
+fn long_windows_paths_are_shortened() {
+    for (long, short) in [(r"\\?\C:\dev\a", r"C:\dev\a"), (r"\\?\UNC\host\share\a", r"\\host\share\a"), ("/home/a", "/home/a")] {
+        assert_eq!(short_path(long), short);
+    }
 }
 
 /// Brings forward the window that is already open. False when there is none.

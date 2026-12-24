@@ -1,6 +1,7 @@
 //! Lets the user look at a file an agent named. Only in the thread's own folder, only while that is trusted, and only ordinary
 //! files. A name is followed link by link here rather than by the system, so that one leading out is refused before anything
-//! outside is touched. What was opened is then asked where it really is, in case something was swapped in between.
+//! outside is touched. What it led to is held on to and asked where it really is, in case something was swapped in between.
+//! Only then is it told about or read.
 //!
 //! Answers are JSON, pictures too, and never a page: whatever a file holds, nothing in it can run.
 use crate::api::App;
@@ -14,11 +15,12 @@ use axum::{Json, Router};
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 const MOST_TEXT: usize = 1024 * 1024;
 const MOST_LINES: usize = 50_000;
@@ -26,6 +28,9 @@ const MOST_PICTURE: usize = 10 * 1024 * 1024;
 const MOST_NAMES: usize = 200;
 const LONGEST_NAME: usize = 4096;
 const MOST_LINKS: usize = 16;
+/// Steps through folders and links, for one name and for one request. A link can hold thousands.
+const MOST_STEPS: usize = 1000;
+const MOST_STEPS_AT_ONCE: usize = 10_000;
 
 /// A code that stays the same for windows to go by, and words for the user that may change.
 type Why = (&'static str, &'static str);
@@ -82,14 +87,25 @@ fn refused((code, why): (&str, &str)) -> Response {
     answer(StatusCode::BAD_REQUEST, json!({ "error": why, "code": code }))
 }
 
-/// Does slow reading where it holds up nothing else, with the thread's folder.
-async fn in_folder(app: App, id: &str, work: impl FnOnce(&Threads, &str) -> Response + Send + 'static) -> Response {
+type Turn = Option<SemaphorePermit<'static>>;
+
+/// Does slow reading where it holds up nothing else. The turn lasts as long as the work, also when whoever asked has hung up.
+async fn aside<T: Send + 'static>(turn: Turn, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let work = move || {
+        let _turn = turn;
+        work()
+    };
+    tokio::task::spawn_blocking(work).await.ok()
+}
+
+/// The same, with the thread's folder.
+async fn in_folder(app: App, id: &str, turn: Turn, work: impl FnOnce(&Threads, &str) -> Response + Send + 'static) -> Response {
     let live = match app.threads.get(id) {
         Ok(live) => live,
         Err(e) => return refused(("no_thread", &format!("{e:#}"))),
     };
     let cwd = live.lock().await.thread.cwd.clone();
-    tokio::task::spawn_blocking(move || work(&app.threads, &cwd)).await.unwrap_or_else(|_| refused(UNREADABLE))
+    aside(turn, move || work(&app.threads, &cwd)).await.unwrap_or_else(|| refused(UNREADABLE))
 }
 
 #[derive(Deserialize)]
@@ -109,7 +125,7 @@ async fn named(State(app): State<App>, Route(id): Route<String>, asked: Result<J
         let found: Vec<String> = asked.names.into_iter().filter(there).collect();
         answer(StatusCode::OK, json!({ "found": found }))
     };
-    in_folder(app, &id, look).await
+    in_folder(app, &id, None, look).await
 }
 
 #[derive(Deserialize)]
@@ -126,19 +142,21 @@ struct Asked {
 async fn file(State(app): State<App>, Route(id): Route<String>, asked: Result<Query<Asked>, QueryRejection>) -> Response {
     let Ok(Query(asked)) = asked else { return refused(MALFORMED) };
     // Whether the file has changed is asked all the time and reads nothing, so it never waits in line.
-    let _turn = if asked.facts { None } else { READING.acquire().await.ok() };
+    let turn = if asked.facts { None } else { READING.acquire().await.ok() };
     let look = move |threads: &Threads, cwd: &str| match Folder::of(threads, cwd).and_then(|f| f.show(&asked)) {
         Ok(shown) => answer(StatusCode::OK, shown),
         Err(No::Gone) => answer(StatusCode::OK, json!({ "kind": "gone" })),
         Err(No::Refused(why)) => refused(why),
     };
-    in_folder(app, &id, look).await
+    in_folder(app, &id, turn, look).await
 }
 
 /// A thread's folder: how the thread writes it, and where it really is.
 struct Folder {
     written: String,
     real: PathBuf,
+    /// How many steps this request may still take.
+    left: Cell<usize>,
 }
 
 impl Folder {
@@ -153,52 +171,57 @@ impl Folder {
         if !real.to_str().is_some_and(|r| threads.trusts(r).unwrap_or(false)) {
             return Err(No::Refused(UNTRUSTED));
         }
-        Ok(Self { written: cwd.into(), real })
+        Ok(Self { written: cwd.into(), real, left: Cell::new(MOST_STEPS_AT_ONCE) })
     }
 
-    /// Where a file with this name is, without links. Touches nothing outside the folder.
-    fn find(&self, name: &str) -> Got<(PathBuf, Metadata)> {
+    /// The file with this name, held on to but not opened for reading, and where it is without links.
+    fn find(&self, name: &str) -> Got<(File, PathBuf)> {
         let mut left = self.steps(name, cfg!(windows)).ok_or(No::Refused(OUTSIDE))?;
         left.reverse();
         let mut done: Vec<OsString> = Vec::new();
-        let mut links = 0;
-        let mut about = None;
+        let mut at = At::root(&self.real)?;
+        let (mut links, mut taken) = (0, 0);
         while let Some(step) = left.pop() {
+            taken += 1;
+            let more = self.left.get().checked_sub(1).filter(|_| taken <= MOST_STEPS);
+            self.left.set(more.ok_or(No::Refused(UNREADABLE))?);
             if step == ".." {
                 // Only from a link. Every step before it is a real folder, so this is what the system would do.
                 done.pop().ok_or(No::Refused(OUTSIDE))?;
-                about = None;
+                at = at.up(&self.real)?;
                 continue;
             }
-            let here = self.at(&done).join(&step);
-            let this = std::fs::symlink_metadata(&here)?;
+            let (next, about) = at.step(&step)?;
             // Also says so of a junction on Windows.
-            if !this.is_symlink() {
+            if !about.is_symlink() {
                 done.push(step.into());
-                about = Some(this);
+                at = next;
                 continue;
             }
             links += 1;
-            let to = std::fs::read_link(&here)?;
+            let to = at.link(&step)?;
             let to = to.to_str().filter(|_| links <= MOST_LINKS).ok_or(No::Refused(OUTSIDE))?;
             let steps = if absolute(to, cfg!(windows)) {
                 done.clear();
+                at = At::root(&self.real)?;
                 self.steps(to, cfg!(windows))
             } else {
                 pieces(to, cfg!(windows))
             };
             left.extend(steps.ok_or(No::Refused(OUTSIDE))?.into_iter().rev());
         }
-        match about {
-            Some(about) if about.is_file() => Ok((self.at(&done), about)),
-            _ => Err(No::Refused(NOT_A_FILE)),
-        }
-    }
-
-    fn at(&self, done: &[OsString]) -> PathBuf {
+        let file = self.inside(at.held()?)?;
         let mut path = self.real.clone();
         path.extend(done);
-        path
+        Ok((file, path))
+    }
+
+    /// The same file, if it is an ordinary one that really is in the folder.
+    fn inside(&self, file: File) -> Got<File> {
+        if !place(&file)?.starts_with(&self.real) {
+            return Err(No::Refused(OUTSIDE));
+        }
+        if file.metadata()?.is_file() { Ok(file) } else { Err(No::Refused(NOT_A_FILE)) }
     }
 
     /// The way to a name from this folder, or None for one that is not in it. Only looks at the letters.
@@ -223,21 +246,18 @@ impl Folder {
     }
 
     fn show(&self, asked: &Asked) -> Got<Value> {
-        let (path, about) = self.find(&asked.name)?;
+        let (held, path) = self.find(&asked.name)?;
+        let about = held.metadata()?;
         let inside = |path: &Path| path.strip_prefix(&self.real).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         let hidden = |path: &Path| !asked.secret && may_be_secret(&inside(path));
         if asked.facts {
             return Ok(self.facts(&path, &about, "facts", inside(&path)));
         }
-        if hidden(&path) {
+        if hidden(&path) || hidden(&place(&held)?) {
             return Ok(self.facts(&path, &about, "secret", inside(&path)));
         }
-        let (file, about) = self.open(&path)?;
-        if hidden(&place(&file)?) {
-            return Ok(self.facts(&path, &about, "secret", inside(&path)));
-        }
+        let mut file = to_read(&held)?;
         let mut shown = self.facts(&path, &about, "other", inside(&path));
-        let mut file = file;
         let mut bytes = Vec::new();
         // One byte too many tells that there is more, also when the file grows meanwhile.
         (&mut file).take(MOST_TEXT as u64 + 1).read_to_end(&mut bytes)?;
@@ -276,24 +296,6 @@ impl Folder {
             "stamp": format!("{}-{}", about.len(), changed.as_nanos()),
         })
     }
-
-    /// Opens what `find` found, unless something else has taken its place since.
-    fn open(&self, path: &Path) -> Got<(File, Metadata)> {
-        let mut how = File::options();
-        how.read(true);
-        // A pipe put there in the meantime must not hold this up.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut how, unix::NO_WAIT);
-        // Nor may the one at the other end of it act as the user.
-        #[cfg(windows)]
-        std::os::windows::fs::OpenOptionsExt::security_qos_flags(&mut how, 0);
-        let file = how.open(path)?;
-        if !place(&file)?.starts_with(&self.real) {
-            return Err(No::Refused(OUTSIDE));
-        }
-        let about = file.metadata()?;
-        if about.is_file() { Ok((file, about)) } else { Err(No::Refused(NOT_A_FILE)) }
-    }
 }
 
 fn absolute(name: &str, windows: bool) -> bool {
@@ -331,21 +333,54 @@ fn special_on_windows(name: &str) -> bool {
 fn may_be_secret(path: &str) -> bool {
     let path = path.to_lowercase();
     let (folders, name) = path.rsplit_once('/').unwrap_or(("", &path));
+    // A copy holds the same as the file it was made from.
+    let mut name = name.trim_matches(['~', '#']);
+    while let Some(whole) = [".bak", ".backup", ".old", ".orig", ".save", ".swp", ".tmp", "~"].iter().find_map(|e| name.strip_suffix(e)) {
+        name = whole;
+    }
     let ends = |all: &[&str]| all.iter().any(|e| name.ends_with(e));
     if ends(&[".example", ".sample", ".template", ".pub"]) {
         return false;
     }
+    let bare = name.trim_start_matches('.');
+    let (stem, kind) = bare.rsplit_once('.').unwrap_or((bare, ""));
     // Not the code that handles them, such as token.ts.
-    let (stem, kind) = name.split_once('.').unwrap_or((name, ""));
-    let kept_in = ["", "json", "yaml", "yml", "toml", "txt", "ini", "xml", "csv", "properties"];
-    name == ".env"
-        || name.starts_with(".env.")
-        || ends(&[".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".tfstate", ".tfvars"])
-        || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".npmrc", ".pypirc", ".netrc", "_netrc", ".htpasswd", ".pgpass"].contains(&name)
-        || name == ".git-credentials"
-        || ["credentials", "secrets", "secret", "token"].contains(&stem) && !name.starts_with('.') && kept_in.contains(&kind)
-        || folders.split('/').any(|f| [".ssh", ".aws", ".gnupg"].contains(&f))
-        || path.ends_with(".git/config")
+    let data = ["", "json", "yaml", "yml", "toml", "txt", "ini", "xml", "csv", "properties", "conf", "cfg"].contains(&kind);
+    let words = ["credential", "credentials", "secret", "secrets", "password", "passwords", "passwd", "token", "tokens"];
+    let joined: String = stem.chars().filter(|c| c.is_alphanumeric()).collect();
+    let known = [
+        ".claude.json",
+        ".dev.vars",
+        ".netrc",
+        "_netrc",
+        ".npmrc",
+        ".yarnrc.yml",
+        ".pypirc",
+        ".htpasswd",
+        ".pgpass",
+        ".my.cnf",
+        ".mylogin.cnf",
+        ".s3cfg",
+        ".boto",
+        "kubeconfig",
+        "auth.json",
+        "local.settings.json",
+        "wp-config.php",
+    ];
+    let keys = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+    let kinds = [".env", ".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".ovpn", ".tfvars", ".kubeconfig"];
+    let kept_in = [".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure"];
+    let folders = format!("/{folders}/");
+    name.starts_with(".env")
+        || known.contains(&name)
+        || keys.iter().any(|k| name.starts_with(k))
+        || ends(&kinds)
+        || name.contains(".tfstate")
+        || data && stem.split(|c: char| !c.is_alphanumeric()).any(|w| words.contains(&w))
+        || data && ["serviceaccount", "apikey", "privatekey", "accesskey"].iter().any(|w| joined.contains(w))
+        || kept_in.iter().any(|f| folders.contains(&format!("/{f}/")))
+        || [".config/gh", ".config/gcloud"].iter().any(|f| folders.contains(&format!("/{f}/")))
+        || folders.ends_with("/.git/") && name == "config"
 }
 
 /// The folder, for the button that shows it in the computer's file manager. A Mac would start a folder that is a program, and
@@ -425,38 +460,154 @@ fn text(bytes: &[u8]) -> Option<Text> {
     Some(Text { shown: shown.replace("\r\n", "\n"), shortened, damaged: unknown > 0 })
 }
 
-/// Where an open file really is, as the system knows it. The same way to write it as `canonicalize`.
+/// Where the way to a file has come. On Linux it is the folder itself, which nobody can swap for another one.
 #[cfg(target_os = "linux")]
-fn place(file: &File) -> std::io::Result<PathBuf> {
-    std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(file)))
-}
+struct At(File);
 
 #[cfg(target_os = "linux")]
-mod unix {
-    /// O_NONBLOCK and O_NOCTTY, the same on every processor Styr is built for.
-    pub const NO_WAIT: i32 = 0o4000 | 0o400;
-}
+impl At {
+    fn root(real: &Path) -> Got<Self> {
+        let at = Self(hold(real)?);
+        if place(&at.0)? == real { Ok(at) } else { Err(No::Refused(OUTSIDE)) }
+    }
 
-#[cfg(target_os = "macos")]
-mod unix {
-    /// O_NONBLOCK and O_NOCTTY.
-    pub const NO_WAIT: i32 = 0x4 | 0x2_0000;
-    pub const F_GETPATH: i32 = 50;
-    unsafe extern "C" {
-        pub fn fcntl(file: i32, what: i32, ...) -> i32;
+    /// Goes to what has this name here, also when it is a link.
+    fn step(&self, name: &str) -> std::io::Result<(Self, Metadata)> {
+        let next = hold(&itself(&self.0).join(name))?;
+        let about = next.metadata()?;
+        Ok((Self(next), about))
+    }
+
+    fn up(&self, real: &Path) -> Got<Self> {
+        let (up, _) = self.step("..")?;
+        // The folder can have been moved out while it was held.
+        if place(&up.0)?.starts_with(real) { Ok(up) } else { Err(No::Refused(OUTSIDE)) }
+    }
+
+    fn link(&self, name: &str) -> std::io::Result<PathBuf> {
+        std::fs::read_link(itself(&self.0).join(name))
+    }
+
+    fn held(self) -> std::io::Result<File> {
+        Ok(self.0)
     }
 }
 
+/// Where the way to a file has come. Only a path here, so what it led to is checked once more when it is held.
+#[cfg(not(target_os = "linux"))]
+struct At(PathBuf);
+
+#[cfg(not(target_os = "linux"))]
+impl At {
+    fn root(real: &Path) -> Got<Self> {
+        Ok(Self(real.into()))
+    }
+
+    /// Goes to what has this name here, also when it is a link.
+    fn step(&self, name: &str) -> std::io::Result<(Self, Metadata)> {
+        let next = self.0.join(name);
+        let about = std::fs::symlink_metadata(&next)?;
+        Ok((Self(next), about))
+    }
+
+    fn up(&self, _: &Path) -> Got<Self> {
+        self.0.parent().map(|up| Self(up.into())).ok_or(No::Refused(OUTSIDE))
+    }
+
+    fn link(&self, name: &str) -> std::io::Result<PathBuf> {
+        std::fs::read_link(self.0.join(name))
+    }
+
+    fn held(self) -> std::io::Result<File> {
+        hold(&self.0)
+    }
+}
+
+/// The system's own name for something that is held.
+#[cfg(target_os = "linux")]
+fn itself(file: &File) -> PathBuf {
+    format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(file)).into()
+}
+
+/// Holds on to what is there without opening it, so a pipe or a device does not notice. Does not follow a link.
+#[cfg(target_os = "linux")]
+fn hold(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_PATH: i32 = 0o10_000_000;
+    const O_NOFOLLOW: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0o100_000 } else { 0o400_000 };
+    File::options().read(true).custom_flags(O_PATH | O_NOFOLLOW).open(path)
+}
+
+/// Opens what is held, whatever has its name by now.
+#[cfg(target_os = "linux")]
+fn to_read(held: &File) -> std::io::Result<File> {
+    File::open(itself(held))
+}
+
+/// Where something that is held really is, as the system knows it. The same way to write it as `canonicalize`.
+#[cfg(target_os = "linux")]
+fn place(file: &File) -> std::io::Result<PathBuf> {
+    std::fs::read_link(itself(file))
+}
+
+/// Opens without waiting for a pipe, and not at all if there is a link anywhere on the way.
+#[cfg(target_os = "macos")]
+fn hold(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_NONBLOCK: i32 = 0x4;
+    const O_NOCTTY: i32 = 0x2_0000;
+    // An older system than macOS 11 ignores this. `place` still tells then.
+    const O_NOFOLLOW_ANY: i32 = 0x2000_0000;
+    File::options().read(true).custom_flags(O_NONBLOCK | O_NOCTTY | O_NOFOLLOW_ANY).open(path)
+}
+
+#[cfg(target_os = "macos")]
+fn to_read(held: &File) -> std::io::Result<File> {
+    held.try_clone()
+}
+
 #[cfg(target_os = "macos")]
 fn place(file: &File) -> std::io::Result<PathBuf> {
+    const F_GETPATH: i32 = 50;
+    unsafe extern "C" {
+        fn fcntl(file: i32, what: i32, ...) -> i32;
+    }
     // MAXPATHLEN, which this call always fills in at most.
     let mut path = [0u8; 1024];
     // SAFETY: the file is open for the whole call, and the buffer has the size the system asks for.
-    if unsafe { unix::fcntl(std::os::fd::AsRawFd::as_raw_fd(file), unix::F_GETPATH, path.as_mut_ptr()) } == -1 {
+    if unsafe { fcntl(std::os::fd::AsRawFd::as_raw_fd(file), F_GETPATH, path.as_mut_ptr()) } == -1 {
         return Err(std::io::Error::last_os_error());
     }
     let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
     Ok(PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path[..end])))
+}
+
+/// Opens only to ask about it, not to read.
+#[cfg(windows)]
+fn hold(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    // If a pipe was put there, the one at the other end of it may not act as the user.
+    File::options().access_mode(FILE_READ_ATTRIBUTES).security_qos_flags(0).open(path)
+}
+
+/// Opens what is held, whatever has its name by now.
+#[cfg(windows)]
+fn to_read(held: &File) -> std::io::Result<File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReOpenFile(file: RawHandle, access: u32, share: u32, flags: u32) -> RawHandle;
+    }
+    const GENERIC_READ: u32 = 0x8000_0000;
+    // Others may read, write and delete it meanwhile, as when Rust opens a file.
+    const SHARE_ALL: u32 = 7;
+    // SAFETY: the file is open for the whole call. The new handle is checked and has no other owner.
+    unsafe {
+        let file = ReOpenFile(held.as_raw_handle(), GENERIC_READ, SHARE_ALL, 0);
+        // INVALID_HANDLE_VALUE
+        if file as isize == -1 { Err(std::io::Error::last_os_error()) } else { Ok(File::from_raw_handle(file)) }
+    }
 }
 
 #[cfg(windows)]
@@ -476,7 +627,17 @@ fn place(file: &File) -> std::io::Result<PathBuf> {
     Ok(OsString::from_wide(&path[..length]).into())
 }
 
-/// Without a way to tell, nothing is opened.
+/// Without a way to tell where a file is, nothing is opened.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn hold(_: &Path) -> std::io::Result<File> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn to_read(_: &File) -> std::io::Result<File> {
+    Err(ErrorKind::Unsupported.into())
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn place(_: &File) -> std::io::Result<PathBuf> {
     Err(ErrorKind::Unsupported.into())
@@ -487,7 +648,7 @@ mod tests {
     use super::*;
 
     fn folder(written: &str, real: &str) -> Folder {
-        Folder { written: written.into(), real: real.into() }
+        Folder { written: written.into(), real: real.into(), left: Cell::new(usize::MAX) }
     }
 
     /// Checked on every system, since most of this is written on another one.
@@ -573,6 +734,10 @@ mod tests {
             "ID_RSA",
             ".git/config",
             "token",
+            "prod_secrets.yml",
+            "api-key.txt",
+            "a/.kube/cache/x",
+            ".env.local.old",
         ] {
             assert!(may_be_secret(name), "{name}");
         }
@@ -587,6 +752,10 @@ mod tests {
             ".gitignore",
             "environment",
             "app/config",
+            ".env.example.bak",
+            "docker/config.json",
+            "src/passwords.ts",
+            "settings.json",
         ] {
             assert!(!may_be_secret(name), "{name}");
         }
@@ -604,10 +773,30 @@ mod tests {
         assert!(text(b"%PDF-1.7 all letters").is_none());
     }
 
-    /// What `open` meets if the file is swapped after `find`.
+    /// Whoever asked can hang up while a slow disk still reads. The place is taken until that has ended.
+    #[tokio::test]
+    async fn a_turn_lasts_as_long_as_the_reading() {
+        static LINE: Semaphore = Semaphore::const_new(1);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (began, begun) = tokio::sync::oneshot::channel();
+        let turn = LINE.acquire().await.ok();
+        let asked = tokio::spawn(aside(turn, move || {
+            began.send(()).expect("someone waits");
+            wait.recv().expect("a sign to go on");
+        }));
+        begun.await.expect("the reading began");
+        asked.abort();
+        assert!(asked.await.is_err());
+        assert_eq!(LINE.available_permits(), 0);
+        go.send(()).expect("still reading");
+        drop(LINE.acquire().await);
+        assert_eq!(LINE.available_permits(), 1);
+    }
+
+    /// What is met if something is swapped in while a name is followed.
     #[cfg(unix)]
     #[test]
-    fn a_link_put_there_after_the_check_is_not_read() -> std::io::Result<()> {
+    fn what_was_put_there_after_the_check_is_not_held() -> std::io::Result<()> {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir()?;
         let up = dir.path().canonicalize()?;
@@ -617,11 +806,11 @@ mod tests {
         symlink(up.join("a"), real.join("a"))?;
         symlink(&up, real.join("up"))?;
         symlink("/dev/zero", real.join("zero"))?;
-        let f = Folder { written: String::new(), real: real.clone() };
+        let f = folder("", real.to_str().expect("a name"));
         for name in ["a", "up/a", "zero"] {
-            assert_eq!(f.open(&real.join(name)).err(), Some(No::Refused(OUTSIDE)), "{name}");
+            assert!(hold(&real.join(name)).map_err(No::from).and_then(|h| f.inside(h)).is_err(), "{name}");
         }
-        assert_eq!(f.open(&real.join("docs")).err(), Some(No::Refused(NOT_A_FILE)));
+        assert_eq!(f.inside(hold(&real.join("docs"))?).err(), Some(No::Refused(NOT_A_FILE)));
         Ok(())
     }
 
@@ -639,7 +828,7 @@ mod tests {
         }
         std::os::unix::fs::symlink(up.join("out"), real.join("link"))?;
         let stop = AtomicBool::new(false);
-        let f = Folder { written: String::new(), real: real.clone() };
+        let f = folder("", real.to_str().expect("a name"));
         let asked = Asked { name: "docs/a".into(), secret: true, facts: false };
         let (mut read, mut refused) = (0, 0);
         std::thread::scope(|s| {
@@ -722,7 +911,7 @@ mod tests {
             "file://",
             "etc/passwd",
         ];
-        let f = Folder { written: whole.clone(), real };
+        let f = folder(&whole, &whole);
         // Repeatable, and without a package for it (xorshift).
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
         let mut next = |below: usize| {

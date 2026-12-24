@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { blocks, settled } from "./markdown";
+import { blocks, draw, settled } from "./markdown";
 
 test("a growing text keeps the blocks before the last", () => {
   const whole = "Hej **du**\n\n- a\n- b\n\n```ts\nconst x = 1;\n\nconst y = 2;\n```\n\nSlut";
@@ -16,4 +16,27 @@ test("marks that are not closed yet never show", () => {
   expect(settled("Det är **")).toBe("Det är ");
   expect(settled("```ts\nconst a = `x")).toBe("```ts\nconst a = `x");
   expect(settled("Klar **text** och `kod`.")).toBe("Klar **text** och `kod`.");
+});
+
+test("text made to be slow is drawn anyway", () => {
+  for (const part of ["*a_", "_a*b~", "~~a_", "1. ", "- ", ">", "> ", "["]) {
+    const text = part.repeat(90_000 / part.length);
+    const since = performance.now();
+    for (const block of blocks(text)) draw(settled(block));
+    expect(performance.now() - since, part).toBeLessThan(2000);
+  }
+}, 30_000);
+
+test("ordinary marks are drawn in a long text too", () => {
+  const line = "Some **bold**, _soft_ and ~~old~~ in snake_case, 2 * 3 * 4.\n";
+  const page = draw(line.repeat(1500));
+  for (const tag of ["<strong>bold", "<em>soft", "<del>old"]) expect(page.split(tag)).toHaveLength(1501);
+});
+
+test("what is too deep to draw is shown as it is written", () => {
+  const text = `${">".repeat(5000)} <b>&`;
+  expect(blocks(text)).toEqual([text]);
+  expect(draw(text)).toBe(`<pre><code>${text.replace("&", "&amp;").replace("<", "&lt;")}</code></pre>`);
+  expect(draw("- ".repeat(9) + "a")).toContain("<li>a");
+  expect(draw("-".repeat(200))).toContain("<hr>");
 });

@@ -47,6 +47,8 @@ class Files {
   /** Every text on or near the screen, which is looked through again in a new round. */
   #near = new Set<() => void>();
   #reading = 0;
+  /** The reading whose file is being asked about. */
+  #looking = -1;
 
   /** Which of the names are files. Those from several replies go in one question. */
   exist(thread: string, names: string[]): Promise<Set<string>> {
@@ -132,7 +134,11 @@ class Files {
     const view = this.view;
     if (!view?.file || view.file.kind === "gone") return;
     const reading = this.#reading;
+    // A slow disk may not have answered yet. More questions would only pile up.
+    if (this.#looking === reading) return;
+    this.#looking = reading;
     const said = await this.#ask(view, "&facts=true");
+    if (this.#looking === reading) this.#looking = -1;
     if (reading !== this.#reading || !view.file) return;
     view.now = typeof said === "string" ? "unknown" : said.kind === "gone" ? "gone" : said.stamp === view.file.stamp ? "same" : "changed";
   }

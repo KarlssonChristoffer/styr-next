@@ -1,16 +1,68 @@
 import DOMPurify from "dompurify";
 import hljs from "highlight.js/lib/common";
-import { marked } from "marked";
+import { Lexer, Marked, Tokenizer } from "marked";
+
+/** How much may still be searched for the ends of marks in the block being drawn. */
+let left = 0;
+
+/** Marks that nothing closes each search the rest of their text, which takes seconds when there are thousands. After a while
+ * the rest of them are shown as they are written. */
+function within<T extends { raw: string }>(find: () => T | undefined, src: string, before: string): T | undefined {
+  // These begin nothing, so nothing is searched: a mark before a space, and the one in snake_case.
+  const idle = /^[*_~]+(?:\s|$)/.test(src) || (src[0] === "_" && /[\p{L}\p{N}]/u.test(before));
+  if (idle) return find();
+  if (left <= 0) return undefined;
+  const found = find();
+  left -= found?.raw.length ?? src.length;
+  return found;
+}
+
+const HOW = { gfm: true, breaks: true };
+const usual = Tokenizer.prototype;
+const marked = new Marked({
+  ...HOW,
+  async: false,
+  tokenizer: {
+    emStrong(src, masked, before = "") {
+      return /^[*_]/.test(src) ? within(() => usual.emStrong.call(this, src, masked, before), src, before) : undefined;
+    },
+    del(src, masked, before = "") {
+      return src[0] === "~" ? within(() => usual.del.call(this, src, masked, before), src, before) : undefined;
+    },
+  },
+});
+
+/** Quotes and lists this deep inside each other are not drawn, since every level is read again for the next. */
+const DEEP = /^(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])(?=[ \t]))){100}/m;
+
+/** The block as HTML, not yet safe. What cannot be drawn is shown as it is written. */
+export function draw(block: string): string {
+  left = 100 * block.length;
+  try {
+    if (!DEEP.test(block)) return marked.parse(block) as string;
+  } catch {
+    // Too much inside each other.
+  }
+  return `<pre><code>${block.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</code></pre>`;
+}
 
 /** Splits a text into its paragraphs, lists and code blocks, so a growing answer only redraws its last one. */
 export function blocks(text: string): string[] {
-  return marked.lexer(text, { gfm: true, breaks: true }).filter((t) => t.type !== "space").map((t) => t.raw);
+  try {
+    // Only the blocks. What is in them is read when they are drawn.
+    if (!DEEP.test(text)) return new Lexer(HOW).blockTokens(text.replace(/\r\n?/g, "\n")).filter((t) => t.type !== "space").map((t) => t.raw);
+  } catch {
+    // Too much inside each other.
+  }
+  return [text];
 }
 
 /** The end of a text still being written, with what has only been opened closed, so its marks never flash by. */
 export function settled(block: string): string {
   if (/^\s*(```|~~~)/.test(block)) return block;
-  let s = block.replace(/!?\[([^\]\n]*)\]\([^)\n]*$/, "$1").replace(/!?\[([^\]\n]*)\]?$/, "$1");
+  // An open link is at the very end. Looking further back would take long in a long line.
+  const at = Math.max(0, block.length - 4000);
+  let s = block.slice(0, at) + block.slice(at).replace(/!?\[([^\]\n]*)\]\([^)\n]*$/, "$1").replace(/!?\[([^\]\n]*)\]?$/, "$1");
   for (const mark of ["`", "**"]) {
     if ((s.split(mark).length - 1) % 2 === 0) continue;
     s = s.endsWith(mark) ? s.slice(0, -mark.length) : s.trimEnd() + mark;
@@ -35,7 +87,7 @@ DOMPurify.addHook?.("uponSanitizeAttribute", (el, { attrName, attrValue }) => {
 
 /** Safe HTML for one block. `colour` waits until the code is all there. */
 export function html(block: string, colour: boolean): string {
-  const raw = marked.parse(block, { async: false, gfm: true, breaks: true });
+  const raw = draw(block);
   const page: DocumentFragment = DOMPurify.sanitize(raw, { ALLOWED_URI_REGEXP: SAFE, FORBID_TAGS: ["style", "img", "form", "input", "button", "video", "audio"], FORBID_ATTR: ["style", "id"], RETURN_DOM_FRAGMENT: true })!;
   // Only the language of a code block may stay: any other class could borrow the look of Styr's own buttons.
   for (const el of page.querySelectorAll("[class]")) if (!el.matches("pre > code") || !/^language-[\w+#-]+$/.test(el.className)) el.removeAttribute("class");
