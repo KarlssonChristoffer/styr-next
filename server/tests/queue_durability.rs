@@ -3,6 +3,7 @@
 //! with a fake agent, on a loopback port and a data folder of its own.
 //!
 //! Unit tests in threads.rs cover a refused insert inside one process. Here the server is real and is really started again.
+mod common;
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
@@ -174,7 +175,7 @@ impl Styr {
         // The one before this may have been killed and left its port behind.
         std::fs::remove_file(home.join("port")).ok();
         let log = std::fs::File::options().create(true).append(true).open(dir.join("log"))?;
-        let process = tokio::process::Command::new(env!("CARGO_BIN_EXE_styrd"))
+        let process = common::styrd()
             .env("STYR_HOME", &home)
             .env("HOME", dir)
             .env("USERPROFILE", dir)
@@ -185,7 +186,6 @@ impl Styr {
             .env_remove("FAKE_COPY")
             .env_remove("STYR_DEV_ORIGIN")
             .stderr(log)
-            .kill_on_drop(true)
             .spawn()?;
         let port = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
