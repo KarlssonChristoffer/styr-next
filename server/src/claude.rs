@@ -89,6 +89,9 @@ fn arguments<'a>(s: &Start<'a>) -> Vec<&'a str> {
         "--replay-user-messages",
         "--permission-prompt-tool",
         "stdio",
+        "--append-system-prompt",
+        "This conversation is shown in Styr. If asked to archive this thread, explain that only the user can do it in Styr \
+         once you finish working. They can choose Arkivera in the thread header or press Ctrl+E. Do not try to archive it yourself.",
     ];
     for (flag, value) in [("--model", s.model), ("--permission-mode", s.mode), ("--resume", s.resume)] {
         if let Some(value) = value {
