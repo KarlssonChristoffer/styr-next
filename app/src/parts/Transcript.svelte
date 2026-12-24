@@ -120,6 +120,8 @@
       const from = rows.findIndex(row => row.key === place.first);
       if (from >= 0) most = Math.max(most, (until ?? count) - from);
     }
+    // Rows after the range can go away. With none left it reaches the newest again, from the same first row.
+    if (count && until && until >= count) [most, until] = [most - (until - count), undefined];
     if (previousCount && !end && !until && count > previousCount && count > most) {
       most = count - Math.max(0, previousCount - most);
     }
@@ -273,9 +275,10 @@
           return restore(anchor);
         }
         align(place.top);
-      } else return;
+      } else if (quiet) view.scrollTop = view.scrollHeight; // The find box opened before there was anything to show.
+      else return;
       top = view.scrollTop;
-      end = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
+      end = !quiet && view.scrollHeight - view.scrollTop - view.clientHeight < 48;
     });
   });
   let focused = $state(document.hasFocus());
@@ -347,7 +350,8 @@
   /** Keeps the text still until the returned function goes `back` to where the reader is now, or stays. */
   export function still() {
     scrolled();
-    const from = end ? undefined : reading();
+    // Before the thread is read, its place is the one it will open at.
+    const from = !inner ? place : end ? undefined : reading();
     const chosen = held, part = fraction;
     const page = view.closest("main"), down = page?.scrollTop ?? 0;
     /** The box takes its height from the top of the text. What can be read stays on its line. */

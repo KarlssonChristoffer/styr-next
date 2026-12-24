@@ -84,7 +84,7 @@
     if (!page && !(edge && e.ctrlKey)) return;
     e.preventDefault();
     transcript.scroll(page ?? 0, edge ?? 0);
-  }} onkeydown={(e) => styr.listing ? undefined : e.ctrlKey && e.key === "e" ? (e.preventDefault(), e.repeat || finish()) : e.key === "Escape" && !e.defaultPrevented && (readyToSend || thread.state === "working") && thread.state !== "idle" && thread.state !== "failed" && styr.stop(thread.id)} />
+  }} onkeydown={(e) => styr.listing ? undefined : e.ctrlKey && e.key === "e" ? (e.preventDefault(), e.repeat || finish()) : e.key === "Escape" && !e.isComposing && !e.defaultPrevented && (readyToSend || thread.state === "working") && thread.state !== "idle" && thread.state !== "failed" && styr.stop(thread.id)} />
 
 <header>
   <div class="names">

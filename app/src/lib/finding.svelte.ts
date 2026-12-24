@@ -198,11 +198,13 @@ export function finding(thread: () => Thread, page: () => Page, focusComposer: (
 
   let before: Element | null = null;
   let release: ((back: boolean) => Promise<void>) | undefined;
+  const box = () => field?.closest("dialog");
   async function show() {
     const listing = styr.listing;
     if (listing) styr.show(false);
+    // Asked for again from somewhere else: that is where the user is now, and where focus goes back to.
+    if (!box()?.contains(document.activeElement)) before = listing ? null : document.activeElement;
     if (!open) {
-      before = listing ? null : document.activeElement;
       const { rows, view } = page().searched();
       const drawn = view.querySelectorAll<HTMLElement>(".row[data-key]");
       const top = drawn[firstBelow(drawn, view.getBoundingClientRect().top)]?.dataset.key;
@@ -219,14 +221,19 @@ export function finding(thread: () => Thread, page: () => Page, focusComposer: (
     field?.focus();
     field?.select();
   }
-  /** `back` returns to where the user was. Otherwise the match stays in sight, and open. */
-  function close(back: boolean) {
+  /** `back` returns to where the user was. Otherwise the match stays in sight, and open. `by` is the click that did it, if any. */
+  function close(back: boolean, by?: MouseEvent) {
+    // Focus the user has moved out of the box stays there. Giving it to a button could make the next Enter allow a command.
+    const mine = document.activeElement === document.body || box()?.contains(document.activeElement);
     if (back) found.id = 0;
     open = false;
     closed = performance.now();
+    spot = by?.detail ? { x: by.clientX, y: by.clientY } : undefined;
+    stale = false;
     turn++;
     [here, told, counting] = [undefined, "", false];
     void release?.(back);
+    if (!mine) return;
     if (before instanceof HTMLElement && before !== document.body && before.isConnected && !before.matches(":disabled")) before.focus({ preventScroll: true });
     else if (before !== document.body) focusComposer();
   }
@@ -254,10 +261,24 @@ export function finding(thread: () => Thread, page: () => Page, focusComposer: (
   // The key that closed the box may still be held, or come twice. It must not go on to stop the agent, as in App.svelte.
   let closed = -Infinity;
   let holding = false;
+  /** Where the box was closed with a press, until another press begins. In a low window something else is under it then. */
+  let spot: { x: number; y: number } | undefined;
+  let stale = false;
+  /** The rest of a double click on Close is not meant for what the box gave way to. For both the press and its click. */
+  function again(e: MouseEvent) {
+    if (e.type === "mousedown") {
+      stale = !!spot && Math.hypot(e.clientX - spot.x, e.clientY - spot.y) <= 40 && (e.detail > 1 || e.timeStamp - closed < 400);
+      if (!stale) spot = undefined;
+    }
+    if (!stale || !e.detail) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
   function guard(e: KeyboardEvent) {
     if (!e.repeat) holding = false;
     if (styr.listing || e.isComposing) return;
-    const acts = e.key === "Enter" || e.key === "Escape";
+    // Space presses a button too, but in a text it is a letter.
+    const acts = e.key === "Enter" || e.key === "Escape" || (e.key === " " && !(e.target as Element).closest("input, textarea"));
     if (!open && ((holding && (acts || e.key === " ")) || (acts && e.timeStamp - closed < 400))) {
       e.preventDefault();
       return e.stopImmediatePropagation();
@@ -267,8 +288,8 @@ export function finding(thread: () => Thread, page: () => Page, focusComposer: (
       return;
     }
     // In the message box and in a question Escape has its own meaning.
-    const el = e.target as Element, box = field?.closest("dialog");
-    if (!(open && (el === document.body || (box?.contains(el) || (el.closest(".talk") && !el.closest("dialog")))))) return;
+    const el = e.target as Element;
+    if (!(open && (el === document.body || (box()?.contains(el) || (el.closest(".talk") && !el.closest("dialog")))))) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     close(true);
@@ -286,6 +307,6 @@ export function finding(thread: () => Thread, page: () => Page, focusComposer: (
     get count() { return !words ? "" : counting ? "Searching" : matches; },
     get counting() { return counting; },
     get told() { return told; },
-    step, close, enter, keys, guard,
+    step, close, enter, keys, guard, again,
   };
 }

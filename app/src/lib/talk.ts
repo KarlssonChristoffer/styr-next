@@ -19,6 +19,7 @@ export function take(talk: Talk, news: Extract<News, { thread: string }>): "ok" 
     talk.items = talk.items.filter((i) => i.id !== news.id);
   } else if (news.t === "more") {
     const item = talk.items.findLast((i) => i.id === news.id);
+    // Only a reply that is not done grows. The window does not follow the text of others, see live.svelte.ts.
     if (item?.kind === "text") item.text += news.text;
   }
   return "ok";

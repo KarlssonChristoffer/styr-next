@@ -8,7 +8,7 @@
   const find = finding(() => thread, () => transcript(), () => focusComposer());
 </script>
 
-<svelte:window onkeydowncapture={find.guard} onkeydown={find.keys} />
+<svelte:window onkeydowncapture={find.guard} onkeydown={find.keys} onmousedowncapture={find.again} onclickcapture={find.again} />
 
 {#if find.open}
   <!-- A click on a button leaves the keyboard in the field, so that Enter goes on. -->
@@ -17,7 +17,7 @@
     <span class={["count", { counting: find.counting }]} data-count>{find.count}</span>
     <button class="icon-btn" onclick={() => find.step(-1)} aria-label="Previous match" title="Previous match (Shift+Enter)"><Icon name="up" /></button>
     <button class="icon-btn" onclick={() => find.step(1)} aria-label="Next match" title="Next match (Enter)"><Icon name="down" /></button>
-    <button class="icon-btn" onclick={() => find.close(false)} aria-label="Close and stay here" title="Close and stay here. Escape goes back to where you were."><Icon name="x" /></button>
+    <button class="icon-btn" onclick={(e) => find.close(false, e)} aria-label="Close and stay here" title="Close and stay here. Escape goes back to where you were."><Icon name="x" /></button>
     <span class="told" role="status">{find.told}</span>
   </dialog>
 {/if}

@@ -1,4 +1,5 @@
 // Whatever the server says, and however the line breaks, the window shows every message once and in the server's order.
+// This is about messages and replies once the window has settled, not steps, questions or how the text is formatted.
 // Plays random news against a copy of the thread kept here and compares the rows after each burst. Opens no port.
 //   node tests/message-order.test.cjs          # needs the built app and playwright-core on NODE_PATH
 // ENGINE chooses one browser: chrome, webkit or firefox. SEED repeats a run and BURSTS makes it longer. APP_DIST picks another built window.

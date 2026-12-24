@@ -57,6 +57,7 @@ const seeds = {
     ...filler(10), user(long("tapir")), ...filler(10), ask("plan", { plan: long("tapir").replaceAll("\n", "\n\n") }, { choice: "allow", message: null, answers: null }), ...filler(10),
     { kind: "turn", ms: 5, result: "failed", error: "API Error: 529 tapir" }, { kind: "note", text: "note ".repeat(300) + "tapir" }, ...filler(20)],
   letters: [user("ÅNGSTRÖM på ön"), reply("Vi mäter i **ångs**tröm."), done, ...filler(4)],
+  withdrawn: filler(400),
 };
 
 function seed(home) {
@@ -482,6 +483,125 @@ Object.assign(cases, {
     assert.equal(await t.top(), top, "and it stays there");
   }],
 });
+
+/** Everything the window asks of the server that acts on the agent, with what it said. */
+function heard(t) {
+  const all = [];
+  t.page.on("request", r => {
+    const what = r.method() === "PATCH" ? "change" : /\/(answer|stop|send)$/.exec(new URL(r.url()).pathname)?.[1];
+    if (what) all.push(`${what} ${r.postData()}`);
+  });
+  return all;
+}
+const button = (t, name) => t.page.getByRole("button", { name });
+const close = t => t.dialog.getByRole("button", { name: "Close" });
+/** Puts focus on the button that allows a command, or on the one that stops a working agent. */
+async function dangerous(t, kind) {
+  if (kind === "write") await t.api(`threads/${t.id}/send`, { text: "långsamt", images: [], uuid: crypto.randomUUID() });
+  const at = button(t, kind === "write" ? "Stop agent" : "Allow once");
+  await at.waitFor();
+  // A question takes no key just after it comes.
+  await sleep(600);
+  await at.focus();
+}
+// Keys and clicks meant for the box, where focus was on something that acts.
+for (const [kind, what] of [["ask", "allow a command"], ["write", "stop the agent"]]) {
+  cases[`Space twice on Close does not ${what}`] = [kind, async t => {
+    const acts = heard(t);
+    await dangerous(t, kind);
+    await t.find("lov");
+    await close(t).focus();
+    for (let i = 0; i < 2; i++) { await t.page.keyboard.press("Space"); await sleep(120); }
+    await sleep(200);
+    assert.equal(await t.dialog.count(), 0);
+    assert.deepEqual(acts, []);
+  }];
+  for (const way of ["the mouse", "Ctrl+F and Escape"]) cases[`focus moved to the message box stays there after ${way}, and Enter does not ${what}`] = [kind, async t => {
+    const acts = heard(t);
+    await dangerous(t, kind);
+    await t.find("lov");
+    await t.box.click();
+    await t.page.keyboard.type("No, not that");
+    if (way === "the mouse") await close(t).click();
+    else { await t.page.keyboard.press("Control+f"); await sleep(100); await t.page.keyboard.press("Escape"); }
+    assert(await t.box.evaluate(el => el === document.activeElement), "focus is in the message box");
+    // A space is part of the text even just after the box closed.
+    await t.page.keyboard.type(" ok");
+    assert.equal(await t.box.inputValue(), "No, not that ok");
+    await sleep(700);
+    await t.page.keyboard.press("Enter");
+    await sleep(400);
+    assert(acts.length && !acts.some(a => a.startsWith("stop") || a.includes('"allow"')), acts.join());
+  }];
+}
+for (const where of ["find", "message"]) cases[`Escape while composing a letter in the ${where} box does not stop the agent`] = ["write", async t => {
+  // Only Chrome's own protocol can compose. Elsewhere the event is made by hand.
+  const acts = heard(t);
+  await dangerous(t, "write");
+  if (where === "find") await t.find("hej");
+  else await t.box.focus();
+  const cdp = await t.context.newCDPSession(t.page).catch(() => null);
+  if (cdp) {
+    await cdp.send("Input.imeSetComposition", { text: "に", selectionStart: 1, selectionEnd: 1 });
+    await t.page.keyboard.press("Escape");
+  } else await t.page.evaluate(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true, cancelable: true })));
+  await sleep(300);
+  assert.deepEqual(acts, []);
+}];
+for (const [width, height] of [[380, 240], [640, 400], [1100, 720]]) cases[`a double click on Close reaches nothing behind it: ${width}x${height}`] = ["steps", async t => {
+  const acts = heard(t);
+  await t.find("giraffe");
+  await t.counts("4 of 4");
+  const b = await close(t).boundingBox();
+  const at = [b.x + b.width / 2, b.y + b.height / 2];
+  await t.page.mouse.click(...at, { clickCount: 2, delay: 40 });
+  await sleep(300);
+  assert.equal(await t.dialog.count(), 0);
+  assert.deepEqual(acts, []);
+  // The next click there counts again.
+  await sleep(600);
+  const again = t.page.evaluate(() => new Promise(ok => { addEventListener("click", () => ok(true), { once: true }); setTimeout(() => ok(false), 1000); }));
+  await t.page.mouse.move(at[0] - 60, at[1]);
+  await t.page.mouse.click(at[0] - 300, at[1]);
+  assert(await again, "a later click is not held back");
+}, { width, height }];
+cases["a box opened while the thread is read shows the newest, and Escape goes on following"] = ["steps", async t => {
+  let hold = true;
+  await t.page.route("**/api/threads/big", async r => { while (hold) await sleep(20); await r.continue(); });
+  await t.page.locator("nav .thread").filter({ hasText: "Thread big" }).click();
+  await sleep(200);
+  await t.page.keyboard.press("Control+f");
+  await t.field.waitFor();
+  hold = false;
+  await t.view.locator(".row").first().waitFor();
+  const gap = () => t.view.evaluate(v => v.scrollHeight - v.scrollTop - v.clientHeight);
+  await until("the end", gap, n => n < 48);
+  await t.page.keyboard.press("Escape");
+  await until("the end again", gap, n => n < 2);
+}];
+cases["taking back the only message after the drawn range leaves nothing later to show"] = ["withdrawn", async t => {
+  await t.api(`threads/${t.id}/send`, { text: "långsamt", images: [], uuid: crypto.randomUUID() });
+  await until("it works", async () => (await t.api("threads/" + t.id)).items.some(i => i.kind === "tool"));
+  const uuid = crypto.randomUUID();
+  await t.api(`threads/${t.id}/send`, { text: "Alpha", images: [], uuid });
+  await t.view.getByText("Alpha").waitFor();
+  // Go far back, and then to the row that has 60 after it. The range drawn around that one ends just before Alpha.
+  const said = (await t.view.locator(".row").nth(-61).locator("[data-find]").first().innerText()).split("\n")[0].split(" about")[0] + " about";
+  await t.find("message 20 about");
+  await t.lands("Message 20 about");
+  await t.field.fill(said);
+  await t.lands(said);
+  const later = button(t, "Show later messages");
+  assert.equal(await later.count(), 1);
+  assert.equal(await t.view.getByText("Alpha").count(), 0);
+  const top = await t.top();
+  await t.api(`threads/${t.id}/withdraw`, { uuid });
+  await until("nothing later", () => later.count(), n => n === 0);
+  assert.equal(await t.top(), top, "the text stays");
+  await t.api(`threads/${t.id}/send`, { text: "Beta", images: [], uuid: crypto.randomUUID() });
+  await t.view.getByText("Beta").waitFor({ state: "attached" });
+  assert.equal(await t.top(), top, "and still does");
+}];
 
 for (const [name, size] of Object.entries({ "narrow": { width: 380, height: 700 }, "200 % zoom of the smallest": { width: 380, height: 240, scale: 2 }, "200 % zoom": { width: 640, height: 400, scale: 2 } })) {
   cases[`everything fits: ${name}`] = ["ask", async t => {

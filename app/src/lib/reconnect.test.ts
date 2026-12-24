@@ -213,6 +213,19 @@ test("text waiting to be drawn when the line broke is not added to the new histo
   expect(styr.talks.a).toEqual({ rev: 5, items: [text("new")] });
 });
 
+test("the window follows only a reply being written, also after a reconnect", async () => {
+  const old = note(1), writing: Item = { id: 2, ts: 0, kind: "text", text: "a", done: false };
+  const styr = await opened(50, [old, writing]);
+  // Svelte would hand out a stand-in for each item it follows. In a long thread that costs more than anything else.
+  expect(styr.talks.a.items[0]).toBe(old);
+  expect(styr.talks.a.items[1]).not.toBe(writing);
+  hangUp();
+  (await dial()).say({ t: "hello" });
+  await states()[1].reply(state("second"));
+  expect(styr.talks.a.rev).toBe(-1);
+  expect(styr.talks.a.items[0]).toBe(old);
+});
+
 test("kept history never takes in the new line's messages, even when it could not be read again", async () => {
   const styr = await opened(50, [note(1)]);
   hangUp();
