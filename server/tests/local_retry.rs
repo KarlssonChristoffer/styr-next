@@ -29,6 +29,7 @@ impl Styr {
             .env("STYR_CLAUDE", program)
             .env("FAKE_RETRY", agent)
             .env("FAKE_RETRY_NOTES", dir)
+            .env_remove("FAKE_RECEIPTS")
             .env_remove("FAKE_PACE")
             .env_remove("FAKE_COPY")
             .env_remove("STYR_DEV_ORIGIN")

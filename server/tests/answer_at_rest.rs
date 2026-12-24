@@ -53,6 +53,8 @@ async fn launch(dir: &tempfile::TempDir) -> Result<(tokio::process::Child, Strin
         .env("STYR_PORT", "0")
         .env("STYR_CLAUDE", env!("CARGO_BIN_EXE_fake_claude"))
         .env("FAKE_RECEIPTS", dir.path().join("receipts"))
+        .env_remove("FAKE_RETRY")
+        .env_remove("FAKE_RETRY_NOTES")
         .env_remove("FAKE_PACE")
         .env_remove("STYR_DEV_ORIGIN")
         .spawn()?;
