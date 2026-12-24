@@ -28,7 +28,14 @@ class SwitchTest(unittest.TestCase):
                 (commands / name).symlink_to(shutil.which(name))
             for name, body in {
                 "systemctl": 'test "$*" = "--user restart styr-preview" && echo "restart $(readlink current)" >> events',
-                "curl": 'echo "health ${*##* }" >> events',
+                "curl": """
+echo "health ${*##* }" >> events
+if test "$SCENARIO" = timeout && test "$(readlink current)" = ui-22222222; then
+    case " $* " in
+        *" --max-time 5 "*) exit 28 ;;
+    esac
+fi
+""",
                 "node": """
 test "$1" = verify.cjs || exit 2
 echo "verify $2 ${PREVIEW_TEST_PORT:-18741}" >> events
@@ -52,7 +59,7 @@ esac
             self.assertEqual((root / "events").read_text().splitlines(), [
                 line for version in versions for line in (
                     f"restart ui-{version}", "health http://127.0.0.1:18741/", f"verify {version} 18741",
-                )
+                ) if not (scenario == "timeout" and version == NEW and line.startswith("verify"))
             ])
             self.assertEqual(result.returncode, expected_status, result.stderr)
             if scenario == "both-fail":
@@ -68,6 +75,9 @@ esac
         for name, code in (("HUP", 129), ("INT", 130), ("TERM", 143)):
             with self.subTest(signal=name):
                 self.exercise(name, code, [NEW, OLD])
+
+    def test_health_timeout_restores_without_checking_broken_page(self):
+        self.exercise("timeout", 1, [NEW, OLD])
 
     def test_failed_verification(self):
         self.exercise("fail", 1, [NEW, OLD])

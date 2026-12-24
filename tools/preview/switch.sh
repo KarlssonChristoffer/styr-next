@@ -15,7 +15,7 @@ switch_to() {
     name=${1##*/}
     ln -s "$1" ".next-$$" && mv -Tf ".next-$$" current &&
     systemctl --user restart styr-preview &&
-    curl --retry 5 --retry-connrefused --retry-delay 1 -fs -o /dev/null "http://127.0.0.1:$PREVIEW_TEST_PORT/" &&
+    curl --max-time 5 --retry 5 --retry-connrefused --retry-delay 1 -fs -o /dev/null "http://127.0.0.1:$PREVIEW_TEST_PORT/" &&
     node verify.cjs "${name#ui-}"
 }
 
