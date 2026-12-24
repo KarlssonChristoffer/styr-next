@@ -34,6 +34,8 @@
   let at = $state(0);
   let closed = $state("");
   let busy = $state(false);
+  let savingFailed = $state(false);
+  let reading = $state(0);
   let over = $state(false);
 
   interface Hint {
@@ -68,7 +70,7 @@
     void styr.files(cwd, q).then((f) => old || ((files = f), (at = 0)));
     return () => (old = true);
   });
-  const cannotSend = $derived((!text.trim() && !images.length) || blocked || busy || conflict || !!local || recovery !== undefined);
+  const cannotSend = $derived((!text.trim() && !images.length) || blocked || busy || reading > 0 || conflict || !!local || recovery !== undefined);
 
   $effect(() => {
     void text;
@@ -91,10 +93,12 @@
     // A transfer can clear the source while this composer is still mounted.
     // Only track the input, never write it back in response to that clear.
     void untrack(() => keep(name, value, attachments)).then(saved => {
+      if (value !== text || attachments.length !== images.length) return;
+      savingFailed = !saved && !!(value || attachments.length);
       if (!saved && draftChanged(name)) {
         conflict = true;
         copyFailed = !preserveConflict(name);
-      } else if (!saved) styr.say("Draft not saved. Check other windows and available space. Keep this window open.");
+      }
     });
   });
 
@@ -182,20 +186,31 @@
   }
 
   async function add(files: Iterable<File>) {
-    for (const file of files) {
-      if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) {
-        styr.say(`${file.name} is not a supported image. Enter the file path so the agent can read it.`);
-      } else if (file.size > 5 * 1024 * 1024) styr.say(`${file.name} is larger than 5 MB`);
-      else {
-        const url = await new Promise<string>((done) => {
-          const r = new FileReader();
-          r.onload = () => done(String(r.result));
-          r.readAsDataURL(file);
-        });
-        const data = url.slice(url.indexOf(",") + 1);
-        await stagePicture(data);
-        images.push({ media: file.type, data });
-      }
+    reading++;
+    try {
+      for (const file of [...files]) await attach(file);
+    } catch {
+      styr.say("Could not read the image. Attach it again.");
+    } finally {
+      reading--;
+    }
+  }
+
+  async function attach(file: File) {
+    if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) {
+      styr.say(`${file.name} is not a supported image. Enter the file path so the agent can read it.`);
+    } else if (file.size > 5 * 1024 * 1024) styr.say(`${file.name} is larger than 5 MB`);
+    else {
+      const url = await new Promise<string>((done, fail) => {
+        const r = new FileReader();
+        r.onerror = r.onabort = fail;
+        r.onload = () => done(String(r.result));
+        r.readAsDataURL(file);
+      });
+      const data = url.slice(url.indexOf(",") + 1);
+      await stagePicture(data);
+      if (!box?.isConnected) throw new Error();
+      images.push({ media: file.type, data });
     }
   }
   function drop(e: DragEvent) {
@@ -228,6 +243,12 @@
     </div>
   {/if}
   {@render top?.()}
+  {#if savingFailed && !conflict && recovery === undefined}
+    <div class="recovery" role="alert">
+      <strong>Draft not saved</strong>
+      <p>Keep this window open. Copy your text and images before reloading or switching threads.</p>
+    </div>
+  {/if}
   {#if conflict}
     <div class="recovery" role="alert">
       <strong>This draft changed in another window.</strong>

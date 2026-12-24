@@ -1,4 +1,4 @@
-import { openPictures, pack, unpack } from "./pictureStore";
+import { checkpoint, openPictures, pack, stagePicture, unpack } from "./pictureStore";
 import type { Picture } from "./styr.svelte";
 import type { Item } from "./types";
 
@@ -69,7 +69,7 @@ export function preserveConflict(id: string, leaving = false) {
       if (pack(draft) === pack({ text, images })) return true;
     }
     if (localCopies[id]) return false;
-    sessionStorage.setItem(copyKey(id), JSON.stringify(draft));
+    sessionStorage.setItem(copyKey(id), checkpoint(draft));
     return true;
   } catch {
     return false;
@@ -141,7 +141,7 @@ export function checkpointDrafts() {
         images.length === saved.length && images.every((image, i) => image === i)) continue;
       const revision = base?.revision ?? null;
       try {
-        sessionStorage.setItem(key, JSON.stringify({ revision, text: draft.text, images }));
+        sessionStorage.setItem(key, checkpoint({ revision, text: draft.text, images }));
       } catch {
         if (images.length) sessionStorage.setItem(key, JSON.stringify({ revision, text: draft.text, incomplete: true }));
       }
@@ -197,11 +197,11 @@ function resumeEdits() {
       const raw = sessionStorage.getItem(key);
       if (!raw || !id || Object.hasOwn(Object.prototype, id)) continue;
       if (id.startsWith("copy:")) {
-        const copy = JSON.parse(raw);
+        const copy = unpack(raw);
         if (valid(copy) && !Object.hasOwn(Object.prototype, id.slice(5))) localCopies[id.slice(5)] = copy;
         continue;
       }
-      const { revision, text, images, incomplete: partial } = JSON.parse(raw);
+      const { revision, text, images, incomplete: partial } = unpack(raw);
       if (partial && typeof text === "string") {
         incomplete[id] = text;
         continue;
@@ -327,7 +327,9 @@ function savedId(id: string, draft: Content) {
 }
 
 // Consume one shared revision under the same lock as edits. Never wait for HTTP here.
-export function claimDraft(id: string, expected: Content, ready: () => boolean, dispatch: (uuid: string) => boolean) {
+export async function claimDraft(id: string, expected: Content, ready: () => boolean, dispatch: (uuid: string) => boolean) {
+  // Also cover older inline drafts and pictures restored after take-back.
+  for (const image of expected.images) await stagePicture(image.data);
   return write(id, waiting => {
     if (!ready() || !sameDraft(current(id), expected)) return false;
     const uuid = savedId(id, { ...expected, text: expected.text.trim() }) ?? crypto.randomUUID();
@@ -415,7 +417,8 @@ export async function transferNewDraft(id: string) {
   return await keep("new", next.text, next.images) ? "separate" : "unsaved";
 }
 
-export function prepareWithdrawal(id: string, entry: Withdrawal) {
+export async function prepareWithdrawal(id: string, entry: Withdrawal) {
+  for (const image of entry.images) await stagePicture(image.data);
   return write(id, waiting => save(id, current(id), [...waiting.filter(w => w.uuid !== entry.uuid), entry]));
 }
 

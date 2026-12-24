@@ -1011,12 +1011,107 @@ async function largeFollowups(browser, server, cwd) {
     await select("Large second");
     await send(second.id, d, 3);
     await select("Large first");
+    // The edit must survive even if pagehide interrupts a queued draft write.
+    await page.evaluate(async ({ id, token }) => {
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+      const scope = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+      await new Promise(resolve => {
+        navigator.locks.request("thread-draft:" + scope + ":" + id, () => new Promise(() => resolve(true)));
+      });
+    }, { id: first.id, token });
     const big = await attach(4.9, 4);
     await page.reload();
     await picture.waitFor();
     await send(first.id, big, 4);
     assert(!falseFailure, "Delayed image checks must not mark the message as failed");
+    // Crash-safe handoff: a failed request must retain one shared picture on reload.
+    await page.route("**/send", route => route.abort());
+    const kept = await attach(4.9, 5);
+    await page.locator("main button.send").click();
+    await page.locator("main .row.mine .bad").waitFor();
+    await page.reload();
+    await page.locator("main .row.mine .bad").waitFor();
+    const row = page.locator("main .row.mine").filter({ hasText: "Attachment 5" });
+    assert(await row.locator("button img").evaluate((img, expected) => img.src.endsWith(expected), kept));
+    assert(!(await api("threads/" + first.id)).items.some(i => i.text === "Attachment 5"));
+    await row.getByRole("button", { name: "Remove", exact: true }).click();
+    await page.reload();
+    await box.waitFor();
+    const scope = require("node:crypto").createHash("sha256").update(token).digest("hex");
+    const count = await page.evaluate(scope => new Promise((resolve, reject) => {
+      const open = indexedDB.open("styr-pictures:" + scope);
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const request = open.result.transaction("pictures").objectStore("pictures").count();
+        request.onsuccess = () => { open.result.close(); resolve(request.result); };
+      };
+    }), scope);
+    assert.equal(count, 0, "Unused pictures should be collected when the sole tab reloads");
+    await page.addInitScript(() => Object.defineProperty(window, "indexedDB", { value: undefined }));
+    await page.reload();
+    await box.waitFor();
+    await attach(4.9, 6);
+    await page.locator("main .composer [role=alert]").filter({ hasText: "Keep this window open" }).waitFor();
+    assert.equal(await box.inputValue(), "Attachment 6");
+    console.log("Unconfirmed attachment restored, orphan cleanup and storage warning passed");
   } finally { await context.close(); }
+}
+
+// A failed original is sent manually under a new ID while another window is closed.
+async function replacementReceipt(browser, home, cwd) {
+  const uuid = crypto.randomUUID();
+  const text = "egen tur";
+  const images = [{ media: "image/gif", data: b }];
+  let id;
+  await withServer(home, async ({ api }) => {
+    await api("trust", { cwd });
+    id = (await api("threads", { cwd, uuid, text, images })).id;
+    for (let n = 0; n < 100; n++) {
+      if ((await api("threads/" + id)).items.some(i => i.uuid === uuid && i.status === "queued")) return;
+      await sleep(50);
+    }
+    assert.fail("Message never queued");
+  });
+  fs.rmSync(path.join(home, "port"), { force: true });
+  const thread = "threads/" + id;
+  await withServer(home, async ({ api }) => {
+    await api(thread + "/again", { uuid });
+  });
+  fs.rmSync(path.join(home, "port"), { force: true });
+  await withServer(home, async server => {
+    const { api, origin, token } = server;
+    const receipt = await api(thread + "/withdraw?uuid=" + uuid);
+    const users = (await api(thread)).items.filter(i => i.kind === "user");
+    assert.equal(users.length, 1);
+    assert.notEqual(users[0].uuid, uuid);
+    assert.deepEqual(receipt, { withdrawn: false, replacement: users[0].uuid });
+    await checkPicture(server, users[0], b);
+    const scope = require("node:crypto").createHash("sha256").update(token).digest("hex");
+    const key = "server-outgoing:" + scope + ":" + uuid;
+    for (const data of [b, c]) {
+      const context = await browser.newContext();
+      try {
+        await serve(context, [origin]);
+        const page = await context.newPage();
+        let posts = 0;
+        page.on("request", r => { if (/\/(send|again)$/.test(r.url()) && r.method() === "POST") posts++; });
+        const message = { text, uuid, images: [{ media: "image/gif", data }] };
+        await page.addInitScript(({ key, id, message }) => {
+          localStorage.open = id;
+          localStorage.setItem(key, JSON.stringify({ thread: id, message }));
+        }, { key, id, message });
+        await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+        if (data === b) {
+          await page.waitForFunction(key => localStorage.getItem(key) === null, key);
+          assert.equal(await page.locator(".row.mine .bad").count(), 0);
+        } else {
+          await page.locator(".row.mine .bad").filter({ hasText: "could not be confirmed" }).waitFor();
+          assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage[key]).message, key), message);
+        }
+        assert.equal(posts, 0);
+      } finally { await context.close(); }
+    }
+  });
 }
 
 // Force a saved revision collision. Ordinary take-back generates a fresh revision.
@@ -1080,7 +1175,7 @@ async function reusedWithdrawal(browser, home, cwd, otherThread) {
       const receipt = await response;
       assert.deepEqual(receipt.request().postDataJSON(), { uuid, text, images });
       console.log("withdrawn ID", otherThread ? "other thread" : "same thread", receipt.status());
-      assert.equal(receipt.status(), otherThread ? 400 : 200);
+      assert.equal(receipt.status(), otherThread || process.argv.includes("--replacement") ? 400 : 200);
       await check(page, server.api);
       await page.reload();
       await check(page, server.api);
@@ -1129,9 +1224,13 @@ async function runEngine(name, engine) {
   await new Promise(resolve => windowServer.listen(0, "127.0.0.1", resolve));
   windowOrigin = "http://127.0.0.1:" + windowServer.address().port;
   try {
-    if (process.argv.includes("--withdrawn-id")) {
+    if (process.argv.includes("--withdrawn-id") || process.argv.includes("--replacement")) {
       const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
       try {
+        if (process.argv.includes("--replacement")) {
+          await replacementReceipt(browser, home, cwd);
+          console.log(name, "verified replacement and rejected wrong image");
+        }
         for (const other of [false, true]) {
           const data = path.join(home, other ? "other" : "same");
           fs.mkdirSync(data);

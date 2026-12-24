@@ -163,3 +163,12 @@ The outgoing store keeps one entry per UUID. Reconnecting never replays unconfir
 <!-- covers: tests/withdraw-recovery.test.cjs -->
 
 With the same isolated browser setup, run `node tests/withdraw-recovery.test.cjs --withdrawn-id`. Pair with server 769e001f. After a real withdrawal and server restart, the test forces a saved draft to reuse that ID. A same-thread 200 without an item and a different-thread 400 must both leave the text and exact GIF visibly unconfirmed across reload and another server restart. No automatic retry.
+
+With server b300a92 or its replacement receipt API, run the same command with --replacement instead. Both withdrawn IDs must be rejected. After an explicit Send now and restart, GET /api/threads/{id}/withdraw?uuid=... can identify the latest replacement. Confirm only a user item in this thread with the same text and exact ordered image media and bytes. A missing replacement on an older server leaves the outbox entry available for manual review.
+
+### Large draft attachments
+<!-- covers: app/src/lib/pictureStore.ts, app/src/lib/drafts.svelte.ts, app/src/lib/outbox.ts, app/src/lib/styr.svelte.ts, app/src/parts/Composer.svelte, app/src/parts/Transcript.svelte, tests/withdraw-recovery.test.cjs -->
+
+The editor stages images of at least 1 MiB of base64 in IndexedDB under the server scope before showing them. A draft and the outgoing record can share that committed picture even when only one copy fits. Keep the existing inline format for small attachments. Large tab checkpoints can reference the same bytes. Only collect unused pictures on startup with an exclusive Web Lock. Open windows hold a shared lock while they can introduce references. These bytes are local and unencrypted. Older windows cannot interpret references, so finish outstanding drafts before downgrading. When storage is unavailable, an inline save can fail. Keep the window open and copy unsaved work before leaving.
+
+Run node tests/withdraw-recovery.test.cjs --large with the isolated setup above. Check two simultaneous drafts, delayed verification, reload during a queued write, offline recovery, orphan collection and the warning when storage is unavailable.

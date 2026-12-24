@@ -482,3 +482,14 @@ test("a partial image checkpoint can be copied but never replaces a newer draft"
   expect(after.incomplete.a).toBeUndefined();
   expect(after.drafts.a).toBe("newer");
 });
+
+test("a second confirmed first send has no unsaved draft when the other window already cleared it", async () => {
+  const first = await boot();
+  await first.keep("new", "start");
+  await first.beginCreation("start", [], []);
+  const second = await boot();
+  first.endCreation(true);
+  await first.keep("new", "");
+  await second.keep("new", "");
+  expect(await second.transferNewDraft("a")).toBe("done");
+});

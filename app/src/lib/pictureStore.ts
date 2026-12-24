@@ -11,6 +11,13 @@ export function pack(value: unknown) {
   });
 }
 
+// Small tab-only backups remain self-contained even if another window opens
+// first. A large image can exceed the entire session quota by itself.
+export function checkpoint(value: unknown) {
+  const raw = JSON.stringify(value);
+  return raw.length >= 5 * 1024 * 1024 ? pack(value) : raw;
+}
+
 export function unpack(raw: string) {
   return JSON.parse(raw, (key, v) => {
     if (key !== "data" || typeof v?.picture !== "string") return v;
@@ -60,9 +67,9 @@ export async function openPictures(scope: string) {
     // collect orphans on an uncontended start, before accepting new files.
     await navigator.locks.request(name, { ifAvailable: true }, async lock => {
       const used = new Set<string>();
-      for (const key of Object.keys(localStorage)) {
+      for (const storage of [localStorage, sessionStorage]) for (const key of Object.keys(storage)) {
         if (!key.startsWith("thread-draft:" + scope + ":") && !key.startsWith("server-outgoing:" + scope + ":")) continue;
-        for (const match of (localStorage.getItem(key) ?? "").matchAll(/"picture":"([0-9a-f-]+)"/g)) used.add(match[1]);
+        for (const match of (storage.getItem(key) ?? "").matchAll(/"picture":"([0-9a-f-]+)"/g)) used.add(match[1]);
       }
       await transaction(db, store => {
         const cursor = store.openCursor();
