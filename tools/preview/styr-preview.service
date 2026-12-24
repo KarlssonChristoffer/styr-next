@@ -1,0 +1,14 @@
+[Unit]
+Description=Styr browser preview with example data
+
+[Service]
+WorkingDirectory=%h/.local/share/styr-preview
+ExecStart=/usr/bin/python3 -I serve.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+UMask=0077
+MemoryMax=128M
+
+[Install]
+WantedBy=default.target
