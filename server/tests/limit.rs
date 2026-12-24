@@ -302,6 +302,7 @@ async fn what_the_user_writes_meanwhile_is_kept_in_order_and_sent_once() -> Resu
     later.until(&t, "all read", |t, i| t.state == State::Idle && messages(i).iter().all(|(_, s)| *s == "read")).await?;
     let items = later.items(&t).await?;
     assert_eq!(messages(&items).iter().map(|m| m.0).collect::<Vec<_>>(), ["build it", GO_ON, "one", "two", "three"]);
+    assert!(!notes(&items).contains("You sent a message now"), "the choice is used up before anything is sent");
     let one = items.iter().find_map(|i| match &i.body {
         Body::User { uuid, images, .. } if *uuid == first => Some(images.clone()),
         _ => None,
