@@ -40,7 +40,15 @@ printf '%s' "$3" >"$link/command"
 printf '%s' "$$" >"$link/pid"
 : >"$link/down"
 exec 3<&0
-cat <&3 >"$link/up" &
+if [ -e "$LAB/block-large-answer" ]; then
+    # Hold the input open but stop reading before the large answer. In the control there is no earlier decision.
+    (while IFS= read -r line; do
+        printf '%s\n' "$line"
+        case "$line" in *control_response*|*"kvar large request only"*) exec sleep 45;; esac
+    done) <&3 >"$link/up" &
+else
+    cat <&3 >"$link/up" &
+fi
 up=$!
 tail -n +1 -f "$link/down" &
 : >"$link/open"
@@ -1446,4 +1454,80 @@ async fn stop_during_an_approval_in_silence_repeats_nothing() -> Result<()> {
         stop_an_approval_in_silence(false, true),
     )?;
     Ok(())
+}
+
+/// Two background questions have outlived their turns. The first answer reaches only the local ssh.
+/// Stop cuts the second answer in half. Without a first answer there is nothing to warn about.
+async fn between_turns_over_ssh(first: Option<&str>) -> Result<()> {
+    let lab = Lab::new()?;
+    std::fs::write(lab.at("block-large-answer"), "")?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, if first.is_some() { "kvar" } else { "kvar large request only" }).await?;
+    let link = lab.accept(1, usize::MAX).await?;
+    styr.until("the first question", |v| v.asks().len() == 1 && v.of("turn").len() == 1).await?;
+    if first.is_some() {
+        styr.send("kvar large request").await?;
+    }
+    let count = 1 + usize::from(first.is_some());
+    let ready = styr.until("between turns", |v| v.asks().len() == count && v.of("turn").len() == count).await?;
+    assert_eq!(ready.thread["state"], "needs_you");
+    let asks = ready.asks();
+    link.wire.up.store(false, SeqCst);
+    if let Some(choice) = first {
+        styr.tell("v1/answer", json!({ "request": asks[0].0, "choice": choice })).await?;
+        link.styr_wrote("the first answer", |v| v["type"] == "control_response").await?;
+    }
+    let request = &asks[count - 1].0;
+    let yes = styr.tell("v1/answer", json!({ "request": request, "choice": "allow" }));
+    let stop = async {
+        until("the large answer on its way", async || {
+            let e = styr.tell("v1/answer", json!({ "request": request, "choice": "none" })).await.err()?.to_string();
+            e.contains("already on its way").then_some(())
+        })
+        .await?;
+        styr.tell("stop", json!({})).await
+    };
+    let (yes, stop) = tokio::join!(yes, stop);
+    stop?;
+    assert!(yes.is_err(), "the incomplete answer was accepted");
+    link.client_ended().await?;
+    let stopped = styr.view().await?;
+    assert_eq!(stopped.thread["state"], "idle");
+    assert_eq!(stopped.of("turn").last().context("missing stop")?["result"], "stopped");
+    if let Some(choice) = first {
+        assert_eq!(stopped.asks()[0].1, if choice == "allow" { "allowed" } else { "denied" });
+    }
+    assert_eq!(stopped.asks()[count - 1].1, "denied");
+    let styr = styr.restart(&lab, false).await?;
+    assert_eq!(styr.view().await?.items, stopped.items);
+    let styr = styr.restart(&lab, true).await?;
+    assert_eq!(styr.view().await?.items, stopped.items);
+    styr.waits_for_the_user(&lab).await?;
+    for (id, _) in asks {
+        styr.stale(&id).await?;
+    }
+    assert!(link.decisions().is_empty());
+    assert_eq!(lab.links(), 1);
+    let notes = stopped.of("note");
+    assert_eq!(notes.len(), usize::from(first.is_some()), "warning after Stop for {first:?}");
+    if first.is_some() {
+        let text = notes[0]["text"].as_str().context("missing warning")?;
+        assert!(text.contains("cannot tell") && text.contains("answer"), "{text}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ssh_stop_between_turns_keeps_the_unread_yes_in_doubt() -> Result<()> {
+    between_turns_over_ssh(Some("allow")).await
+}
+
+#[tokio::test]
+async fn ssh_stop_between_turns_keeps_the_unread_no_in_doubt() -> Result<()> {
+    between_turns_over_ssh(Some("deny")).await
+}
+
+#[tokio::test]
+async fn ssh_stop_between_turns_does_not_warn_for_a_partial_answer_alone() -> Result<()> {
+    between_turns_over_ssh(None).await
 }
