@@ -1,14 +1,15 @@
 // What an agent writes must not mislead the user or reach further than the thread. Each test names a rule, and one that fails
 // is a known weakness. Run from the repository root with the built window: node --test tests/security-window.test.cjs
+// ENGINE=firefox or ENGINE=webkit runs it there instead of in Chromium.
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const { test, before, after } = require("node:test");
-const { chromium } = require("playwright-core");
+const playwright = require("playwright-core");
 
 const here = "http://127.0.0.1:1430";
 const outside = "https://outside.example";
 let browser;
-before(async () => { browser = await chromium.launch(); });
+before(async () => { browser = await playwright[process.env.ENGINE ?? "chromium"].launch(); });
 after(() => browser.close());
 
 /** The window with one thread that holds these items. Nothing leaves the computer and no port is opened. */
