@@ -96,10 +96,19 @@ async fn serve(dir: &Path) -> Result<()> {
     std::fs::write(dir.join("port"), port.to_string())?;
     std::fs::remove_file(dir.join("error.txt")).ok();
     let server = axum::serve(listener, api::router(app));
+    let stop = async {
+        tokio::select! {
+            _ = quit.notified() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        // While the server still has its port: the lock is held for a while yet, and vouches for the port written here.
+        if let Err(e) = std::fs::remove_file(dir.join("port")) {
+            eprintln!("styrd: could not remove the port file: {e}");
+        }
+    };
     tokio::select! {
         r = server => r?,
-        _ = quit.notified() => {}
-        _ = tokio::signal::ctrl_c() => {}
+        _ = stop => {}
     }
     threads.shut_down().await;
     // Lets the answer to "quit" out, and the engines go.
