@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -138,6 +138,17 @@ test("both server platforms require Clippy and the full locked suite, with forma
 test("the Windows cancellation probe keeps the Git Bash selected by Actions", () => {
   const probe = readFileSync("tools/test-server-windows.test.sh", "utf8");
   assert.ok(probe.split(/\r?\n/).includes('    "$BASH" tools/test-server.sh </dev/null >"$scratch/log" 2>&1 &'));
+});
+
+test("the Windows cancellation probe accepts every platform name Git Bash has used", () => {
+  const guard = readFileSync("tools/test-server-windows.test.sh", "utf8").split(/\r?\n/).find((line) => line.startsWith("[["));
+  assert.ok(guard);
+  // Git for Windows 2.56.1 builds Bash as cygwin. Earlier versions said msys.
+  for (const [host, status] of [["msys", 0], ["cygwin", 0], ["linux-gnu", 1], ["darwin25", 1]]) {
+    const run = spawnSync("bash", ["-c", `OSTYPE=$1; ${guard}`, "guard", host], { encoding: "utf8" });
+    assert.equal(run.status, status, host);
+    if (status) assert.match(run.stderr, new RegExp(`not ${host}`));
+  }
 });
 
 test("the workshop runner requests all five committed probes", () => {

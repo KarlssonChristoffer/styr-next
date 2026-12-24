@@ -141,7 +141,8 @@ timer result and returns a failing Cargo status from either run. With arguments 
 `bash tools/test-server.sh --test copy_decisions`. The window job checks the split, failure handling and cancellation offline.
 The server matrix uses `"$BASH"` for the suite and the Windows cancellation test. The test starts its runner the same way,
 as does the Windows installer job when it runs `build.sh`.
-This keeps Git Bash on Windows even when another `bash` comes first on PATH. The test sends TERM and INT to the runner
+This keeps Git Bash on Windows even when another `bash` comes first on PATH. The cancellation test accepts both
+platform names Git Bash has used, `msys` and `cygwin`, and names any other host it refuses. The test sends TERM and INT to the runner
 in separate runs. Each must stop both stand-in Cargo jobs and their children, leave an unrelated job running and exit
 with 143 for TERM or 130 for INT. Before sending a signal, including during cleanup, the test checks that the target
 is still a running job of its own shell. It also checks that a finished runner is no longer selected. The test starts no server.

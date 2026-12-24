@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Exercise Git Bash job control without a terminal, Cargo, or a server.
 set -euo pipefail
-[[ $OSTYPE == msys* ]] || { echo "Run this test in Windows Git Bash" >&2; exit 1; }
+# Git for Windows 2.56.1 calls its Bash cygwin, earlier versions msys.
+[[ $OSTYPE == msys* || $OSTYPE == cygwin* ]] || { echo "Run this test in Windows Git Bash, not $OSTYPE" >&2; exit 1; }
 cd "$(dirname "$0")/.."
 scratch=$(mktemp -d)
 export scratch
