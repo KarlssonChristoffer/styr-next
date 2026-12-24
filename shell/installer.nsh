@@ -1,6 +1,6 @@
 ; The server keeps running without a window, so it has to stop before its file can be replaced or removed. The installed
-; program knows which server is its own and asks that one to stop. Nothing is touched until it has.
-!define STYR_NOT_STOPPED "The Styr server could not be stopped, so Styr's files were left as they are. Close Styr, wait a moment and try again. If that does not help, restart the computer and try again before you open Styr."
+; program knows which server is its own and asks that one to stop. An earlier uninstaller may already have run.
+!define STYR_NOT_STOPPED "Could not confirm that the Styr server has stopped. Close Styr, wait a moment and try again. If that does not help, restart the computer and try again before you open Styr."
 
 !macro STOP_STYR_SERVER
   Push $0
