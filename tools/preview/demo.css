@@ -12,6 +12,8 @@ body #app{height:calc(100% - 44px)}
  .show-list nav .edge{display:none}
 }
 @media(max-height:390px) and (orientation:landscape){
+ /* Keep the conversation visible above a one-line command. Longer requests can still scroll. */
+ #app .decision .what:has(.details>pre:only-child){min-height:28px}
  #app .talk:has(+ .decision) .inner{padding-bottom:5px}
  #app .talk:has(+ .decision) .author{line-height:18px;margin-bottom:0}
 }

@@ -106,6 +106,8 @@ document.querySelector("#reset").onclick=async ()=>{
  window.addEventListener("pagehide",()=>{
   for(const storage of [localStorage,sessionStorage]){
    for(const key of Object.keys(storage)){
+    // A duplicate that has not loaded yet may still need a pinned picture.
+    if(key.startsWith(draftPrefix+"picture-pin:")) continue;
     if(key.startsWith(draftPrefix) || key.startsWith("server-outgoing:"+scope+":")){
      storage.removeItem(key);
     }
