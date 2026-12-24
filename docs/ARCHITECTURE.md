@@ -138,7 +138,7 @@ When an agent rests, a quiet line above the message box gives the number of chan
 
 **SSH threads are not read in this version.** The line says so. Git on the other computer would need the same isolation there, and nothing is run instead.
 
-**When it looks.** Once when a thread is opened, when a turn ends, and when the view is opened or refreshed. There is no polling, and nothing is read while the agent works. Leaving the thread or starting a new turn stops the reading. The window keeps the last answer per thread while it runs, and a closed view draws nothing.
+**When it looks.** Once when a thread is opened, when a turn ends, when files were put back from a message, and when the view is opened or refreshed. There is no polling, and nothing is read while the agent works. Leaving the thread or starting a new turn stops the reading. The window keeps the last answer per thread while it runs, and a closed view draws nothing.
 
 **When something is wrong.** `no` is `ssh`, `waiting` (the copy is not made yet), `gone`, `other`, `large` (an index over 256 MB or a list of names over 32 MB), `untrusted`, `no_git`, `slow` or `failed`. A repository Git cannot read is `failed`, never an empty list of changes. A thread that does not exist gets a 400 and a missing token a 401. All counts and rules are the server's. The window only words them, so its look can change without them.
 
@@ -279,7 +279,7 @@ Before the agent starts on a message, Styr remembers the files in the thread's o
 
 **Going back.** The server reads every file again, without its cache, and shows which would change. The answer carries a fingerprint of what the user saw. When the user confirms, everything is read once more and any difference refuses the whole step. So does an agent that works, waits for an answer or has something running in the background, and another thread in the same copy. Then, in this order:
 
-1. The content that is about to go is stored again in `styr-undo`, also when the project has it, and a point for the present state is written to disk.
+1. The content that is about to go is stored again in `styr-undo`, also when the project has it, and forced to the disk, which Git does not do for single files. Then a point for the present state is written there too.
 2. Every file to come back is written beside the store and checked against its fingerprint. A full disk stops here, with nothing changed.
 3. Files that are in the way are moved aside, never deleted or overwritten, and checked once more. Then the new ones are moved in.
 

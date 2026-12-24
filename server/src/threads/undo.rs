@@ -1,6 +1,6 @@
 //! Undo from a message, for a thread in a separate copy of its own. `snapshot.rs` does the work with the files. Here is when it
 //! may be done, and what the windows are told.
-use super::{Live, Threads};
+use super::{Live, Threads, saved};
 use crate::copy;
 use crate::model::{Body, clip_str, now};
 use crate::snapshot::{Copy, Point};
@@ -114,6 +114,9 @@ impl Threads {
         let copy = self.at_rest(&live)?;
         let to = copy.points()?.into_iter().find(|p| p.id == point);
         let to = to.context("This undo point is no longer there. Styr keeps the newest ones.")?;
+        // The files are not as they were, whatever comes of this. A window reads what the thread changed again when this moves.
+        live.thread.updated = now();
+        saved(self.save_thread(&mut live));
         let (work, wanted, saw) = (copy.clone(), point.to_string(), seen.to_string());
         let done = tokio::task::spawn_blocking(move || work.back(&wanted, &saw, now())).await?;
         if done.is_err() {

@@ -835,6 +835,7 @@ impl Copy {
             .zip(ids)
             .all(|(name, id)| matches!(now.files.at.get(*name), Some(Entry::File(had, _)) if Some(had) == id.as_ref()));
         ensure!(same, CHANGED);
+        self.sync(&going, &now.files)?;
         let about = Point { at, back: true, to: Some(id.into()), ..Point::default() };
         let before = self.commit(self.save(&about, &now.files)?)?;
 
@@ -855,6 +856,29 @@ impl Copy {
             bail!("Nothing was put back. {why:#}");
         }
         Ok((before, changes))
+    }
+
+    /// Makes sure that what is about to go is on the disk. Git leaves that to the system, also for content it had already, and
+    /// the only other place for it is emptied when all is done.
+    fn sync(&self, going: &[&Name], files: &Files) -> Result<()> {
+        let mut folders = BTreeSet::from([self.store.join("objects")]);
+        for name in going {
+            let Some(Entry::File(id, _)) = files.at.get(*name) else { continue };
+            let folder = self.store.join("objects").join(&id[..2]);
+            let object = folder.join(&id[2..]);
+            // Very large content can be in a pack, which Git does write to the disk itself.
+            if look_at(&object)?.is_none() {
+                continue;
+            }
+            // Windows only does this for a file that may be written to, and Git makes them read-only.
+            #[cfg(windows)]
+            set_mode(&object, 0o644)?;
+            let file = File::options().read(true).write(cfg!(windows)).open(&object)?;
+            file.sync_all().context("Nothing was put back. The files could not be saved first.")?;
+            folders.insert(folder);
+        }
+        folders.iter().for_each(|folder| sync_folder(folder));
+        Ok(())
     }
 
     /// Writes what is to come, beside the store. The copy is not touched, so a full disk stops here.

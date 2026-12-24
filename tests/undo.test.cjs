@@ -71,6 +71,19 @@ const cases = {
     await undoAt(t.page, 1).click();
     await dialog(t.page).getByRole("button", { name: "Put back 3 files" }).waitFor();
   },
+  "the line about changed files follows an undo": async t => {
+    const line = text => t.page.locator(".foot .line button").filter({ hasText: text }).waitFor();
+    await t.say("edit files");
+    await line(/^3 changed files/);
+    await undoAt(t.page, 1).click();
+    await dialog(t.page).getByRole("button", { name: "Put back 3 files" }).click();
+    await t.page.getByText("You put 3 files back").waitFor();
+    await line(/^No changed files/);
+    await t.page.getByRole("button", { name: "Undo this" }).click();
+    await dialog(t.page).getByRole("button", { name: "Put back 3 files" }).click();
+    await t.page.getByText("You undid that").waitFor();
+    await line(/^3 changed files/);
+  },
   "with the keyboard only": async t => {
     const before = files(t.copy);
     await t.say("edit files");
@@ -192,6 +205,7 @@ const cases = {
     await picture(t.page, "cut");
     await t.page.getByRole("button", { name: "Finish it" }).click();
     await dialog(t.page).getByText("edit files").waitFor();
+    await dialog(t.page).getByRole("button", { name: "Put back 1 file" }).waitFor();
     assert.deepEqual(await listed(t.page), ["README.md"]);
     await dialog(t.page).getByRole("button", { name: "Cancel" }).click();
     await t.page.getByRole("button", { name: "Undo it" }).click();

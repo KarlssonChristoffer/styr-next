@@ -17,6 +17,8 @@
 
   let { thread }: { thread: Thread } = $props();
   const resting = $derived(thread.state === "idle" || thread.state === "failed");
+  /** Only a new time counts, not every message about the thread. */
+  const updated = $derived(thread.updated);
   const last = known.get(untrack(() => thread.id));
   let got = $state.raw<Answer>(last?.answer ?? null);
   let problem = $state("");
@@ -41,9 +43,10 @@
     });
   });
 
-  // When a thread is opened, and when a turn in it ends. The server stops reading if the user leaves or the agent goes on.
+  // When a thread is opened, when a turn in it ends and when files were put back. The server stops reading if the user leaves or the agent goes on.
   $effect(() => {
     if (!resting || !styr.changesKnown || styr.link !== "on") return;
+    void updated;
     untrack(() => {
       if (view.open || known.get(thread.id)?.at !== thread.updated) void look();
     });
