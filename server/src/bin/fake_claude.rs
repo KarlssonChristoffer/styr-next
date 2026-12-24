@@ -163,6 +163,41 @@ impl Fake {
         }
     }
 
+    /// Every tool here has the engine ID "shared". Steps are split by `;`: `+` starts a command, `*` a question's tool, `>` is a
+    /// helper's step, `?` asks for permission, `-` is a result, `!` a failed one, and `@` waits for a file with that name.
+    fn shared_tool(&mut self, steps: &str) -> Step {
+        for step in steps.split(';') {
+            let (what, rest) = step.split_at(1);
+            let command = json!({"command":rest});
+            let tool = |name: &str| json!({"message":{"content":[{"type":"tool_use","id":"shared","name":name,"input":command}]},"type":"assistant"});
+            match what {
+                "+" => {
+                    say(
+                        json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"shared","name":"Bash"}}}),
+                    );
+                    say(json!({"type":"stream_event","event":{"type":"content_block_stop"}}));
+                    say(tool("Bash"));
+                }
+                "*" => say(tool("AskUserQuestion")),
+                ">" => {
+                    let mut inner = tool("Read");
+                    inner["parent_tool_use_id"] = "shared".into();
+                    say(inner);
+                }
+                "?" => drop(self.ask("Bash", command, json!({"tool_use_id":"shared"}))?),
+                "@" => {
+                    while !std::path::Path::new(rest).exists() {
+                        self.wait(10)?;
+                    }
+                }
+                _ => say(
+                    json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"shared","is_error":what == "!","content":rest}]}}),
+                ),
+            }
+        }
+        self.text("steps done")
+    }
+
     fn turn(&mut self, m: &Value) -> Step {
         let said = words(m);
         let has = |w: &str| said.to_lowercase().contains(w);
@@ -175,6 +210,9 @@ impl Fake {
             }
         }
         self.wait(10)?;
+        if let Some(steps) = said.strip_prefix("shared tool: ") {
+            return self.shared_tool(steps);
+        }
         if said == "reuse request" {
             self.ask_with_id("shared", "Bash", json!({"command":"echo FIRST"}), json!({}))?;
             let second = self.ask_with_id("shared", "Bash", json!({"command":"echo SECOND"}), json!({}))?;

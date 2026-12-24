@@ -608,6 +608,133 @@ async fn overlapping_request_ids_keep_the_attempted_choice() {
     overlapping_requests("overlap requests", true).await;
 }
 
+/// Command, status and output of every tool row.
+fn tool_rows(items: &[Value]) -> Vec<(&str, &str, &str)> {
+    let text = |v| Value::as_str(v).unwrap();
+    items.iter().filter(|t| t["kind"] == "tool").map(|t| (text(&t["input"]["command"]), text(&t["status"]), text(&t["output"]))).collect()
+}
+
+/// Two rows nobody can match with a result: neither may show one, and both must say why.
+fn assert_unattributed(items: &[Value], commands: [&str; 2]) {
+    let rows = tool_rows(items);
+    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), commands);
+    for (_, status, output) in rows {
+        assert_eq!(status, "stopped");
+        assert!(output.contains("cannot tell which result"), "{output}");
+        assert!(!output.contains("RESULT"), "a result was given to a command: {output}");
+        // The window hides shorter output from a stopped tool.
+        assert!(output.len() >= 200);
+    }
+    assert_eq!(of(items, "note").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_tool_ids_never_give_a_result_to_the_wrong_command() {
+    for (second, results) in [
+        ("SECOND", ["-RESULT", "!RESULT"]),
+        ("SECOND", ["!RESULT", "-RESULT"]),
+        ("gh pr create", ["-RESULT", "-RESULT"]),
+        ("gh pr create", ["!RESULT", "!RESULT"]),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let styr = Styr::start(&dir).await;
+        let url = "https://github.com/a/b/pull/1";
+        let [one, two] = results;
+        let t = styr.begin(&format!("shared tool: +gh pr create;+{second};>helper;{one} {url};@next;{two} {url};@end")).await;
+        // The turn is still going, so what the first result did is seen before the second comes.
+        let items = styr.until(&t, "two rows", |_, i| of(i, "tool").len() == 2 && of(i, "note").len() == 1).await;
+        assert!(tool_rows(&items).iter().all(|r| r.1 == "running" && !r.2.contains("RESULT")), "{items:#?}");
+        assert!(of(&items, "tool").iter().all(|t| t["steps"] == 0), "a helper's step was given to a command");
+        std::fs::write(dir.path().join("next"), "").unwrap();
+        let items = styr.until(&t, "both ended", |_, i| tool_rows(i).iter().all(|r| r.1 != "running")).await;
+        assert_unattributed(&items, ["gh pr create", second]);
+        assert_eq!(styr.thread(&t).await["pr"], Value::Null, "a pull request was read from an unattributed result");
+        std::fs::write(dir.path().join("end"), "").unwrap();
+        assert_unattributed(&styr.done(&t).await, ["gh pr create", second]);
+
+        styr.server.abort();
+        styr.threads.shut_down().await;
+        let styr = Styr::start(&dir).await;
+        assert_unattributed(&styr.items(&t).await, ["gh pr create", second]);
+        // Once all results are in, the ID is good for a tool of its own again.
+        styr.send(&t, "shared tool: +THIRD;-third").await;
+        let items = styr.until(&t, "second turn", |_, i| of(i, "turn").len() == 2).await;
+        assert_eq!(tool_rows(&items)[2], ("THIRD", "ok", "third"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_between_the_results_of_a_shared_tool_id_confirms_neither() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    // The third row shows that the server has read the first result.
+    let t = styr.begin("shared tool: +SAME;+SAME;-RESULT;+THIRD;@never").await;
+    styr.until(&t, "three rows", |_, i| of(i, "tool").len() == 3).await;
+    styr.server.abort();
+    styr.threads.shut_down().await;
+    let styr = Styr::start(&dir).await;
+    let items = styr.items(&t).await;
+    let rows = tool_rows(&items);
+    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), ["SAME", "SAME", "THIRD"]);
+    assert!(rows.iter().all(|r| r.1 == "stopped" && r.2.contains("cannot tell which result")), "{rows:?}");
+    assert_eq!(styr.thread(&t).await["state"], "failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_tool_id_stays_unattributed_until_every_result_is_in() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("shared tool: +ONE;+TWO;-RESULT;+THREE;-RESULT;-RESULT;+FOUR;-four;+FIVE;!five").await;
+    let items = styr.done(&t).await;
+    let rows = tool_rows(&items);
+    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), ["ONE", "TWO", "THREE", "FOUR", "FIVE"]);
+    assert!(rows[..3].iter().all(|r| r.1 == "stopped" && r.2.contains("cannot tell which result")), "{rows:?}");
+    assert_eq!(rows[3..], [("FOUR", "ok", "four"), ("FIVE", "failed", "five")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_that_shares_a_tool_id_does_not_answer_for_the_command() {
+    for steps in ["+FIRST;*question;-RESULT;-RESULT", "*question;+FIRST;-RESULT;-RESULT"] {
+        let dir = TempDir::new().unwrap();
+        let styr = Styr::start(&dir).await;
+        let t = styr.begin(&format!("shared tool: {steps}")).await;
+        let items = styr.done(&t).await;
+        let rows = tool_rows(&items);
+        assert_eq!((rows.len(), rows[0].1), (1, "stopped"), "{rows:?}");
+        assert!(rows[0].2.contains("cannot tell which result"));
+    }
+}
+
+/// The window puts a decision on the rows with the same `tool_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decision_is_only_linked_to_the_one_command_it_was_about() {
+    for (steps, linked, statuses) in [
+        // One after the other: the no belongs to the first alone.
+        ("+FIRST;?FIRST;!denied;+SECOND;-second", Some(0), ["failed", "ok"]),
+        ("+FIRST;-first;+SECOND;?SECOND;!denied", Some(1), ["ok", "failed"]),
+        // Asked while both were running: nobody can say whose it is, even with the same command.
+        ("+SAME;+SAME;?SAME;!denied;-ran", None, ["stopped", "stopped"]),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let styr = Styr::start(&dir).await;
+        let t = styr.begin(&format!("shared tool: {steps}")).await;
+        let asked = open_ask(&styr.until(&t, "a question", |_, i| open_ask(i).is_some()).await);
+        let no = json!({ "request": asked, "choice": "deny" });
+        assert_eq!(styr.post(&format!("/api/threads/{t}/v1/answer"), no).await.0, 200);
+        let before = styr.done(&t).await;
+        styr.server.abort();
+        styr.threads.shut_down().await;
+        let after = Styr::start(&dir).await.items(&t).await;
+        for items in [before, after] {
+            let (tools, asks) = (of(&items, "tool"), of(&items, "ask"));
+            assert_eq!(tools.iter().map(|r| r["status"].as_str().unwrap()).collect::<Vec<_>>(), statuses, "{steps}");
+            assert_eq!(asks[0]["status"], "denied");
+            let same: Vec<_> = (0..tools.len()).filter(|&i| tools[i]["tool_id"] == asks[0]["tool_id"]).collect();
+            assert_eq!(same, linked.into_iter().collect::<Vec<usize>>(), "{steps}");
+        }
+    }
+}
+
 /// Several windows at once: each call is in line for the thread's lock before the next is made, and none is let in until
 /// all are. That needs a runtime with one thread, see `in_hand`.
 async fn in_line(styr: &Styr, thread: &str, calls: Vec<(&str, Value)>) -> Vec<(u16, Value)> {
