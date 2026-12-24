@@ -170,7 +170,8 @@ async function main(wanted) {
   for (const [name, number] of Object.entries({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 })) {
     process.on(name, () => { stopped ??= number; for (const end of running) end(); });
   }
-  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "styr-matrix-")));
+  // Kept short. Chrome puts a socket in here and does not start when its path passes about 100 characters.
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "styr")));
   try {
     await build(scratch);
     const passed = !stopped && await matrix(wanted, scratch);
