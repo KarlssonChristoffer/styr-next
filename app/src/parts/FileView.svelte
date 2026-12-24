@@ -17,7 +17,7 @@
   const text = $derived(file?.text ?? "");
   const lines = $derived(text ? text.split("\n").length - (text.endsWith("\n") ? 1 : 0) : 0);
   const numbers = $derived(Array.from({ length: lines }, (_, i) => i + 1).join("\n"));
-  const canDraw = $derived(file?.kind === "text" && /\.(md|markdown|mdx)$/i.test(name) && text.length <= DRAWN);
+  const canDraw = $derived(!!file?.markdown && text.length <= DRAWN);
   /** What the user chose. Until then Markdown is drawn, unless a line was named. */
   let source = $state<boolean>();
   const drawn = $derived(canDraw && !(source ?? !!view?.line));
@@ -136,7 +136,7 @@
         </div>
       {:else if file.kind === "picture" && !broken}<div class="picture"><img src="data:{file.media};base64,{file.data}" alt={name} onerror={() => (broken = true)} /></div>
       {:else if file.kind === "picture"}<p class="say">This picture could not be shown. The file may be damaged.</p>
-      {:else if file.too_large}<p class="say">This picture is too large to show here. The limit is 10 MB.</p>
+      {:else if file.too_large}<p class="say">This picture is too large to show here. The limit is {Math.round(file.limit! / 1024 / 1024)} MB.</p>
       {:else if file.kind === "other"}<p class="say">Styr cannot show what is in this kind of file.</p>
       {:else if !lines}<p class="say">This file is empty.</p>
       {:else if drawn}<div class="page"><Reply {text} /></div>

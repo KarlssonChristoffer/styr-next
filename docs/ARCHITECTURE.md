@@ -126,6 +126,14 @@ A file inside the thread's folder that a finished reply names, or that a Read, W
 
 `POST /api/threads/{id}/named` takes up to 200 names and returns those that are files. `GET /api/threads/{id}/file?name=…` returns one as JSON, pictures as base64 in it. Both need the token. Every answer is `application/json` with `nosniff`, `Content-Disposition: attachment`, `no-store` and a content policy that allows nothing, so no file can be opened as a page. A picture is told by its first bytes (PNG, JPEG, GIF, WebP), never by its name. HTML and SVG are text. Markdown goes through the same renderer and sanitizer as replies, which drops pictures. A window with an older server gets 404 and shows plain names. An older window never asks.
 
+The rules are the server's alone. FileView.svelte is only the look and can be replaced. It goes by this format:
+
+- Every file has `kind`, `path` from the thread's folder with `/`, `folder` or null, `size`, `modified` in milliseconds and `stamp`, which differs after a change.
+- `kind` is `text` (`text`, `markdown`, `shortened`, `damaged`), `picture` (`media`, `data`), `other` (for a large picture also `too_large` and `limit` in bytes), `secret` or `gone`, which has nothing more.
+- `secret=true` is the user's yes to a `secret` file. `facts=true` gives the first fields only, with `kind` `facts` or `gone`, and never opens the file.
+- A refusal is 400 with `error` in words that may change and a `code` that stays: `remote`, `outside`, `untrusted`, `not_a_file`, `unreadable`, `no_thread`, `too_many` or `malformed`. A link that leads out gives `outside` whether or not anything is there.
+- At most four files are read at once, and the others wait. Questions about names and changes never wait for them.
+
 `look.rs` decides what may be read, in this order, for each request:
 
 1. An `ssh://` thread is refused before any path is looked at. The window says in the opened step that this is not available yet.

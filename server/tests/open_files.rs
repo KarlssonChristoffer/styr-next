@@ -237,6 +237,79 @@ async fn an_ssh_thread_never_reaches_this_computers_files() -> Result<()> {
     Ok(())
 }
 
+/// Also a request that makes no sense, which never gets as far as looking for a file.
+#[tokio::test]
+async fn a_malformed_request_gets_the_same_kind_of_answer() -> Result<()> {
+    let styr = Styr::start().await?;
+    let at = |end: &str| format!("{}/threads/{}/{end}", styr.base, styr.id);
+    let asked = [
+        styr.http.get(at("file")),
+        styr.http.get(at("file?name=a&secret=<script>")),
+        styr.http.post(at("named")).body("<script>"),
+        styr.http.post(at("named")).json(&json!({ "names": 1 })),
+        styr.http.post(at("file?name=a")),
+        styr.http.get(at("named")),
+    ];
+    for ask in asked {
+        let answer = ask.bearer_auth(&styr.token).send().await?;
+        let (status, headers) = (answer.status().as_u16(), answer.headers().clone());
+        assert!((400..500).contains(&status), "{status}");
+        assert_eq!(headers.get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"), "{status}");
+        assert_eq!(headers.get("content-security-policy").and_then(|v| v.to_str().ok()), Some("default-src 'none'; sandbox"));
+        let said: Value = answer.json().await.with_context(|| format!("{status} is JSON"))?;
+        assert_eq!(said["code"], "malformed");
+        assert!(!said.to_string().contains("script"), "nothing comes back as it was sent");
+    }
+    Ok(())
+}
+
+/// A window can tell refusals apart without reading the words, which may change.
+#[tokio::test]
+async fn every_refusal_has_a_code() -> Result<()> {
+    let mut styr = Styr::start().await?;
+    for (name, code) in [("../secret.txt", "outside"), ("docs", "not_a_file")] {
+        assert_eq!(styr.open(name).await?.1["code"], code, "{name}");
+    }
+    let many = styr.post(&format!("/threads/{}/named", styr.id), &json!({ "names": vec!["a"; 201] })).await?.1;
+    assert_eq!(many["code"], "too_many");
+    styr.id = styr.thread("ssh://example.invalid/tmp").await?;
+    assert_eq!(styr.open("a").await?.1["code"], "remote");
+    styr.id = "none".into();
+    assert_eq!(styr.open("a").await?.1["code"], "no_thread");
+    Ok(())
+}
+
+/// What a window needs to know about limits and formats comes with the file, so that no rule is written twice.
+#[tokio::test]
+async fn limits_and_formats_come_with_the_file() -> Result<()> {
+    let styr = Styr::start().await?;
+    assert_eq!(styr.open("docs/plan.md").await?.1["markdown"], true);
+    assert_eq!(styr.open("src/main.rs").await?.1["markdown"], false);
+    let mut large = PNG.to_vec();
+    large.resize(10 * 1024 * 1024 + 1, 0);
+    styr.write("large.png", &large)?;
+    assert_eq!(styr.open("large.png").await?.1["limit"], 10 * 1024 * 1024);
+    large.pop();
+    styr.write("large.png", &large)?;
+    assert_eq!(styr.open("large.png").await?.1["kind"], "picture", "exactly the limit");
+    styr.write("long.txt", "a".repeat(1024 * 1024))?;
+    assert_eq!(styr.open("long.txt").await?.1["shortened"], false, "exactly the limit");
+    Ok(())
+}
+
+#[tokio::test]
+async fn many_large_pictures_at_once_all_arrive() -> Result<()> {
+    let styr = Styr::start().await?;
+    let mut large = PNG.to_vec();
+    large.resize(4 * 1024 * 1024, 0);
+    styr.write("large.png", large)?;
+    let all = futures::future::join_all((0..12).map(|_| styr.open("large.png"))).await;
+    for one in all {
+        assert_eq!(one?.1["kind"], "picture");
+    }
+    Ok(())
+}
+
 fn outside(said: &Value) -> bool {
     said.to_string().contains("OUTSIDE") || said.to_string().contains("T1VUU0lERQ")
 }

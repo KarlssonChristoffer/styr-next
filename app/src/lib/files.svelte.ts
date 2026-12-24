@@ -17,7 +17,10 @@ export interface Shown {
   damaged?: boolean;
   media?: string;
   data?: string;
+  markdown?: boolean;
+  /** A picture over `limit` bytes. */
   too_large?: boolean;
+  limit?: number;
 }
 
 interface View extends Named {

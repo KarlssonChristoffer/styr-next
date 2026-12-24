@@ -5,6 +5,7 @@
 //! Answers are JSON, pictures too, and never a page: whatever a file holds, nothing in it can run.
 use crate::api::App;
 use crate::threads::Threads;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path as Route, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -17,6 +18,7 @@ use std::ffi::OsString;
 use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use tokio::sync::Semaphore;
 
 const MOST_TEXT: usize = 1024 * 1024;
 const MOST_LINES: usize = 50_000;
@@ -25,20 +27,35 @@ const MOST_NAMES: usize = 200;
 const LONGEST_NAME: usize = 4096;
 const MOST_LINKS: usize = 16;
 
-const REMOTE: &str = "Files on another machine cannot be opened here yet.";
-const OUTSIDE: &str = "Styr only opens files inside this thread's folder.";
-const UNTRUSTED: &str = "You have not marked this folder as trusted.";
-const NOT_A_FILE: &str = "This is not an ordinary file, so Styr does not open it.";
-const UNREADABLE: &str = "Styr cannot read this file.";
+/// A code that stays the same for windows to go by, and words for the user that may change.
+type Why = (&'static str, &'static str);
+const REMOTE: Why = ("remote", "Files on another machine cannot be opened here yet.");
+const OUTSIDE: Why = ("outside", "Styr only opens files inside this thread's folder.");
+const UNTRUSTED: Why = ("untrusted", "You have not marked this folder as trusted.");
+const NOT_A_FILE: Why = ("not_a_file", "This is not an ordinary file, so Styr does not open it.");
+const UNREADABLE: Why = ("unreadable", "Styr cannot read this file.");
+
+const TOO_MANY: Why = ("too_many", "Too many names at once.");
+const MALFORMED: Why = ("malformed", "Styr does not understand this request.");
+
+/// Each holds a whole file in memory, a few times over while it is sent.
+static READING: Semaphore = Semaphore::const_new(4);
 
 pub fn routes() -> Router<App> {
-    Router::new().route("/api/threads/{id}/named", post(named)).route("/api/threads/{id}/file", get(file))
+    Router::new()
+        .route("/api/threads/{id}/named", post(named).fallback(malformed))
+        .route("/api/threads/{id}/file", get(file).fallback(malformed))
+}
+
+/// Instead of the framework's own answers, which are pages of text and can repeat what was sent.
+async fn malformed() -> Response {
+    refused(MALFORMED)
 }
 
 #[derive(Debug, PartialEq)]
 enum No {
     Gone,
-    Refused(&'static str),
+    Refused(Why),
 }
 type Got<T> = Result<T, No>;
 
@@ -61,15 +78,15 @@ fn answer(status: StatusCode, body: Value) -> Response {
     (status, headers, Json(body)).into_response()
 }
 
-fn refused(why: &str) -> Response {
-    answer(StatusCode::BAD_REQUEST, json!({ "error": why }))
+fn refused((code, why): (&str, &str)) -> Response {
+    answer(StatusCode::BAD_REQUEST, json!({ "error": why, "code": code }))
 }
 
 /// Does slow reading where it holds up nothing else, with the thread's folder.
 async fn in_folder(app: App, id: &str, work: impl FnOnce(&Threads, &str) -> Response + Send + 'static) -> Response {
     let live = match app.threads.get(id) {
         Ok(live) => live,
-        Err(e) => return refused(&format!("{e:#}")),
+        Err(e) => return refused(("no_thread", &format!("{e:#}"))),
     };
     let cwd = live.lock().await.thread.cwd.clone();
     tokio::task::spawn_blocking(move || work(&app.threads, &cwd)).await.unwrap_or_else(|_| refused(UNREADABLE))
@@ -81,9 +98,10 @@ struct Names {
 }
 
 /// Which of these names are files that can be opened. Reads nothing in them.
-async fn named(State(app): State<App>, Route(id): Route<String>, Json(asked): Json<Names>) -> Response {
+async fn named(State(app): State<App>, Route(id): Route<String>, asked: Result<Json<Names>, JsonRejection>) -> Response {
+    let Ok(Json(asked)) = asked else { return refused(MALFORMED) };
     if asked.names.len() > MOST_NAMES {
-        return refused("Too many names at once.");
+        return refused(TOO_MANY);
     }
     let look = move |threads: &Threads, cwd: &str| {
         let folder = Folder::of(threads, cwd);
@@ -105,7 +123,10 @@ struct Asked {
     facts: bool,
 }
 
-async fn file(State(app): State<App>, Route(id): Route<String>, Query(asked): Query<Asked>) -> Response {
+async fn file(State(app): State<App>, Route(id): Route<String>, asked: Result<Query<Asked>, QueryRejection>) -> Response {
+    let Ok(Query(asked)) = asked else { return refused(MALFORMED) };
+    // Whether the file has changed is asked all the time and reads nothing, so it never waits in line.
+    let _turn = if asked.facts { None } else { READING.acquire().await.ok() };
     let look = move |threads: &Threads, cwd: &str| match Folder::of(threads, cwd).and_then(|f| f.show(&asked)) {
         Ok(shown) => answer(StatusCode::OK, shown),
         Err(No::Gone) => answer(StatusCode::OK, json!({ "kind": "gone" })),
@@ -227,6 +248,7 @@ impl Folder {
             }
             if about.len() > MOST_PICTURE as u64 || bytes.len() > MOST_PICTURE {
                 shown["too_large"] = json!(true);
+                shown["limit"] = json!(MOST_PICTURE);
             } else {
                 shown["kind"] = json!("picture");
                 shown["media"] = json!(media);
@@ -235,6 +257,8 @@ impl Folder {
         } else if let Some(text) = text(&bytes) {
             shown["kind"] = json!("text");
             shown["text"] = json!(text.shown);
+            let name = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
+            shown["markdown"] = json!(["md", "markdown", "mdx"].contains(&name.as_str()));
             shown["shortened"] = json!(text.shortened);
             shown["damaged"] = json!(text.damaged);
         }
