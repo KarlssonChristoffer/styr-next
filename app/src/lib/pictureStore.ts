@@ -1,4 +1,4 @@
-import { prepareCopy, privateCopy } from "./pictureCopy";
+import { isPrepared, prepareCopy, privateCopy } from "./pictureCopy";
 // Large attachments need one durable copy across the draft -> outbox handoff.
 // Only storage uses references. The network, editor and comparison code see full data.
 const byData = new Map<string, string>();
@@ -15,21 +15,6 @@ export function pack(value: unknown) {
 // A tab cannot see another tab's sessionStorage. Publish only picture IDs
 // before saving references there, so startup collection can respect both.
 let pinPrefix = "";
-// History belongs to the navigation entry. A new tab can inherit session
-// storage even when the owner has navigated away and released its locks.
-let owner: string | undefined;
-function entryOwner() {
-  if (typeof history === "undefined") return;
-  if (typeof history.state?.styrPictureOwner === "string") return history.state.styrPictureOwner;
-  try {
-    const id = crypto.randomUUID();
-    history.replaceState({ ...history.state, styrPictureOwner: id }, "");
-    return id;
-  } catch {
-    // Without proof of ownership a new navigation must keep inherited pins.
-  }
-}
-
 // A fixed, content-free allowance for emergency pins across this origin.
 // Replenish only on startup. It never grows with the number of tabs or edits.
 const reserveKey = "styr-picture-reserve-v1";
@@ -63,22 +48,24 @@ function pinOf(raw: string | null) {
   }
 }
 
-// A duplicated tab inherits sessionStorage. Only the document holding the
-// pin lock may release that pin. The duplicate registers its own reference.
+// Pins are the fallback when a tab has no room for its own bytes. Only the
+// document holding the pin lock may release that pin.
 const owned = new Map<string, () => void>();
 const references = (raw: string) => [...raw.matchAll(/"picture":"([0-9a-f-]+)"/g)].map(m => m[1]);
 
-// A history traversal may be the first of two indistinguishable native
-// duplicates. Only a second claimant can prove the other copy was accounted
-// for. Repeated reloads alone never count as a second claimant.
-type PinState = "traversed" | "parked" | "separate";
-type Pin = { ids: string[]; state?: PinState };
+// Every duplicate made while a tab was away names the pin it left with. The
+// first to return takes a new pin and parks the old one for a possible twin.
+// The second consumes it. Nothing reveals whether a twin exists, so a parked
+// pin is never removed just because it has waited.
+type Pin = { ids: string[]; parked: boolean };
+// Pins that could not be handed over. A twin may still depend on them.
+const retained = new Set<string>();
 
 function readPin(raw: string | null): Pin {
   const value = JSON.parse(raw ?? "[]");
   const ids = Array.isArray(value) ? value : value?.ids;
   if (!Array.isArray(ids) || !ids.every(id => typeof id === "string")) throw new Error("Invalid picture pin");
-  return { ids, state: value.state };
+  return { ids, parked: value.state === "parked" };
 }
 
 function releasePin(pin?: string) {
@@ -87,11 +74,7 @@ function releasePin(pin?: string) {
   if (!release) return;
   owned.delete(pin);
   try {
-    const record = readPin(localStorage.getItem(pin));
-    if (record.state === "traversed") {
-      // The dormant copy still names this exact key. Do not fork another.
-      publish(pin, JSON.stringify({ ids: record.ids, state: "parked" }));
-    } else localStorage.removeItem(pin);
+    if (!retained.delete(pin)) localStorage.removeItem(pin);
   } finally { release(); }
 }
 
@@ -114,33 +97,33 @@ async function restorePins(scope: string) {
     const pin = pinOf(raw);
     if (!raw || !pin) continue;
     const ids = references(raw);
-    owner ??= entryOwner();
     const checkpoint = JSON.parse(raw);
     const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
-    const historyReturn = navigation?.type === "back_forward";
-    // A fresh address in the same tab changes history.state. A popup, on
-    // the other hand, can inherit session storage from a different owner.
-    const inherited = window.opener && checkpoint.pictureOwner !== owner;
-    if (!inherited && await ownPin(pin)) {
-      const current = localStorage.getItem(pin);
-      const { state } = readPin(current);
-      const nextState = state === "parked" ? "separate" : state ?? (historyReturn ? "traversed" : undefined);
-      const next = JSON.stringify(nextState ? { ids, state: nextState } : ids);
-      if (current !== next) publish(pin, next);
-    } else {
-      const picturePin = crypto.randomUUID();
-      const next = pinPrefix + picturePin;
-      const split = JSON.stringify({ ids, state: "separate" });
-      publish(next, split);
-      try {
-        publish(pin, split);
-        sessionStorage.setItem(key, JSON.stringify({ ...checkpoint, picturePin, pictureOwner: owner }));
-      } catch (error) {
-        localStorage.removeItem(next);
-        throw error;
-      }
-      await ownPin(next);
+    const held = await ownPin(pin);
+    const current = held ? localStorage.getItem(pin) : null;
+    const { ids: known, parked } = readPin(current);
+    if (held && navigation?.type === "reload") {
+      // The document never left, so no unseen twin was made meanwhile.
+      if (JSON.stringify(known) !== JSON.stringify(ids)) publish(pin, JSON.stringify(ids));
+      continue;
     }
+    // Back, a fresh address and a popup all look the same as a twin's return.
+    const picturePin = crypto.randomUUID();
+    const next = pinPrefix + picturePin;
+    if (held) retained.add(pin);
+    publish(next, JSON.stringify(ids));
+    try {
+      sessionStorage.setItem(key, JSON.stringify({ ...checkpoint, picturePin }));
+    } catch (error) {
+      localStorage.removeItem(next);
+      throw error;
+    }
+    if (held) {
+      if (parked) localStorage.removeItem(pin);
+      else if (current !== null) publish(pin, JSON.stringify({ ids: known, state: "parked" }));
+      releasePin(pin);
+    }
+    await ownPin(next);
   }
 }
 
@@ -152,6 +135,10 @@ export function forgetCheckpoint(key: string) {
 
 export function checkpoint(key: string, value: object) {
   const old = pinOf(sessionStorage.getItem(key));
+  if (privateCopy(key, value, data => byData.get(data))) {
+    releasePin(old);
+    return;
+  }
   const raw = JSON.stringify(value);
   // A second inline image may exceed the remaining quota even below 5 MiB.
   if (raw.length < 5 * 1024 * 1024) {
@@ -163,13 +150,9 @@ export function checkpoint(key: string, value: object) {
       if (!byData.size && !key.includes(":copy:")) throw error;
     }
   }
-  if (privateCopy(key, value)) {
-    releasePin(old);
-    return;
-  }
   // Text-only changes can keep a pin even when shared storage is full.
   const picturePin = old && owned.has(old) ? old.slice(pinPrefix.length) : crypto.randomUUID();
-  let saved = pack({ ...value, picturePin, pictureOwner: owner });
+  let saved = pack({ ...value, picturePin });
   const ids = references(saved);
   if (!ids.length) {
     sessionStorage.setItem(key, raw);
@@ -183,7 +166,7 @@ export function checkpoint(key: string, value: object) {
       return;
     }
     const next = crypto.randomUUID();
-    saved = pack({ ...value, picturePin: next, pictureOwner: owner });
+    saved = pack({ ...value, picturePin: next });
     pin = pinPrefix + next;
   }
   try {
@@ -211,6 +194,21 @@ export function checkpoint(key: string, value: object) {
     owned.delete(pin);
   });
   releasePin(old);
+  void unshare(key, saved, value);
+}
+
+// Pictures opened from the shared draft are packed only once a conflict
+// needs them. Then drop the pin, unless the record has changed meanwhile.
+async function unshare(key: string, saved: string, value: object) {
+  const images = "images" in value && Array.isArray(value.images) ? value.images : [];
+  const waiting = images.map(p => p?.data).filter(data => byData.has(data) && !isPrepared(data));
+  if (!waiting.length) return;
+  for (const data of waiting) await prepareCopy(data);
+  try {
+    if (sessionStorage.getItem(key) === saved && privateCopy(key, value, data => byData.get(data))) releasePin(pinOf(saved));
+  } catch {
+    // The pin still protects the pictures.
+  }
 }
 
 export class MissingPicture extends Error {}
@@ -218,15 +216,13 @@ export class MissingPicture extends Error {}
 export function unpack(raw: string, allowMissing = false) {
   return JSON.parse(raw, (key, v) => {
     if (key !== "data" || typeof v?.picture !== "string") return v;
-    const data = byId.get(v.picture);
+    const data = byId.get(v.picture) ?? (v.packed && v);
     if (!data && !allowMissing) throw new MissingPicture("Missing saved picture");
     return data;
   });
 }
 
 function cache(id: string, data: string) {
-  // Establish ownership before pagehide, only for staged picture bytes.
-  owner ??= entryOwner();
   byData.set(data, id);
   byId.set(id, data);
 }
@@ -240,9 +236,9 @@ function transaction(db: IDBDatabase, run: (store: IDBObjectStore) => void) {
   });
 }
 
-export async function stagePicture(data: string, recovering = false) {
+export async function stagePicture(data: string) {
   if (data.length < 1024 * 1024 || byData.has(data)) return;
-  if (recovering) await prepareCopy(data);
+  await prepareCopy(data);
   if (!database) return;
   const id = crypto.randomUUID();
   try {

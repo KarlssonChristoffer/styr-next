@@ -33,11 +33,21 @@ async function fillSession(page, local = false) {
   }, local);
 }
 
+// Incompressible, so a crowded tab cannot avoid the shared reference path.
+const noise = new Map();
+function noisy(size) {
+  if (!noise.has(size)) noise.set(size, Buffer.concat([Buffer.from(c, "base64"), require("node:crypto").randomBytes(size * 1024 * 1024 - 64)]));
+  return noise.get(size);
+}
+
 async function reloadWhileSaving(page, scenario, id, read) {
   const box = page.locator("main .composer textarea");
   const picker = page.locator("main .composer input[type=file]");
   const picture = page.locator("main .composer img");
   const large = data => ({ name: "large.gif", mimeType: "image/gif", buffer: Buffer.concat([Buffer.from(data, "base64"), Buffer.alloc(2 * 1024 * 1024)]) });
+  // Too large for the remaining session quota even when packed.
+  const crowding = scenario === "crowded" || scenario === "crowded-staged" ? { ...large(c), buffer: noisy(5) } : large(c);
+  const recovers = scenario === "crowded-staged" || scenario === "crowded-private";
   await box.fill("previous");
   if (scenario === "replace") await picker.setInputFiles(large(b));
   await page.waitForFunction(({ id, count }) => Object.keys(localStorage).some(k => {
@@ -49,21 +59,21 @@ async function reloadWhileSaving(page, scenario, id, read) {
     const key = Object.keys(localStorage).find(k => k.endsWith(":" + id));
     navigator.locks.request(key, () => new Promise(done => { window.release = done; resolve(true); }));
   }), id);
-  if (scenario === "crowded" || scenario === "crowded-staged" || scenario === "exhausted") {
+  if (scenario.startsWith("crowded") || scenario === "exhausted") {
     const foreign = "thread-draft:" + "f".repeat(64) + ":" + id;
     const saved = JSON.stringify({ revision: null, text: "Other server", images: [{ media: "image/gif", data: large(b).buffer.toString("base64") }] });
     await page.evaluate(({ foreign, saved }) => sessionStorage.setItem(foreign, saved), { foreign, saved });
     if (scenario === "exhausted") await fillSession(page);
     await box.fill("Latest edit");
-    await picker.setInputFiles(large(c));
+    await picker.setInputFiles(crowding);
     await picture.waitFor();
     const warning = page.locator("main .composer [role=alert]");
     for (let i = 0; i < 2; i++) {
       await page.reload();
       await box.waitFor();
-      if (scenario === "crowded-staged") {
+      if (recovers) {
         assert.equal(await box.inputValue(), "Latest edit");
-        assert(await picture.evaluate((img, expected) => img.src.split(",")[1] === expected, large(c).buffer.toString("base64")));
+        assert(await picture.evaluate((img, expected) => img.src.split(",")[1] === expected, crowding.buffer.toString("base64")));
         assert.equal(await warning.count(), 0);
         assert(await page.evaluate(({ foreign, saved }) => sessionStorage.getItem(foreign) === saved, { foreign, saved }));
         continue;
@@ -78,7 +88,7 @@ async function reloadWhileSaving(page, scenario, id, read) {
       assert.equal(await box.inputValue(), "previous");
       assert(await page.evaluate(({ foreign, saved }) => sessionStorage.getItem(foreign) === saved, { foreign, saved }));
     }
-    if (scenario === "crowded-staged") {
+    if (recovers) {
       assert.equal((await read()).items.some(item => item.text === "previous" || item.text === "Latest edit"), false);
       return;
     }
@@ -132,9 +142,9 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   await serve(context, [origin]);
   await page.addInitScript(({ id, scenario }) => {
     localStorage.open = id;
-    // Without IndexedDB the second image cannot fit. With staging, the same
-    // session quota must retain the exact bytes instead of a partial warning.
-    if (scenario === "crowded") Object.defineProperty(window, "indexedDB", { value: undefined });
+    // Without IndexedDB a 5 MiB image cannot fit, but a packed 2 MiB one can.
+    // With staging, the same session quota must retain the exact large image.
+    if (scenario === "crowded" || scenario === "crowded-private") Object.defineProperty(window, "indexedDB", { value: undefined });
     const fetch = window.fetch.bind(window);
     window.fetch = async (...args) => {
       if (scenario === "older" && String(args[0]).includes("/withdraw?")) return new Response("", { status: 405 });
@@ -153,7 +163,7 @@ async function probe(browser, scenario, origin, token, api, cwd) {
   const pictures = page.locator("main .composer img");
   const take = page.getByRole("button", { name: "Take back", exact: true });
   await take.waitFor();
-  if (["replace", "full", "crowded", "crowded-staged", "exhausted"].includes(scenario)) {
+  if (["replace", "full", "crowded", "crowded-private", "crowded-staged", "exhausted"].includes(scenario)) {
     await reloadWhileSaving(page, scenario, id, () => api(thread));
     assert.deepEqual(errors, []);
     await context.close();
@@ -672,9 +682,11 @@ async function pictureKeys(page, token, seed = false) {
   }), { scope, seed });
 }
 
-async function checkCollected(page, token) {
-  assert.deepEqual(await pictureKeys(page, token), [], "Unused pictures should be collected when the sole tab reloads");
-  assert.equal(await page.evaluate(() => Object.keys(localStorage).filter(k => k.includes(":picture-pin:")).length), 0);
+// At quota a tab that left and came back keeps one reference for a possible
+// duplicate. Everything else should be collected when the sole tab reloads.
+async function checkCollected(page, token, kept = 0) {
+  assert.equal((await pictureKeys(page, token)).length, kept, "Retained pictures");
+  assert.equal(await page.evaluate(() => Object.keys(localStorage).filter(k => k.includes(":picture-pin:")).length), kept, "Retained pins");
 }
 
 // Two pages share a real origin, server, draft storage and Web Locks.
@@ -783,7 +795,7 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
     if (scenario === "resaved" || scenario === "full-3" || scenario === "full-5") {
       const key = await a.evaluate(id => Object.keys(localStorage).find(k => k.endsWith(":" + id)), id);
       const resume = scenario === "resaved";
-      const image = size => Buffer.concat([Buffer.from(c, "base64"), Buffer.alloc(size * 1024 * 1024 - 64, size)]);
+      const image = size => noisy(size);
       await a.evaluate(({ key, resume, data }) => {
         sessionStorage.setItem(key, JSON.stringify({
           revision: resume ? JSON.parse(localStorage[key]).revision : "older",
@@ -828,7 +840,7 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
         }
         await a.reload();
         await box(a).waitFor();
-        await checkCollected(a, token);
+        await checkCollected(a, token, 1);
       }
       return;
     }
@@ -938,7 +950,7 @@ async function competingDrafts(browser, { origin, token, api }, cwd, scenario) {
         navigator.locks.request = (k, ...args) => k.includes(":picture-pin:") ? new Promise(() => {}) : request(k, ...args);
       });
     }
-    const bytes = big ? Buffer.concat([Buffer.from(c, "base64"), Buffer.alloc(5 * 1024 * 1024 - 64, 42)]) : Buffer.from(c, "base64");
+    const bytes = big ? noisy(5) : Buffer.from(c, "base64");
     await a.locator("main .composer input[type=file]").setInputFiles({ name: "local.gif", mimeType: "image/gif", buffer: bytes });
     await a.locator("main .composer img").waitFor();
     if (big) {
@@ -1805,7 +1817,7 @@ async function runEngine(name, engine) {
           return;
         }
         assert.equal(mode, "", "Missing probe implementation");
-        for (const scenario of ["crowded", "exhausted", "replace", "full", "stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
+        for (const scenario of ["crowded", "crowded-private", "exhausted", "replace", "full", "stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
           console.log(name, scenario);
           await probe(browser, scenario, origin, token, api, cwd);
         }

@@ -224,7 +224,9 @@ async function resumeEdits() {
         continue;
       }
       if (!Array.isArray(images)) continue;
-      if (copy) await expandCopy(images);
+      await expandCopy(images);
+      // An edit about to be saved needs a shared copy that fits the draft.
+      if (!copy) for (const image of images) if (typeof image?.data === "string") await stagePicture(image.data);
       const base = stored.get(id);
       // An index can only address a picture in the exact revision it came from.
       const stale = !copy && (revision !== (base?.revision ?? null) || draftChanged(id));

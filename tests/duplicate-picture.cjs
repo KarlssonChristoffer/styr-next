@@ -30,7 +30,7 @@ async function verify(page, bytes) {
 }
 async function dismiss(page) {
   await page.getByRole("button", { name: "Dismiss local copy" }).click();
-  await page.waitForFunction(() => !Object.keys(sessionStorage).some(k => k.endsWith(":copy:chat")));
+  await page.waitForFunction(() => !Object.keys(sessionStorage).some(k => /^thread-draft:[0-9a-f]+:(copy:)?chat$/.test(k)));
 }
 async function counts(page, seed = false) {
   return page.evaluate(({ scope, seed }) => new Promise((resolve, reject) => {
@@ -143,6 +143,31 @@ async function run(order, dir, crowded) {
       }
       return;
     }
+    if (order === "interrupted") {
+      // Another tab holds the draft lock, so this edit never reaches the shared
+      // draft. Then the shared draft moves on while the edit is away.
+      await dismiss(original);
+      await original.reload();
+      const other = await ctx.newPage();
+      await show(other);
+      await other.evaluate(name => new Promise(ready => {
+        void navigator.locks.request(name, () => new Promise(done => { window.release = done; ready(true); }));
+      }), "thread-draft:" + scope + ":chat");
+      bytes = attachment();
+      await box(original).fill("local");
+      await original.locator(".composer input[type=file]").setInputFiles({ name: "test.gif", mimeType: "image/gif", buffer: bytes });
+      await original.locator(".composer .images img").waitFor();
+      await original.goto(origin + "/away");
+      await other.evaluate(() => window.release());
+      await save(other, "newer shared");
+      await other.close();
+      const twin = await duplicate(original);
+      await finish(original);
+      const left = await finish(twin);
+      console.log("interrupted save, exact bytes,", left.count, "pictures", left.pins, "pins remain");
+      assert.deepEqual(left, { count: 0, control: false, pins: 0 });
+      return;
+    }
     if (["address", "address-clone", "later", "live", "three"].includes(order)) {
       let last = original;
       if (order === "live") {
@@ -179,8 +204,12 @@ async function run(order, dir, crowded) {
       await dismiss(original);
       await original.reload();
       await box(original).waitFor();
-      assert.deepEqual(await counts(original), {count: 0, control: false, pins: 0});
-      console.log("four navigations cleaned");
+      const left = await counts(original);
+      // At quota, a duplicate made before any of these returns would look the
+      // same. Keep one picture for it, however often this tab navigates.
+      if (crowded) assert.equal(left.count, 1);
+      else assert.deepEqual(left, { count: 0, control: false, pins: 0 });
+      console.log("four navigations,", left.count, "pictures", left.pins, "pins remain");
       return;
     }
     await original.goto(origin + "/away");
@@ -227,13 +256,16 @@ async function run(order, dir, crowded) {
     await dismiss(last);
     await last.reload();
     await box(last).waitFor();
-    assert.deepEqual(await counts(last), { count: 0, control: false, pins: 0 });
-    console.log(ctx.browser().version(), order, length, "history entries, exact bytes and cleanup passed");
+    const left = await counts(last);
+    // At quota, the last tab's second return may again hide a new duplicate.
+    if (crowded && both) assert.equal(left.count, 1);
+    else assert.deepEqual(left, { count: 0, control: false, pins: 0 });
+    console.log(ctx.browser().version(), order, length, "history entries, exact bytes,", left.count, "pictures", left.pins, "pins remain");
   } finally { await ctx.close(); }
 }
 
 const orders = ["fresh", "clone-only", "original-only", "original-first", "clone-first", "reset",
-  "address", "address-clone", "later", "live", "three", "cycles"];
+  "address", "address-clone", "later", "live", "three", "cycles", "interrupted"];
 // Optional filters let independent cases run in separate processes.
 const [wanted, room] = process.argv.slice(2);
 if ((wanted && !orders.includes(wanted)) || (room && !["normal", "crowded"].includes(room))) {
