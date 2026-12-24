@@ -2,7 +2,7 @@
 
 Styr is a Windows app for working with Claude Code. Start a thread in a project folder, see what the agent is doing and respond when it needs a decision. You can close the window and pick up the same thread later.
 
-**Preview 0.3.0** · The interface is in Swedish. The steps below pair the labels you’ll see with their English meanings.
+**Preview 0.3.0** · This build uses English by default.
 
 ## Install on Windows
 
@@ -19,9 +19,9 @@ Styr is a Windows app for working with Claude Code. Start a thread in a project 
 
 Use a local test folder containing a short `README.md` you’re comfortable sharing with Claude Code.
 
-1. Select **Ny tråd** (New thread) or press **Ctrl+N**. Open **välj mapp** (Choose folder) or the current folder name. Select **Välj en annan mapp** (Choose another folder) and browse to your test folder.
-2. If Styr asks **Litar du på …?** (Do you trust …?), check the full path before choosing **Ja, jag litar på den** (Yes, I trust it). Local trust extends to subfolders. Project settings can run programs when the agent starts.
-3. Open the permissions menu beside the model selector. It shows **Behörighet** (Permissions) or the current mode. Choose **Fråga först** (Ask first). Enter the following request and press **Enter** to start the thread.
+1. Select **New thread** or press **Ctrl+N**. Open **choose folder** or the current folder name. Select **Choose another folder** and browse to your test folder.
+2. If Styr asks **Do you trust …?**, check the full path before choosing **Yes, trust this folder**. Local trust extends to subfolders. Project settings can run programs when the agent starts.
+3. Open the permissions menu beside the model selector. It shows **Permissions** or the current mode. Choose **Ask first**. Enter the following request and press **Enter** to start the thread.
 
    > Read README.md and suggest one improvement. Don’t edit any files. Wait for my reply.
 
@@ -32,8 +32,8 @@ If the first send is interrupted, check whether the thread already exists before
 ## Further reading
 
 - [First working day and project goals](docs/PROJECT.md) (Swedish)
-- [Operations, security and recovery](docs/DRIFT.md) (Swedish)
-- [Working on another machine over SSH](docs/STYR-SSH.md) (Swedish)
+- [Operations, security and recovery](docs/DRIFT.md)
+- [Working on another machine over SSH](docs/STYR-SSH.md)
 - [Instructions for coding agents](AGENTS.md)
 - [Architecture and verification](docs/ARCHITECTURE.md)
 
