@@ -78,15 +78,16 @@ impl Store {
     }
 
     pub fn save_thread(&self, t: &Thread) -> Result<()> {
-        self.db().execute(
+        let changed = self.db().execute(
             "INSERT INTO threads (id, data, answer_unconfirmed) VALUES (?1, ?2, ?3)
              ON CONFLICT (id) DO UPDATE SET data = ?2, answer_unconfirmed = ?3",
             params![t.id, Self::thread_data(t)?, t.answer_unconfirmed],
         )?;
+        anyhow::ensure!(changed == 1, "Styr could not save the thread.");
         Ok(())
     }
 
-    /// Last chance during shutdown. Older builds stored the same flag in JSON and recovery still reads it.
+    /// Fallback for an answer between turns or during shutdown. Older builds stored the same flag in JSON and recovery still reads it.
     pub(crate) fn preserve_answer_warning(&self, id: &str) -> Result<()> {
         let db = self.db();
         if db.query_row("SELECT answer_unconfirmed FROM threads WHERE id = ?1", [id], |row| row.get::<_, bool>(0))? {

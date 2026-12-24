@@ -1255,24 +1255,26 @@ impl Threads {
         }
         live.asks.remove(&engine_id);
         between |= live.turn.is_none();
+        let mut recorded = arrived;
         if arrived && live.run == run {
             // A cancellation may already have seen Written while we waited to regain the lock.
             live.remember_reply(&engine_id);
             if between {
                 // In a turn, losing the engine fails the turn. Here nothing else would tell.
-                live.unconfirmed = live.replied;
-                // On disk before the answer reads as given. Shutdown can kill even a local agent before it reads.
-                live.thread.answer_unconfirmed = true;
-                saved(self.store.save_thread(&live.thread));
+                recorded = self.mark_answer_unconfirmed(&mut live);
+                if recorded {
+                    live.unconfirmed = live.replied;
+                }
             }
         }
         self.edit(&mut live, item, false, |b| {
             if let Body::Ask { status: s, .. } = b {
-                *s = if arrived { status } else { "gone" }.into();
+                *s = if recorded { status } else { "gone" }.into();
             }
         });
         self.after_ask(&mut live);
         if arrived {
+            anyhow::ensure!(recorded, UNCONFIRMED);
             return Ok(());
         }
         if let Some(proc) = live.proc.as_ref().filter(|_| live.run == run) {
@@ -1280,6 +1282,21 @@ impl Threads {
             proc.kill();
         }
         bail!(failure)
+    }
+
+    /// Persist the warning before showing a completed choice. A pipe write does not prove a read.
+    fn mark_answer_unconfirmed(&self, live: &mut Live) -> bool {
+        let prior = live.thread.answer_unconfirmed;
+        live.thread.answer_unconfirmed = true;
+        if let Err(error) = self.store.save_thread(&live.thread) {
+            saved(Err(error));
+            if let Err(error) = self.store.preserve_answer_warning(&live.thread.id) {
+                saved(Err(error));
+                live.thread.answer_unconfirmed = prior;
+                return false;
+            }
+        }
+        true
     }
 
     /// Closes what something left in the background asked, when the engine that would hear the answer is gone.
@@ -1431,17 +1448,9 @@ impl Threads {
             // Under the same lock, so nothing more can be shown after the save.
             self.drop_engine(&mut live);
             // drop_engine kept only complete writes. A late settle can save the choice, but no longer owns this run.
-            if live.asks.values().any(|id| live.answering.contains_key(id)) {
-                live.thread.answer_unconfirmed = true;
-                if let Err(error) = self.store.save_thread(&live.thread) {
-                    saved(Err(error));
-                    if let Err(error) = self.store.preserve_answer_warning(&live.thread.id) {
-                        // Leave the saved choice open. Recovery closes it as gone and shows the attempted choice.
-                        // A late settle must not replace that evidence with an unqualified success.
-                        live.answering.clear();
-                        saved(Err(error));
-                    }
-                }
+            if live.asks.values().any(|id| live.answering.contains_key(id)) && !self.mark_answer_unconfirmed(&mut live) {
+                // Leave the saved choice open for recovery. A late settle must not report success.
+                live.answering.clear();
             }
             self.save_read(&mut live);
             if let Some(item) = live.writing.and_then(|(id, _)| live.open.get(&id)) {
