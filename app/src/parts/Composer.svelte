@@ -69,8 +69,9 @@
     // Whole lines only, so a long draft is never cut through its letters.
     box.style.height = `${Math.min(box.scrollHeight, Math.floor((innerHeight * 0.4) / 24) * 24)}px`;
   });
-  $effect(() => keep(name, text));
-  $effect(() => void (pictures[name] = $state.snapshot(images)));
+  $effect(() => {
+    if (!keep(name, text, $state.snapshot(images))) styr.say("Draft storage is full. Keep this window open.");
+  });
 
   export function focus() {
     box?.focus();
@@ -82,8 +83,8 @@
     caret = box.selectionStart;
   }
   onMount(() => receiveDraft(name, (returned, more) => {
-    text = [returned, text].filter(Boolean).join("\n");
-    images = [...more, ...images];
+    text = returned;
+    images = more;
   }));
   /** Typing never goes nowhere: with no field in focus, it goes here. */
   const elsewhere = (e: Event) => !(e.target as HTMLElement).closest?.("input, textarea, dialog");

@@ -57,7 +57,7 @@ async function probe(page, name) {
     if (scenario === "new error") await refuse("Annat fel");
     release();
     await page.waitForFunction(both => {
-      const draft = localStorage.getItem("draft:Alfa");
+      const draft = document.querySelector("main .composer textarea")?.value;
       return both ? ["C\nB", "B\nC"].includes(draft) : draft === "B";
     }, scenario === "both");
     if (scenario === "last" || scenario === "both") assert.equal(await toast.count(), 0, "Stale archive warning");

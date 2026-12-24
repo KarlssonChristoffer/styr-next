@@ -1,22 +1,117 @@
 import type { Picture } from "./styr.svelte";
+import type { Item } from "./types";
 
-/** Pictures added but not sent, per thread. Kept while the window is open. */
-export const pictures: Record<string, Picture[]> = {};
+type Content = { text: string; images: Picture[] };
+type Withdrawal = Content & { uuid: string };
+type Saved = Content & { pending: Withdrawal[] };
 
 const PREFIX = "draft:";
-/** What is written but not sent, per thread. Survives closing the window. */
+export const pictures: Record<string, Picture[]> = Object.create(null);
 export const drafts = $state<Record<string, string>>(
   Object.fromEntries(Object.keys(localStorage).filter((k) => k.startsWith(PREFIX)).map((k) => [k.slice(PREFIX.length), localStorage[k]])),
 );
 
-export function keep(id: string, text: string) {
-  if (text) {
-    drafts[id] = text;
-    localStorage.setItem(PREFIX + id, text);
-  } else {
-    delete drafts[id];
-    localStorage.removeItem(PREFIX + id);
+let prefix = "";
+const pending = new Map<string, Withdrawal[]>();
+const receivers = new Map<string, (text: string, images: Picture[]) => void>();
+
+function valid(content: Content) {
+  return typeof content?.text === "string" && Array.isArray(content.images) &&
+    content.images.every(p => typeof p?.media === "string" && typeof p.data === "string");
+}
+
+// The server's key survives port changes. Never put the key itself into localStorage.
+export async function openDrafts(token: string) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  prefix = "thread-draft:" + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("") + ":";
+  for (const key of Object.keys(localStorage)) {
+    if (!key.startsWith(prefix)) continue;
+    const id = key.slice(prefix.length);
+    if (!id || id === "new" || Object.hasOwn(Object.prototype, id)) continue;
+    try {
+      const data: Saved = JSON.parse(localStorage[key]);
+      if (!valid(data) || !Array.isArray(data.pending) || !data.pending.every(p => valid(p) && typeof p.uuid === "string")) continue;
+      drafts[id] = data.text;
+      pictures[id] = data.images;
+      if (data.pending.length) pending.set(id, data.pending);
+    } catch {
+      // A damaged record must not prevent other threads opening.
+    }
   }
+}
+
+function current(id: string): Content {
+  return { text: drafts[id] ?? "", images: pictures[id] ?? [] };
+}
+
+// A single storage write replaces the old draft and all outstanding withdrawals together.
+function save(id: string, content: Content, waiting: Withdrawal[]) {
+  try {
+    const key = prefix + id;
+    if (content.text || content.images.length || waiting.length) {
+      localStorage.setItem(key, JSON.stringify({ ...content, pending: waiting }));
+    } else localStorage.removeItem(key);
+    if (waiting.length) pending.set(id, waiting);
+    else pending.delete(id);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function update(id: string, { text, images }: Content) {
+  if (text) drafts[id] = text;
+  else delete drafts[id];
+  pictures[id] = images;
+}
+
+export function keep(id: string, text: string, images: Picture[] = []) {
+  const content = { text, images };
+  update(id, content);
+  if (id !== "new" && prefix && !save(id, content, pending.get(id) ?? [])) return false;
+  // The new-thread composer has no server thread yet. Retire legacy text after a successful scoped write.
+  if (id === "new" && text) localStorage.setItem(PREFIX + id, text);
+  else localStorage.removeItem(PREFIX + id);
+  return true;
+}
+
+export function prepareWithdrawal(id: string, entry: Withdrawal) {
+  const waiting = pending.get(id) ?? [];
+  if (!prefix) return false;
+  return save(id, current(id), [...waiting.filter(w => w.uuid !== entry.uuid), entry]);
+}
+
+export function hasWithdrawals(id: string) {
+  return pending.has(id);
+}
+
+function prepend(message: Content, draft: Content): Content {
+  return { text: [message.text, draft.text].filter(Boolean).join("\n"), images: [...message.images, ...draft.images] };
+}
+
+// Only a successful receipt or an authoritative thread read may confirm absence.
+// Never infer deletion from a socket drop: moving a message also emits a drop.
+export function settleWithdrawal(id: string, uuid: string, removed: boolean) {
+  const waiting = pending.get(id);
+  const entry = waiting?.find(w => w.uuid === uuid);
+  if (!entry || !waiting) return true;
+  const draft = removed ? prepend(entry, current(id)) : current(id);
+  if (!save(id, draft, waiting.filter(w => w.uuid !== uuid))) return false;
+  if (removed) {
+    update(id, draft);
+    receivers.get(id)?.(draft.text, draft.images);
+  }
+  return true;
+}
+
+export function reconcileWithdrawals(id: string, items: Item[], active: Set<string>) {
+  for (const { uuid } of pending.get(id) ?? []) {
+    if (active.has(uuid)) continue;
+    const item = items.find(i => i.kind === "user" && i.uuid === uuid);
+    if (item?.kind === "user" && (item.status === "queued" || item.status === "sending")) continue;
+    if (!settleWithdrawal(id, uuid, !item)) return false;
+  }
+  return true;
 }
 
 // A window can close before POST /threads has answered. Never replay a possibly accepted request.
@@ -27,18 +122,13 @@ if (interrupted) {
 }
 export const recoveredFirst = Boolean(interrupted);
 
-// A withdrawal or failed send can finish after its original composer has been destroyed.
-type Receiver = (text: string, images: Picture[]) => void;
-const receivers = new Map<string, Receiver>();
-
-export function receiveDraft(id: string, receive: Receiver) {
+export function receiveDraft(id: string, receive: (text: string, images: Picture[]) => void) {
   receivers.set(id, receive);
   return () => { if (receivers.get(id) === receive) receivers.delete(id); };
 }
 
 export function returnDraft(id: string, text: string, images: Picture[]) {
-  const receive = receivers.get(id);
-  if (receive) return receive(text, images);
-  keep(id, [text, drafts[id]].filter(Boolean).join("\n"));
-  pictures[id] = [...images, ...(pictures[id] ?? [])];
+  const draft = prepend({ text, images }, current(id));
+  keep(id, draft.text, draft.images);
+  receivers.get(id)?.(draft.text, draft.images);
 }

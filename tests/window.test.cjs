@@ -129,8 +129,8 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await page.locator("button.new").click();
  await page.locator("div.new").waitFor();
  acceptWithdrawal();
- await page.waitForFunction(()=>localStorage.getItem("draft:trial")==="Återtaget\nUtkast",null,{timeout:2500});
  await openThread.click();
+ await page.waitForFunction(()=>document.querySelector("main .composer textarea")?.value==="Återtaget\nUtkast",null,{timeout:2500});
  assert.equal(await box.inputValue(),"Återtaget\nUtkast");
  console.log(name,"withdrawal after switching threads passed");
  await page.setViewportSize({width:1360,height:850});

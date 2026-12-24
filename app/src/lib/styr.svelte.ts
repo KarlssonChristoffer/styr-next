@@ -1,8 +1,8 @@
 import { forgetSaved, remember, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
-import type { Engine, Item, Json, News, Thread } from "./types";
-import { drafts, keep, recoveredFirst } from "./drafts.svelte";
+import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
+import { drafts, keep, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals } from "./drafts.svelte";
 import { byNeed, shelf, TESTS, wants } from "./words";
 
 export interface Picture {
@@ -49,6 +49,7 @@ class Styr {
   list = $derived(Object.values(this.threads).sort((a, b) => b.updated - a.updated));
 
   #server = { port: 0, token: "" };
+  #withdrawing = new Set<string>();
   #ready = false;
   /** The thread from last time has been opened again. */
   #opened = false;
@@ -62,6 +63,7 @@ class Styr {
   async start() {
     try {
       this.#server = await native.server();
+      await openDrafts(this.#server.token);
     } catch (e) {
       this.problem = e instanceof Error ? e.message : String(e);
       return;
@@ -92,7 +94,12 @@ class Styr {
       this.#queue = [];
       setTimeout(async () => {
         // The server may have been started again, with another port.
-        this.#server = await native.server().catch(() => this.#server);
+        const next = await native.server().catch(() => this.#server);
+        if (next.token !== this.#server.token) {
+          this.problem = "The server changed. Reopen Styr to load its drafts.";
+          return;
+        }
+        this.#server = next;
         this.#connect(Math.min(retry * 2, 4000));
       }, retry);
     };
@@ -201,6 +208,7 @@ class Styr {
       waiting.push(news);
       return;
     }
+    if (news.t === "drop" && hasWithdrawals(news.thread)) void this.#read(news.thread);
     const talk = this.talks[news.thread];
     if (!talk) return;
     if (take(talk, news) === "gap") void this.#read(news.thread);
@@ -225,6 +233,10 @@ class Styr {
     this.#loading.set(id, waiting);
     try {
       const talk: Talk = await this.call("GET", `/api/threads/${id}`);
+      if (!Array.isArray(talk.items) || !Number.isInteger(talk.rev)) throw new Error("Incomplete thread history.");
+      if (hasWithdrawals(id) && !reconcileWithdrawals(id, talk.items, this.#withdrawing)) {
+        this.say("Could not restore a saved message. Free some space and reopen Styr.");
+      }
       for (const news of waiting) {
         if (take(talk, news) !== "gap") continue;
         if (!retryGap) throw new Error("Tråden är inte synkroniserad. Öppna fönstret igen.");
@@ -337,9 +349,27 @@ class Styr {
 
   /** With `read` the agent goes on at once with the messages that wait. Without, they are given back. */
   stop = (id: string, read = false) => this.#ask("POST", `/api/threads/${id}/stop`, { read });
-  async withdraw(id: string, uuid: string) {
+  async withdraw(id: string, message: UserItem) {
+    const { uuid, text } = message;
+    if (this.#withdrawing.has(uuid)) return;
+    this.#withdrawing.add(uuid);
     const notice = this.toast;
-    if (!(await this.#ask("POST", `/api/threads/${id}/withdraw`, { uuid }))) return false;
+    try {
+      const images = await Promise.all(message.images.map(i => this.pictureData(i))).catch(() => null);
+      if (!images || !prepareWithdrawal(id, { uuid, text, images })) {
+        this.say("Could not save a copy. The message is still in the thread.");
+        return;
+      }
+      if (!(await this.#ask("POST", `/api/threads/${id}/withdraw`, { uuid }))) {
+        this.#withdrawing.delete(uuid);
+        if (this.#loading.has(id)) this.#refresh.add(id);
+        else await this.#read(id);
+        return;
+      }
+      if (!settleWithdrawal(id, uuid, true)) this.say("Free some space and reopen Styr to restore the saved message.");
+    } finally {
+      this.#withdrawing.delete(uuid);
+    }
     if (notice?.archiveQueue?.thread === id && this.toast === notice) {
       // Several HTTP confirmations can arrive before their WebSocket removals.
       const { withdrawn } = notice.archiveQueue;
