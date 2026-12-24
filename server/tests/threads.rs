@@ -681,7 +681,10 @@ async fn asked_by_a_busy_agent(styr: &Styr) -> (String, Option<String>) {
     let request = open_ask(&styr.until(&t, "asks", |_, i| open_ask(i).is_some()).await);
     styr.send(&t, "last one read").await;
     styr.until(&t, "read by the agent", |_, i| i.iter().any(|u| u["text"] == "last one read" && u["status"] == "queued")).await;
-    styr.send(&t, &"x".repeat(2_000_000)).await;
+    // More than any pipe holds. A picture, since the pretend agent repeats every word.
+    let picture = json!({ "media": "image/png", "data": "AAAA".repeat(500_000) });
+    let (status, body) = styr.post(&format!("/api/threads/{t}/send"), json!({ "uuid": id(), "images": [picture] })).await;
+    assert_eq!(status, 200, "{body}");
     (t, request)
 }
 
@@ -731,28 +734,59 @@ async fn an_answer_the_agent_has_not_got_yet_is_not_told_as_given_and_holds_nobo
     assert!(said(&items).starts_with("Svar: allow -"));
 }
 
-/// The window that answered goes away before the agent has got it. The question still ends the right way.
+async fn stopped_with_an_answer_on_its_way(leaves: bool) {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let (t, request) = asked_by_a_busy_agent(&styr).await;
+    let first = answering(&styr, &t, &request);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    on_its_way(&styr, &t, &request).await;
+    if leaves {
+        first.abort();
+    }
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({})).await.0, 200);
+    let items = styr.until(&t, "stopped", |t, i| t["state"] == "idle" && of(i, "turn").len() == 1).await;
+    assert_eq!(of(&items, "ask")[0]["status"], "denied");
+    assert!(styr.thread(&t).await["wants"].is_null());
+    if !leaves {
+        assert_eq!(within(30, "the answer is refused", first).await.unwrap().0, 400);
+    }
+    assert_eq!(on_disk(&dir), ("denied".into(), None));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_ends_an_answer_that_never_got_through() {
-    for leaves in [false, true] {
-        let dir = TempDir::new().unwrap();
-        let styr = Styr::start(&dir).await;
-        let (t, request) = asked_by_a_busy_agent(&styr).await;
-        let first = answering(&styr, &t, &request);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        on_its_way(&styr, &t, &request).await;
-        if leaves {
-            first.abort();
-        }
-        assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({})).await.0, 200);
-        let items = styr.until(&t, "stopped", |t, i| t["state"] == "idle" && of(i, "turn").len() == 1).await;
-        assert_eq!(of(&items, "ask")[0]["status"], "denied");
-        assert!(styr.thread(&t).await["wants"].is_null());
-        if !leaves {
-            assert_eq!(within(30, "the answer is refused", first).await.unwrap().0, 400);
-        }
-        assert_ne!(on_disk(&dir).0, "allowed");
-    }
+    stopped_with_an_answer_on_its_way(false).await;
+}
+
+/// The window that answered goes away before the agent has got it. The question still ends the right way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_ends_an_answer_whose_window_went_away() {
+    stopped_with_an_answer_on_its_way(true).await;
+}
+
+/// Something in the background asked, no turn is running, and the answer itself is too long to get through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_between_turns_ends_an_answer_that_never_got_through() {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("kvar busy").await;
+    let request = open_ask(&styr.until(&t, "asks", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 1).await);
+    styr.send(&t, "last one read").await;
+    styr.until(&t, "nothing runs", |t, i| t["state"] == "needs_you" && of(i, "turn").len() == 2).await;
+    let long = json!({ "request": request, "choice": "deny", "message": "x".repeat(2_000_000) });
+    let call = styr.http.post(format!("{}/api/threads/{t}/answer", styr.base)).bearer_auth(TOKEN).json(&long);
+    let first = tokio::spawn(async move { call.send().await.unwrap().status().as_u16() });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    on_its_way(&styr, &t, &request).await;
+    let stop = format!("/api/threads/{t}/stop");
+    assert_eq!(within(5, "the stop is answered", styr.post(&stop, json!({}))).await.0, 200);
+    let items = styr.items(&t).await;
+    assert_eq!((&of(&items, "ask")[0]["status"], &styr.thread(&t).await["state"]), (&json!("denied"), &json!("idle")));
+    assert_eq!(within(30, "the answer is refused", first).await.unwrap(), 400);
+    styr.send(&t, "hej").await;
+    let items = styr.until(&t, "works again", |t, i| t["state"] == "idle" && said(i).contains("Du skrev: hej")).await;
+    assert_eq!(of(&items, "ask")[0]["status"], "denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
