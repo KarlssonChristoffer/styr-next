@@ -1308,14 +1308,21 @@ async fn a_restart_between_the_results_of_a_shared_tool_id_confirms_neither() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_tool_id_stays_unattributed_until_every_result_is_in() {
-    let dir = TempDir::new().unwrap();
-    let styr = Styr::start(&dir).await;
-    let t = styr.begin("shared tool: +ONE;+TWO;-RESULT;+THREE;-RESULT;-RESULT;+FOUR;-four;+FIVE;!five").await;
-    let items = styr.done(&t).await;
-    let rows = tool_rows(&items);
-    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), ["ONE", "TWO", "THREE", "FOUR", "FIVE"]);
-    assert!(rows[..3].iter().all(|r| r.1 == "stopped" && r.2.contains("cannot tell which result")), "{rows:?}");
-    assert_eq!(rows[3..], [("FOUR", "ok", "four"), ("FIVE", "failed", "five")]);
+    // With the same words three times, two of them may be replays, and then two results are still to come.
+    for (results, all_in) in [(["one", "two", "three"], true), (["RESULT", "RESULT", "RESULT"], false)] {
+        let [one, two, three] = results;
+        let dir = TempDir::new().unwrap();
+        let styr = Styr::start(&dir).await;
+        let t = styr.begin(&format!("shared tool: +ONE;+TWO;-{one};+THREE;-{two};-{three};+FOUR;-four;+FIVE;!five")).await;
+        let items = styr.done(&t).await;
+        let rows = tool_rows(&items);
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), ["ONE", "TWO", "THREE", "FOUR", "FIVE"]);
+        let uncertain = if all_in { 3 } else { 5 };
+        assert!(rows[..uncertain].iter().all(|r| r.1 == "stopped" && r.2.contains("cannot tell which result")), "{rows:?}");
+        if all_in {
+            assert_eq!(rows[3..], [("FOUR", "ok", "four"), ("FIVE", "failed", "five")]);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2815,4 +2822,12 @@ async fn overlap_receipts_survive_a_stop_and_recover_when_all_are_in() {
     assert_eq!(unknown, [false, true, true, true, false], "{rows:?}");
     assert!(rows[1..4].iter().all(|r| r.1 == "stopped" && !r.2.contains("from ")), "{rows:?}");
     assert_eq!((rows[0], rows[4]), (("FIRST", "ok", "old"), ("D", "ok", "own")));
+}
+
+/// A's result comes twice while B still runs. The second cannot be B's receipt, since it looks just like a replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlap_receipts_replay_within_the_overlap_cannot_pass_a_result_to_c() {
+    for last in ["-from B", "!from B"] {
+        check_overlap_receipts("-from A;-from A", last, true).await;
+    }
 }

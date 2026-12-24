@@ -2823,9 +2823,8 @@ mod tests {
         Ok(())
     }
 
-    /// Every order of eight events under one tool ID: commands that start, their results, replays of results and the end of a
-    /// turn. A row with a known outcome must have the result of its own command. One case is left out, since nothing can tell it from
-    /// commands that end with the same words: a replay of a result first heard in the overlap that is still going on.
+    /// Every order of eight events under one tool ID: commands that start, their results, replays of results and the end of a turn.
+    /// A row with a known outcome must have the result of its own command.
     #[tokio::test]
     async fn no_order_of_results_gives_a_command_the_result_of_another() -> Result<()> {
         #[derive(Clone, Copy, PartialEq)]
@@ -2837,38 +2836,19 @@ mod tests {
         let mut all = vec![];
         let mut left: Vec<Vec<Event>> = vec![vec![]];
         while let Some(events) = left.pop() {
-            // What has started and been heard, and what is waited for now.
-            let (mut started, mut waiting) = (0, 0);
-            let (mut heard, mut here) = (vec![], vec![]);
-            for event in &events {
-                match event {
-                    Event::Start => {
-                        if waiting == 0 {
-                            here.clear();
-                        }
-                        started += 1;
-                        waiting += 1;
-                    }
-                    Event::Result(n) => {
-                        if !heard.contains(n) {
-                            heard.push(*n);
-                            here.push(*n);
-                        }
-                        waiting = usize::saturating_sub(waiting, 1);
-                    }
-                    Event::End => waiting = 0,
-                }
-            }
+            let started = events.iter().filter(|event| **event == Event::Start).count();
             if events.len() < 8 {
-                let mut next: Vec<_> = (0..started).filter(|n| waiting == 0 || !here.contains(n)).map(Event::Result).collect();
+                let mut next: Vec<_> = (0..started).map(Event::Result).collect();
                 if started < 4 {
                     next.push(Event::Start);
                 }
-                if waiting > 0 {
+                let owes = (0..started).any(|n| !events.contains(&Event::Result(n)));
+                if owes && events.last() != Some(&Event::End) {
                     next.push(Event::End);
                 }
                 left.extend(next.into_iter().map(|event| [events.clone(), vec![event]].concat()));
-            } else {
+            } else if matches!(events.last(), Some(Event::Result(_))) {
+                // Only a result can give a command an outcome.
                 all.push(events);
             }
         }
