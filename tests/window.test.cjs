@@ -1,7 +1,7 @@
 const {chromium, firefox, webkit} = require("playwright-core");
 const assert = require("node:assert/strict");
 const path = require("node:path");
-// Refusing must send one denial and never an approval. The "Neka" button leaves typed words in the box;
+// Refusing must send one denial and never an approval. The "Deny" button leaves typed words in the box;
 // the send button is what delivers them as the reason.
 async function denials(page) {
  const box = page.locator("main textarea");
@@ -10,11 +10,11 @@ async function denials(page) {
  const record = r => { if (new URL(r.url()).pathname.endsWith("/answer")) sent.push([r.method(), new URL(r.url()).pathname, r.postDataJSON()]); };
  page.on("request", record);
  for (const [button, body, left] of [
-   [/^Neka kommandot/, {request:"test",choice:"deny"}, reason],
-   ["Skicka", {request:"test",choice:"deny",message:reason}, ""],
+   [/^Deny command/, {request:"test",choice:"deny"}, reason],
+   ["Send", {request:"test",choice:"deny",message:reason}, ""],
  ]) {
    await page.reload();
-   await page.locator("nav button.thread").filter({hasText:"Granska backupjobbet"}).click();
+   await page.locator("nav button.thread").filter({hasText:"Review backup job"}).click();
    await page.locator("main .ask").waitFor();
    // The permission card ignores accidental input for its first 400 ms.
    await page.waitForTimeout(450);
@@ -49,7 +49,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  const thread={id:"trial",title:"Provtråd",cwd:"/tmp/project",state:"working",created:1,updated:1};
  const now = Date.now();
  const active = {state:"working",created:now,updated:now,activity:{phase:"thinking",since:now}};
- const review = {...active,id:"review",title:"Granska backupjobbet",cwd:"ssh://studio/projects/drift",state:"needs_you",
+ const review = {...active,id:"review",title:"Review backup job",cwd:"ssh://studio/projects/drift",state:"needs_you",
    activity:null,wants:{what:"permission",tool:"Bash",text:"tail -n 20 backup.log"},updated:now-70000};
  const chat = {...active,id:"chat",title:"Återställ utkast vid trådbyte",cwd:"/tmp/styr-next",branch:"morning",
    state:"idle",activity:null,updated:now-90000,pr:{url:"https://example.org/pull/2",number:2,isDraft:true,state:"OPEN",checks:"passed"}};
@@ -90,22 +90,22 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
    }
  });
  await page.goto("http://127.0.0.1:1430/#port=1430&token=fixture");
- await page.getByText("välj mapp",{exact:true}).first().click();
- await page.getByText("Mapp via SSH",{exact:true}).first().click();
+ await page.getByText("choose folder",{exact:true}).first().click();
+ await page.getByText("SSH folder",{exact:true}).first().click();
  const input=page.locator("#remote-folder");
  await input.fill("ssh://-v/path");
- const ok=page.getByRole("button",{name:"Välj",exact:true});
+ const ok=page.getByRole("button",{name:"Choose",exact:true});
  assert(await ok.isDisabled());
  await input.fill("ssh://example.invalid/tmp/test");
  await ok.click();
  const box=page.locator("textarea").first();
  assert.equal(await box.inputValue(), "Avbrutet");
- await page.getByText("Litar du på example.invalid · test?",{exact:true}).waitFor();
+ await page.getByText("Do you trust example.invalid · test?",{exact:true}).waitFor();
  assert.equal(await page.getByText("ssh://example.invalid/tmp/test",{exact:true}).count(),1);
- await page.getByRole("button",{name:"Välj en annan mapp"}).click();
+ await page.getByRole("button",{name:"Choose another folder"}).click();
  await page.getByRole("listbox").waitFor();
  await page.keyboard.press("Escape");
- await page.getByRole("button",{name:"Ja, jag litar på den"}).click();
+ await page.getByRole("button",{name:"Yes, trust this folder"}).click();
  await box.fill("Första");
  const sent=page.waitForRequest("**/api/threads");
  await page.locator("button.send:enabled").first().waitFor();
@@ -124,7 +124,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  await openThread.click();
  await box.fill("Utkast");
  const withdrawing = page.waitForRequest("**/withdraw");
- await page.getByRole("button",{name:"Ta tillbaka",exact:true}).click();
+ await page.getByRole("button",{name:"Take back",exact:true}).click();
  await withdrawing;
  await page.locator("button.new").click();
  await page.locator("div.new").waitFor();
@@ -159,7 +159,7 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  const clip = await page.locator("main .view").boundingBox();
  const prompt = await page.locator("main .row.mine").boundingBox();
  assert(prompt.y >= clip.y,"Keep the short instruction visible above the permission");
- assert(await page.getByRole("button",{name:/Tillåt en gång/}).isVisible());
+ assert(await page.getByRole("button",{name:/Allow once/}).isVisible());
  for (const selector of ["main .ask","main textarea","button.send","main .stop"]) {
    const rect = await page.locator(selector).boundingBox();
    assert(rect.y >= 0 && rect.y + rect.height <= 480 && rect.x + rect.width <= 760,selector);
@@ -187,11 +187,11 @@ for (const [name, engine] of Object.entries({firefox,chrome:chromium,webkit})) {
  assert.equal(answers, 1);
  console.log(name,"conversation, next question, small window, search and intentional approval passed");
  await page.getByText(thread.title,{exact:true}).click();
- await page.getByRole("button",{name:"Modell",exact:true}).click();
+ await page.getByRole("button",{name:"Model",exact:true}).click();
  const menu = await page.getByRole("listbox").boundingBox();
  assert(menu.x + menu.width <= 760,"Model menu fits the compact window");
  await page.keyboard.press("Escape");
- await page.getByRole("button",{name:"Hur fritt agenten arbetar"}).click();
+ await page.getByRole("button",{name:"Agent permissions"}).click();
  const modes = await page.getByRole("listbox").boundingBox();
  assert(modes.y >= 0,"Permission menu stays on screen");
  await page.keyboard.press("Escape");

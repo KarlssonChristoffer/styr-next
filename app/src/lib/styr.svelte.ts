@@ -17,9 +17,9 @@ export interface Outgoing {
   images: Picture[];
   error: string | null;
 }
-const AWAY = "Styrs server svarar inte just nu";
+const AWAY = "Styr is not responding";
 // The server supplies error text only. Never dismiss a different archive error.
-const WAITING_TO_ARCHIVE = "Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.";
+const WAITING_TO_ARCHIVE = "A message is waiting. Take it back or wait until the agent has read it.";
 type InThread = Extract<News, { thread: string }>;
 
 class Styr {
@@ -67,7 +67,7 @@ class Styr {
       return;
     }
     this.#connect(200);
-    if (recoveredFirst) this.say("Utkastet är tillbaka. Kontrollera om tråden redan skapades innan du skickar igen.");
+    if (recoveredFirst) this.say("Draft restored. Check whether the thread already exists before sending again.");
   }
 
   // ---- The line to the server ----
@@ -123,7 +123,11 @@ class Styr {
       throw new Error(AWAY);
     });
     const said = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(said.error ?? `Styr svarade ${r.status}`);
+    if (!r.ok) {
+      // Older servers identify this queue warning by its Swedish text.
+      const legacy = "Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.";
+      throw new Error(said.error === legacy ? WAITING_TO_ARCHIVE : (said.error ?? `Styr returned ${r.status}`));
+    }
     return said;
   }
 
@@ -149,7 +153,7 @@ class Styr {
 
   async #picture(id: number): Promise<Blob> {
     const r = await fetch(`http://127.0.0.1:${this.#server.port}/api/images/${id}`, { headers: { authorization: `Bearer ${this.#server.token}` } });
-    if (!r.ok) throw new Error("Bilden gick inte att hämta");
+    if (!r.ok) throw new Error("Could not load image");
     return r.blob();
   }
   picture = async (id: number): Promise<string> => URL.createObjectURL(await this.#picture(id));
@@ -214,7 +218,7 @@ class Styr {
     const tests = t.pr?.checks;
     if (before?.pr && before.pr.state !== "MERGED" && before.pr.checks !== tests && (tests === "passed" || tests === "failed")) void native.notify(t.title, TESTS[tests]).catch(() => {});
     if (before && shelf(before) === "working" && shelf(t) === "you") {
-      const body = t.state === "needs_you" ? wants(t) : t.state === "failed" ? "Avbröts av ett fel" : "Klar, det finns ett svar att läsa";
+      const body = t.state === "needs_you" ? wants(t) : t.state === "failed" ? "Stopped by an error" : "New reply";
       void native.notify(t.title, body).catch(() => {});
     }
   }
@@ -227,7 +231,7 @@ class Styr {
       const talk: Talk = await this.call("GET", `/api/threads/${id}`);
       for (const news of waiting) {
         if (take(talk, news) !== "gap") continue;
-        if (!retryGap) throw new Error("Tråden är inte synkroniserad. Öppna fönstret igen.");
+        if (!retryGap) throw new Error("Thread out of sync. Reopen the window.");
         this.#refresh.add(id);
         return;
       }
@@ -306,7 +310,7 @@ class Styr {
 
   send(id: string, text: string, images: Picture[]) {
     const out: Outgoing = { uuid: crypto.randomUUID(), text, images, error: null };
-    if (!remember(id, out)) this.say("Utrymmet är slut. Håll fönstret öppet tills meddelandet kommit fram.");
+    if (!remember(id, out)) this.say("Storage is full. Keep this window open until the message arrives.");
     this.outbox[id] = [...(this.outbox[id] ?? []), out];
     void this.deliver(id, out.uuid);
   }
@@ -323,7 +327,7 @@ class Styr {
         // A duplicate POST succeeds without a new socket event. Read after the receipt.
         if (this.#loading.has(id)) this.#refresh.add(id);
         else await this.#read(id);
-        if (this.outbox[id]?.some((m) => m.uuid === uuid)) out.error = "Kontrollera tråden innan du försöker igen";
+        if (this.outbox[id]?.some((m) => m.uuid === uuid)) out.error = "Check the thread before trying again";
       } else forgetSaved(uuid);
     } catch (e) {
       out.error = (e as Error).message;
@@ -361,7 +365,7 @@ class Styr {
   async finish(id: string) {
     if (!(await this.change(id, { archived: true }))) return;
     if (this.current === id) this.open(null);
-    this.say(`"${this.threads[id].title}" är avslutad`, async () => {
+    this.say(`"${this.threads[id].title}" archived`, async () => {
       if (await this.change(id, { archived: false })) this.open(id);
     });
   }
@@ -375,7 +379,7 @@ class Styr {
     const at = all.findIndex((t) => t.id === this.current);
     const next = all[(at + 1) % all.length];
     if (next && next.id !== this.current) this.open(next.id);
-    else this.say("Ingen annan tråd väntar på dig");
+    else this.say("No other threads need you");
   }
 
   say(text: string, undo?: () => void, archiveId?: string) {

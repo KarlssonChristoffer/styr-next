@@ -15,13 +15,13 @@
   <div class="card">
     {#each questions as q (q.question)}
       <p>{q.question}</p>
-      {#if ask.answer?.answers?.[q.question]}<p class="said"><span>Du svarade</span> {ask.answer.answers[q.question]}</p>{/if}
+      {#if ask.answer?.answers?.[q.question]}<p class="said"><span>You replied</span> {ask.answer.answers[q.question]}</p>{/if}
     {/each}
     {#if answered(ask)}<p class="said"><span>{answered(ask)}</span></p>{/if}
   </div>
 {:else if ask.what === "plan"}
   <div class="card">
-    {#if long}<button onclick={() => (open = !open)} aria-expanded={open}><span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>Agentens plan</button>{/if}
+    {#if long}<button onclick={() => (open = !open)} aria-expanded={open}><span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>Agent’s plan</button>{/if}
     <div class={["plan", { open: open || !long }]}><Reply text={ask.input.plan ?? ""} /></div>
     <p class="said"><span>{answered(ask)}</span></p>
   </div>

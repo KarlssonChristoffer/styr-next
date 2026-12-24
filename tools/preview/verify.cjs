@@ -10,7 +10,7 @@ const origin="http://127.0.0.1:"+port;
  for(const [name,engine] of Object.entries({chrome:chromium,firefox,webkit})){
   const browser=await engine.launch(name==="chrome"?{channel:"chrome"}:{});
   try {
-   const page=await browser.newPage({viewport:{width:1366,height:820}});
+   const page=await browser.newPage({locale:"sv-SE",viewport:{width:1366,height:820}});
    page.setDefaultTimeout(4000);
    const failures=[];
    page.on("pageerror",e=>failures.push(e.name));
@@ -19,11 +19,16 @@ const origin="http://127.0.0.1:"+port;
    page.on("requestfailed",()=>failures.push("asset failed"));
    page.on("websocket",()=>failures.push("socket"));
    const response=await page.goto(origin);
+   assert.equal(await page.locator("html").getAttribute("lang"),"en");
+   assert.equal(await page.evaluate(()=>navigator.language),"sv-SE");
    assert(response.headers()["content-security-policy"].includes("connect-src 'none'"));
-   assert.equal(await page.locator("#demo span").textContent(),"Exempeldata · "+version);
-   await page.getByText("Exempeldata",{exact:false}).first().waitFor();
+   assert.equal(await page.locator("#demo span").textContent(),"Sample data · "+version);
+   await page.getByText("Sample data",{exact:false}).first().waitFor();
    await page.locator("main .answer").first().waitFor();
    await page.evaluate(()=>document.fonts.ready);
+   assert.equal(await page.getByRole("textbox",{name:"Message",exact:true}).count(),1);
+   assert.equal(await page.getByRole("button",{name:"Attach image"}).count(),1);
+   assert.equal(await page.locator("#reset").innerText(),"Reset");
    if(name==="chrome") await page.screenshot({path:"desktop.png"});
    const sizes=[[390,844],[320,568],[430,932]];
    for(const [width,height] of [...sizes,...sizes.map(([w,h])=>[h,w])]){
@@ -78,7 +83,7 @@ const origin="http://127.0.0.1:"+port;
     const nav=page.locator("nav");
     if(width<=760) assert(await nav.isHidden());
     if(await nav.isHidden()) await page.locator("#switch").click();
-    const row=page.locator("button.thread").filter({hasText:"Granska backupjobbet"}).first();
+    const row=page.locator("button.thread").filter({hasText:"Review backup job"}).first();
     await row.waitFor();
     await inspect("list",[row.locator(".title"),"#demo span","#reset"]);
     await row.click();
@@ -93,8 +98,8 @@ const origin="http://127.0.0.1:"+port;
     // Styr ignores accidental answers for the first 400 ms.
     await page.waitForTimeout(500);
     await inspect("ask",[".view .answer .author",".view .answer p",".ask pre",".ask footer button:first-child",".ask footer button:last-child",".composer"]);
-    await page.getByRole("button",{name:/Neka kommandot/}).first().click();
-    const reply=page.getByText("Inget kommando kördes.",{exact:false}).first();
+    await page.getByRole("button",{name:/Deny command/}).first().click();
+    const reply=page.getByText("No command ran.",{exact:false}).first();
     await reply.waitFor();
     await inspect("reply",[reply,".composer"]);
     console.log(label,failures.filter(x=>x.startsWith(label)));

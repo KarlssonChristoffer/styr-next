@@ -1,48 +1,60 @@
-# Drift och säkerhet
+# Operations and security
 <!-- för: Christoffer -->
 <!-- covers: server/src/main.rs, server/src/ssh.rs, server/src/api.rs, shell/src/main.rs, shell/installer.nsh, app/src/lib/outbox.ts, .github/workflows/styr.yml -->
+<a name="drift-och-säkerhet"></a>
 
-## Var arbetet körs
+<a name="var-arbetet-körs"></a>
 
-| Plats | Vad som gäller |
+## Where to run a task
+
+| Location | How to use it |
 |---|---|
-| PC | Kör lokala Windows-jobb här. Välj en mapp med rätt agentregler. Styr använder den lokala inloggningen i Claude Code. |
-| workshop | För projekt i arbetsmiljön. Ange exempelvis `ssh://workshop/home/dev/projects/projekt`. Kontrollera först att projektet finns och att `claude` fungerar i en vanlig icke-interaktiv SSH-session. |
-| tincan | Använd inte som direkt Styr-mål. Värden kräver sitt eget startskript. Styr använder kommandot `claude` på fjärrdatorn. |
-| Countersign | Agenten lämnar ett administratörsjobb med förklaring via handover. Läs och besluta i review med separat administratörskonto. Ett ja i Styr gäller bara agentens fråga. |
+| PC | Run local Windows tasks here. Choose a folder with the right agent rules. Styr uses your local Claude Code sign-in. |
+| workshop | For workspace projects, enter a path such as `ssh://workshop/home/dev/projects/projekt`. Confirm that the folder exists and [check how Styr finds Claude Code](STYR-SSH.md#kontrollera-startvägen-i-workshop). |
+| tincan | Use workshop for Styr tasks. The host itself requires a special startup script. Styr runs `claude` directly on the remote machine, so do not select tincan as the target. |
+| Countersign | The agent submits an admin task and an explanation through handover. Review it in review with a separate admin account. Approval in Styr applies only to the agent’s question. |
 
-Vid kontrollen 24 december gick det att nå workshop och köra devkits check. Claude-appens egna filer fanns där men inget vanligt `claude` i den sökväg Styr använder. Peka aldrig på en viss versionsfil i appens cache. Först när en stabil startväg finns kan [fjärrprovet](STYR-SSH.md#prova) godkännas.
+Styr looks for `claude` in `~/.local/bin` first, then in the existing `PATH`. In workshop, `claude --version` worked with Styr’s search path even though a plain SSH session could not find the command. Never point Styr at a versioned file in the app cache. Use the [remote test](STYR-SSH.md#prova) to check that the agent can work and resume after a restart.
 
-## Vad som kan läsas
+<a name="vad-som-kan-läsas"></a>
 
-Servern lyssnar på 127.0.0.1, normalt port 7979. Hälsokontrollen visar versionen. API och WebSocket kräver den lokala nyckeln. Lämna aldrig ut nyckeln, en utvecklingslänk med nyckel eller hela felloggar. Processer under samma användarkonto kan läsa kontots filer.
+## Who can read your data
 
-Historik och bilder finns lokalt i SQLite. Utkast och obekräftade meddelanden kan också finnas i fönstrets lokala lagring. De är inte ett nyckelvalv. SSH skickar text och bilagor till vald dator. Fel dator kan alltså få privat material även om SSH fungerar perfekt. Kontrollera dator och mapp i rubriken.
+The server listens on 127.0.0.1, normally on port 7979. The health check shows the version. The API and WebSocket both require the local key. Keep the key, development links containing it and full error logs private. Other processes running under your account can read your files.
 
-Vid avbrott under första meddelandet återställs texten. Se efter om tråden redan finns innan du skickar igen. Första meddelandets bilagor kan behöva bifogas igen. I en befintlig tråd använder Försök igen samma meddelande-id. Vid utrymmesvarning ska fönstret vara öppet tills du fått kvitto.
+Styr stores history and images locally in SQLite. The window may also store drafts and messages awaiting confirmation. Keep secrets out of both places. SSH sends text and attachments to the selected machine. Check the machine and folder in the header before sending anything private.
 
-## Återställning
+If the connection drops during your first message, Styr restores the text. Check whether the thread already exists before sending again. You may need to attach the files again. In an existing thread, **Retry** (**Försök igen**) uses the same message ID. If you see a storage warning, keep the window open until Styr confirms receipt.
 
-1. Låt aktiva jobb avslutas. Stäng först fönstret för den version du ska säkerhetskopiera. Kör sedan samma programs `--quit` och kontrollera att rätt server har stannat innan du kopierar filer.
-   Med `STYR_HOME` satt måste du använda exakt samma datamapp även för `--quit`. Då avslutas bara den mappens server. Ett öppet fönster kan starta servern igen.
-   Kör aldrig `--quit` utan `STYR_HOME` för en separat provkopia. Det kan stänga ordinarie Styr.
-2. Kopiera hela datamappen `%USERPROFILE%\.styr` eller mappen från STYR_HOME till privat lagring med samma åtkomstskydd. Bevara SQLite-filerna tillsammans. Kopian innehåller en lokal nyckel. Fönstrets utkast och fjärrdatorns arbetsfiler ingår inte.
-3. Behåll föregående installationsfil. Vid fel, stoppa servern och spara även den nya mappen separat. Prova föregående version med en kopia av säkerhetskopian i en avskild miljö innan du återgår till den. Jämför sista meddelandet och bilderna. Återställning är ännu inte verifierad på din dator.
+<a name="återställning"></a>
 
-## Vad som granskar en ändring
+## Back up and restore
 
-GitHub Actions testar fönstret och servern, granskar npm-paket inklusive byggverktyg och bygger Windows-paketet. macOS testar servern separat. Ett installerarpaket betyder inte att den körningen är helt godkänd. Kontrollera samtliga jobb på aktuell commit. Inget publiceras automatiskt. Se [granskningen av leverans, feltexter och återställning](security-review.md).
+1. **Stop the correct server.** Let active tasks finish. Close the window for the version you want to back up, then run that version’s executable with `--quit`. Confirm that its server has stopped before copying any files. An open window can restart the server.
+   If you set `STYR_HOME`, use the exact same data folder for `--quit`. This stops only that folder’s server. Never run `--quit` without `STYR_HOME` for a separate test copy. You could stop your regular Styr server.
+2. **Back up the entire data folder.** Copy `%USERPROFILE%\.styr` or the folder specified by `STYR_HOME` to private storage with the same access restrictions. Keep the SQLite files together. The backup contains a local key. It excludes window drafts and files on the remote machine.
+3. **Keep the previous installer.** If the upgrade fails, stop the server and save the new data folder separately. Test the previous version with a copy of the backup in an isolated environment before switching back. Compare the last message and its images. Recovery on your PC still needs to be verified.
 
-Devkits check körs separat. För den gemensamma granskningen behövs stöd för Rust i vald testmiljö, en provkörning enligt fixer, en godkänd ändring i pipeline och fixer samt din avgränsade GitHub-behörighet. Se [anslutningsguiden](https://github.com/KarlssonChristoffer/devkit/tree/main/templates/checks). Inga nycklar ska in i Styr. GitHub tillåter inte tekniskt grenskydd för det privata repot på den nuvarande planen. Ditt godkännande kontrolleras därför av den som hanterar ändringen.
+<a name="vad-som-granskar-en-ändring"></a>
 
-## 0.3.0 på Windows
+## How changes are checked
+
+GitHub Actions tests the window and server, audits npm packages including build tools and builds the Windows installer. A separate job tests the server on macOS. Check every job for the exact commit, even if the installer is available. Nothing is published automatically. See the [review of delivery, error messages and recovery](security-review.md).
+
+Devkit’s `check` runs separately. Shared checks still need Rust support in the test environment, a trial run following fixer’s procedure, approved changes to pipeline and fixer, and limited GitHub permissions from you. See the [setup guide](https://github.com/KarlssonChristoffer/devkit/tree/main/templates/checks). Keep keys out of Styr. The current GitHub plan does not support branch protection for this private repository. The person handling the change must verify your approval.
+
+<a name="030-på-windows"></a>
+
+## Windows 0.3.0
 <!-- covers: server/src/trust.rs, server/src/store.rs, app/src/parts/NewThread.svelte, shell/src/main.rs, shell/capabilities/window.json -->
 
-- I en ny lokal mapp frågar Styr om du litar på den, om den inte redan är godkänd i Styr eller Claude Code. Ett lokalt ja gäller också underliggande mappar. Kontrollera därför hela sökvägen. Inställningar i projektet kan köra program vid start.
-- Välj **Egen kopia** i rotmappen för ett lokalt Git-projekt med minst en sparad version för att låta Claude Code skapa en arbetskopia på en egen gren när du skickar. Den börjar från incheckad kod. Spara egna ändringar först. Nästa meddelande fortsätter i kopian.
-- Klicka på en lokal mapp för att öppna den i Utforskaren. Fjärrmappar visas som text. Ett godkännande av mappen ger inga administratörsrättigheter.
-- Vid uppgradering från 0.2.0 behöver du avsluta den gamla servern med den gamla installationens `--quit` innan du byter version. Stäng fönstret först. Kontrollera att styrd inte längre körs och följ återställningsguiden ovan. Från 0.3.0 låser servern datamappen medan den används.
+- Styr asks whether you trust a new local folder unless Styr or Claude Code already trusts it. Local trust extends to subfolders. Check the full path because project settings can run programs at startup.
+- Select **Own copy** (**Egen kopia**) in the root of a local Git project with at least one commit. When you send your message, Claude Code creates a working copy on its own branch from committed code. Commit any changes you want to include first. The next message continues in that copy.
+- Click a local folder to open it in File Explorer. Styr displays remote folders as text. Trusting a folder grants no admin rights.
+- When upgrading from 0.2.0, use the 0.2.0 executable with `--quit` to stop the old server before replacing it. Close the window first, confirm that `styrd` has stopped and follow the [backup steps](#återställning). Starting with 0.3.0, the server locks its data folder for as long as it runs.
 
-## Återtagna meddelanden
+<a name="återtagna-meddelanden"></a>
 
-Byter du tråd medan en återtagning pågår läggs meddelandet i ursprungstrådens utkast när servern bekräftar. Text som redan fanns där ska finnas kvar. Bilder i utkast finns bara kvar medan fönstret är öppet. En fråga från en avslutad agent kan inte godkännas i efterhand.
+## Taking back messages
+
+If you switch threads while taking back a message, Styr returns it to the original thread’s draft when the server confirms the withdrawal. Existing draft text should stay intact. Images in drafts last only while the window stays open. You cannot approve a request after its agent has stopped.

@@ -91,7 +91,7 @@ fn arguments<'a>(s: &Start<'a>) -> Vec<&'a str> {
         "stdio",
         "--append-system-prompt",
         "This conversation is shown in Styr. If asked to archive this thread, explain that only the user can do it in Styr \
-         once you finish working. They can choose Arkivera in the thread header or press Ctrl+E. Do not try to archive it yourself.",
+         once you finish working. They can choose Archive in the thread header or press Ctrl+E. Do not try to archive it yourself.",
     ];
     for (flag, value) in [("--model", s.model), ("--permission-mode", s.mode), ("--resume", s.resume)] {
         if let Some(value) = value {
@@ -108,7 +108,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
     let mut cmd = match remote {
         Some(target) => target.command("claude", &args)?,
         None => {
-            let program = find().context("Claude Code finns inte på datorn. Installera det och logga in, och försök igen.")?;
+            let program = find().context("Claude Code was not found on this computer. Install it and sign in, then try again.")?;
             let mut local = std::process::Command::new(program);
             local.args(args).current_dir(s.cwd);
             if s.copy {
@@ -126,7 +126,7 @@ pub fn start(s: &Start, out: impl Fn(Out) -> futures::future::BoxFuture<'static,
     quiet(&mut cmd);
     let via_ssh = remote.is_some();
     let failure =
-        if via_ssh { "SSH gick inte att starta. Kontrollera att OpenSSH finns på datorn." } else { "Claude Code gick inte att starta" };
+        if via_ssh { "SSH could not start. Check that OpenSSH is installed on this computer." } else { "Claude Code could not start." };
     let mut child = Command::from(cmd).spawn().context(failure)?;
     let pid = child.id();
     let mut stdin = child.stdin.take().context("no stdin")?;
@@ -220,7 +220,7 @@ mod tests {
             let args = arguments(&Start { cwd: ".", model: None, mode: None, resume, copy: false });
             assert!(!args.contains(&"--system-prompt"));
             let context = args.windows(2).find(|pair| pair[0] == "--append-system-prompt").context("missing window context")?[1];
-            for word in ["Styr", "Arkivera", "Ctrl+E"] {
+            for word in ["Styr", "Archive", "Ctrl+E"] {
                 assert!(context.contains(word));
             }
         }

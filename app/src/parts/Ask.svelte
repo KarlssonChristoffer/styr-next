@@ -48,9 +48,9 @@
     ask.what === "question"
       ? []
       : [
-          { name: ask.what === "plan" ? "Kör planen" : "Tillåt en gång", run: () => answer("allow") },
-          ...(ask.what === "permission" && ask.rules.length ? [{ name: "Tillåt i hela tråden", run: () => answer("allow_thread") }] : []),
-          { name: ask.what === "plan" ? "Inte så" : command ? "Neka kommandot" : "Neka", run: () => answer("deny") },
+          { name: ask.what === "plan" ? "Run plan" : "Allow once", run: () => answer("allow") },
+          ...(ask.what === "permission" && ask.rules.length ? [{ name: "Allow in this thread", run: () => answer("allow_thread") }] : []),
+          { name: ask.what === "plan" ? "Reject plan" : command ? "Deny command" : "Deny", run: () => answer("deny") },
         ],
   );
 
@@ -63,7 +63,7 @@
   const file = $derived((ask.input.file_path ?? ask.input.notebook_path) as string | undefined);
   const lines = $derived(changes(ask.tool, ask.input));
   const title = $derived(
-    ask.what === "plan" ? "Så här vill agenten göra" : command ? "Får agenten köra det här?" : lines ? `Får agenten ändra ${base(file ?? "")}?` : ask.tool === "WebFetch" ? "Får agenten läsa den här webbsidan?" : `Får agenten använda ${ask.tool}?`,
+    ask.what === "plan" ? "Proposed plan" : command ? "Allow this command?" : lines ? `Allow edits to ${base(file ?? "")}?` : ask.tool === "WebFetch" ? "Allow the agent to read this page?" : `Allow the agent to use ${ask.tool}?`,
   );
 
   async function answer(choice: string, message?: string, answers?: Record<string, string>): Promise<boolean> {
@@ -130,7 +130,7 @@
       if (q?.multiSelect) mark = -1;
     } else {
       if (!q && el instanceof HTMLButtonElement) return;
-      // "2 av dem borde vara blå": the digit was the start of an answer in the user's own words.
+      // "2 of them should be blue": the digit was the start of an answer in the user's own words.
       if (typed && e.key.length === 1) type(typed);
       if (e.key.length === 1 || e.key === "Backspace") {
         mark = -1;
@@ -154,27 +154,27 @@
 <!-- Before the message box gets the key: Enter there would mean send. -->
 <svelte:window onkeydowncapture={key} />
 
-<section class="ask" aria-label="Agenten väntar på dig">
+<section class="ask" aria-label="Waiting for you">
   {#if ask.what === "question" && q}
     <header>
       <h2>{q.question}</h2>
-      {#if questions.length > 1}<span>{Math.max(0, at) + 1} av {questions.length}</span>{/if}
+      {#if questions.length > 1}<span>{Math.max(0, at) + 1} of {questions.length}</span>{/if}
     </header>
     <div class="options">
       {#each q.options as o, i (o.label)}
         <button onclick={() => choose(o.label)} disabled={sending} class={{ marked: mark === i }} aria-pressed={q.multiSelect ? picked.includes(o.label) : undefined}>
           <kbd>{#if picked.includes(o.label)}<Icon name="check" size={12} />{:else}{i + 1}{/if}</kbd>
           <span><b>{o.label}</b>{#if o.description}<small>{o.description}</small>{/if}</span>
-          {#if mark === i}<em>Enter väljer</em>{/if}
+          {#if mark === i}<em>Enter to select</em>{/if}
         </button>
       {/each}
     </div>
-    {#if q.multiSelect}<footer><button class="btn main" disabled={!picked.length || sending} onclick={() => reply(picked.join(", "))}>Svara</button></footer>{/if}
+    {#if q.multiSelect}<footer><button class="btn main" disabled={!picked.length || sending} onclick={() => reply(picked.join(", "))}>Reply</button></footer>{/if}
   {:else}
     <header>
       <h2>{title}</h2>
       <span class="place" title={cwd}>{project(cwd)}</span>
-      {#if more}<span>{more} till väntar</span>{/if}
+      {#if more}<span>{more} more waiting</span>{/if}
     </header>
     <div class="what">
       {#if ask.what === "plan"}
@@ -196,8 +196,8 @@
         <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1 && (typing || mark !== i), marked: mark === i }]} disabled={sending}
           onfocus={() => (mark = i)} onblur={() => (mark = -1)} onclick={a.run}>{a.name}{#if !typing}<kbd>{i + 1}</kbd>{/if}</button>
       {/each}
-      {#if typing}<span class="hint">Enter skickar ditt svar i stället</span>{:else if mark >= 0}<span class="hint">Enter väljer</span>{/if}
-      {#if ask.what === "permission" && covers}<p class="covers">Hela tråden betyder: {covers}</p>{/if}
+      {#if typing}<span class="hint">Press Enter to send your reply instead</span>{:else if mark >= 0}<span class="hint">Enter to select</span>{/if}
+      {#if ask.what === "permission" && covers}<p class="covers">This thread allows: {covers}</p>{/if}
     </footer>
   {/if}
 </section>

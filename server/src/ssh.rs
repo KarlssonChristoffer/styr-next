@@ -9,7 +9,7 @@ pub(crate) struct Remote<'a> {
 }
 
 const MISSING_AGENT: &str = "styr-ssh-missing-claude";
-const FORMAT: &str = "Ange ssh://namn/absolut/sökväg. Ange användare och port i SSH-inställningarna.";
+const FORMAT: &str = "Use ssh://host/absolute/path. Set the user and port in your SSH settings.";
 
 pub(crate) fn parse(cwd: &str) -> Result<Option<Remote<'_>>> {
     let Some(address) = cwd.strip_prefix("ssh://") else {
@@ -27,7 +27,7 @@ pub(crate) fn parse(cwd: &str) -> Result<Option<Remote<'_>>> {
 }
 
 pub(crate) fn check_folder(cwd: &str) -> Result<()> {
-    ensure!(parse(cwd)?.is_some() || std::path::Path::new(cwd).is_dir(), "Mappen finns inte: {cwd}");
+    ensure!(parse(cwd)?.is_some() || std::path::Path::new(cwd).is_dir(), "Folder not found: {cwd}");
     Ok(())
 }
 
@@ -38,7 +38,7 @@ fn quote(word: &str) -> String {
 
 impl Remote<'_> {
     pub(crate) fn command(self, program: &str, args: &[&str]) -> Result<Command> {
-        anyhow::ensure!(std::env::var_os("STYR_CLAUDE").is_none(), "SSH är avstängt när STYR_CLAUDE är satt för lokal körning.");
+        anyhow::ensure!(std::env::var_os("STYR_CLAUDE").is_none(), "SSH is disabled when STYR_CLAUDE is set for local use.");
         let mut ssh = Command::new("ssh");
         ssh.args([
             "-T",
@@ -73,19 +73,16 @@ impl Remote<'_> {
 pub(crate) fn reason(code: Option<i32>, stderr: String) -> String {
     match code {
         Some(124) if stderr.lines().any(|line| line == MISSING_AGENT) => {
-            "Fjärrdatorn hittar inte claude. Kontrollera att Claude Code är installerat för SSH-användaren i ~/.local/bin eller PATH."
-                .into()
+            "The remote computer cannot find claude. Check that the SSH user has Claude Code in ~/.local/bin or on PATH.".into()
         }
-        Some(125) => "Mappen på fjärrdatorn saknas eller kan inte öppnas. Kontrollera sökvägen.".into(),
-        Some(126 | 127) => "Fjärrdatorn kunde inte köra Claude Code. Kontrollera installationen och körbehörigheten.".into(),
+        Some(125) => "The remote folder is missing or cannot be opened. Check the path.".into(),
+        Some(126 | 127) => "The remote computer could not run Claude Code. Check the installation and file permissions.".into(),
         Some(255) if stderr.contains("Host key verification failed") => {
-            "SSH kunde inte verifiera datorns identitet. Kontrollera värdnyckeln i terminalen.".into()
+            "SSH could not verify the remote computer. Check the host key in your terminal.".into()
         }
-        Some(255) if stderr.contains("Permission denied") => {
-            "SSH nekade inloggningen. Kontrollera användare och nyckel i SSH-inställningarna.".into()
-        }
+        Some(255) if stderr.contains("Permission denied") => "SSH denied access. Check the username and SSH key in your settings.".into(),
         Some(255) => {
-            "SSH-anslutningen misslyckades eller bröts. Kontrollera om jobbet redan körs på fjärrdatorn innan du försöker igen.".into()
+            "SSH failed or disconnected. Check whether the job is already running on the remote computer before you try again.".into()
         }
         _ => stderr,
     }
@@ -140,12 +137,12 @@ mod tests {
     #[test]
     fn failures_explain_what_to_check() {
         assert_eq!(reason(Some(124), "timeout".into()), "timeout");
-        assert!(reason(Some(124), MISSING_AGENT.into()).contains("hittar inte claude"));
-        assert!(reason(Some(255), String::new()).contains("redan körs"));
-        assert!(reason(Some(125), String::new()).contains("Mappen"));
+        assert!(reason(Some(124), MISSING_AGENT.into()).contains("cannot find claude"));
+        assert!(reason(Some(255), String::new()).contains("already running"));
+        assert!(reason(Some(125), String::new()).contains("folder"));
         assert!(reason(Some(127), String::new()).contains("Claude Code"));
-        assert!(reason(Some(255), "Permission denied".into()).contains("nyckel"));
-        assert!(reason(Some(255), "Host key verification failed".into()).contains("värdnyckeln"));
+        assert!(reason(Some(255), "Permission denied".into()).contains("SSH key"));
+        assert!(reason(Some(255), "Host key verification failed".into()).contains("host key"));
         assert_eq!(reason(Some(1), "No conversation found".into()), "No conversation found");
     }
 

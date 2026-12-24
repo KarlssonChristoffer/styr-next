@@ -37,7 +37,7 @@
     return [...all, ...waiting];
   });
   /** What the user said about a tool, by the tool's id. */
-  const leave = $derived(new Map((items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.what === "permission").map((a) => [a.tool_id ?? "", a.status === "open" ? "väntar på dig" : a.answer?.choice === "allow_thread" ? "du tillät i hela tråden" : a.status === "allowed" ? "du tillät" : a.answer ? "du nekade" : ""])));
+  const leave = $derived(new Map((items ?? []).filter((i): i is AskItem => i.kind === "ask" && i.what === "permission").map((a) => [a.tool_id ?? "", a.status === "open" ? "waiting for you" : a.answer?.choice === "allow_thread" ? "you allowed in this thread" : a.status === "allowed" ? "you allowed" : a.answer ? "you denied" : ""])));
   const shown = $derived(rows.slice(-most));
   const waiting = $derived((items ?? []).filter((i) => i.kind === "user" && i.status === "queued").length);
 
@@ -145,40 +145,40 @@
     copied = rows[row].key;
     setTimeout(() => (copied = 0), 1400);
   }
-  const receipts = { sending: "Skickar", queued: "Väntar", failed: "Inte läst av agenten" } as Record<string, string>;
+  const receipts = { sending: "Sending", queued: "Waiting", failed: "Unread by agent" } as Record<string, string>;
 </script>
 
 <svelte:window onfocus={() => (focused = true)} onblur={() => (focused = false)} />
 
 <div class="view" bind:this={view} onscroll={scrolled}>
   {#if !items}
-    <p class="loading">Hämtar tråden</p>
+    <p class="loading">Loading thread</p>
   {:else}
     <div class="inner" bind:this={inner}>
-      {#if rows.length > shown.length}<button class="btn quiet older" onclick={older}>Visa tidigare</button>{/if}
+      {#if rows.length > shown.length}<button class="btn quiet older" onclick={older}>Show earlier messages</button>{/if}
       {#each shown as row, i (row.key)}
         {#if "tools" in row}
           <div class="row tools"><Tools items={row.tools} {leave} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
         {:else if row.item.kind === "user" && row.item.text === GO_ON}
-          <p class="row note">Du försökte igen</p>
+          <p class="row note">You tried again</p>
         {:else if row.item.kind === "user"}
           {const m = $derived(row.item)}
           <div class="row mine" data-key={row.key}>
             {#if receipts[m.status]}
               <Mine text={m.text} images={m.images}>{#snippet receipt()}
-                {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} meddelanden läses` : "I kö. Agenten läser det"} efter pågående steg</span>{/if}
-                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Avbryter steget och låter agenten läsa direkt">Avbryt steget och skicka</button>{/if}
-                {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Skicka nu</button>{/if}
-                {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>Ta tillbaka</button>{/if}{/snippet}</Mine>
+                {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
+                {#if m.status === "queued" && row === shown.at(-1)}<button onclick={() => styr.stop(thread.id, true)} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
+                {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
+                {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>Take back</button>{/if}{/snippet}</Mine>
             {:else}<Mine text={m.text} images={m.images} />{/if}
           </div>
         {:else if row.item.kind === "text"}
           <div class="row answer" data-key={row.key}>
             {const next = $derived(shown[i + 1])}
             {#if next && "item" in next && next.item.kind === "turn" && next.item.result === "done"}
-              <div class="result"><Icon name="check" />Resultat</div>
+              <div class="result"><Icon name="check" />Result</div>
             {:else}
-              <div class="author">Agenten</div>
+              <div class="author">Agent</div>
             {/if}
             <Reply text={row.item.text} done={row.item.done} /></div>
         {:else if row.item.kind === "ask"}
@@ -188,10 +188,10 @@
         {:else}
           {const t = $derived(row.item)}
           <div class="row turn">
-            {#if t.error}<div class="error">{#if plain(t.error)}<p>{plain(t.error)}</p><details><summary>Visa felet</summary>{t.error}</details>{:else}<p>{t.error}</p>{/if}</div>{/if}
-            <span>{t.result === "done" ? "Klar" : t.result === "stopped" ? "Du stoppade" : t.result === "interrupted" ? "Avbröt för att läsa ditt meddelande" : "Avbröts"}{t.ms > 1000 && t.result !== "interrupted" ? ` efter ${took(t.ms)}` : ""}</span><span>·</span><span>{ago(t.ts, now)}</span>
-            {#if t.result === "done"}<button onclick={() => copy(rows.indexOf(row))} aria-label="Kopiera svaret" title="Kopiera svaret"><Icon name={copied === row.key ? "check" : "copy"} size={14} /></button>{/if}
-            {#if t.result === "failed" && i === shown.length - 1}<button class="again" onclick={() => styr.send(thread.id, GO_ON, [])}>Försök igen</button>{/if}
+            {#if t.error}<div class="error">{#if plain(t.error)}<p>{plain(t.error)}</p><details><summary>Show error</summary>{t.error}</details>{:else}<p>{t.error}</p>{/if}</div>{/if}
+            <span>{t.result === "done" ? "Done" : t.result === "stopped" ? "You stopped the agent" : t.result === "interrupted" ? "Stopped to read your message" : "Interrupted"}{t.ms > 1000 && t.result !== "interrupted" ? ` after ${took(t.ms)}` : ""}</span><span>·</span><span>{ago(t.ts, now)}</span>
+            {#if t.result === "done"}<button onclick={() => copy(rows.indexOf(row))} aria-label="Copy reply" title="Copy reply"><Icon name={copied === row.key ? "check" : "copy"} size={14} /></button>{/if}
+            {#if t.result === "failed" && i === shown.length - 1}<button class="again" onclick={() => styr.send(thread.id, GO_ON, [])}>Try again</button>{/if}
           </div>
         {/if}
       {/each}
@@ -200,10 +200,10 @@
           <Mine text={o.text} sources={o.images.map((p) => `data:${p.media};base64,${p.data}`)}>
             {#snippet receipt()}
               {#if o.error}
-                <span class="bad">Kom inte fram: {o.error}</span>
-                <button onclick={() => styr.deliver(thread.id, o.uuid)}>Försök igen</button>
-                <button onclick={() => styr.forget(thread.id, o.uuid)}>Ta bort</button>
-              {:else}<span>Skickar</span>{/if}
+                <span class="bad">Not sent: {o.error}</span>
+                <button onclick={() => styr.deliver(thread.id, o.uuid)}>Try again</button>
+                <button onclick={() => styr.forget(thread.id, o.uuid)}>Remove</button>
+              {:else}<span>Sending</span>{/if}
             {/snippet}
           </Mine>
         </div>
@@ -211,7 +211,7 @@
     </div>
   {/if}
 </div>
-{#if !end}<button class="to-end" onclick={() => toEnd(true)} aria-label="Till slutet" title="Till slutet (Ctrl+End)"><Icon name="down" />{thread.state === "working" ? "Skriver mer" : thread.unread ? "Klart, till slutet" : "Till slutet"}</button>{/if}
+{#if !end}<button class="to-end" onclick={() => toEnd(true)} aria-label="Jump to bottom" title="Jump to bottom (Ctrl+End)"><Icon name="down" />{thread.state === "working" ? "Writing more" : thread.unread ? "New reply · Jump to bottom" : "Jump to bottom"}</button>{/if}
 
 <style>
   .view { min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: auto; }

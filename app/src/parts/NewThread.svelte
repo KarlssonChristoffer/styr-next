@@ -18,8 +18,8 @@
   let mode = $state<string | null>(localStorage.mode || null);
   const folder = $derived(cwd || styr.folders[0] || "");
   const PLACES = [
-    { value: "here", name: "I mappen", about: "Agenten ändrar direkt i projektets filer" },
-    { value: "copy", name: "Egen kopia", about: "Agenten arbetar på en egen gren från en sparad version. Lokala ändringar som inte checkats in följer inte med." },
+    { value: "here", name: "In this folder", about: "The agent edits project files directly" },
+    { value: "copy", name: "Separate copy", about: "The agent works on a new branch from the latest commit. Uncommitted changes stay in your original folder." },
   ];
   const options = $derived([...new Set([folder, ...styr.folders])].filter(Boolean).map((f) => ({ value: f, name: base(f), about: f })));
 
@@ -62,8 +62,8 @@
     composer.focus();
   }
   const actions = [
-    ...(canPickFolder ? [{ name: "Välj en annan mapp", run: other }] : []),
-    { name: "Mapp via SSH", run: remote },
+    ...(canPickFolder ? [{ name: "Choose another folder", run: other }] : []),
+    { name: "SSH folder", run: remote },
   ];
   let readied = "";
   function ready() {
@@ -78,41 +78,41 @@
 <div class="new">
   <div class="inner">
     <div class="where">
-      <h1>Ny tråd i</h1>
-      <Pick bind:this={folders} label="Välj mapp" value={folder} {options} onpick={choose} search={options.length > 8} more={actions}>
-        {#snippet button()}<span class="folder"><Icon name="folder" />{folder ? base(folder) : "välj mapp"}<Icon name="chevron" size={14} /></span>{/snippet}
+      <h1>New thread in</h1>
+      <Pick bind:this={folders} label="Choose folder" value={folder} {options} onpick={choose} search={options.length > 8} more={actions}>
+        {#snippet button()}<span class="folder"><Icon name="folder" />{folder ? base(folder) : "choose folder"}<Icon name="chevron" size={14} /></span>{/snippet}
       </Pick>
     </div>
     {#if editing}
       <form onsubmit={(e) => { e.preventDefault(); if (sshFolder(address)) choose(address); }}>
-        <label for="remote-folder">Mapp via SSH</label>
+        <label for="remote-folder">SSH folder</label>
         <div class="address">
           <input id="remote-folder" bind:value={address} spellcheck="false" autocomplete="off" {@attach focus}
             aria-describedby="ssh-hint" onkeydown={(e) => { if (e.key === "Escape") cancel(); }} />
-          <button type="button" class="btn quiet" onclick={cancel}>Avbryt</button>
-          <button class="btn main" disabled={!sshFolder(address)}>Välj</button>
+          <button type="button" class="btn quiet" onclick={cancel}>Cancel</button>
+          <button class="btn main" disabled={!sshFolder(address)}>Choose</button>
         </div>
-        <small id="ssh-hint">Ange datorns SSH-namn och hela sökvägen, till exempel ssh://bygg/home/dev/projekt</small>
+        <small id="ssh-hint">Enter the SSH host and full path, for example ssh://build/home/dev/project</small>
       </form>
     {/if}
-    <Composer name="new" cwd={folder} placeholder="Vad ska agenten göra?" onsend={send} ontype={ready} blocked={!folder || editing || trusted !== true} sendLabel="Starta tråden" bind:this={composer}>
+    <Composer name="new" cwd={folder} placeholder="What should the agent do?" onsend={send} ontype={ready} blocked={!folder || editing || trusted !== true} sendLabel="Start thread" bind:this={composer}>
       {#snippet top()}
         {#if !editing && trusted === false}
           <div class="trust">
-            <h2>Litar du på {base(folder)}?</h2>
+            <h2>Do you trust {base(folder)}?</h2>
             <p>{folder}</p>
-            <p>Mappens inställningar för Claude Code kan starta program när agenten börjar arbeta. Lita bara på mappen om du känner till innehållet.</p>
-            <button class="btn main" onclick={trust}>Ja, jag litar på den</button>
-            <button class="btn quiet" onclick={() => folders.show()}>Välj en annan mapp</button>
-            <small>Godkänn mappen för att kunna skicka.</small>
+            <p>Claude Code settings in this folder can run programs when the agent starts. Only trust folders you know.</p>
+            <button class="btn main" onclick={trust}>Yes, trust this folder</button>
+            <button class="btn quiet" onclick={() => folders.show()}>Choose another folder</button>
+            <small>Trust this folder to send a message.</small>
           </div>
         {/if}
       {/snippet}
       {#snippet choices()}
         <Choices {model} {mode} onmodel={(m) => ((model = m), (localStorage.model = m ?? ""))} onmode={(m) => ((mode = m), (localStorage.mode = m ?? ""))} />
         {#if git}
-          <Pick up label="Var agenten arbetar" value={copy ? "copy" : "here"} options={PLACES} onpick={(p) => ((copy = p === "copy"), (localStorage.copy = copy ? "yes" : ""))}>
-            {#snippet button()}<span>{copy ? "Egen kopia" : "I mappen"}</span>{/snippet}
+          <Pick up label="Workspace" value={copy ? "copy" : "here"} options={PLACES} onpick={(p) => ((copy = p === "copy"), (localStorage.copy = copy ? "yes" : ""))}>
+            {#snippet button()}<span>{copy ? "Separate copy" : "In this folder"}</span>{/snippet}
           </Pick>
         {/if}
       {/snippet}
@@ -123,7 +123,7 @@
         {#each recent as f (f)}<button onclick={() => choose(f)} title={f}><Icon name="folder" size={14} />{base(f)}</button>{/each}
       </div>
     {/if}
-    {#if !editing && !sshFolder(folder) && !styr.hasClaude}<p class="bad">Claude Code finns inte på datorn. Installera det och logga in, så fungerar Styr.</p>{/if}
+    {#if !editing && !sshFolder(folder) && !styr.hasClaude}<p class="bad">Install Claude Code and sign in to use Styr.</p>{/if}
   </div>
 </div>
 

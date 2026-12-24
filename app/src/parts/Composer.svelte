@@ -7,7 +7,7 @@
   import { base } from "../lib/words";
   import Icon from "./Icon.svelte";
 
-  let { name, cwd, placeholder, onsend, ontype, choices, top, blocked = false, sendLabel = "Skicka" }: {
+  let { name, cwd, placeholder, onsend, ontype, choices, top, blocked = false, sendLabel = "Send" }: {
     /** Which draft this is: a thread's id, or "new". */
     name: string;
     /** The folder `@` finds files in. */
@@ -145,8 +145,8 @@
   async function add(files: Iterable<File>) {
     for (const file of files) {
       if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) {
-        styr.say(`${file.name} är ingen bild som går att skicka. Skriv sökvägen till filen i stället, så läser agenten den.`);
-      } else if (file.size > 5 * 1024 * 1024) styr.say(`${file.name} är större än 5 MB`);
+        styr.say(`${file.name} is not a supported image. Enter the file path so the agent can read it.`);
+      } else if (file.size > 5 * 1024 * 1024) styr.say(`${file.name} is larger than 5 MB`);
       else {
         const url = await new Promise<string>((done) => {
           const r = new FileReader();
@@ -175,7 +175,7 @@
 
 <div class={["composer", { over }]}>
   {#if commands.length}
-    <div class="commands" role="listbox" aria-label={slash === undefined ? "Filer" : "Kommandon"}>
+    <div class="commands" role="listbox" aria-label={slash === undefined ? "Files" : "Commands"}>
       {#each commands as c, i (i)}
         <button role="option" aria-selected={i === at} class={{ at: i === at }} {@attach i === at && into} onpointermove={() => (at = i)} onclick={() => use(c)}><b>{c.name}</b><span>{c.about}</span></button>
       {/each}
@@ -185,16 +185,16 @@
   {#if images.length}
     <div class="images">
       {#each images as p, i (i)}
-        <div><img src="data:{p.media};base64,{p.data}" alt="Bild att skicka" /><button onclick={() => images.splice(i, 1)} aria-label="Ta bort bilden"><Icon name="x" size={12} /></button></div>
+        <div><img src="data:{p.media};base64,{p.data}" alt="Attachment" /><button onclick={() => images.splice(i, 1)} aria-label="Remove image"><Icon name="x" size={12} /></button></div>
       {/each}
     </div>
   {/if}
-  <textarea bind:this={box} bind:value={text} {placeholder} aria-label="Meddelande" rows="1" onkeydown={key} onpaste={paste} oninput={() => ((at = 0), (caret = box.selectionStart), ontype?.())} onselect={(e) => (caret = e.currentTarget.selectionStart)} onclick={() => (caret = box.selectionStart)}></textarea>
+  <textarea bind:this={box} bind:value={text} {placeholder} aria-label="Message" rows="1" onkeydown={key} onpaste={paste} oninput={() => ((at = 0), (caret = box.selectionStart), ontype?.())} onselect={(e) => (caret = e.currentTarget.selectionStart)} onclick={() => (caret = box.selectionStart)}></textarea>
   <div class="row">
     {@render choices?.()}
     <span class="gap"></span>
     <input bind:this={picker} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden onchange={() => (add(picker.files ?? []), (picker.value = ""))} />
-    <button class="icon-btn" onclick={() => picker.click()} aria-label="Bifoga bild" title="Bifoga bild (eller klistra in)"><Icon name="image" /></button>
+    <button class="icon-btn" onclick={() => picker.click()} aria-label="Attach image" title="Attach or paste an image"><Icon name="image" /></button>
     <button class="send" onclick={send} disabled={empty || blocked || busy} aria-label={sendLabel} title="{sendLabel} (Enter)"><Icon name="up" /></button>
   </div>
 </div>

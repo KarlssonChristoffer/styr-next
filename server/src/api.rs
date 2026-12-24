@@ -86,7 +86,7 @@ fn origin_ok(app: &App, headers: &HeaderMap) -> bool {
 async fn token_shown(State(app): State<App>, req: Request, next: Next) -> Response {
     let given = req.headers().get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer "));
     if !given.is_some_and(|g| same(g, &app.token)) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Nyckeln saknas eller är fel" }))).into_response();
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "The access key is missing or incorrect." }))).into_response();
     }
     next.run(req).await
 }
@@ -193,9 +193,9 @@ struct SentImage {
 fn images(sent: Vec<SentImage>) -> Result<Vec<Image>> {
     sent.into_iter()
         .map(|i| {
-            anyhow::ensure!(threads::PICTURES.contains(&i.media.as_str()), "Bildtypen går inte att skicka");
-            let bytes = base64::engine::general_purpose::STANDARD.decode(i.data).context("Bilden är trasig")?;
-            anyhow::ensure!(bytes.len() <= MAX_IMAGE, "Bilden är för stor (högst 5 MB)");
+            anyhow::ensure!(threads::PICTURES.contains(&i.media.as_str()), "Styr cannot send this image type.");
+            let bytes = base64::engine::general_purpose::STANDARD.decode(i.data).context("Styr cannot read this image.")?;
+            anyhow::ensure!(bytes.len() <= MAX_IMAGE, "This image is too large. The limit is 5 MB.");
             Ok(Image { media: i.media, bytes })
         })
         .collect()

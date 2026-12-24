@@ -95,7 +95,7 @@
   {#if open}
     <div class="menu" {@attach fit}>
       {#if search}
-        <input bind:value={query} oninput={() => (at = 0)} placeholder="Sök" aria-label="Sök" {@attach focus} />
+        <input bind:value={query} oninput={() => (at = 0)} placeholder="Search" aria-label="Search" {@attach focus} />
       {/if}
       <div class="options" role="listbox" aria-label={label}>
         {#each shown as o, i (o.value)}
@@ -105,7 +105,7 @@
             {#if o.value === value}<span class="chosen"><Icon name="check" size={14} /></span>{/if}
           </button>
         {:else}
-          <p>Inget träffar</p>
+          <p>No matches</p>
         {/each}
       </div>
       {#each more as action}

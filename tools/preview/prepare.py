@@ -10,5 +10,5 @@ html=page.read_text(encoding='utf8')
 assert '<body>' in html and 'id="demo"' not in html
 page.write_text(html.replace('<body>',f'''<body>
 <link rel="stylesheet" href="/demo.css">
-<aside id="demo"><button id="switch">Trådar</button><span>Exempeldata · {sha}</span><button id="reset">Återställ</button></aside>
+<aside id="demo"><button id="switch">Threads</button><span>Sample data · {sha}</span><button id="reset">Reset</button></aside>
 <script src="/demo.js"></script>'''),encoding='utf8')

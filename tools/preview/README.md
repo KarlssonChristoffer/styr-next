@@ -1,4 +1,4 @@
-# Förhandsvisa Styr
+# Preview Styr
 <!-- för: agent -->
 <!-- covers: tools/preview/ -->
 

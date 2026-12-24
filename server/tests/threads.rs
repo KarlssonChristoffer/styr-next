@@ -313,7 +313,7 @@ async fn a_withdrawal_that_times_out_before_the_agent_is_replaced_keeps_the_mess
     let (status, body) =
         styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": message_uuid(&items, "ångrat", "queued") })).await;
     assert_eq!(status, 400, "{body}");
-    assert!(body.to_string().contains("Agenten svarar inte just nu"), "{body}");
+    assert!(body.to_string().contains("The agent is not responding"), "{body}");
     assert!(since.elapsed() < Duration::from_secs(8), "the withdrawal must give up before the agent is replaced");
 
     let waiting = styr.items(&t).await;
@@ -403,7 +403,9 @@ async fn a_question_waits_for_the_answer() {
     assert_eq!(styr.post(&path, ask.clone()).await.0, 200);
     let items = styr.done(&t).await;
     assert_eq!(said(&items), "Du valde Grön.");
-    assert_eq!(styr.post(&path, ask).await.0, 400, "a closed question takes no second answer");
+    let (status, body) = styr.post(&path, ask).await;
+    assert_eq!(status, 400, "a closed question takes no second answer");
+    assert_eq!(body["error"], "This question is closed.");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -446,7 +448,7 @@ async fn a_crash_and_an_error_are_told_and_the_thread_still_works() {
     let styr = Styr::start(&dir).await;
     let t = styr.begin("krasch").await;
     let items = styr.until(&t, "failed", |t, _| t["state"] == "failed").await;
-    assert!(items.last().unwrap()["error"].as_str().unwrap().contains("fake crash"));
+    assert!(items.last().unwrap()["error"].as_str().unwrap().contains("Claude Code exited unexpectedly: fake crash"));
     styr.send(&t, "ett fel").await;
     let items = styr.until(&t, "failed again", |t, i| t["state"] == "failed" && of(i, "turn").len() == 2).await;
     assert!(items.last().unwrap()["error"].as_str().unwrap().contains("529"));
@@ -470,6 +472,7 @@ async fn a_restart_keeps_everything_and_goes_on_with_the_same_talk() {
     let items = styr.items(&t).await;
     assert_eq!(of(&items, "tool")[0]["status"], "stopped");
     assert_eq!(items.last().unwrap()["kind"], "note");
+    assert_eq!(items.last().unwrap()["text"], r#"Styr restarted while the agent was working. Type "continue" to resume."#);
     styr.send(&t, "fortsätt").await;
     let items = styr.done(&t).await;
     assert!(said(&items).contains("Du skrev: fortsätt"));
@@ -510,7 +513,9 @@ async fn archive_between_turns_keeps_the_queue_withdrawable() {
         .await;
     let b = message_uuid(&items, "B", "queued");
     let archive = || styr.http.patch(format!("{}/api/threads/{t}", styr.base)).bearer_auth(TOKEN).json(&json!({"archived": true}));
-    assert_eq!(archive().send().await.unwrap().status(), 400);
+    let response = archive().send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(response.json::<Value>().await.unwrap()["error"], "A message is waiting. Take it back or wait until the agent has read it.");
     assert_eq!(styr.thread(&t).await["archived"], false);
     // Expire the idle timeout while B still needs this engine.
     styr.threads.stop_idle(-1).await;

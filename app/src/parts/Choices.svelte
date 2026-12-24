@@ -18,7 +18,7 @@
     const m = /claude-([a-z]+)-(\d+)(?:-(\d+))?/.exec(id);
     return m ? `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] && m[3].length < 3 ? `.${m[3]}` : ""}` : id;
   };
-  const usual = (now: string) => ({ value: null as string | null, name: "Som vanligt", about: now ? `Det du har valt i Claude Code, nu ${now}` : "Det du har valt i Claude Code" });
+  const usual = (now: string) => ({ value: null as string | null, name: "Default", about: now ? `Claude Code default, currently ${now}` : "Claude Code default" });
   const listed = $derived(styr.engine?.models ?? []);
   const models = $derived([usual(modelNow && !model ? short(modelNow) : ""), // The older ones, listed by their full name, would only make the choice longer.
     ...listed.filter((m) => m.value !== "default" && (!m.value.startsWith("claude-") || m.value === model)).map((m) => ({ value: m.value as string | null, name: m.displayName, about: m.description }))]);
@@ -27,9 +27,9 @@
   const modeName = $derived(MODES[modeNow ?? mode ?? styr.engine?.mode ?? ""]?.name ?? null);
 </script>
 
-<Pick up label="Hur fritt agenten arbetar" current={modeName ?? "Claude Codes behörigheter"} value={mode} options={modes} onpick={onmode}>
-  {#snippet button()}<span>{modeName ?? "Behörighet"}</span>{/snippet}
+<Pick up label="Agent permissions" current={modeName ?? "Claude Code permissions"} value={mode} options={modes} onpick={onmode}>
+  {#snippet button()}<span>{modeName ?? "Permissions"}</span>{/snippet}
 </Pick>
-<Pick up label="Modell" current={modelName ?? "Standardmodell"} value={model} options={models} onpick={onmodel}>
-  {#snippet button()}<span>{modelName ?? "Modell"}</span>{/snippet}
+<Pick up label="Model" current={modelName ?? "Default model"} value={model} options={models} onpick={onmodel}>
+  {#snippet button()}<span>{modelName ?? "Model"}</span>{/snippet}
 </Pick>

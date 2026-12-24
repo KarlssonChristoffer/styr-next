@@ -83,7 +83,7 @@ impl Store {
         let added = db
             .prepare_cached("INSERT INTO items (thread, data) VALUES (?1, ?2)")?
             .execute(params![thread, serde_json::to_string(item)?])?;
-        anyhow::ensure!(added == 1, "Raden kunde inte sparas");
+        anyhow::ensure!(added == 1, "Styr could not save the item.");
         item.id = db.last_insert_rowid();
         Ok(())
     }
@@ -95,13 +95,13 @@ impl Store {
     fn update_item(db: &Connection, item: &Item) -> Result<()> {
         let changed =
             db.prepare_cached("UPDATE items SET data = ?2 WHERE id = ?1")?.execute(params![item.id, serde_json::to_string(item)?])?;
-        anyhow::ensure!(changed == 1, "Raden kunde inte uppdateras");
+        anyhow::ensure!(changed == 1, "Styr could not update the item.");
         Ok(())
     }
 
     pub fn delete_item(&self, id: i64) -> Result<()> {
         let removed = self.db().prepare_cached("DELETE FROM items WHERE id = ?1")?.execute([id])?;
-        anyhow::ensure!(removed == 1, "Meddelandet togs inte bort");
+        anyhow::ensure!(removed == 1, "Styr did not delete the message.");
         Ok(())
     }
 
@@ -155,7 +155,7 @@ impl Store {
 
     fn update_thread(db: &Connection, thread: &Thread) -> Result<()> {
         let changed = db.execute("UPDATE threads SET data = ?2 WHERE id = ?1", params![thread.id, serde_json::to_string(thread)?])?;
-        anyhow::ensure!(changed == 1, "Tråden kunde inte uppdateras");
+        anyhow::ensure!(changed == 1, "Styr could not update the thread.");
         Ok(())
     }
 
@@ -230,13 +230,13 @@ impl Store {
 
     /// Replace a failed message without a crash window. Keep both receipts and reuse the stored pictures.
     pub(crate) fn retry_message(&self, thread: &str, old: i64, item: &mut Item) -> Result<usize> {
-        let Body::User { uuid, .. } = &item.body else { anyhow::bail!("Meddelandet finns inte") };
+        let Body::User { uuid, .. } = &item.body else { anyhow::bail!("Message not found.") };
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.execute("INSERT INTO sent (uuid, thread) VALUES (?1, ?2)", params![uuid, thread])?;
         Self::insert_item(&tx, thread, item)?;
         let removed = tx.execute("DELETE FROM items WHERE thread = ?1 AND id = ?2", params![thread, old])?;
-        anyhow::ensure!(removed == 1, "Meddelandet finns inte längre");
+        anyhow::ensure!(removed == 1, "This message is no longer available.");
         let unsent = Self::count_unsent(&tx, thread)?;
         tx.commit()?;
         Ok(unsent)

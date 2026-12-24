@@ -31,7 +31,7 @@ is next. Keep the former Hub implementation outside this repository.
 - The server holds its data lock for its lifetime. Never ask an installed instance to close in an isolated test.
 - Every API call needs the token, also from this computer. No page address counts as a key.
 - Nothing about one user's machines or network in the code.
-- Words in the window are Swedish and plain. Colour means state, or is the one accent.
+- Use plain English by default for product text, examples and user documentation. Preserve user text and agent replies exactly as written. Colour means state, or is the one accent.
 
 ## Boundaries
 

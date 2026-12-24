@@ -13,8 +13,8 @@
   const came = $derived(result(item));
   const path = (p: string) => inside(p, styr.thread?.cwd ?? "");
   const running = $derived(item.status === "running");
-  const no = $derived(leave === "du nekade");
-  const asks = $derived(leave === "väntar på dig" && running);
+  const no = $derived(leave === "you denied");
+  const asks = $derived(leave === "waiting for you" && running);
   const lines = $derived(changes(item.name, item.input));
   const plus = $derived(lines?.filter((l) => l.sign === "+").length ?? 0);
   const minus = $derived(lines?.filter((l) => l.sign === "-").length ?? 0);
@@ -22,7 +22,7 @@
   /** What it was asked for, without the names of fields. */
   const asked = $derived.by(() => {
     const i = item.input ?? {};
-    const known = [path(i.file_path ?? i.notebook_path ?? ""), i.pattern && `Sökte efter: ${i.pattern}`, i.path && `I: ${i.path}`, i.query, i.url, i.prompt, i.skill].filter(Boolean);
+    const known = [path(i.file_path ?? i.notebook_path ?? ""), i.pattern && `Searched for: ${i.pattern}`, i.path && `I: ${i.path}`, i.query, i.url, i.prompt, i.skill].filter(Boolean);
     return known.length ? known.join("\n") : Object.values(i).map((v) => (typeof v === "string" ? v : JSON.stringify(v))).join("\n");
   });
   // Claude Code writes a line of its own when it is stopped; the row says it already.
@@ -35,17 +35,17 @@
     <span class={["sign", !no && item.status]}>
       {#if asks}<Mark state="you" />{:else if running}<Mark state="working" />{:else if item.status === "failed" && !no}<Icon name="x" size={14} />{:else}<span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>{/if}
     </span>
-    <span class="said">{running || no ? said.now : said.done} {#if said.what}<span class={{ code: said.code }}>{running || no ? said.what : (said.did ?? said.what)}</span>{/if}</span>
+    <span class="said">{running || no ? said.now : said.done} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
     {#if lines}<span class="count"><b>+{plus}</b> <s>−{minus}</s></span>{/if}
     {#if no || asks}<span>· {leave}</span>
     {:else}
-      {#if item.status === "failed"}<span class="bad">· gick inte</span>{:else if item.status === "stopped"}<span>· stoppades</span>{:else if item.status === "ok" && !said.done && said.did === said.what && !came}<span>· klart</span>{/if}
+      {#if item.status === "failed"}<span class="bad">· failed</span>{:else if item.status === "stopped"}<span>· stopped</span>{:else if item.status === "ok" && !said.done && said.group === "run" && !came}<span>· done</span>{/if}
       {#if leave}<span>· {leave}</span>{/if}
     {/if}
     {#if came}<span class="result">· {came}</span>{/if}
     {#if time}<span>· {time}</span>{/if}
   </button>
-  {#if inner && running}<p class="inner">{inner.now} <span class={{ code: inner.code }}>{inner.what}</span>{#if item.steps > 1}<span> · {item.steps} steg</span>{/if}</p>{/if}
+  {#if inner && running}<p class="inner">{inner.now} <span class={{ code: inner.code }}>{inner.what}</span>{#if item.steps > 1}<span> · {item.steps} steps</span>{/if}</p>{/if}
   {#if open}
     <div class="more">
       {#if lines}
@@ -55,7 +55,7 @@
       {:else}
         {#if item.input?.command}<pre class="command">{item.input.command}</pre>
         {:else if asked}<pre class="command">{asked}</pre>{/if}
-        {#if output}<pre class={{ bad: item.status === "failed" }}>{output}</pre>{:else if !running}<p class="path">{item.status === "stopped" ? "Stoppades innan det blev klart" : "Klart, utan något att visa"}</p>{/if}
+        {#if output}<pre class={{ bad: item.status === "failed" }}>{output}</pre>{:else if !running}<p class="path">{item.status === "stopped" ? "Stopped before completion" : "Done. No output."}</p>{/if}
       {/if}
     </div>
   {/if}

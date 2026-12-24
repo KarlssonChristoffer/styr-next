@@ -90,7 +90,7 @@ fn keep_place(window: &tauri::Window) -> Option<()> {
 
 fn start() -> Result<(), String> {
     let name = if cfg!(windows) { "styrd.exe" } else { "styrd" };
-    let program = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(name))).ok_or("Styr hittar inte sig själv")?;
+    let program = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(name))).ok_or("Styr could not find its own location.")?;
     let mut cmd = std::process::Command::new(&program);
     #[cfg(windows)]
     {
@@ -99,7 +99,7 @@ fn start() -> Result<(), String> {
         cmd.creation_flags(0x0800_0000 | 0x0000_0200);
     }
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    cmd.spawn().map(|_| ()).map_err(|e| format!("Styrs server gick inte att starta ({}): {e}", program.display()))
+    cmd.spawn().map(|_| ()).map_err(|e| format!("Styr could not start the server ({}). {e}", program.display()))
 }
 
 /// Where the server is and the key to it. Starts it first when it is not running.
@@ -117,12 +117,12 @@ fn server() -> Result<serde_json::Value, String> {
             if port.is_none()
                 && let Ok(why) = std::fs::read_to_string(dir.join("error.txt"))
             {
-                return Err(format!("Styrs server startade inte: {why}"));
+                return Err(format!("The Styr server did not start. {why}"));
             }
         }
     }
-    let port = port.ok_or("Styrs server svarar inte")?;
-    let token = std::fs::read_to_string(dir.join("token")).map_err(|e| format!("Styrs nyckel går inte att läsa: {e}"))?;
+    let port = port.ok_or("The Styr server is not responding.")?;
+    let token = std::fs::read_to_string(dir.join("token")).map_err(|e| format!("Styr could not read the server key. {e}"))?;
     Ok(serde_json::json!({ "port": port, "token": token.trim() }))
 }
 
@@ -130,7 +130,7 @@ fn server() -> Result<serde_json::Value, String> {
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.chars().any(char::is_control) {
-        return Err("Det är ingen webbadress".into());
+        return Err("Enter a web address starting with http:// or https://.".into());
     }
     #[cfg(windows)]
     {
@@ -177,7 +177,7 @@ fn close_windows() {
 /// Shows a folder in the computer's own file manager. Only folders: a file could be a program.
 #[tauri::command]
 fn open_folder(path: String) -> Result<(), String> {
-    let path = std::fs::canonicalize(&path).ok().filter(|p| p.is_dir()).ok_or("Mappen finns inte längre")?;
+    let path = std::fs::canonicalize(&path).ok().filter(|p| p.is_dir()).ok_or("Styr could not find the folder.")?;
     let path = path.to_string_lossy().trim_start_matches(r"\\?\").to_string();
     let program = if cfg!(windows) {
         "explorer"
@@ -235,4 +235,10 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("Styr could not open its window");
+}
+
+#[test]
+fn invalid_targets_report_errors_in_english() {
+    assert_eq!(open_url("file:///example".into()).unwrap_err(), "Enter a web address starting with http:// or https://.");
+    assert_eq!(open_folder("\0".into()).unwrap_err(), "Styr could not find the folder.");
 }

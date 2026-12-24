@@ -31,3 +31,8 @@ test("the native folder button is registered and allowed only for a local folder
 test("an isolated shutdown cannot target the installed window", () => {
   assert.match(readFileSync("shell/src/main.rs", "utf8"), /if std::env::var_os\("STYR_HOME"\).is_none\(\) \{\s*close_windows\(\);/);
 });
+
+test("the Windows installer uses English", () => {
+  const nsis = json("shell/tauri.conf.json").bundle.windows.nsis;
+  assert.deepEqual(nsis.languages, ["English"]);
+});

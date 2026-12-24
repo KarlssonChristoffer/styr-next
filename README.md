@@ -1,26 +1,49 @@
 # Styr
 
-Ett fönster på min Windows-dator där jag startar en kodagent, ser vems tur det är och kan fortsätta i samma tråd. Första målet är en hel arbetsdag utan att behöva öppna en terminal för att förstå vad agenten gör.
+Styr is a Windows app for working with Claude Code. Start a thread in a project folder, see what the agent is doing and respond when it needs a decision. You can close the window and pick up the same thread later.
 
-**Provversion 0.3.0.** [Min första arbetsdag](docs/PROJECT.md) · [Drift och säkerhet](docs/DRIFT.md) · [SSH](docs/STYR-SSH.md) · [För agenter](AGENTS.md)
+**Preview 0.3.0** · The interface is in Swedish. The steps below pair the labels you’ll see with their English meanings.
 
-## Prova på Windows
+## Install on Windows
 
-1. Öppna den gröna körningen för rätt commit under Actions → styr. Hämta och packa upp `styr-windows`. Den finns i sju dagar. Paketet är osignerat.
-2. Avsluta pågående arbete före installationen. Den här versionen har samma appidentitet och datamapp som den tidigare **nya** Styr. [Säkerhetskopiera först](docs/DRIFT.md#återställning).
-3. Välj en lokal provmapp och be agenten läsa README, föreslå en förbättring och vänta. Stäng fönstret, öppna igen och svara. Kontrollera att du ser en enda tråd med både förslaget och ditt svar.
+1. Install Claude Code and sign in on this PC. Styr uses your existing Claude Code account and permission rules. The window also needs Microsoft Edge WebView2.
+2. In [GitHub Actions](https://github.com/KarlssonChristoffer/styr-next/actions/workflows/styr.yml), open the **styr** run for the commit you want. Check that **all jobs passed**, including macOS. Download and extract the `styr-windows` artifact. It’s available for seven days. The installer is unsigned.
+3. **If you’re upgrading**, this preview shares its app identity and data folder with earlier Styr Next builds. Before installing, follow these steps in order.
 
-## Första leveransen
+   - Finish active work and close the window. The server keeps running.
+   - From the current installation folder, run `.\styr.exe --quit` in PowerShell. If you use `STYR_HOME`, keep it set to the same folder so you stop the right server. Confirm that server has stopped. For 0.2.0, use the 0.2.0 executable.
+   - [Back up the entire data folder](docs/DRIFT.md#återställning) to private storage and keep the previous installer.
+4. Run the extracted `.exe` and open Styr.
 
-Den privata historiken börjar med en plan. Koden utgår från `ny-styr` vid `57b54c8`, SSH-servern `b83224c`, SSH-fönstret `0cd3c19` och uppföljningarna till och med `ee88979` i KarlssonChristoffer/styr. Gamla Hub ingår inte. Senare ändringar i det gamla repot förs inte över automatiskt.
+## Start your first thread
 
-## Utveckling
+Use a local test folder containing a short `README.md` you’re comfortable sharing with Claude Code.
 
-Node 24, npm, Rust med 2024 edition och Git Bash på Windows. Windows-bygget behöver MSVC, Windows SDK och WebView2. Kör från projektroten.
+1. Select **Ny tråd** (New thread) or press **Ctrl+N**. Open **välj mapp** (Choose folder) or the current folder name. Select **Välj en annan mapp** (Choose another folder) and browse to your test folder.
+2. If Styr asks **Litar du på …?** (Do you trust …?), check the full path before choosing **Ja, jag litar på den** (Yes, I trust it). Local trust extends to subfolders. Project settings can run programs when the agent starts.
+3. Open the permissions menu beside the model selector. It shows **Behörighet** (Permissions) or the current mode. Choose **Fråga först** (Ask first). Enter the following request and press **Enter** to start the thread.
+
+   > Read README.md and suggest one improvement. Don’t edit any files. Wait for my reply.
+
+4. After the suggestion appears, close the window and reopen Styr. Select the same thread and ask “Why would that help?” You should see the suggestion and your reply together in one thread.
+
+If the first send is interrupted, check whether the thread already exists before sending again. You may need to reattach any images.
+
+## Further reading
+
+- [First working day and project goals](docs/PROJECT.md) (Swedish)
+- [Operations, security and recovery](docs/DRIFT.md) (Swedish)
+- [Working on another machine over SSH](docs/STYR-SSH.md) (Swedish)
+- [Instructions for coding agents](AGENTS.md)
+- [Architecture and verification](docs/ARCHITECTURE.md)
+
+## Development
+
+Use Node.js 24, npm and a Rust toolchain that supports the 2024 edition. On Windows, use Git Bash and install MSVC, the Windows SDK and WebView2. Run these commands from the repository root.
 
 ```sh
 npm ci --prefix app
-node --test tests/package.test.mjs
+node --test tests/package.test.mjs tests/delivery.test.mjs
 npm run check --prefix app
 npm test --prefix app
 cargo fmt --check -p styrd
@@ -29,4 +52,8 @@ cargo test --locked -p styrd
 bash build.sh
 ```
 
-Bygget lägger installationsfilen under `target/release/bundle/nsis/` i Cargos målmapp. [Testerna och gränserna mellan delarna](docs/ARCHITECTURE.md).
+The Windows installer is in `target/release/bundle/nsis/` by default. If you set `CARGO_TARGET_DIR`, look under `release/bundle/nsis/` in that directory.
+
+## Project history
+
+This private repository began with a plan. The initial code came from `ny-styr` at `57b54c8` in `KarlssonChristoffer/styr`, with SSH server support from `b83224c`, the SSH interface from `0cd3c19` and follow-up changes through `ee88979`. The original Hub remains in the old repository. Later changes there do not carry over automatically.

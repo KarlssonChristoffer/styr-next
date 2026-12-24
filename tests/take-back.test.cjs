@@ -2,7 +2,7 @@
 const { chromium, firefox, webkit } = require("playwright-core");
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const warning = "Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.";
+const warning = "A message is waiting. Take it back or wait until the agent has read it.";
 
 async function probe(page, name) {
   page.setDefaultTimeout(4000);
@@ -32,8 +32,8 @@ async function probe(page, name) {
   const open = id => page.locator("nav .thread").filter({ hasText: id }).click();
   const toast = page.locator("nav .toast");
   async function refuse(text) {
-    failure = text;
-    await page.getByRole("button", { name: "Arkivera", exact: true }).click();
+    failure = text === warning && !second ? "Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det." : text;
+    await page.getByRole("button", { name: "Archive", exact: true }).click();
     await toast.filter({ hasText: text }).waitFor();
   }
   for (const scenario of ["last", "another pending", "both", "other thread", "new error"]) {
@@ -44,14 +44,14 @@ async function probe(page, name) {
     await open(scenario === "other thread" ? "Beta" : "Alfa");
     await refuse(warning);
     if (scenario === "other thread") await open("Alfa");
-    const action = page.locator("main .row.mine").first().getByRole("button", { name: "Ta tillbaka", exact: true });
+    const action = page.locator("main .row.mine").first().getByRole("button", { name: "Take back", exact: true });
     await action.waitFor();
     const requested = page.waitForRequest("**/Alfa/withdraw");
     await action.click();
     await requested;
     if (scenario === "both") {
       const next = page.waitForRequest("**/Alfa/withdraw");
-      await page.getByRole("button", { name: "Ta tillbaka", exact: true }).last().click();
+      await page.getByRole("button", { name: "Take back", exact: true }).last().click();
       assert.equal((await next).postDataJSON().uuid, "c");
     }
     if (scenario === "new error") await refuse("Annat fel");
@@ -61,7 +61,7 @@ async function probe(page, name) {
       return both ? ["C\nB", "B\nC"].includes(draft) : draft === "B";
     }, scenario === "both");
     if (scenario === "last" || scenario === "both") assert.equal(await toast.count(), 0, "Stale archive warning");
-    else assert.equal(await toast.innerText(), failure);
+    else assert.equal(await toast.innerText(), scenario === "new error" ? failure : warning);
     await page.evaluate(() => localStorage.clear());
   }
   console.log(name, "take back, last queued item and unrelated errors passed");

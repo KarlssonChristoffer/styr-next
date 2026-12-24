@@ -8,16 +8,16 @@ const command = "tail -n 20 backup.log";
 const now = Date.now();
 const base = { cwd: "/tmp/styr-next", created: now, updated: now, state: "idle" };
 const threads = [
-  { ...base, id: "review", title: "Granska backupjobbet", state: "needs_you",
+  { ...base, id: "review", title: "Review backup job", state: "needs_you",
     wants: { what: "permission", tool: "Bash", text: command } },
-  { ...base, id: "reply", title: "Granska loggningen", unread: true },
-  { ...base, id: "running", title: "Prova omstart på Windows", state: "working", activity: { phase: "thinking", since: now } },
-  { ...base, id: "draft", title: "Behåll utkast vid trådbyte", updated: now - 180000 },
-  { ...base, id: "long", title: "Långa konversationer", updated: now - 240000 },
+  { ...base, id: "reply", title: "Review logging", unread: true },
+  { ...base, id: "running", title: "Test restart on Windows", state: "working", activity: { phase: "thinking", since: now } },
+  { ...base, id: "draft", title: "Keep drafts when switching threads", updated: now - 180000 },
+  { ...base, id: "long", title: "Long conversations", updated: now - 240000 },
 ];
 const items = [
-  { id: 1, ts: now, kind: "user", uuid: "request", images: [], status: "read", text: "Kontrollera nattens säkerhetskopia." },
-  { id: 2, ts: now, kind: "text", done: true, text: "Jag vill läsa de sista 20 raderna i rapporten." },
+  { id: 1, ts: now, kind: "user", uuid: "request", images: [], status: "read", text: "Check last night’s backup." },
+  { id: 2, ts: now, kind: "text", done: true, text: "I’d like to read the last 20 lines of the report." },
   { id: 3, ts: now, kind: "ask", request: "test", status: "open", what: "permission", tool: "Bash", input: { command }, rules: [] },
 ];
 
@@ -54,8 +54,8 @@ async function probe(page, name) {
     const rgb = (await style(page.locator(selector), prop)).match(/\d+/g).slice(0, 3).map(Number);
     assert(Math.max(...rgb) - Math.min(...rgb) <= 4, selector + " must be neutral");
   }
-  assert.match(await row("reply").innerText(), /Svar att läsa/);
-  assert.match(await row("running").innerText(), /Tänker/);
+  assert.match(await row("reply").innerText(), /Unread reply/);
+  assert.match(await row("running").innerText(), /Thinking/);
   assert.notEqual(await style(page.locator(".ask .main"), "backgroundColor"), await style(page.locator(".ask .quiet"), "backgroundColor"));
   for (const [width, height] of sizes) {
     await page.setViewportSize({ width, height });
@@ -70,7 +70,7 @@ async function probe(page, name) {
         .evaluateAll(els => els.map(el => el.getBoundingClientRect().left));
       assert.equal(left.length, 4);
       assert(Math.max(...left) - Math.min(...left) <= 2, "One reading column");
-      assert.match(await page.locator(".now .stop").innerText(), /Stoppa agenten/);
+      assert.match(await page.locator(".now .stop").innerText(), /Stop agent/);
     }
     for (const id of ["review", "reply", "running"]) {
       const lamp = await row(id).locator(".signal").boundingBox();
@@ -84,13 +84,13 @@ async function probe(page, name) {
   }
   await page.locator(".foot textarea").focus();
   await page.keyboard.press("ArrowUp");
-  assert.match(await page.locator(".ask .marked.main").innerText(), /Neka/);
+  assert.match(await page.locator(".ask .marked.main").innerText(), /Deny/);
   await page.keyboard.press("Escape");
   // Wait past the card's accidental input guard before checking the actual decision.
   await page.waitForTimeout(450);
   await page.locator(".ask footer button").first().focus();
   await page.keyboard.press("ArrowUp");
-  assert.match(await page.locator(".ask .marked").innerText(), /Neka/);
+  assert.match(await page.locator(".ask .marked").innerText(), /Deny/);
   await page.keyboard.press("Escape");
   assert(await page.locator(".foot textarea").evaluate(el => el === document.activeElement), "Escape clears decision focus");
   await page.keyboard.press("Enter");

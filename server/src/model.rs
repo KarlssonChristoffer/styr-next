@@ -155,7 +155,7 @@ pub fn clip_str(s: &str, max: usize) -> String {
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}\n… ({} tecken till)", &s[..end], s[end..].chars().count())
+    format!("{}\n… ({} more characters)", &s[..end], s[end..].chars().count())
 }
 
 /// The question a text ends with, if it does.
@@ -172,7 +172,7 @@ pub fn last_question(text: &str) -> Option<String> {
 /// The first line of a message, short enough for the list.
 pub fn title_of(text: &str) -> String {
     const LONG: usize = 70;
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Ny tråd");
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("New thread");
     let first = line.split_inclusive(". ").next().unwrap_or(line).trim_end();
     let first = if first.chars().count() < 12 { line } else { first.trim_end_matches('.') };
     if first.chars().count() <= LONG {
@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     fn clips_on_a_whole_letter() {
-        assert!(clip_str("åäöåäö", 3).starts_with("å\n…"));
+        assert_eq!(clip_str("åäöåäö", 3), "å\n… (5 more characters)");
         assert_eq!(clip_str("kort", 10), "kort");
     }
 
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn title_is_the_first_real_line() {
         assert_eq!(title_of("\n\n  Hej du \nmer"), "Hej du");
-        assert_eq!(title_of("   "), "Ny tråd");
+        assert_eq!(title_of("   "), "New thread");
         assert_eq!(title_of("Lägg till en rabatt i kassan. Gör det på en egen gren."), "Lägg till en rabatt i kassan");
         assert_eq!(title_of("Hej. Kan du titta på felet?"), "Hej. Kan du titta på felet?");
         assert_eq!(title_of(&"ordet ".repeat(30)), format!("{}…", "ordet ".repeat(11).trim_end()));
