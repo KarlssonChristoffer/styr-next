@@ -108,7 +108,7 @@ impl Live {
     }
 }
 
-const UNREADABLE: &str = "Styr kan inte läsa trådens historik. Tråden finns kvar men kan inte fortsätta innan historiken har återställts.";
+const UNREADABLE: &str = "Styr cannot read the thread history. The thread is still here. Restore its history before continuing.";
 
 pub struct Threads {
     pub store: Store,
@@ -162,7 +162,7 @@ impl Threads {
                     Err(error) => return Err(error),
                 };
                 let closed = items.into_iter().filter_map(|mut item| close(&mut item.body, "gone").then_some(item));
-                let text = "Styr startade om mitt i arbetet. Skriv \"fortsätt\" så tar agenten vid där den var.".to_string();
+                let text = "Styr restarted while the agent was working. Type \"continue\" to resume.".to_string();
                 store.recover_interrupted(&mut thread, closed, Item { id: 0, ts: now(), body: Body::Note { text } })?;
             }
             lives.insert(thread.id.clone(), Arc::new(Mutex::new(Live::new(thread))));
@@ -212,7 +212,7 @@ impl Threads {
         if self.unreadable.contains_key(id) {
             bail!(UNREADABLE);
         }
-        held(&self.lives).get(id).cloned().context("Tråden finns inte")
+        held(&self.lives).get(id).cloned().context("Thread not found.")
     }
 
     pub async fn list(&self) -> Vec<Thread> {
@@ -313,7 +313,7 @@ impl Threads {
         if crate::ssh::parse(folder)?.is_some() {
             return Ok(self.store.trusted()?.iter().any(|entry| entry == folder));
         }
-        let folder = trust::name(folder).with_context(|| format!("Mappen finns inte: {folder}"))?;
+        let folder = trust::name(folder).with_context(|| format!("Folder not found: {folder}"))?;
         Ok(trust::covers(&self.store.trusted()?, &folder) || trust::covers(&trust::by_claude(), &folder))
     }
 
@@ -321,14 +321,14 @@ impl Threads {
         if crate::ssh::parse(folder)?.is_some() {
             return self.store.trust(folder);
         }
-        self.store.trust(&trust::name(folder).with_context(|| format!("Mappen finns inte: {folder}"))?)
+        self.store.trust(&trust::name(folder).with_context(|| format!("Folder not found: {folder}"))?)
     }
 
     fn new_live(&self, cwd: &str, model: Option<String>, mode: Option<String>) -> Result<Live> {
         crate::ssh::check_folder(cwd)?;
         check_choice(model.as_deref(), mode.as_deref())?;
         if !self.trusts(cwd)? {
-            bail!("Du har inte sagt att du litar på mappen {cwd}");
+            bail!("You have not marked this folder as trusted: {cwd}");
         }
         let ts = now();
         Ok(Live::new(Thread {
@@ -402,7 +402,7 @@ impl Threads {
         title: &str,
     ) -> Result<Thread> {
         if copy && !can_copy(cwd) {
-            bail!("Det går inte att göra en egen kopia av den mappen. Välj ett projekts översta mapp, med minst en sparad version i git.");
+            bail!("Styr cannot make a separate copy of this folder. Choose the root folder of a Git project with at least one commit.");
         }
         // The one started ahead stands in the folder itself.
         let ready = if copy { None } else { self.take_spare(cwd, &model, &mode).await };
@@ -439,7 +439,7 @@ impl Threads {
         let t = &live.thread;
         crate::ssh::check_folder(&t.cwd)?;
         if !self.trusts(&t.cwd)? {
-            bail!("Godkänn mappen i Ny tråd innan du fortsätter.");
+            bail!("Approve the folder in New thread before continuing.");
         }
         let run = self.runs.fetch_add(1, Ordering::Relaxed) + 1;
         let (hub, id) = (Arc::downgrade(self), t.id.clone());
@@ -466,9 +466,9 @@ impl Threads {
     }
 
     pub async fn send(self: &Arc<Self>, id: &str, uuid: &str, text: &str, images: Vec<Image>) -> Result<()> {
-        uuid::Uuid::parse_str(uuid).context("Meddelandet saknar ett riktigt id")?;
+        uuid::Uuid::parse_str(uuid).context("The message needs a valid ID.")?;
         if text.trim().is_empty() && images.is_empty() {
-            bail!("Meddelandet är tomt");
+            bail!("The message is empty.");
         }
         let live = self.get(id)?;
         let mut live = live.lock().await;
@@ -543,12 +543,12 @@ impl Threads {
                 }
             }
             if live.sent.contains_key(uuid) {
-                bail!("Agenten svarar inte just nu. Försök igen.");
+                bail!("The agent is not responding. Try again.");
             }
         }
         let (item, _) = self.unread(id, uuid)?;
         let remaining = self.store.unsent(id)?.saturating_sub(1);
-        self.store.delete_item(item).context("Meddelandet gick inte att ta tillbaka")?;
+        self.store.delete_item(item).context("Styr could not take back the message.")?;
         live.left.retain(|pending| pending.id != item);
         self.say_in(&mut live, json!({ "t": "drop", "id": item }));
         live.thread.unsent = remaining;
@@ -561,10 +561,10 @@ impl Threads {
         let live = self.get(id)?;
         let mut live = live.lock().await;
         let (item, body) = self.unread(id, uuid)?;
-        let Body::User { text, images, .. } = body else { bail!("Meddelandet finns inte") };
+        let Body::User { text, images, .. } = body else { bail!("Message not found.") };
         let mut pictures = vec![];
         for &image in &images {
-            let (media, bytes) = self.store.image(image)?.context("Bilden finns inte längre")?;
+            let (media, bytes) = self.store.image(image)?.context("This image is no longer available.")?;
             pictures.push(Image { media, bytes });
         }
         let next = uuid::Uuid::new_v4().to_string();
@@ -579,7 +579,7 @@ impl Threads {
     fn unread(&self, thread: &str, uuid: &str) -> Result<(i64, Body)> {
         let mine = |b: &Body| matches!(b, Body::User { uuid: u, status, .. } if u == uuid && status == "failed");
         let found = self.store.items(thread)?.into_iter().find(|i| mine(&i.body));
-        found.map(|i| (i.id, i.body)).context("Agenten har redan läst meddelandet")
+        found.map(|i| (i.id, i.body)).context("The agent has already read this message.")
     }
 
     /// Stops the turn. Messages it has not read are given back, or with `read` it goes on with them at once.
@@ -660,15 +660,15 @@ impl Threads {
     pub async fn answer(&self, id: &str, request: &str, choice: &str, message: Option<String>, answers: Option<Value>) -> Result<()> {
         let live = self.get(id)?;
         let mut live = live.lock().await;
-        let Some(&item_id) = live.asks.get(request) else { bail!("Frågan är inte öppen längre") };
+        let Some(&item_id) = live.asks.get(request) else { bail!("This question is closed.") };
         let Some(Body::Ask { what, input, rules, .. }) = live.open.get(&item_id).map(|i| i.body.clone()) else {
-            bail!("Frågan är inte öppen längre")
+            bail!("This question is closed.")
         };
-        let Some(proc) = &live.proc else { bail!("Agenten väntar inte längre på svaret") };
+        let Some(proc) = &live.proc else { bail!("The agent is no longer waiting for an answer.") };
         let mut input = input;
         let (status, response) = match (what.as_str(), choice) {
             ("question", "allow") => {
-                input["answers"] = answers.clone().filter(Value::is_object).context("Svaret saknas")?;
+                input["answers"] = answers.clone().filter(Value::is_object).context("The answer is missing.")?;
                 ("answered", json!({ "behavior": "allow", "updatedInput": input }))
             }
             (_, "allow") => ("allowed", json!({ "behavior": "allow", "updatedInput": input })),
@@ -680,7 +680,7 @@ impl Threads {
                 let said = why.unwrap_or_else(|| "The user said no to this. Do not try it another way; ask what they want instead.".into());
                 ("denied", json!({ "behavior": "deny", "message": said }))
             }
-            _ => bail!("Okänt svar"),
+            _ => bail!("Unknown answer."),
         };
         proc.send(claude::answer(request, response));
         live.asks.remove(request);
@@ -725,7 +725,7 @@ impl Threads {
         let live = self.get(id)?;
         let mut live = live.lock().await;
         if patch["archived"] == true && live.first_pending_message().is_some() {
-            bail!("Ett meddelande väntar. Ta tillbaka det eller vänta tills agenten har läst det.");
+            bail!("A message is waiting. Take it back or wait until the agent has read it.");
         }
         let choice = |key: &str| patch.get(key).map(|v| v.as_str().map(String::from));
         let (model, mode) = (choice("model"), choice("mode"));
@@ -755,7 +755,7 @@ impl Threads {
         if let Some(archived) = patch["archived"].as_bool() {
             if archived && live.turn.is_some() {
                 if live.asks.is_empty() {
-                    bail!("Agenten arbetar. Stoppa den först.");
+                    bail!("The agent is working. Stop it first.");
                 }
                 // It only waits for an answer that will not come.
                 self.drop_engine(&mut live);
@@ -849,7 +849,7 @@ impl Threads {
                 self.say(json!({ "t": "engine", "data": about }));
             }
             "control_response" if m["response"]["subtype"] == "error" => {
-                let text = format!("Claude Code sa nej till en ändring: {}", m["response"]["error"].as_str().unwrap_or("okänt fel"));
+                let text = format!("Claude Code rejected a change: {}", m["response"]["error"].as_str().unwrap_or("unknown error"));
                 self.add(live, Body::Note { text });
             }
             "command_lifecycle" => self.on_message_state(live, m),
@@ -881,7 +881,7 @@ impl Threads {
                 match (stopped, failed) {
                     (true, _) => self.end_turn(live, "stopped", None),
                     (_, true) => {
-                        self.end_turn(live, "failed", Some(error.unwrap_or_else(|| "Claude Code avbröt utan att säga varför.".into())))
+                        self.end_turn(live, "failed", Some(error.unwrap_or_else(|| "Claude Code stopped without giving a reason.".into())))
                     }
                     _ => self.end_turn(live, "done", None),
                 }
@@ -973,7 +973,7 @@ impl Threads {
                 }
             }
             "compact_boundary" => {
-                self.add(live, Body::Note { text: "Samtalet blev långt, så agenten har kortat ner det den minns.".into() });
+                self.add(live, Body::Note { text: "The conversation got long, so the agent summarized it.".into() });
             }
             "api_retry" => {
                 let try_again = json!({ "attempt": m["attempt"], "of": m["max_retries"], "status": m["error_status"] });
@@ -1114,8 +1114,8 @@ impl Threads {
 
     fn keep_picture(&self, source: &Value) -> Result<i64> {
         use base64::Engine;
-        let media = source["media_type"].as_str().filter(|m| PICTURES.contains(m)).context("okänd bildtyp")?;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(source["data"].as_str().context("ingen bild")?)?;
+        let media = source["media_type"].as_str().filter(|m| PICTURES.contains(m)).context("Unknown image type.")?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(source["data"].as_str().context("Missing image data.")?)?;
         self.store.add_image(media, &bytes)
     }
 
@@ -1249,18 +1249,18 @@ impl Threads {
         if said.contains("No conversation found") {
             // Its memory of the talk is gone from disk; the next message starts a fresh one.
             live.thread.session = None;
-            let text = "Claude Code hittar inte det här samtalet längre. Nästa meddelande börjar om utan minne av det som står ovan.";
+            let text = "Claude Code can no longer find this conversation. Your next message will start a new conversation without the history above.";
             self.add(live, Body::Note { text: text.into() });
             self.changed(live);
         }
         if live.turn.is_some() || !live.sent.is_empty() {
             let stopped = live.stopping;
             let why = if said.trim().is_empty() {
-                format!("slutkod {}", code.map_or("okänd".into(), |c| c.to_string()))
+                format!("exit code {}", code.map_or("unknown".into(), |c| c.to_string()))
             } else {
                 said.trim().into()
             };
-            let error = (!stopped).then(|| format!("Claude Code stängdes oväntat: {}", clip_str(&why, 800)));
+            let error = (!stopped).then(|| format!("Claude Code exited unexpectedly: {}", clip_str(&why, 800)));
             self.end_turn(live, if stopped { "stopped" } else { "failed" }, error);
         } else {
             self.forget_asks(live);
@@ -1372,10 +1372,10 @@ pub fn can_copy(folder: &str) -> bool {
 fn check_choice(model: Option<&str>, mode: Option<&str>) -> Result<()> {
     // Both become words on a command line. A leading dash would be read as a flag.
     if model.is_some_and(|m| m.is_empty() || m.starts_with('-') || m.len() > 100) {
-        bail!("Okänd modell");
+        bail!("Unknown model.");
     }
     if mode.is_some_and(|m| !claude::MODES.contains(&m)) {
-        bail!("Okänt läge");
+        bail!("Unknown mode.");
     }
     Ok(())
 }

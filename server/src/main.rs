@@ -55,7 +55,7 @@ async fn hold(dir: &Path) -> Result<std::fs::File> {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    anyhow::bail!("En annan av Styrs servrar använder {}", dir.display())
+    anyhow::bail!("Another Styr server is using {}", dir.display())
 }
 
 #[tokio::main]
@@ -72,7 +72,7 @@ async fn main() -> Result<()> {
 async fn serve(dir: &Path) -> Result<()> {
     let port: u16 = std::env::var("STYR_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7979);
     // First of all: a second server stops here, before it touches the threads of the first.
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("Port {port} är upptagen"))?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("Port {port} is already in use."))?;
     let port = listener.local_addr()?.port();
     let _held = hold(dir).await?;
     #[cfg(windows)]
