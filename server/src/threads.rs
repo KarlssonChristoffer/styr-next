@@ -326,6 +326,8 @@ const ANSWER_AT_CRASH: &str = "The agent ended. Styr cannot tell if it got your 
 const INTERRUPTED: &str = "Styr restarted while the agent was working. Type \"continue\" to resume.";
 const LOCAL_ANSWER_AT_RESTART: &str = "Styr restarted after you answered the local agent. Styr cannot tell if it got your answer and will not \
                                       send it again. Check what ran before continuing.";
+const SSH_ANSWER_AT_STOP: &str = "The SSH connection closed during Stop. Styr cannot tell if the agent got your answer and will not \
+                                  send it again. Check what ran on the remote computer before continuing.";
 const ANSWER_AT_RESTART: &str = "The SSH connection closed when Styr restarted. Styr cannot tell if the agent got your answer and will not \
                                  send it again. Check what ran on the remote computer before continuing.";
 
@@ -1931,6 +1933,10 @@ impl Threads {
         let waited = std::mem::take(&mut live.waited) + live.asked_at.take().map_or(0, |t| now() - t);
         live.engine_started = false;
         let ms = live.turn.take().map_or(0, |t| (now() - t - waited).max(0));
+        // Stop can close ssh itself or the connection can go while we wait for the interrupt.
+        if live.stopping && live.proc.is_none() && live.thread.answer_unconfirmed && live.thread.cwd.starts_with("ssh://") {
+            self.add(live, Body::Note { text: SSH_ANSWER_AT_STOP.into() });
+        }
         live.stopping = false;
         let result = if std::mem::take(&mut live.read_now) && result == "stopped" { "interrupted" } else { result };
         for (id, used) in std::mem::take(&mut live.tools) {
