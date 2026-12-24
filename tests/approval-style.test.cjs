@@ -54,13 +54,14 @@ const labels = (() => {
     input: { command }, rules: [], reason: null, answer: answer && { message: null, answers: null, ...answer }, ...over });
   const run = { command: "npm test" }, edit = { file_path: "/tmp/styr-next/app.ts", old_string: "a", new_string: "b" };
   say("Denied command"); tool("t1", "failed", "Bash", run); ask("t1", "denied", { choice: "deny" });
-  say("Denied edit"); tool("t2", "failed", "Edit", edit); ask("t2", "denied", { choice: "deny" });
+  const about = { tool: "Edit", input: edit };
+  say("Denied edit"); tool("t2", "failed", "Edit", edit); ask("t2", "denied", { choice: "deny" }, "", about);
   say("Stopped while asking"); tool("t3", "stopped", "Bash", run); ask("t3", "denied", null);
   say("Stopped while running"); tool("t4", "stopped", "Bash", run);
   say("Failed edit"); tool("t5", "failed", "Edit", edit, "No match");
   say("Mixed group"); tool("t6", "ok", "Read", { file_path: "/tmp/styr-next/kept.ts" });
-  tool("t7", "failed", "Edit", edit); ask("t7", "denied", { choice: "deny" }); tool("t8", "stopped", "Bash", run);
-  say("Unfinished group"); tool("t9", "failed", "Edit", edit); ask("t9", "denied", { choice: "deny" }); tool("t10", "stopped", "Bash", run);
+  tool("t7", "failed", "Edit", edit); ask("t7", "denied", { choice: "deny" }, "", about); tool("t8", "stopped", "Bash", run);
+  say("Unfinished group"); tool("t9", "failed", "Edit", edit); ask("t9", "denied", { choice: "deny" }, "", about); tool("t10", "stopped", "Bash", run);
   say("Refusal alone"); ask(null, "denied", { choice: "deny", message: "Nej, vänta" }, "git fetch");
   say("Refusal with its tool"); tool("t11", "failed", "Bash", run); ask("t11", "denied", { choice: "deny", message: "Inte nu" });
   const question = { what: "question", tool: "AskUserQuestion", input: { questions: [{ question: "Which colour?" }] } };
@@ -71,6 +72,12 @@ const labels = (() => {
     say(title + " plan"); ask(null, status, null, "", plan);
   }
   say("Finished command"); tool("t12", "ok", "Bash", run);
+  // The agent used the same tool ID again.
+  const again = (first, second) => { tool("r" + all.length, "failed", "Bash", run); const id = all.at(-1).tool_id; first(id); ts += 9000; tool(id, "ok", "Bash", run); second(id); };
+  const no = id => ask(id, "denied", { choice: "deny" }), yes = id => ask(id, "allowed", { choice: "allow" });
+  say("Denied, then not asked group"); again(no, () => {});
+  say("Denied, then allowed group"); again(no, yes);
+  say("Decision between uses"); again(id => { ts += 8500; no(id); }, () => {});
   say("Pending command"); tool("t13", "running", "Bash", run); ask("t13", "open", null);
   return all;
 })();
@@ -121,6 +128,11 @@ async function toolLabels(page) {
     "Closed question": "Which colour? Closed without a confirmed answer",
     "Closed plan": "Tidy up Closed without a confirmed answer",
     "Finished command": "Ran npm test · 8 s", "Finished command, opened": "npm test Done. No output.",
+    "Denied, then not asked group": "Ran a command · you denied 1",
+    "Denied, then not asked group, opened": "Run npm test · you denied Ran npm test",
+    "Denied, then allowed group": "Ran a command · you allowed 1 · you denied 1",
+    "Denied, then allowed group, opened": "Run npm test · you denied Ran npm test · you allowed",
+    "Decision between uses": "Run npm test · failed · 8 s", "Decision between uses, opened": "npm test Failed. No output.",
     "Pending command": "Run npm test · waiting for you", "Pending command, opened": "npm test",
   });
   if (process.env.SHOTS) await page.screenshot({ path: process.env.SHOTS + "-labels.png" });

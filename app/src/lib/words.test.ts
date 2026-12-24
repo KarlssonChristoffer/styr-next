@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import type { AskItem, Thread, ToolItem } from "./types";
+import type { AskItem, Item, Thread, ToolItem } from "./types";
 import * as words from "./words";
 import { inCopy, outcome, project, answered, byNeed, inside, leave, limit, plain, rule, status, shelf, sum, took, tool, when } from "./words";
 
@@ -29,7 +29,8 @@ test("a group claims only what finished", () => {
 
 test("a group counts each unfinished step once", () => {
   const all = [use("a", "ok"), use("b", "failed"), use("c", "failed"), use("d", "stopped"), use("e", "running"), use("f", "running"), use("g", "running")];
-  const leave = new Map([["a", "you allowed"], ["c", "you denied"], ["f", "waiting for you"], ["g", "you denied"]]);
+  all.forEach((t, i) => (t.id = i));
+  const leave = new Map([[0, "you allowed"], [2, "you denied"], [5, "waiting for you"], [6, "you denied"]]);
   expect(words.tally(all, leave)).toEqual({ allowed: 1, denied: 2, waiting: 1, failed: 1, stopped: 1, running: 1 });
 });
 
@@ -150,6 +151,75 @@ test("the tool row never assigns a decision to an expired or stopped request", (
   expect(leave(request("permission", "allowed", allow))).toBe("you allowed");
   expect(leave(request("permission", "allowed", thread))).toBe("you allowed in this thread");
   expect(leave(request("permission", "open"))).toBe("waiting for you");
+});
+
+/** Items in the order given. Each tool with the same ID is a use of its own. */
+function told(...items: (Partial<ToolItem> | Partial<AskItem>)[]) {
+  const all = items.map((i, id) => ({ ...i, id })) as Item[];
+  const { beside, told } = words.decisions(all);
+  return {
+    rows: all.filter((i) => i.kind === "tool").map((t) => beside.get(t.id) ?? ""),
+    alone: all.filter((i): i is AskItem => i.kind === "ask" && !told.has(i.id)).map((a) => answered(a, true)),
+  };
+}
+const step = (ts: number, status: ToolItem["status"], over: Partial<ToolItem> = {}) => ({ ...use("same", status), ts, ended: status === "running" ? null : ts + 100, ...over });
+const asked = (ts: number, status: AskItem["status"], answer: AskItem["answer"] = null, over: Partial<AskItem> = {}) => ({ ...request("permission", status, answer), ts, tool_id: "same", ...over });
+
+test("one tool and its question belong together", () => {
+  expect(told(step(0, "failed"), asked(50, "denied", deny))).toEqual({ rows: ["you denied"], alone: [] });
+  expect(told(step(0, "running"), asked(50, "open"))).toEqual({ rows: ["waiting for you"], alone: [] });
+  expect(told(step(0, "stopped"), asked(50, "denied"))).toEqual({ rows: [""], alone: [] });
+  // Only one tool has the ID, so the question can also have been heard of first.
+  expect(told(asked(50, "allowed", allow), step(60, "ok"))).toEqual({ rows: ["you allowed"], alone: [] });
+  expect(told(step(0, "ok"), asked(50, "allowed", allow, { tool_id: "other" }))).toEqual({ rows: [""], alone: ["You allowed ls"] });
+});
+
+test("a reused tool ID keeps a decision with the use it was about", () => {
+  const no = asked(50, "denied", deny);
+  expect(told(step(0, "failed"), no, step(200, "ok"))).toEqual({ rows: ["you denied", ""], alone: [] });
+  expect(told(step(0, "failed"), no, step(200, "running"))).toEqual({ rows: ["you denied", ""], alone: [] });
+  expect(told(step(0, "failed"), no, step(200, "ok"), asked(250, "allowed", allow))).toEqual({ rows: ["you denied", "you allowed"], alone: [] });
+  expect(told(step(0, "ok"), step(200, "failed"), asked(250, "denied", deny))).toEqual({ rows: ["", "you denied"], alone: [] });
+  expect(told(step(0, "failed"), no, step(200, "running"), asked(250, "open"))).toEqual({ rows: ["you denied", "waiting for you"], alone: [] });
+});
+
+test("a decision that could be about several uses is told by itself", () => {
+  const no = asked(150, "denied", deny), yes = asked(150, "allowed", allow);
+  const alone = ["You denied ls"];
+  // Before every use, and after one had ended.
+  expect(told(no, step(200, "failed"), step(400, "failed"))).toEqual({ rows: ["", ""], alone });
+  expect(told(step(0, "failed"), no, step(200, "failed"))).toEqual({ rows: ["", ""], alone });
+  expect(told(step(0, "ok"), step(200, "ok"), asked(900, "allowed", allow))).toEqual({ rows: ["", ""], alone: ["You allowed ls"] });
+  expect(told(step(0, "ok"), yes)).toEqual({ rows: [""], alone: ["You allowed ls"] });
+  // Nothing says when the first ended.
+  expect(told(step(0, "failed", { ended: null }), no, step(200, "failed"))).toEqual({ rows: ["", ""], alone });
+  // What was denied did not succeed, and a question about another tool is not about this one.
+  expect(told(no, step(200, "ok"))).toEqual({ rows: [""], alone });
+  expect(told(step(100, "failed"), { ...no, tool: "Edit", input: { file_path: "/a/x.ts" } })).toEqual({ rows: [""], alone: ["You denied x.ts"] });
+});
+
+test("two different decisions about one row are both told, and neither is picked", () => {
+  const no = asked(20, "denied", deny), yes = asked(50, "allowed", allow);
+  expect(told(step(0, "failed"), no, yes)).toEqual({ rows: [""], alone: ["You denied ls", "You allowed ls"] });
+  expect(told(step(0, "failed"), yes, no)).toEqual({ rows: [""], alone: ["You allowed ls", "You denied ls"] });
+  expect(told(step(0, "failed"), no, no)).toEqual({ rows: ["you denied"], alone: [] });
+  // What it waits for now matters most, and the earlier choice is still told.
+  expect(told(step(0, "running"), no, asked(50, "open")).rows).toEqual(["waiting for you"]);
+  expect(told(step(0, "running"), no, asked(50, "open")).alone).toContain("You denied ls");
+  // A request that closed without a confirmed answer decides nothing.
+  expect(told(step(0, "ok"), asked(20, "gone", deny), yes).rows).toEqual(["you allowed"]);
+});
+
+test("a group counts a decision once when its tool ID is reused", () => {
+  const all = [step(0, "failed"), asked(50, "denied", deny), step(200, "ok")].map((i, id) => ({ ...i, id })) as Item[];
+  const tools = all.filter((i): i is ToolItem => i.kind === "tool");
+  expect(words.tally(tools, words.decisions(all).beside)).toEqual({ allowed: 0, denied: 1, waiting: 0, failed: 0, stopped: 0, running: 0 });
+});
+
+test("a reused tool ID never shows a time that can include waiting", () => {
+  const first = step(0, "failed", { ended: 9000 }), second = step(10000, "ok", { ended: 19000 });
+  const spans = words.waits([first, asked(50, "denied", deny), second] as Item[]);
+  expect([words.lasted(first, spans), words.lasted(second, spans)]).toEqual(["", ""]);
 });
 
 test("permission history reports only confirmed decisions", () => {
