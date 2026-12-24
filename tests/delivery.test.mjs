@@ -2,33 +2,42 @@ import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-test("the window job checks preview rollback and audits build dependencies", () => {
-  const workflow = readFileSync(new URL("../.github/workflows/styr.yml", import.meta.url), "utf8");
-  const job = workflow.match(/^  window:\s*\n[\s\S]*?(?=^  \w)/m)?.[0];
-  assert.ok(job && /^      - run: python3 tools\/preview\/switch\.test\.py$/m.test(job));
-  assert.ok(job && /^ +- run: npm audit --prefix app --include=dev --audit-level=high$/m.test(job));
+const workflow = readFileSync(new URL("../.github/workflows/styr.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+
+// Check whole steps so an extra condition or error override cannot hide below a required command.
+function requiredSteps(name) {
+  const jobs = workflow.split(/^jobs:\n/m)[1];
+  const job = jobs?.split(/^  (?=[\w-]+:\n)/m).find(block => block.startsWith(name + ":\n"));
+  assert.ok(job, "Missing job " + name);
+  const [settings, ...steps] = job.split(/^      - /m);
+  assert.doesNotMatch(settings, /^    (?:if|continue-on-error|defaults)\s*:/m, name + " must keep the workflow failure rules");
+  return steps.map(step => step.trimEnd());
+}
+
+test("the window job requires preview rollback and the build dependency audit", () => {
+  const steps = requiredSteps("window");
+  assert.ok(steps.includes("run: python3 tools/preview/switch.test.py"), "Require preview rollback");
+  assert.ok(steps.includes("run: npm audit --prefix app --include=dev --audit-level=high"), "Require npm audit");
 });
 
-test("the installer job tests the Windows shell between the build and the upload", () => {
-  const workflow = readFileSync(new URL("../.github/workflows/styr.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
-  const job = workflow.match(/^  installer:\n[\s\S]*?(?=^  \w|(?![\s\S]))/m)?.[0];
-  assert.ok(job, "Missing installer job");
-  const [settings, ...steps] = job.split(/^      - /m);
-  const at = step => steps.findIndex(s => s.trimEnd() === step);
-  const build = at("run: bash build.sh");
-  const shellTest = at("run: cargo test --release --locked -p styr --features tauri/custom-protocol");
-  const startup = at(`run: |
+test("the installer requires shell, startup and shutdown tests before upload", () => {
+  // GitHub's built-in bash shell stops on the first failure, including the first probe in the loop.
+  assert.match(workflow, /^defaults:\n  run:\n    shell: bash$/m);
+  const steps = requiredSteps("installer");
+  const build = steps.indexOf("run: bash build.sh");
+  const shellTest = steps.indexOf("run: cargo test --release --locked -p styr --features tauri/custom-protocol");
+  const lifecycle = steps.indexOf(`run: |
           set -o pipefail
           for probe in startup_test::simultaneous_starts quit_tests::two_real_servers_in_a_row_on_one_port_are_both_stopped; do
             cargo test --release --locked -p styr --features tauri/custom-protocol --bin styr "$probe" -- --ignored --exact --format pretty | tee target/probe.log
             grep -F 'test result: ok. 1 passed;' target/probe.log
           done`);
-  const upload = steps.findIndex(s => s.startsWith("uses: actions/upload-artifact@"));
+  const uploads = steps.filter(step => /(?:^|\n +)uses: actions\/upload-artifact@/.test(step));
   assert.ok(build >= 0 && shellTest === build + 1, "Test the shell right after the build");
-  assert.equal(startup, shellTest + 1, "Require exactly one pass for each private server probe");
-  assert.equal(upload, startup + 1, "Upload only after the startup test");
-  // A failed step stops the job only while nothing tells it to carry on.
-  assert.doesNotMatch(settings + steps.slice(build).join(""), /^\s*(if|continue-on-error):/m);
+  assert.equal(lifecycle, shellTest + 1, "Require one pass each for simultaneous startup and same-port shutdown");
+  assert.equal(uploads.length, 1, "Require a single installer upload");
+  assert.equal(steps.indexOf(uploads[0]), lifecycle + 1, "Upload only after both lifecycle probes");
+  assert.doesNotMatch(uploads[0], /^\s*(?:if|continue-on-error)\s*:/m, "Do not upload after a failure");
 });
 
 test("the startup probe copies the target-specific server used by the installer", () => {
@@ -40,6 +49,5 @@ test("the startup probe copies the target-specific server used by the installer"
 });
 
 test("pushes to the integration branch run CI without a manual dispatch", () => {
-  const workflow = readFileSync(".github/workflows/styr.yml", "utf8").replaceAll("\r\n", "\n");
   assert.match(workflow, /^  push:\n    branches: \[main, codex\/styr-english-38a0\]$/m);
 });
