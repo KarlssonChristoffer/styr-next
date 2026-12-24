@@ -15,6 +15,10 @@ export interface Limit {
   which: string | null;
   /** Continuing would use paid extra usage. */
   paid: boolean;
+  /** Claude Code has not said whether it could. */
+  unsure?: boolean;
+  /** The agent's last reply ends with a question. Only the user answers it. */
+  question?: boolean;
   /** The user chose that Styr continues when it opens. */
   wait: boolean;
   rounds: number;

@@ -52,11 +52,14 @@ test("the line under the list repeats only what Claude Code warns about", () => 
 test("waiting is only offered for a time that is known and ahead, and never for paid usage", () => {
   const now = new Date(2026, 11, 24, 12).getTime();
   const at = now + 3_600_000;
-  expect(stopped(limit({ at }), now)).toEqual({ text: "You reached your 5-hour Claude limit. It opens at 13:00.", can: "wait" });
+  expect(stopped(limit({ at }), now)).toEqual({ text: "You reached your 5-hour Claude limit. It opens at 13:00. Styr can continue this thread then.", can: "wait" });
   expect(stopped(limit(), now)).toEqual({ text: "You reached your 5-hour Claude limit. Claude Code did not say when it opens.", can: "again" });
   expect(stopped(limit({ at }), at)).toEqual({ text: "You reached your 5-hour Claude limit. It should be open again.", can: "again" });
   expect(stopped(limit({ at, paid: true }), now)).toEqual({ text: "You reached your 5-hour Claude limit. It opens at 13:00. Continuing now may use paid extra usage.", can: "again" });
   expect(stopped(limit({ at, wait: true }), now)).toEqual({ text: "Styr will continue this thread when the usage limit opens at 13:00.", can: "cancel" });
+  expect(stopped(limit({ at, question: true }), now).can).toBeNull();
+  const unsure = "Claude Code has not said if that could use paid extra usage.";
+  expect([{}, { wait: true }].map((more) => stopped(limit({ at, unsure: true, ...more }), now).text)).toEqual([expect.stringContaining(unsure), expect.stringContaining(unsure)]);
   expect(stopped(limit({ at, wait: true }), at).can).toBe("cancel");
   expect([limit(), limit({ at }), limit({ at, wait: true })].map((l) => brief(l, now))).toEqual(["Usage limit reached", "Limit opens at 13:00", "Continues at 13:00"]);
 });

@@ -27,7 +27,7 @@
 <div class="limit">
   <p role="status">{text}</p>
   <!-- One button for all of it, so the keyboard stays on it. -->
-  <button class="btn quiet" onclick={act} onkeydown={(e) => e.repeat && e.key === "Enter" && e.preventDefault()}>{can === "wait" ? "Continue when it opens" : can === "cancel" ? "Stop waiting" : "Try again"}</button>
+  {#if can}<button class="btn quiet" onclick={act} onkeydown={(e) => e.repeat && e.key === "Enter" && e.preventDefault()}>{can === "wait" ? "Continue when it opens" : can === "cancel" ? "Stop waiting" : "Try again"}</button>{/if}
 </div>
 
 <style>
