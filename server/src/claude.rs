@@ -5,14 +5,23 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, ready};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// Modes the window may ask for. The one that skips every question is left out on purpose.
 pub const MODES: [&str; 4] = ["default", "acceptEdits", "plan", "auto"];
+
+/// How long to wait in all for more output once the agent has exited, when something it started still holds its output open.
+const LEFT_OPEN: Duration = Duration::from_secs(2);
+/// More than any pipe holds. What comes after this much was written when the agent had already exited.
+const LEFT_IN_PIPE: usize = 2 * 1024 * 1024;
+/// How long an agent that closed its input gets to exit by itself.
+const CLOSED_INPUT: Duration = Duration::from_secs(1);
 
 /// Set by a Claude Code this server was started from; they would make ours believe it runs inside that one.
 const NOT_OURS: [&str; 5] =
@@ -29,6 +38,8 @@ pub struct Start<'a> {
 
 pub enum Out {
     Line(Value),
+    /// It has closed its input and goes on. What it had not read by then is lost, and it hears nothing more.
+    Deaf,
     /// It ended, with its exit code, the last it wrote about errors, and whether that proves which messages it read.
     Gone(Option<i32>, String, bool),
 }
@@ -127,17 +138,21 @@ impl Proc {
             job.stop();
             return;
         }
-        let Some(pid) = self.pid else { return };
-        #[cfg(windows)]
-        let mut cmd = std::process::Command::new("taskkill");
-        #[cfg(windows)]
-        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
-        #[cfg(not(windows))]
-        let mut cmd = std::process::Command::new("kill");
-        #[cfg(not(windows))]
-        cmd.args(["-KILL", "--", &format!("-{pid}")]);
-        quiet(&mut cmd).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok();
+        kill(self.pid);
     }
+}
+
+fn kill(pid: Option<u32>) {
+    let Some(pid) = pid else { return };
+    #[cfg(windows)]
+    let mut cmd = std::process::Command::new("taskkill");
+    #[cfg(windows)]
+    cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+    #[cfg(not(windows))]
+    let mut cmd = std::process::Command::new("kill");
+    #[cfg(not(windows))]
+    cmd.args(["-KILL", "--", &format!("-{pid}")]);
+    quiet(&mut cmd).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok();
 }
 
 /// No console window for programs started in the background.
@@ -230,18 +245,42 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
     let stdout = child.stdout.take().context("no stdout")?;
     let stderr = child.stderr.take().context("no stderr")?;
 
-    // Something it left running can hold its pipes open, so they do not tell when it ends.
+    // Something it left running can hold its pipes open, so only this tells when it ends.
     let exit = tokio::spawn(async move {
         let status = child.wait().await;
         ending.send_replace(status.is_ok());
         status.ok().and_then(|s| s.code())
     });
     let (input, queue) = mpsc::unbounded_channel();
+    let deaf = Arc::new(AtomicBool::new(false));
+    let (mut exited, is_deaf) = (ended.clone(), deaf.clone());
+    let (tell_deaf, mut heard_deaf) = oneshot::channel();
+    let closed = closed(&stdin);
+    #[cfg(windows)]
+    let job = copy_job.clone();
     tokio::spawn(async move {
-        tokio::select! {
+        // What is already in the pipe is lost without any write that fails.
+        let watch = async {
+            closed.await;
+            tokio::time::sleep(CLOSED_INPUT).await;
+            tell_deaf.send(()).ok();
+            std::future::pending::<()>().await;
+        };
+        let broke = tokio::select! {
             biased;
-            _ = ended.wait_for(|ended| *ended) => {}
-            () = write_all(stdin, queue) => {}
+            _ = ended.wait_for(|ended| *ended) => false,
+            broke = write_all(stdin, queue) => broke,
+            () = watch => false,
+        };
+        // It hears nothing more, not even a stop, so what waits for it would wait forever. One that is on its way out may go
+        // by itself, since ending it also ends what it started.
+        if broke && tokio::time::timeout(CLOSED_INPUT, ended.wait_for(|ended| *ended)).await.is_err() {
+            is_deaf.store(true, Ordering::SeqCst);
+            #[cfg(windows)]
+            if let Some(job) = job {
+                return job.stop();
+            }
+            kill(pid);
         }
     });
     let errors = tokio::spawn(async move {
@@ -259,25 +298,72 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         let mut stdout = BufReader::new(stdout);
         let mut line = vec![];
         let mut heard = false;
-        while stdout.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
-            heard = true;
-            let said = serde_json::from_str(&String::from_utf8_lossy(&line));
-            line.clear();
-            // Anything that is not JSON is a stray print from a hook or a plugin.
-            if let Ok(value) = said {
-                out(Out::Line(value)).await;
+        let (mut gone, mut asked_deaf) = (false, false);
+        let (mut left, mut room) = (LEFT_OPEN, LEFT_IN_PIPE);
+        loop {
+            gone |= *exited.borrow();
+            // What is read of a line stays in `line` when reading it is cut off.
+            let read = stdout.read_until(b'\n', &mut line);
+            let more = if gone {
+                // All it wrote is in the pipe by now, and that is there to read at once. Only what others write can keep us waiting.
+                let since = Instant::now();
+                let more = tokio::time::timeout(left, read).await.is_ok_and(|read| read.is_ok_and(|n| n > 0));
+                left = left.saturating_sub(since.elapsed());
+                room = room.saturating_sub(line.len());
+                more && room > 0
+            } else {
+                // What it has said comes first.
+                let read = tokio::select! {
+                    biased;
+                    read = read => Some(read.is_ok_and(|n| n > 0)),
+                    _ = exited.wait_for(|exited| *exited) => {
+                        gone = true;
+                        continue;
+                    }
+                    // This is also done when nothing more is written to it, and can only be asked once.
+                    heard = &mut heard_deaf, if !asked_deaf => {
+                        asked_deaf = true;
+                        if heard.is_err() {
+                            continue;
+                        }
+                        None
+                    }
+                };
+                let Some(more) = read else {
+                    deaf.store(true, Ordering::SeqCst);
+                    out(Out::Deaf).await;
+                    continue;
+                };
+                more
+            };
+            if !line.is_empty() {
+                heard = true;
+                let said = serde_json::from_str(&String::from_utf8_lossy(&line));
+                line.clear();
+                // Anything that is not JSON is a stray print from a hook or a plugin.
+                if let Ok(value) = said {
+                    out(Out::Line(value)).await;
+                }
+            }
+            if !more {
+                break;
             }
         }
         let code = exit.await.ok().flatten();
         // Something it left running can hold the error pipe open.
-        let said = tokio::time::timeout(std::time::Duration::from_secs(1), errors).await;
-        let said = said.ok().and_then(Result::ok).unwrap_or_default();
+        let said = tokio::time::timeout(left.min(Duration::from_secs(1)), errors).await;
+        let mut said = said.ok().and_then(Result::ok).unwrap_or_default();
+        if deaf.load(Ordering::SeqCst) && said.trim().is_empty() {
+            said = "it closed its input, so your messages could not reach it.".into();
+        }
         let certain = launch.as_ref().is_none_or(|launch| launch.never_started(code, &said, heard));
         let reason = match launch {
             Some(launch) => launch.reason(code, said),
             None => said,
         };
         out(Out::Gone(code, reason, certain)).await;
+        // A tool it left running would be ended by its next print if nobody held the other end. The error pipe is read on too.
+        tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await.ok();
     });
     let proc = Proc {
         pid,
@@ -289,9 +375,36 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
     Ok(proc)
 }
 
+/// Done when nobody can read the engine's input any more. Windows only tells when something is written to it.
+#[cfg(unix)]
+fn closed(stdin: &tokio::process::ChildStdin) -> impl Future<Output = ()> + Send + use<> {
+    use std::os::fd::AsFd;
+    // A handle of its own, which goes away with the writer, so letting go of the engine still closes its input.
+    let input = stdin.as_fd().try_clone_to_owned();
+    async move {
+        use tokio::io::{Interest, unix::AsyncFd};
+        // SAFETY: the handle is owned, so it is open and stays the same one for as long as the `AsyncFd` has it.
+        let input = input.ok().and_then(|fd| unsafe { AsyncFd::register_with_interest(fd, Interest::WRITABLE) }.ok());
+        if let Some(input) = input {
+            while let Ok(mut ready) = input.writable().await {
+                if ready.ready().is_write_closed() {
+                    return;
+                }
+                // There is room to write, which says nothing. The next news may be that it closed.
+                ready.clear_ready();
+            }
+        }
+        std::future::pending().await
+    }
+}
+#[cfg(not(unix))]
+fn closed(_: &tokio::process::ChildStdin) -> impl Future<Output = ()> + Send + use<> {
+    std::future::pending()
+}
+
 /// Writes what is sent to the engine until its input breaks. Letting go of the queue then tells everyone who waits for a
-/// receipt.
-async fn write_all(mut stdin: impl AsyncWrite + Unpin, mut queue: mpsc::UnboundedReceiver<Outgoing>) {
+/// receipt. True when the input broke, and not when there is no more to write.
+async fn write_all(mut stdin: impl AsyncWrite + Unpin, mut queue: mpsc::UnboundedReceiver<Outgoing>) -> bool {
     while let Some(Outgoing { message, answer }) = queue.recv().await {
         let line = format!("{message}\n");
         let whole = match answer {
@@ -306,9 +419,10 @@ async fn write_all(mut stdin: impl AsyncWrite + Unpin, mut queue: mpsc::Unbounde
             },
         };
         if !whole {
-            break;
+            return true;
         }
     }
+    false
 }
 
 /// Writes an answer unless it is taken back first: `Written`, `TakenBack` before any of it was written, or `Begun` when it
