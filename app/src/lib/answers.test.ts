@@ -146,3 +146,42 @@ test("words that could not be saved come back once after a reload", async () => 
   expect(after.d.drafts.a).toBe("my words");
   expect(after.d.answersTo("a", "r")).toBeUndefined();
 });
+
+test("a window opened partway can send after another window finishes the questions", async () => {
+  const a = await open();
+  await a.say("one", "my words");
+  const b = await open();
+  // The other window goes on, and the server confirms everything.
+  await a.d.keepAnswer("a", { request: "r", given: { one: "my words", two: "Yes" }, own: ["one"] });
+  expect(b.d.draftChanged("a")).toBe(false);
+  await a.d.settleAnswers("a", ask("answered", { one: "my words", two: "Yes" }));
+  expect(b.d.draftChanged("a")).toBe(false);
+  expect(b.d.answersTo("a", "r")).toBeUndefined();
+  await b.d.keep("a", "next");
+  expect(await b.d.claimDraft("a", { text: "next", images: [] }, () => true, () => true)).toBe(true);
+  expect(b.box.text).toBe("");
+});
+
+test("a draft changed in another window still stops this one, also beside answers", async () => {
+  const a = await open();
+  await a.say("one", "my words");
+  const b = await open();
+  await a.d.keep("a", "a draft in the first window");
+  expect(b.d.draftChanged("a")).toBe(true);
+  expect(await b.d.keep("a", "another")).toBe(false);
+  expect(b.d.answersTo("a", "r")).toBeDefined();
+});
+
+test("answering the same request in two windows never drops the words of either", async () => {
+  const a = await open();
+  const b = await open();
+  await a.say("one", "words from a");
+  // This window still shows the first question.
+  expect(await b.d.keepAnswer("a", { request: "r", given: { one: "Yes" }, own: [] })).toBe(false);
+  expect(await b.say("one", "words from b")).toBe(false);
+  expect(b.d.drafts.a).toBe("words from b");
+  const after = await open();
+  expect(after.d.answersTo("a", "r")!.given).toEqual({ one: "words from a" });
+  await after.d.settleAnswers("a", ask("answered", { one: "Yes" }));
+  expect(after.d.drafts.a).toBe("words from a\nwords from b");
+});

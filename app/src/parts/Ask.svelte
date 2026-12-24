@@ -33,6 +33,8 @@
   }
   const questions = $derived<Question[]>(ask.what === "question" ? (ask.input.questions ?? []) : []);
   let given = $state<Record<string, string>>(untrack(resume));
+  /** The questions among them answered in the user's own words. The saved answers can by now be another window's. */
+  let inWords = untrack(() => answersTo(thread, ask.request)?.own ?? []);
   /** A click meant for the card before this one must not answer it. */
   let born = performance.now();
   let picked = $state<string[]>([]);
@@ -115,10 +117,11 @@
     const next = { ...$state.snapshot(given), [to]: text };
     const whole = questions.every((x) => x.question in next);
     const { request } = ask;
-    const said = { request, given: next, own: [...(answersTo(thread, request)?.own ?? []).filter((x) => x !== to), ...(own ? [to] : [])] };
+    const said = { request, given: next, own: [...inWords.filter((x) => x !== to && x in next), ...(own ? [to] : [])] };
     if (own && !claimAnswer(thread, said)) return false;
     if (!own && !whole) void keepAnswer(thread, said);
     given = next;
+    inWords = said.own;
     picked = [];
     mark = -1;
     typed = "";

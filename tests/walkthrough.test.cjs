@@ -186,6 +186,27 @@ const cases = {
     await sleep(300);
     assert.equal(await t.box.inputValue(), "");
   },
+  "a second window can send after the first one answers several questions": async t => {
+    await asks(t, "fråga");
+    const option = page => page.locator(".ask .options button").first().click();
+    await option(t.page);
+    await sleep(500);
+    const other = await t.page.context().newPage();
+    await other.goto(t.url);
+    other.setDefaultTimeout(8000);
+    await other.locator("nav button.thread").first().click();
+    await other.locator(".ask").waitFor();
+    for (let n = 0; n < 2; n++) {
+      await option(t.page);
+      await sleep(500);
+    }
+    await until("the turn ends", () => t.thread().state === "idle");
+    await sleep(300);
+    assert.equal(await other.locator(".recovery").count(), 0, "no draft changed");
+    await other.locator("main .composer textarea").fill("hej");
+    await other.locator("main .composer textarea").press("Enter");
+    await other.locator("main .row.mine", { hasText: "hej" }).waitFor();
+  },
   // A permission already ignores a held key.
   "a held Enter answers one question, not those after it": async t => {
     await asks(t, "fråga");
@@ -288,11 +309,12 @@ async function run(browser, name) {
     const page = await context.newPage();
     page.setDefaultTimeout(8000);
     await page.addInitScript(folder => { localStorage.folder = folder; }, cwd);
-    await page.goto(`${windowOrigin}/#port=${port}&token=${token}`);
+    const url = `${windowOrigin}/#port=${port}&token=${token}`;
+    await page.goto(url);
     const box = page.locator("main .composer textarea");
     await page.getByRole("button", { name: "Choose folder" }).waitFor();
     await sleep(300);
-    await cases[name]({ page, box, thread: () => rows("threads")[0], decisions: () => rows("items").filter(i => i.kind === "ask") });
+    await cases[name]({ page, box, url, thread: () => rows("threads")[0], decisions: () => rows("items").filter(i => i.kind === "ask") });
   } catch (e) { failed = `${name}: ${e.message.split("\n")[0]}`; }
   finally {
     db?.close();
