@@ -160,13 +160,33 @@ async function check(browser, size, way, kind) {
         assert(Math.abs(moved) <= LIMIT, `returning moved reply ${here.key} ${moved} px`);
       }
       if (kind === "below") {
+        // Look in and leave again while the picture is missing. The thread is shorter then, so the reply sits too low.
+        const key = keys[0];
+        const hold = () => { asked.clear(); gates[key] = new Promise(ok => { release[key] = ok; }); };
+        await other.click();
+        await row(1000 + ROWS).waitFor();
+        await settled();
+        hold();
+        await listed.click();
+        await row(ROWS).waitFor();
+        await settled();
+        assert(asked.has(key), "picture is pending on the short visit");
+        assert(await topOf(here.key) - here.top > LIMIT, "the missing picture moves the reply");
+        await other.click();
+        await row(1000 + ROWS).waitFor();
+        await settled();
+        await listed.click();
+        await row(ROWS).waitFor();
+        release[key]();
+        await decoded(key);
+        await settled();
+        const shifted = +(await topOf(here.key) - here.top).toFixed(2);
+        assert(Math.abs(shifted) <= LIMIT, `leaving while a picture was missing moved reply ${here.key} ${shifted} px`);
         // This time move away from the restored position before the image returns.
         await other.click();
         await row(1000 + ROWS).waitFor();
         await settled();
-        const key = keys[0];
-        asked.clear();
-        gates[key] = new Promise(ok => { release[key] = ok; });
+        hold();
         await listed.click();
         await row(ROWS).waitFor();
         await settled();
