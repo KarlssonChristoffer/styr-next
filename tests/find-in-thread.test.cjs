@@ -404,6 +404,85 @@ const cases = {
   }],
 };
 
+Object.assign(cases, {
+  // Faults found in review. Each one fails until it is fixed.
+  "red: a new reply is not marked as read while an old part of the thread is shown": ["big", async t => {
+    const unread = async () => (await t.api("state")).threads.find(x => x.id === t.id).unread;
+    const open = async (id, row) => { await t.page.locator("nav .thread").filter({ hasText: "Thread " + id }).click(); await t.view.getByText(row).first().waitFor(); };
+    await t.find("quagga");
+    await t.lands("quagga");
+    await t.dialog.getByRole("button", { name: "Close" }).click();
+    await t.api(`threads/${t.id}/send`, { text: "hejsan", images: [], uuid: crypto.randomUUID() });
+    await until("the reply is unread", unread);
+    await open("letters", "ÅNGSTRÖM på ön");
+    await t.page.locator("nav .thread").filter({ hasText: "Thread big" }).click();
+    await t.view.locator(".row").first().waitFor();
+    await sleep(700);
+    const shown = await t.view.getByText("Du skrev: hejsan").count();
+    assert(shown || await unread(), "the reply is neither on the screen nor unread");
+    // Whichever it opens at, more messages below must not move what is read.
+    const later = t.page.getByRole("button", { name: "Show later messages" });
+    if (!await later.count()) return;
+    const top = await t.top();
+    await later.evaluate(b => b.click());
+    await sleep(300);
+    assert.equal(await t.top(), top);
+  }],
+  ...Object.fromEntries([true, false].map(find => [`${find ? "red: Escape from the find box" : "control: staying on the button"} does not count as choosing Interrupt and send after a decision`, ["write", async t => {
+    const send = text => t.api(`threads/${t.id}/send`, { text, images: [], uuid: crypto.randomUUID() });
+    await send("shared tool: +echo hi;@decide;?echo hi");
+    await until("it works", async () => (await t.api("threads/" + t.id)).items.some(i => i.kind === "tool"));
+    await send("Alpha");
+    const button = t.page.getByRole("button", { name: "Interrupt and send" });
+    await button.waitFor();
+    await button.focus();
+    if (find) await t.find("alpha");
+    fs.writeFileSync(path.join(t.cwd, "decide"), "");
+    await t.page.locator("main .ask").waitFor();
+    await sleep(500);
+    if (find) await t.page.keyboard.press("Escape");
+    await sleep(500);
+    await t.page.keyboard.press("Enter");
+    await sleep(300);
+    assert.deepEqual(t.acts, []);
+  }]])),
+  ...Object.fromEntries([
+    ["red: Enter held on Close does not go on to stop the agent", async t => {
+      await t.dialog.getByRole("button", { name: "Close" }).focus();
+      for (let i = 0; i < 4; i++) await t.page.keyboard.down("Enter");
+      await t.page.keyboard.up("Enter");
+    }],
+    ["red: a quick second Escape does not stop the agent", async t => {
+      for (let i = 0; i < 2; i++) await t.page.keyboard.press("Escape");
+    }],
+  ].map(([name, act]) => [name, ["write", async t => {
+    await t.api(`threads/${t.id}/send`, { text: "långsamt", images: [], uuid: crypto.randomUUID() });
+    const stop = t.page.getByRole("button", { name: "Stop agent" });
+    await stop.waitFor();
+    await stop.focus();
+    await t.find("hej");
+    await act(t);
+    await sleep(300);
+    assert.equal(await t.dialog.count(), 0);
+    assert.deepEqual(t.acts, []);
+  }]])),
+  "red: after Jump to bottom and Escape, new text does not pull the reader away": ["steps", async t => {
+    await t.view.evaluate(v => { v.scrollTop -= 1500; });
+    await t.settle();
+    const top = await t.top();
+    await t.find("first giraffe");
+    await t.lands("first giraffe");
+    await t.page.getByRole("button", { name: "Jump to bottom" }).click();
+    await until("the end", () => t.view.evaluate(v => v.scrollHeight - v.scrollTop - v.clientHeight), n => n < 2);
+    await t.field.press("Escape");
+    await sleep(300);
+    assert.equal(await t.top(), top, "Escape returns to the place");
+    await t.api(`threads/${t.id}/send`, { text: "hejsan", images: [], uuid: crypto.randomUUID() });
+    await sleep(700);
+    assert.equal(await t.top(), top, "and it stays there");
+  }],
+});
+
 for (const [name, size] of Object.entries({ "narrow": { width: 380, height: 700 }, "200 % zoom of the smallest": { width: 380, height: 240, scale: 2 }, "200 % zoom": { width: 640, height: 400, scale: 2 } })) {
   cases[`everything fits: ${name}`] = ["ask", async t => {
     await t.page.locator("main .ask").waitFor();
@@ -481,15 +560,16 @@ async function run(browser, engine, server, name) {
   const [kind, test, size] = cases[name];
   let t, failed;
   try {
-    let id = kind;
+    let id = kind, cwd = server.home;
     if (!seeds[kind]) {
-      const cwd = fs.mkdtempSync(path.join(server.home, "project-"));
+      cwd = fs.mkdtempSync(path.join(server.home, "project-"));
       await server.api("trust", { cwd });
       ({ id } = await server.api("threads", { cwd, text: kind === "ask" ? "lov" : "hej", images: [], uuid: crypto.randomUUID() }));
       const state = kind === "ask" ? "needs_you" : "idle";
       await until(state, async () => (await server.api("threads/" + id)).items.some(i => kind === "ask" ? i.kind === "ask" : i.kind === "turn"));
     }
     t = await open(browser, server, id, size);
+    t.cwd = cwd;
     t.shot = what => process.env.SHOTS && t.page.screenshot({ path: `${process.env.SHOTS}${engine}-${what}.png` });
     await test(t);
     assert.deepEqual(t.errors, []);
@@ -551,7 +631,8 @@ async function check(engine, names) {
 
 (async () => {
   assert.ok(fs.existsSync(path.join(dist, "index.html")), "Build the app first.");
-  const names = process.argv[2] ? [process.argv[2]] : Object.keys(cases);
+  // "red:" runs every case that begins with it.
+  const names = process.argv[2]?.endsWith(":") ? Object.keys(cases).filter(name => name.startsWith(process.argv[2])) : process.argv[2] ? [process.argv[2]] : Object.keys(cases);
   assert(names.every(name => cases[name]), "No such case. Choose from:\n" + Object.keys(cases).join("\n"));
   const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
   const windowServer = require("node:http").createServer((req, res) => {

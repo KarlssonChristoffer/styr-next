@@ -102,3 +102,12 @@ test("the line around a match is short enough to be read out", () => {
   expect(long).toContain("match");
   expect(long.length).toBeLessThan(130);
 });
+
+// Found in review. Each one fails until it is fixed.
+test.each([
+  ["a letter by its name", "Bl&aring; &ouml;l &mdash; klart", "Blå öl — klart"],
+  ["a line break in a cell", "|a|\n|-|\n|ett<br>rad|", "a\nett\nrad"],
+  ["a script in a line", "a <script>secret</script> b", "a  b"],
+])("red: %s is searched as it is shown", (_, text, shown) => {
+  expect(prose(text)).toBe(shown);
+});
