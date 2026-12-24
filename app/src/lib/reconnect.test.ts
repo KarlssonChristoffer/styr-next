@@ -240,6 +240,55 @@ test("a thread created across a reconnect still gets its history", async () => {
   expect(styr.talks.c.items).toEqual([note(1), permission(2)]);
 });
 
+test("a reread planned on the old line is not made on the new one", async () => {
+  const styr = await opened(1, [note(1)]);
+  const sends = () => asks("/api/threads/a/send");
+  styr.send("a", "hello", []);
+  await sends()[0].fail();
+  Line.all[0].say(item(9, note(9)));
+  // The receipt comes during a read, so another one is planned after it.
+  void styr.deliver("a", styr.outbox.a[0].uuid);
+  await sends()[1].reply({});
+  hangUp();
+  (await dial()).say({ t: "hello" });
+  await states()[1].reply(state("second"));
+  expect(history()).toHaveLength(3);
+  await history()[2].reply({ rev: 1, items: [note(1)] });
+  expect(history()).toHaveLength(3);
+});
+
+test("a new thread whose history was dropped by the state answer is read again", async () => {
+  const styr = await start();
+  let release!: () => void;
+  const gate = new Promise<void>((done) => (release = done));
+  hangUp();
+  (await dial()).say({ t: "hello" });
+  const created = styr.create("/tmp/example", "first", [], null, null);
+  await settle();
+  vi.stubGlobal("navigator", { locks: { request: async (_: string, commit: () => boolean) => (await gate, commit()) } });
+  await asks("/api/threads")[0].reply({ id: "c" });
+  await history("c")[0].reply({ rev: 1, items: [note(1)] });
+  // The thread is not the open one yet, so the state leaves its history out.
+  await states()[1].reply(state("second", ["a", "c"]));
+  release();
+  expect(await created).toBe(true);
+  expect(history("c")).toHaveLength(2);
+});
+
+test("creating a thread does not add reads after a second gap", async () => {
+  const styr = await start();
+  const created = styr.create("/tmp/example", "first", [], null, null);
+  await settle();
+  await asks("/api/threads")[0].reply({ id: "c" });
+  Line.all[0].say(item(5, note(5), "c"));
+  await history("c")[0].reply({ rev: 1, items: [] });
+  Line.all[0].say(item(9, note(9), "c"));
+  await history("c")[1].reply({ rev: 5, items: [] });
+  expect(await created).toBe(true);
+  expect(styr.toast?.text).toContain("out of sync");
+  expect(history("c")).toHaveLength(2);
+});
+
 test("a saved withdrawal is settled by the new history, not by a stale one", async () => {
   const styr = await start();
   const d = await import("./drafts.svelte");

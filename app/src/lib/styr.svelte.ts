@@ -66,6 +66,8 @@ class Styr {
   #creating = false;
   #withdrawing = new Set<string>();
   #ready = false;
+  /** Goes up when the line breaks and at each hello. An answer asked for under an older number is not taken in. */
+  #generation = 0;
   /** The thread from last time has been opened again. */
   #opened = false;
   #queue: News[] = [];
@@ -107,6 +109,7 @@ class Styr {
       this.link = "lost";
       this.#ready = false;
       this.#queue = [];
+      this.#renew();
       setTimeout(async () => {
         // The server may have been started again, with another port.
         const next = await native.server().catch(() => this.#server);
@@ -120,14 +123,29 @@ class Styr {
     };
   }
 
+  /** Leaves every unanswered read and undrawn text behind. The server may have started over with lower revisions. */
+  #renew(): number {
+    this.#loading.clear();
+    this.#refresh.clear();
+    this.#more = [];
+    if (this.#frame) cancelAnimationFrame(this.#frame);
+    this.#frame = 0;
+    return ++this.#generation;
+  }
+
   async load() {
+    // What was asked for before hello may miss news from before this line was listening.
+    const generation = this.#renew();
     const s = await this.call("GET", "/api/state");
+    if (generation !== this.#generation) return;
     this.threads = Object.fromEntries(s.threads.map((t: Thread) => [t.id, t]));
     this.folders = s.folders;
     if (s.engine) this.engine = s.engine;
     this.limit = s.limit;
     this.hasClaude = s.claude;
-    this.talks = this.current && this.talks[this.current] ? { [this.current]: this.talks[this.current] } : {};
+    // Kept on the screen until it is read again. No message follows on -1, so none is taken for old or added to it.
+    const kept = this.current && this.talks[this.current];
+    this.talks = this.current && kept ? { [this.current]: { rev: -1, items: kept.items } } : {};
     this.#ready = true;
     this.link = "on";
     for (const news of this.#queue.splice(0)) this.hear(news);
@@ -250,9 +268,12 @@ class Styr {
     if (this.#loading.has(id)) return;
     const waiting: InThread[] = [];
     this.#loading.set(id, waiting);
+    // After a reconnect the entry is gone, or belongs to a newer read.
+    const stale = () => this.#loading.get(id) !== waiting;
     let dropped = false;
     try {
       const talk: Talk = await this.call("GET", `/api/threads/${id}`);
+      if (stale()) return;
       // The server answers under the thread's lock. `take` below can stop between a move's drop and its item.
       const snapshot = hasWithdrawals(id) ? withdrawalSnapshot(talk) : null;
       for (const news of waiting) {
@@ -270,12 +291,14 @@ class Styr {
     } catch (e) {
       // A discarded replay cannot request another read through its buffered drops.
       dropped = false;
-      if (this.link === "on") this.say((e as Error).message);
+      if (this.link === "on" && !stale()) this.say((e as Error).message);
     } finally {
-      this.#loading.delete(id);
-      if (this.#refresh.delete(id)) await this.#read(id, false);
-      // Only a new drop of a saved message, after the snapshot, asks for another one.
-      else if (dropped) await this.#read(id, retryGap);
+      if (!stale()) {
+        this.#loading.delete(id);
+        if (this.#refresh.delete(id)) await this.#read(id, false);
+        // Only a new drop of a saved message, after the snapshot, asks for another one.
+        else if (dropped) await this.#read(id, retryGap);
+      }
     }
   }
 
@@ -347,13 +370,17 @@ class Styr {
         return false;
       }
       const { id } = await this.call("POST", "/api/threads", { cwd, text, images, model, mode, copy, uuid: crypto.randomUUID() });
+      const generation = this.#generation;
       await this.#read(id);
+      const had = !!this.talks[id];
       this.held = id;
       // What was written while the thread was being made belongs in it.
       endCreation();
       if (!await transferNewDraft(id)) this.say("Could not move the draft. Check other windows and available space.");
       this.fresh = null;
       this.current = id;
+      // A reconnect may have left that read behind or dropped its history. A read that failed is not repeated.
+      if (!this.talks[id] && (had || generation !== this.#generation)) void this.#read(id);
       localStorage.open = id;
       this.folders = [cwd, ...this.folders.filter((f) => f !== cwd)];
       return true;
