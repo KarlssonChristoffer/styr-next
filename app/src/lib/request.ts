@@ -104,3 +104,10 @@ export function told(list: Question[], given: Record<string, string>): Record<st
   }
   return out;
 }
+
+/** Whether the answers a request closed with have this one, as `told` wrote it. */
+export function arrived(input: Json, shown: Record<string, string>, given: Record<string, string>, key: string): boolean {
+  const asked = questions(input);
+  const words = asked.find((q) => q.key === key)?.question ?? key;
+  return shown[words] === (told(asked, given)[words] ?? given[key]);
+}

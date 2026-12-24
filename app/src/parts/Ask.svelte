@@ -7,9 +7,10 @@
 
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { answersTo, claimAnswer, drafts, keepAnswer, returnAnswer } from "../lib/drafts.svelte";
+  import { progress } from "../lib/answers";
+  import { answersTo, changesTo, drafts, returnAnswer } from "../lib/drafts.svelte";
   import { leavesOut } from "../lib/markdown";
-  import { parts, questions as readQuestions, told } from "../lib/request";
+  import { parts } from "../lib/request";
   import { pieces, type Piece } from "../lib/shown";
   import { styr } from "../lib/styr.svelte";
   import type { AskItem } from "../lib/types";
@@ -27,15 +28,16 @@
     focusComposer: () => void;
   } = $props();
 
-  const questions = $derived(ask.what === "question" ? readQuestions(ask.input) : []);
-  let given = $state<Record<string, string>>(untrack(resume));
-  /** The questions among them answered in the user's own words. The saved answers can by now be another window's. */
-  let inWords = untrack(() => answersTo(thread, ask.request)?.own ?? []);
+  /** The saved answers, which are the same in every window and the ones that will be sent. */
+  const now = $derived(progress(ask, answersTo(thread, ask.request)));
+  const questions = $derived(now.questions);
+  const at = $derived(now.at);
+  const q = $derived(questions[at]);
   /** A click meant for the card before this one must not answer it. */
   let born = performance.now();
   /** Options by their place, since two can have the same words. */
   let picked = $state<number[]>([]);
-  const sending = $derived(!!flying[ask.request]);
+  const sending = $derived(!!flying[ask.request] || now.sent !== undefined);
   /** The option a digit or an arrow points at. Enter takes it. */
   let mark = $state(-1);
   let panel: HTMLElement;
@@ -43,6 +45,21 @@
   let contentHeight = $state(0);
   let scrolled = $state(0);
   let typed = "";
+  /** The answers the user has had a chance to see. */
+  let seen = untrack(() => changesTo(thread));
+  $effect(() => {
+    if (changesTo(thread) === seen) return;
+    seen = changesTo(thread);
+    untrack(() => {
+      fresh();
+      if (Object.keys(now.given).length) styr.say("Answers changed in another window. Check them before you continue.");
+    });
+  });
+  // Also when another window sent them, or this one before a reload.
+  $effect(() => {
+    void answersTo(thread, ask.request)?.attempt;
+    if (now.sent !== undefined) untrack(() => void styr.confirm(thread, ask.request, now.sent));
+  });
   // A choice begun before the list covered the card is not one Enter may take afterwards.
   $effect(() => {
     if (styr.listing) [mark, typed] = [-1, ""];
@@ -61,8 +78,6 @@
       if (view) panel.scrollIntoView({ block: q || panel.offsetHeight <= view.clientHeight ? "start" : "end" });
     });
   });
-  const at = $derived(questions.findIndex((q) => !(q.key in given)));
-  const q = $derived(questions[Math.max(0, at)]);
   const shown = $derived(ask.what === "question" ? [] : parts(ask));
   const command = $derived(shown.some((p) => p.kind === "command"));
   const file = $derived(shown.find((p) => p.kind === "file")?.text);
@@ -84,17 +99,6 @@
     ask.what === "plan" ? "Proposed plan" : command ? "Allow this command?" : file !== undefined ? `Allow edits to ${base(file)}?` : ask.tool === "WebFetch" ? "Allow the agent to read this page?" : `Allow the agent to use ${ask.tool}?`,
   );
 
-  /** The answers from before the user left the thread or the window was reloaded. */
-  function resume() {
-    const kept = { ...answersTo(thread, ask.request)?.given };
-    const last = questions.at(-1)?.key;
-    if (last !== undefined && questions.every((x) => x.key in kept)) {
-      // They were sent, but nothing says that they arrived. Never send them again unasked.
-      delete kept[last];
-      if (!flying[ask.request] && !ask.answer) void returnAnswer(thread, ask.request, last);
-    }
-    return kept;
-  }
   async function answer(choice: string, message?: string, answers?: Record<string, string>): Promise<boolean> {
     if (sending || performance.now() - born < 400) return false;
     // Once it is answered the card is on its way out, and `ask` with it.
@@ -108,34 +112,26 @@
   /** Saved before the next question shows. False when the user's own words could not be, and then nothing has changed. */
   function reply(text: string, own = false): false | Promise<boolean> {
     if (sending || performance.now() - born < 400) return Promise.resolve(false);
-    const to = q.key;
-    const next = { ...$state.snapshot(given), [to]: text };
-    const whole = questions.every((x) => x.key in next);
-    const { request } = ask;
-    const said = { request, given: next, own: [...inWords.filter((x) => x !== to && x in next), ...(own ? [to] : [])] };
-    if (own && !claimAnswer(thread, said)) return false;
-    if (!own && !whole) void keepAnswer(thread, said);
-    given = next;
-    inWords = said.own;
-    picked = [];
-    mark = -1;
-    typed = "";
-    if (!whole) {
-      // The next question takes this one's place, so the same goes for it.
-      born = performance.now();
+    const taken = styr.reply(thread, ask, text, own, seen);
+    if (!taken) return false;
+    fresh();
+    if (sending) void taken.then(focusComposer);
+    else {
       // An option with the same words would keep focus from the last question without being chosen in this one.
       // Enter in the message box would send a draft, so with one there nothing gets the focus.
       const from = document.activeElement;
       if (from instanceof HTMLElement && panel.contains(from)) typing ? from.blur() : focusComposer();
-      return Promise.resolve(true);
     }
-    return send(thread, request, next, to, own, questions);
+    return taken;
   }
-  async function send(id: string, request: string, answers: Record<string, string>, to: string, own: boolean, asked: typeof questions): Promise<boolean> {
-    if (await answer("allow", undefined, told(asked, answers))) return true;
-    delete given[to];
-    // Its words go back to the message box here, together with the record of the answers. The box must not add them again.
-    return own && returnAnswer(id, request, to);
+  /** Another question takes this one's place, so a click meant for this one must not answer it. */
+  function fresh() {
+    born = performance.now();
+    [picked, mark, typed] = [[], -1, ""];
+  }
+  function change(key: string) {
+    fresh();
+    void returnAnswer(thread, ask.request, key).then(focusComposer);
   }
   /** What the user wrote in the message box, taken as the answer. */
   export function words(text: string): false | Promise<boolean> {
@@ -289,8 +285,15 @@
   {#if ask.what === "question" && q}
     <header>
       <h2>{@render exact(q.question)}</h2>
-      {#if questions.length > 1}<span>{Math.max(0, at) + 1} of {questions.length}</span>{/if}
+      {#if questions.length > 1}<span>{at + 1} of {questions.length}</span>{/if}
     </header>
+    {#if Object.keys(now.given).length}
+      <ul class="given" aria-label="Your answers">
+        {#each questions.filter((x) => x.key in now.given) as x (x.key)}
+          <li><span>{@render exact(x.question)} <b>{@render exact(now.given[x.key])}</b></span><button onclick={() => change(x.key)} disabled={sending} aria-label={"Change the answer to: " + x.question}>Change</button></li>
+        {/each}
+      </ul>
+    {/if}
     <div class="options">
       {#each q.options as o, i (i)}
         <button onclick={() => click(i)} disabled={sending}
@@ -352,6 +355,11 @@
   /* Deny keeps its border's width when focus fills it. Losing 2 px could move it to another row before release. */
   footer .deny { border: 1px solid transparent; }
   footer .quiet { border-color: var(--line-strong); color: var(--text); }
+  .given { max-height: 20vh; overflow-y: auto; margin: 0; padding: 0 16px 8px; list-style: none; font-size: 13px; line-height: 18px; color: var(--muted); }
+  .given li { display: flex; align-items: baseline; gap: 12px; }
+  .given span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .given b { display: inline; color: var(--text-2); white-space: pre-wrap; }
+  .given button { flex: none; color: var(--accent); }
   .options { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 0 8px 12px; }
   .options button { display: flex; gap: 12px; padding: 8px; overflow-wrap: anywhere; border-radius: var(--r-m); }
   .options button:hover:not(:disabled), .options button[aria-pressed="true"] { background: var(--hover); }

@@ -2,8 +2,10 @@ import { forgetSaved, isSaved, remember, restart, restore } from "./outbox";
 import * as native from "./native";
 import { live } from "./live.svelte";
 import { take, type Talk } from "./talk";
-import type { Conversation, Engine, Item, Json, News, Thread, UserItem } from "./types";
-import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft, settleAnswers } from "./drafts.svelte";
+import { progress } from "./answers";
+import { arrived, told } from "./request";
+import type { AskItem, Conversation, Engine, Item, Json, News, Thread, UserItem } from "./types";
+import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft, settleAnswers, answersTo, claimAnswer, draftChanged, drafts, keepAnswer, returnAnswer, type Begun } from "./drafts.svelte";
 import { Undo } from "./undo.svelte";
 import { brief } from "./limit";
 import { byNeed, shelf, TESTS, wants } from "./words";
@@ -95,6 +97,8 @@ class Styr {
   /** The user was just told that the first message may be in its old thread. The next send is a new message. */
   #warned = false;
   #withdrawing = new Set<string>();
+  /** The requests this window has answered. The tab also remembers the latest one through a reload. */
+  #answered = new Set<string>();
   #ready = false;
   /** Goes up when the line breaks and at each hello. An answer asked for under an older number is not taken in. */
   #generation = 0;
@@ -331,9 +335,10 @@ class Styr {
     if (news.t === "drop" && hasWithdrawals(news.thread)) void this.#read(news.thread);
     const talk = this.talks[news.thread];
     if (!talk) return;
+    const open = news.t === "item" && news.item.kind === "ask" ? openQuestions(talk.items) : [];
     if (take(talk, news) === "gap") void this.#read(news.thread);
     if (news.t === "item" && news.item.kind === "user") void this.#arrived(news.thread, [news.item]);
-    if (news.t === "item" && news.item.kind === "ask") void this.#settle(news.thread, [news.item]);
+    if (news.t === "item" && news.item.kind === "ask") void this.#settle(news.thread, [news.item], open);
   }
 
   #changed(t: Thread) {
@@ -384,11 +389,12 @@ class Styr {
         this.#refresh.add(id);
         return;
       }
+      const open = openQuestions(this.talks[id]?.items ?? []);
       this.talks[id] = live(talk);
       delete this.historyIssue[id];
       // Image checks can take a network round trip. Let new socket events apply meanwhile.
       if (snapshot) void this.#recover(id, snapshot);
-      void this.#settle(id, talk.items, true);
+      void this.#settle(id, talk.items, open, true);
       // Return the promise so finally releases the history buffer before image IO finishes.
       return this.#arrived(id, talk.items, true);
     } catch (e) {
@@ -433,8 +439,86 @@ class Styr {
     }
   }
 
-  async #settle(id: string, items: Item[], whole = false) {
-    if (!await settleAnswers(id, items, whole)) this.say("Check other windows and available space, then reopen Styr to restore your answer.");
+  /** `open` are the questions this window showed as open until now. */
+  async #settle(id: string, items: Item[], open: string[], whole = false) {
+    const elsewhere = items.some((i) => i.kind === "ask" && i.what === "question" && i.status === "answered" &&
+      (open.includes(i.request) || answersTo(id, i.request)?.own.some((q) => !arrived(i.input, i.answer?.answers ?? {}, answersTo(id, i.request)!.given, q))) && !this.#mine(i.request));
+    const before = drafts[id] ?? "";
+    const saved = await settleAnswers(id, items, whole);
+    const what = elsewhere ? "This question was answered in another window. " : "";
+    if (!saved) this.say(what + (what ? "Your own words are saved. " : "") + "Check other windows and available space, then reopen Styr to restore your answer.");
+    else if (what && (drafts[id] ?? "").length > before.length) this.say(what + "Your own words are back in the message box.");
+    else if (what && id === this.current) this.say(what.trim());
+  }
+
+  #mine(request: string) {
+    try {
+      return this.#answered.has(request) || sessionStorage.getItem("answered") === request;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Answers one question in a request, and sends all of them after the last one. `seen` is the `changesTo` the user
+   * could see. False when the user's own words could not be taken, and then nothing has changed. They may otherwise be
+   * left to this: if the server did not get them, they go back to the draft.
+   */
+  reply(id: string, ask: AskItem, text: string, own: boolean, seen: number): false | Promise<boolean> {
+    const { request } = ask;
+    const saved = answersTo(id, request);
+    const { questions, given, at, sent } = progress(ask, saved);
+    if (sent !== undefined) return false;
+    const question = questions[at].key;
+    const said: Begun = { request, given: { ...given, [question]: text }, own: [...(saved?.own ?? []).filter((q) => q !== question), ...(own ? [question] : [])] };
+    const whole = questions.every((q) => q.key in said.given);
+    if (!whole) return own ? claimAnswer(id, said, seen) && Promise.resolve(true) : keepAnswer(id, said, seen);
+    said.sent = question;
+    said.attempt = crypto.randomUUID();
+    let decide!: (go: boolean | Promise<boolean>) => void;
+    const taken = new Promise<boolean>((resolve) => (decide = resolve));
+    // Whoever sees these answers waits for this lock before they decide that the answers never arrived. So get in line
+    // before anyone can see them. A closed window lets go of it.
+    const sending = navigator.locks.request("answer:" + request, async () => {
+      if (!await taken) return;
+      draftChanged(id); // Takes in what other windows have saved.
+      if (answersTo(id, request)?.attempt !== said.attempt) return;
+      this.#answered.add(request);
+      try {
+        sessionStorage.setItem("answered", request);
+      } catch {
+        // Only for the words in a notice.
+      }
+      await this.answer(id, { request, choice: "allow", answers: told(questions, said.given) });
+    });
+    if (own && !claimAnswer(id, said, seen)) {
+      decide(false);
+      return false;
+    }
+    decide(own || keepAnswer(id, said, seen));
+    void this.confirm(id, request, question);
+    return sending.then(() => taken);
+  }
+
+  /** Finds out what became of answers that were sent, by this window or another one, and gives back what the server never got. */
+  async confirm(id: string, request: string, sent = answersTo(id, request)?.sent) {
+    // Only this set. The user may have sent another one by the time it is this one's turn.
+    const { attempt } = answersTo(id, request) ?? {};
+    const waits = () => sent !== undefined && answersTo(id, request)?.attempt === attempt && Object.hasOwn(answersTo(id, request)?.given ?? {}, sent);
+    try {
+      await navigator.locks.request("answer:" + request, async () => {
+        if (!waits()) return;
+        const { items }: Talk = await this.call("GET", `/api/threads/${id}`);
+        const ask = items.find((i): i is AskItem => i.kind === "ask" && i.request === request);
+        // Open with an answer means that it is on its way to the agent. The thread tells when it is there.
+        if (ask?.status === "open") {
+          if (!ask.answer && waits()) await returnAnswer(id, request, sent!);
+        } else await this.#settle(id, items, [], true);
+      });
+    } catch {
+      // With the line down, the card asks again when the thread has been read.
+      if (this.link === "on" && waits()) setTimeout(() => void this.confirm(id, request, sent), 2000);
+    }
   }
 
   async #recover(id: string, items: Item[]) {
@@ -768,5 +852,8 @@ class Styr {
     this.#toastTimer = window.setTimeout(() => (this.toast = null), 7000);
   }
 }
+
+const openQuestions = (items: Item[]) =>
+  items.filter((i): i is AskItem => i.kind === "ask" && i.what === "question" && i.status === "open").map((i) => i.request);
 
 export const styr = new Styr();
