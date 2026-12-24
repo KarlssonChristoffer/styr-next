@@ -2,6 +2,7 @@
 // Uses the built window with intercepted HTTP and WebSocket traffic: no server, agent or listener.
 // Run every engine, or name one: node tests/reading-jump.test.cjs chrome
 // Thread switch regression only: node tests/reading-jump.test.cjs firefox --switch
+// Returning to a thread with pictures at or below the reading row, or while it loads: add --return instead.
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const zlib = require("node:zlib");
@@ -11,7 +12,7 @@ const ROWS = 140; // The window first shows the last 120.
 const LIMIT = 3; // Pixels the message being read may move.
 const SIZES = { narrow: { width: 760, height: 840 }, wide: { width: 1600, height: 840 } }; // 760 is the window's minimum.
 // Late: the images are among the 20 hidden rows and wait for the test. Loaded: shown from the start and decoded first.
-const IMAGES = { late: [8, 10], loaded: [24, 26] };
+const IMAGES = { late: [8, 10], loaded: [24, 26], edge: [100], below: [139], loading: [] };
 const WORD = "harbour"; // Found once, six rows below the second image.
 
 function png(width, height) {
@@ -39,16 +40,17 @@ async function check(browser, size, way, kind) {
     const keys = IMAGES[kind], match = keys[1] + 6;
     const asked = new Set(), release = {};
     const gates = Object.fromEntries(keys.map(key => [key, new Promise(ok => { release[key] = ok; })]));
-    if (kind === "loaded") for (const key of keys) release[key]();
+    if (kind !== "late") for (const key of keys) release[key]();
     const thread = { id: "long", title: "Long thread", cwd: "/tmp/project", state: "idle", created: 1, updated: 1 };
     const threads = [thread];
-    if (way === "switch") threads.push({ ...thread, id: "other", title: "Other thread" });
+    if (way === "switch" || way === "return") threads.push({ ...thread, id: "other", title: "Other thread" });
     const items = Array.from({ length: ROWS }, (_, i) => {
       const id = i + 1;
       if (keys.includes(id)) return { id, ts: 1, kind: "user", uuid: "sent-" + id, text: "Picture " + id, images: [id], status: "read" };
       return { id, ts: 1, kind: "text", done: true, text: `Reply ${id}${id === match ? " " + WORD : ""}\n\n- one\n- two` };
     });
-    await page.routeWebSocket("**/ws", ws => ws.onMessage(() => ws.send(JSON.stringify({ t: "hello" }))));
+    let socket, history = Promise.resolve();
+    await page.routeWebSocket("**/ws", ws => { socket = ws; ws.onMessage(() => ws.send(JSON.stringify({ t: "hello" }))); });
     await page.route("**/*", async route => {
       const url = new URL(route.request().url());
       if (url.protocol === "blob:") return route.continue();
@@ -58,6 +60,7 @@ async function check(browser, size, way, kind) {
         const replies = items.slice(-60).map(item => ({ ...item, id: item.id + 1000 }));
         return route.fulfill({ json: { rev: 0, items: replies } });
       }
+      if (url.pathname === "/api/threads/long") await history;
       if (url.pathname === "/api/threads/long") return route.fulfill({ json: { rev: 0, items } });
       if (url.pathname.startsWith("/api/images/")) {
         const key = Number(url.pathname.split("/").pop());
@@ -120,6 +123,65 @@ async function check(browser, size, way, kind) {
       await page.evaluate(() => document.fonts.ready);
       if (kind === "loaded") for (const key of keys) await decoded(key);
       await settled();
+    }
+    if (way === "return") {
+      const other = page.locator("nav button.thread").filter({ hasText: "Other thread" });
+      const bottom = () => view.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
+      for (const key of keys) await decoded(key);
+      await settled();
+      // Edge: the top of the view cuts through a picture. Below: a picture follows the reader near the end.
+      await wheel(kind === "edge" ? await topOf(keys[0]) + 180 : -120);
+      const here = await reading();
+      assert(await bottom() > 48, "the reader has left the end");
+      if (kind === "edge") assert(await topOf(keys[0]) < 0 && +here.key === keys[0] + 1, "the picture crosses the top edge");
+      await other.click();
+      await row(1000 + ROWS).waitFor();
+      await settled();
+      if (kind === "loading") {
+        // A reconnect drops the history of threads that are not open. Hold the next read of it.
+        let arrive;
+        history = new Promise(ok => { arrive = ok; });
+        const reloaded = page.waitForResponse("**/api/state");
+        await socket.close();
+        await reloaded;
+        await listed.click();
+        await view.locator(".loading").waitFor();
+        await page.keyboard.press("Control+End");
+        arrive();
+      } else await listed.click();
+      await row(ROWS).waitFor();
+      for (const key of keys) await decoded(key);
+      await settled();
+      if (kind === "loading") {
+        assert(await bottom() < 2, `Ctrl+End while the thread loads must follow the end, stopped ${await bottom()} px above it`);
+      } else {
+        const moved = +(await topOf(here.key) - here.top).toFixed(2);
+        assert(Math.abs(moved) <= LIMIT, `returning moved reply ${here.key} ${moved} px`);
+      }
+      if (kind === "below") {
+        // This time move away from the restored position before the image returns.
+        await other.click();
+        await row(1000 + ROWS).waitFor();
+        await settled();
+        const key = keys[0];
+        asked.clear();
+        gates[key] = new Promise(ok => { release[key] = ok; });
+        await listed.click();
+        await row(ROWS).waitFor();
+        await settled();
+        assert(asked.has(key), "picture is pending on return");
+        await wheel(-400);
+        const chosen = await reading();
+        release[key]();
+        await decoded(key);
+        await settled();
+        assert(Math.abs(await topOf(chosen.key) - chosen.top) <= LIMIT, "a late picture undid manual scrolling");
+        await page.keyboard.press("Control+End");
+        await settled();
+        assert(await bottom() < 2, "Ctrl+End must resume following");
+      }
+      assert.deepEqual(errors, []);
+      return [];
     }
     if (way !== "search") {
       const button = view.getByRole("button", { name: "Show earlier messages" });
@@ -233,9 +295,9 @@ async function check(browser, size, way, kind) {
 
 (async () => {
   const args = process.argv.slice(2);
-  const switching = args.at(-1) === "--switch";
-  if (switching) args.pop();
-  assert(args.length <= 1, "expected [engine] [--switch]");
+  const switching = args.at(-1) === "--switch", returning = args.at(-1) === "--return";
+  if (switching || returning) args.pop();
+  assert(args.length <= 1, "expected [engine] [--switch | --return]");
   const only = args[0];
   const engines = Object.entries({ firefox, chrome: chromium, webkit }).filter(([name]) => !only || name === only);
   assert(engines.length, "unknown engine");
@@ -244,6 +306,18 @@ async function check(browser, size, way, kind) {
     const jumps = [];
     try {
       console.log(name, browser.version());
+      if (returning) {
+        const failed = [];
+        for (const kind of ["edge", "below", "loading"]) for (const size of Object.keys(SIZES)) {
+          await check(browser, size, "return", kind).then(() => console.log("  ok", kind, size), e => {
+            console.log("  failed", kind, size + ":", e.message.split("\n")[0]);
+            failed.push(kind + " " + size);
+          });
+        }
+        assert.deepEqual(failed, [], `${name}: returning to a thread lost the reader's place`);
+        require("./probe-result.cjs")("reading-jump-return", name);
+        continue;
+      }
       if (switching) {
         for (const size of Object.keys(SIZES)) await check(browser, size, "switch", "late");
         require("./probe-result.cjs")("reading-jump-switch", name);

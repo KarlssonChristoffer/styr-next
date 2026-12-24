@@ -111,8 +111,17 @@
     top = view.scrollTop;
     fraction = Math.abs(target - top) < 1 ? target - top : 0;
   }
+  // A missing picture may temporarily shorten the thread and clamp scrollTop.
+  // Keep the saved row until the reader moves, even at that temporary end.
+  let restoring: HTMLElement | undefined;
+  let followRequested = false;
+  function restore(anchor: HTMLElement) {
+    if (place) align(view.scrollTop + anchor.getBoundingClientRect().top - view.getBoundingClientRect().top - place.offset);
+  }
   function scrolled() {
     if (!view) return;
+    if (restoring && top === view.scrollTop) return;
+    restoring = undefined;
     if (top !== view.scrollTop) fraction = 0;
     // Only the user moving up leaves the end; the view changing size under them does not.
     if (view.scrollHeight - view.scrollTop - view.clientHeight < 48) end = true;
@@ -125,6 +134,9 @@
     view.scrollTo({ top: edge ? 0 : view.scrollTop + pages * (view.clientHeight - 80), behavior: "instant" });
   }
   export function toEnd(smooth = false) {
+    restoring = undefined;
+    followRequested = !inner;
+    styr.places.delete(thread.id);
     end = true;
     view?.scrollTo({ top: view.scrollHeight, behavior: smooth ? "smooth" : "instant" });
   }
@@ -143,7 +155,9 @@
     const watch = new ResizeObserver(([{ contentRect }]) => {
       const before = previous;
       previous = contentRect;
-      if (end || !before || before.width !== contentRect.width || !row.isConnected) return;
+      if (end || !row.isConnected) return;
+      if (restoring?.isConnected && top === view.scrollTop) return restore(restoring);
+      if (!before || before.width !== contentRect.width) return;
       const delta = contentRect.height - before.height;
       if (delta && row.getBoundingClientRect().top + before.height <= view.getBoundingClientRect().top) {
         align(view.scrollTop + delta + (top === view.scrollTop ? fraction : 0));
@@ -157,14 +171,17 @@
     if (!inner) return;
     untrack(() => {
       const id = thread.id;
-      if (styr.seek) return;
+      if (styr.seek || followRequested) return;
       const mine = styr.fresh === id && [...inner!.querySelectorAll<HTMLElement>(".row.mine")].at(-1);
       if (mine) view.scrollTop = mine.offsetTop - view.offsetTop - 24;
       else if (place) {
         const anchor = inner!.querySelector<HTMLElement>(`[data-key="${place.key}"]`);
-        align(anchor
-          ? view.scrollTop + anchor.getBoundingClientRect().top - view.getBoundingClientRect().top - place.offset
-          : place.top);
+        if (anchor) {
+          restoring = anchor;
+          end = false;
+          return restore(anchor);
+        }
+        align(place.top);
       } else return;
       top = view.scrollTop;
       end = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
@@ -185,6 +202,7 @@
   function seek(words: string) {
     const at = rows.findLastIndex((r) => "item" in r && "text" in r.item && r.item.text.toLowerCase().includes(words));
     if (at < 0) return;
+    restoring = undefined;
     most = Math.max(most, rows.length - at + 10);
     void tick().then(() => {
       const row = inner?.querySelector<HTMLElement>(`[data-key="${rows[at].key}"]`);
@@ -235,6 +253,7 @@
     });
   }
   async function older() {
+    restoring = undefined;
     const before = view.scrollHeight - view.scrollTop;
     most += 200;
     await tick();
