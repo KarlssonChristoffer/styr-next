@@ -38,7 +38,7 @@ test("the Windows installer uses English", () => {
 });
 
 test("the installer leaves Styr alone unless its server has stopped", () => {
-  const code = readFileSync("shell/installer.nsh", "utf8").replace(/^\s*;.*$/gm, "");
+  const code = readFileSync("shell/installer.nsh", "utf8").replace(/\r\n/g, "\n").replace(/^\s*;.*$/gm, "");
   const macro = name => code.match(new RegExp(`!macro ${name}\\n([\\s\\S]*?)!macroend`))?.[1] ?? "";
   // Installing and uninstalling go through the same check, and nothing else runs the program.
   for (const hook of ["NSIS_HOOK_PREINSTALL", "NSIS_HOOK_PREUNINSTALL"]) {
