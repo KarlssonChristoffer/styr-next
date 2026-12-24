@@ -59,3 +59,8 @@ test("a reason from a newer server is still a sentence", () => {
   expect(why("ssh")).toMatch(/SSH/);
   expect(why("something new")).toMatch(/could not/i);
 });
+
+// From an independent review. Fails on caf7a4c.
+test("letters that look like nothing are shown, also those that count as letters in code", () => {
+  for (const letter of ["\u3164", "\u00ad", "\u115f", "\u{e0061}"]) expect(visible(`a${letter}b`)).not.toBe(`a${letter}b`);
+});
