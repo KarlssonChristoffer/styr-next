@@ -1,95 +1,197 @@
-# Beroenden i Styr på Windows
+# Styr's dependencies on Windows
 <!-- för: Christoffer -->
 <!-- covers: Cargo.toml, Cargo.lock, server/Cargo.toml, shell/Cargo.toml, server/src/, server/tests/, shell/src/, shell/build.rs, app/package.json, app/package-lock.json, app/src/, app/vite.config.ts, app/tsconfig.json, build.sh -->
 
-## Utfall på Windows x64 den 24 december 2026
+<a name="beroenden-i-styr-på-windows"></a>
+<a name="uppdatering-av-win32job-till-210"></a>
 
-**Servern och testerna använder nu samma WebSocket-version, 0.29.0.** [Ändringen i #17](https://github.com/KarlssonChristoffer/styr-next/pull/17) ingår i [99773d97](https://github.com/KarlssonChristoffer/styr-next/tree/99773d9786193af589dcc66e908139d9b49f9ad9). Jämfört med 09c2ad22 minskade antalet Rust-paketversioner som bara behövs för tester från 8 till 5. Tre försvann ur både Windows-trädet och låsfilen – `tokio-tungstenite` 0.27.0, `tungstenite` 0.27.0 och `utf-8` 0.7.6.
+## Current totals after the win32job 2.1.0 update
 
-Med [samma räknemetod](#så-kontrolleras-siffrorna) är de 203 ordinarie paketversionerna och de 90 som tillkommer vid bygge oförändrade. Med tester sjönk summan från 301 till **298**. Hela Cargo.lock gick från 497 till 494 externa poster. npm ligger kvar på 71 paketversioner för Windows x64.
+**Styr now has 289 external Rust package versions on Windows x64, down from 298.** Of these, 194 are ordinary dependencies of the
+programs, 90 are added only for building and 5 only for testing. The npm side is unchanged at 71 package versions for Windows x64.
 
-Installationsprogrammet levererar Styrs fönster och server. Användaren installerar varken byggverktygen eller testpaketen separat. Räkningen säger inget om installationsfilens storlek.
+The table compares [20beb636](https://github.com/KarlssonChristoffer/styr-next/tree/20beb6362d9b736246678039cf061f2e7ae9bbf2) (before)
+with [1a13e8fa](https://github.com/KarlssonChristoffer/styr-next/tree/1a13e8fad8ef4d835b4fb3e692390d4407b978eb) (after), both from
+24 December 2026.
 
-## Uppdatering av win32job till 2.1.0
-
-`win32job` 2.0.3 var ensam om att dra in den äldre familjen `windows` 0.61. Version 2.1.0 använder 0.62, som Tauri redan har med sig. Bara Cargo.lock ändras. Jämfört med 20beb636 försvinner nio poster – `windows` 0.61.3, `windows-collections` 0.2.0, `windows-core` 0.61.2, `windows-future` 0.2.1, `windows-link` 0.1.3, `windows-numerics` 0.2.0, `windows-result` 0.3.4, `windows-strings` 0.4.2 och `windows-threading` 0.1.0.
-
-| Externa Rust-paket, Windows x64 | Före | Efter |
+| External Rust packages, Windows x64 | Before | After |
 |---|---:|---:|
-| Ordinarie | 203 | 194 |
-| Tillkommer vid bygge | 90 | 90 |
-| Tillkommer för tester | 5 | 5 |
-| **Sammanlagt** | **298** | **289** |
-| Externa poster i Cargo.lock | 494 | 485 |
+| Ordinary | 203 | 194 |
+| Added for building | 90 | 90 |
+| Added for testing | 5 | 5 |
+| **Total** | **298** | **289** |
+| External entries in Cargo.lock | 494 | 485 |
 
-Räkningen gjordes på Linux, där byggdelen visar 87. `vswhom`, `vswhom-sys` och `winreg` tillkommer när bygget körs på Windows och är medräknade här. De ändrade raderna i `win32job` lägger till en ny fråga om resursanvändning. Anropen i `server/src/main.rs` är oförändrade. Servern har typkontrollerats för Windows men inte körts där. Kontrollera på Windows att underprocesserna avslutas när `styrd` avbryts.
+`win32job` 2.0.3 was the only package pulling in the older `windows` 0.61 family. Version 2.1.0 uses 0.62, which Tauri already brings in.
+The only dependency file that changed is Cargo.lock. Nine entries disappeared: `windows` 0.61.3, `windows-collections` 0.2.0,
+`windows-core` 0.61.2, `windows-future` 0.2.1, `windows-link` 0.1.3, `windows-numerics` 0.2.0, `windows-result` 0.3.4,
+`windows-strings` 0.4.2 and `windows-threading` 0.1.0.
 
-## Historisk jämförelse före #17
+The count was made on Linux, where the build row comes out as 87. `vswhom`, `vswhom-sys` and `winreg` are added when the build runs on
+Windows and are included in the table.
 
-Jämförelsen gäller [gamla Styr · 40c2655c](https://github.com/KarlssonChristoffer/styr/tree/40c2655cfdcb3600820be0a0338dea62e7315362) och [styr-next · 09c2ad22](https://github.com/KarlssonChristoffer/styr-next/tree/09c2ad22c706939c0001123ae805112ece4fd8e1) på Windows x64 med MSVC. Gamla Styr hade fler uppgifter. En del av minskningen kommer av att dessa funktioner har lämnats utanför [nya Styrs mål](PROJECT.md).
+**Still to check on Windows.** The changed lines in `win32job` add a new query for resource usage. The calls in `server/src/main.rs` are
+unchanged. The server has been type-checked for Windows but not run there with the new version. Check on Windows that the child
+processes end when `styrd` is interrupted.
 
-### Hur många paket behövde vi följa?
+## What is shipped and what is only used to build
 
-Direkta paket är de projektet själv väljer. Indirekta paket kommer med dem. Tabellen räknar varje externt namn och version en gång inom respektive ekosystem. En version som både programmet och testerna använder räknas till programmet.
+The installer delivers Styr's window and server. Users do not install the build tools or test packages separately.
 
-| Rust, hela Windows-arbetsytan | Gamla | Nya |
+| Group | Role | Part of the installed product? |
+|---|---|---|
+| 194 ordinary Rust packages | Compiled as dependencies of the server and the window's native shell | Yes, for the code the linker keeps |
+| 90 Rust packages added for building, including procedural macros | Run or used while the programs are compiled | Not as separate packages, though they can generate code or resources that are |
+| 5 Rust packages added for testing | Used only by the server tests | No |
+| 71 npm packages | Build and check the window | Only what Vite puts in the finished window |
+
+**The npm labels do not show what is shipped.** Svelte is declared as a development tool, but its code runs in the window.
+`@types/trusted-types` comes under `dependencies` but contains only type definitions. In a build of 1a13e8fa, the source map listed code from seven
+npm packages: `svelte`, `marked`, `dompurify`, `highlight.js`, `@tauri-apps/api`, `@tauri-apps/plugin-dialog` and
+`@tauri-apps/plugin-notification`. The font files come from two more, `@fontsource-variable/geist` and `@fontsource-variable/geist-mono`.
+Vite, TypeScript, Vitest, svelte-check and the Tauri CLI are tools and are not delivered as packages.
+
+The counts say nothing about the size of the installer.
+
+<a name="utfall-på-windows-x64-den-24-december-2026"></a>
+
+## Earlier result: one WebSocket version, 99773d97
+
+**The server and the tests have used the same WebSocket version, 0.29.0, since 24 December 2026.**
+[The change in #17](https://github.com/KarlssonChristoffer/styr-next/pull/17) is included in
+[99773d97](https://github.com/KarlssonChristoffer/styr-next/tree/99773d9786193af589dcc66e908139d9b49f9ad9). Compared with 09c2ad22, the
+number of Rust package versions needed only for tests fell from 8 to 5. Three disappeared from both the Windows tree and the lockfile:
+`tokio-tungstenite` 0.27.0, `tungstenite` 0.27.0 and `utf-8` 0.7.6.
+
+With [the same counting method](#how-to-check-the-numbers), the 203 ordinary package versions and the 90 added for building were unchanged
+at 99773d97. Including tests, the total fell from 301 to **298**. The whole Cargo.lock went from 497 to 494 external entries. npm stayed at
+71 package versions for Windows x64. The Rust figures in this section predate the `win32job` update above.
+
+<a name="historisk-jämförelse-före-17"></a>
+
+## Historical comparison before #17
+
+This compares [old Styr · 40c2655c](https://github.com/KarlssonChristoffer/styr/tree/40c2655cfdcb3600820be0a0338dea62e7315362) with
+[styr-next · 09c2ad22](https://github.com/KarlssonChristoffer/styr-next/tree/09c2ad22c706939c0001123ae805112ece4fd8e1) on Windows x64 with
+MSVC. All counts in this section belong to those two commits. Old Styr did more. Part of the reduction comes from leaving those features out of
+[the goals for new Styr](PROJECT.md).
+
+<a name="hur-många-paket-behövde-vi-följa"></a>
+
+### How many packages did we have to keep track of?
+
+Direct packages are the ones the project chooses itself. Indirect packages come with them. The table counts each external name and version
+once within its ecosystem. A version used by both the program and the tests is counted under the program.
+
+| Rust, whole Windows workspace | Old, 40c2655c | New, 09c2ad22 |
 |---|---:|---:|
-| Direkta ordinarie beroenden | 36 | 15 |
-| Indirekta ordinarie beroenden | 268 | 188 |
-| **Ordinarie tillsammans** | **304** | **203** |
-| Tillkommer vid bygge, inklusive procedurmakron | 91 | 90 |
-| Tillkommer för tester och provprogram | 1 | 8 |
-| **Sammanlagt på Windows** | **396** | **301** |
-| Ytterligare externa poster i Cargo.lock | 213 | 196 |
+| Direct ordinary dependencies | 36 | 15 |
+| Indirect ordinary dependencies | 268 | 188 |
+| **Ordinary, combined** | **304** | **203** |
+| Added for building, including procedural macros | 91 | 90 |
+| Added for tests and test programs | 1 | 8 |
+| **Total on Windows** | **396** | **301** |
+| Additional external entries in Cargo.lock | 213 | 196 |
 
-Servern ensam går från 239 till 96 ordinarie paketversioner (`hubd` och `styrd`). Skalet har 141 i båda fallen (`hub-app` och `styr`). Med byggverktyg är motsvarande antal 285 → 114 och 233 → 233. Server och skal delar paket. Antalen beskriver beroendeträdet, inte antal installerade program, kod som länkaren behåller, filstorlek eller starttid.
+The server alone went from 239 to 96 ordinary package versions (`hubd` and `styrd`). The shell had 141 in both cases (`hub-app` and `styr`).
+With build tools, the corresponding counts were 285 → 114 and 233 → 233. The server and shell share packages. The counts describe the dependency
+tree, not the number of installed programs, the code the linker keeps, file size or startup time.
 
-| npm, Windows x64 enligt låsfilen | Gamla | Nya |
+| npm, Windows x64 according to the lockfile | Old, 40c2655c | New, 09c2ad22 |
 |---|---:|---:|
-| Direkta under dependencies | 20 | 8 |
-| Indirekta under dependencies | 110 | 1 |
-| Direkta utvecklingsverktyg | 9 | 8 |
-| Indirekta utvecklingsberoenden | 66 | 54 |
-| **Unika namn och versioner** | **205** | **71** |
-| Extra installationsplats för samma version | 1 | 1 |
-| Platser för andra plattformar | 35 | 36 |
-| **Alla platser i package-lock.json utom roten** | **241** | **108** |
+| Direct under dependencies | 20 | 8 |
+| Indirect under dependencies | 110 | 1 |
+| Direct development tools | 9 | 8 |
+| Indirect development dependencies | 66 | 54 |
+| **Unique names and versions** | **205** | **71** |
+| Extra install location for the same version | 1 | 1 |
+| Locations for other platforms | 35 | 36 |
+| **All locations in package-lock.json except the root** | **241** | **108** |
 
-npm beskriver hur appen byggs. Svelte är exempelvis deklarerat som utvecklingsverktyg men används i fönstret. Den enda indirekta posten under dependencies i nya appen är typdefinitioner, `@types/trusted-types` via DOMPurify. De två platserna för `magic-string` 1.5.3 räknas som en version. Gamla appen hade motsvarande dubblering för `obug` 3.0.0.
+npm describes how the app is built. Svelte, for example, is declared as a development tool but used in the window. The only indirect entry
+under dependencies in the new app is type definitions, `@types/trusted-types` through DOMPurify. The two locations for `magic-string` 1.5.3
+count as one version. The old app had a similar duplicate of `obug` 3.0.0.
 
-### Vad försvann och vad användes fortfarande?
+<a name="vad-försvann-och-vad-användes-fortfarande"></a>
 
-- **Server.** Direktkontakt med Claude Code ersätter behovet av agent-client-protocol. Bland de gamla direkta valen finns även terminalhantering, nyckelring, kalkylblad, QR-koder, systemstatistik och loggverktyg. Nya servern använder anyhow för fel, axum och tower-http för API och åtkomst från fönstret, tokio och futures för asynkront arbete, rusqlite med inbyggd SQLite för historik, serde och serde_json för data, base64 för bilder samt uuid för identifierare och slumpvärden. Både v4 och v7 används.
-- **Skal.** Tauri, dialog och aviseringar används i `shell/src/main.rs`. serde_json används av både skal och server. Därför ger elva direkta val i servern och fem i skalet femton unika. tauri-build är det direkta byggberoendet i båda generationerna. Det registrerar bland annat tillåtna kommandon i `shell/build.rs`.
-- **Windows.** win32job kopplar underprocesserna till serverns livstid. Rusts kontroll av enbart biblioteket pekade ut paketet som oanvänt. Det används i körbara `server/src/main.rs:36–44`. windows-sys används för fönster och länkar i `shell/src/main.rs`. Båda ingår i de femton. Gamla Styr hade även keyring direkt för Windows och libc direkt för Linux med GNU. Posterna utanför Windows-trädet i Cargo.lock ska inte raderas manuellt.
-- **Fönster.** Sju extra typsnitt, två terminalpaket, html-to-image, KaTeX och Mermaid har försvunnit. Båda Geist-typsnitten importeras i `app/src/main.ts`. Tauri-API, dialog och aviseringar används i `app/src/lib/native.ts`. I `app/src/lib/markdown.ts` tolkar marked texten, DOMPurify rensar HTML och highlight.js färglägger kod. Att stryka det sista tar bort färgläggningen. Behåll rensningen av agentens innehåll.
-- **Appbygge och prov.** Vite, Svelte, dess Vite-plugin och Tauri CLI bygger appen. TypeScript, @tsconfig/svelte och svelte-check används för typkontroll. Vitest kör testerna och levererar även `vitest/config` till Vite. Gamla täckningsverktyget @vitest/coverage-v8 är borta. Windows-varianterna av Tauri CLI, Rolldown och Lightning CSS samt Vites valfria napi-windows-process-start-time ingår i de nya utvecklingsposterna.
-- **Servertester.** reqwest används som HTTP-klient, tempfile isolerar provdata och tokio-tungstenite ansluter en provklient. I gamla Styr var både reqwest och tokio-tungstenite direkta ordinarie beroenden. Att testkolumnen växer beror delvis på den flytten. Övriga fem tillkommande versioner i nya testträdet är ipnet, try-lock, want, tungstenite 0.27 och utf-8.
-- **Utanför pakethanterarna.** Windows-fönstret behöver WebView2. Claude Code kör själva arbetet. Git och gh används för projekt- och PR-information, OpenSSH för fjärrtrådar. Playwright används separat i webbläsarprovet. De ingår inte som egna poster i tabellernas summering av projektpaket.
+### What disappeared and what was still used?
 
-## Historiska rekommendationer för 09c2ad22
+- **Server.** Talking directly to Claude Code replaces the need for agent-client-protocol. The old direct choices also included terminal handling,
+  a keyring, spreadsheets, QR codes, system statistics and logging tools. The new server uses anyhow for errors, axum and tower-http for the API
+  and access from the window, tokio and futures for asynchronous work, rusqlite with bundled SQLite for history, serde and serde_json for data,
+  base64 for pictures, and uuid for identifiers and random values. Both v4 and v7 are used.
+- **Shell.** Tauri, dialog and notifications are used in `shell/src/main.rs`. Both the shell and the server use serde_json. That is why eleven
+  direct choices in the server and five in the shell make fifteen unique ones. tauri-build is the direct build dependency in both generations.
+  Among other things, it registers allowed commands in `shell/build.rs`.
+- **Windows.** win32job ties the child processes to the server's lifetime. Rust's check of the library alone flagged the package as unused.
+  It is used in the executable, [`server/src/main.rs:36–44`](https://github.com/KarlssonChristoffer/styr-next/blob/09c2ad22c706939c0001123ae805112ece4fd8e1/server/src/main.rs#L36-L44).
+  windows-sys is used for windows and links in `shell/src/main.rs`. Both are among the fifteen. Old Styr also had keyring as a direct
+  dependency for Windows and libc as one for Linux with GNU. Do not manually delete the entries in Cargo.lock that are outside the Windows tree.
+- **Window.** Seven extra fonts, two terminal packages, html-to-image, KaTeX and Mermaid are gone. Both Geist fonts are imported in
+  `app/src/main.ts`. The Tauri API, dialog and notifications are used in `app/src/lib/native.ts`. In `app/src/lib/markdown.ts`, marked parses the
+  text, DOMPurify sanitizes HTML and highlight.js colours code. Dropping the last one removes the colouring. Keep sanitizing the agent's content.
+- **App build and tests.** Vite, Svelte, its Vite plugin and the Tauri CLI build the app. TypeScript, @tsconfig/svelte and svelte-check are used
+  for type checking. Vitest runs the tests and also provides `vitest/config` to Vite. The old coverage tool @vitest/coverage-v8 is gone.
+  The Windows variants of the Tauri CLI, Rolldown and Lightning CSS, and Vite's optional napi-windows-process-start-time, are among the new
+  development entries.
+- **Server tests.** reqwest is the HTTP client, tempfile isolates test data and tokio-tungstenite connects a test client. In old Styr, both
+  reqwest and tokio-tungstenite were direct ordinary dependencies. That move is part of why the test column grew. The other five versions
+  added in the new test tree are ipnet, try-lock, want, tungstenite 0.27 and utf-8.
+- **Outside the package managers.** The Windows window needs WebView2. Claude Code does the actual work. Git and gh are used for project and PR
+  information, OpenSSH for remote threads. Playwright is used separately in the browser test. They are not separate entries in the tables'
+  totals of project packages.
 
-### 1. Ta bort det äldre WebSocket-spåret i testerna (genomfört i #17)
+<a name="historiska-rekommendationer-för-09c2ad22"></a>
 
-Axum drar redan in tokio-tungstenite 0.29.0 med anslutning och handskakning. `server/Cargo.toml` väljer 0.27 till testerna. I Windows-trädet kommer utf-8 0.7.6 enbart via tungstenite 0.27.0 och tokio-tungstenite 0.27.0. Behåll testets direkta deklaration men rikta den mot 0.29. Ingen ändring av serverns kommunikation behövs för det.
+## Historical recommendations for 09c2ad22
 
-**Provat före ändring.** Jag byggde `server/tests/threads.rs` med Cargo och länkade sedan samma oförändrade testkälla med rustc mot vardera versionen genom `--extern tokio_tungstenite`. Båda testprogrammen listade 28 tester. Ett separat prov med `tokio::io::duplex`, WebSocket-handskakning och text i båda riktningarna gick igenom med båda versionerna. Ingen port öppnades.
+These describe the code at 09c2ad22. Counts and line numbers refer to that commit.
 
-**Godkänn först när** ett nytt låst bygge utan 0.27 klarar hela trådsviten med provagent på Windows, Linux och macOS, särskilt återanslutning och nekad åtkomst. Kontrollera att de tre gamla posterna försvunnit och att ordinarie Windows-trädet är oförändrat. De 28 testerna byggdes och listades här, de kördes inte.
+<a name="1-ta-bort-det-äldre-websocket-spåret-i-testerna-genomfört-i-17"></a>
 
-### 2. Minska serverns användning av futures
+### 1. Remove the older WebSocket branch from the tests (done in #17)
 
-Den enda direkta användningen i produktkoden är returtypen `BoxFuture` i `server/src/claude.rs:81`. Den kan uttryckas med standardbibliotekets Pin, Box, Future och Send. Flytta då futures till testberoenden för StreamExt och SinkExt i `server/tests/threads.rs`. I dag är futures den enda vägen till futures-executor i det ordinarie Windows-trädet. Mindre futures-delpaket behövs fortfarande av Axum. Detta minskar produktens direkta beroenden men behöver inte minska låsfilen.
+Axum already brings in tokio-tungstenite 0.29.0 with connection and handshake support. `server/Cargo.toml` selects 0.27 for the tests. In the
+Windows tree, utf-8 0.7.6 comes only through tungstenite 0.27.0 and tokio-tungstenite 0.27.0. Keep the test's direct declaration but point it
+to 0.29. This needs no change to the server's communication.
 
-**Godkänn först när** den ordinarie servergrafen saknar futures och futures-executor, motorn fortfarande kan strömma text och stoppas, och trådtesterna går igenom. Typbytet har inte genomförts här.
+**Tried before the change.** I built `server/tests/threads.rs` with Cargo and then linked the same unchanged test source with rustc against each
+version using `--extern tokio_tungstenite`. Both test programs listed 28 tests. A separate test with `tokio::io::duplex`, a WebSocket handshake and
+text in both directions passed with both versions. No port was opened.
 
-### 3. Begränsa funktioner bara där det ger något
+**Approve only when** a new locked build without 0.27 passes the whole thread suite with the fake agent on Windows, Linux and macOS, especially
+reconnection and denied access. Check that the three old entries are gone and that the ordinary Windows tree is unchanged. The 28 tests were
+built and listed here, not run.
 
-Tokio väljer `full`. Servern använder nät, processer, signaler, tid, synkronisering, asynkron läsning och skrivning, makron och flertrådad körning. Jag hittade inga direkta anrop till Tokios filsystem eller standardströmmar. Prova ett smalare urval separat. Kontrollera med `cargo tree -e features -i tokio -p styrd` vilka funktioner andra paket ändå aktiverar. Behåll ändringen bara om låsta byggen och alla tester fungerar och jämförelsen visar en faktisk vinst. Ingen uppmätt hastighetsvinst finns i denna granskning.
+<a name="2-minska-serverns-användning-av-futures"></a>
 
-## Så kontrolleras siffrorna
+### 2. Reduce the server's use of futures
 
-Kör från respektive versions rot. För gamla Styr lägg till `--exclude mock-agent` för de två första raderna. Det lokala provprogrammet hör till tredje raden. För direkta paket lägg till `--depth 1` på första raden. För enskilda program ersätt `--workspace` med `-p styrd` eller motsvarande namn.
+The only direct use in the product code is the return type `BoxFuture` in
+[`server/src/claude.rs:81`](https://github.com/KarlssonChristoffer/styr-next/blob/09c2ad22c706939c0001123ae805112ece4fd8e1/server/src/claude.rs#L81).
+It can be expressed with the standard library's Pin, Box, Future and Send. If so, move futures to the test dependencies for StreamExt and SinkExt in
+`server/tests/threads.rs`. At 09c2ad22, futures is the only route to futures-executor in the ordinary Windows tree. Axum still needs smaller
+futures subpackages. This reduces the product's direct dependencies but may not shrink the lockfile.
+
+**Approve only when** the ordinary server graph has neither futures nor futures-executor, the engine can still stream text and be stopped, and the
+thread tests pass. The type change has not been made here.
+
+<a name="3-begränsa-funktioner-bara-där-det-ger-något"></a>
+
+### 3. Limit features only where it helps
+
+Tokio selects `full`. The server uses networking, processes, signals, time, synchronization, asynchronous reading and writing, macros and the
+multithreaded runtime. I found no direct calls to Tokio's file system or standard streams. Try a narrower selection separately. Use
+`cargo tree -e features -i tokio -p styrd` to check which features other packages enable anyway. Keep the change only if locked builds and all tests
+work and the comparison shows a real gain. This review contains no measured speed gain.
+
+<a name="så-kontrolleras-siffrorna"></a>
+
+## How to check the numbers
+
+Run from the root of each version. For old Styr, add `--exclude mock-agent` to the first two lines. That local test program belongs to
+the third line. For direct packages, add `--depth 1` to the first line. For individual programs, replace `--workspace` with `-p styrd` or
+the corresponding name.
 
 ```text
 cargo tree --locked --target x86_64-pc-windows-msvc --workspace --prefix none -e normal,no-proc-macro
@@ -97,6 +199,14 @@ cargo tree --locked --target x86_64-pc-windows-msvc --workspace --prefix none -e
 cargo tree --locked --target x86_64-pc-windows-msvc --workspace --prefix none -e normal,build,dev
 ```
 
-Räkna unika par av de första två orden per paketlinje efter att arbetsytans egna paket tagits bort. Skillnaden mellan mängderna ger tillkommande bygg- respektive testpaket. Jämför sista mängden med externa poster i Cargo.lock. För npm, läs `packages` i `app/package-lock.json`, hoppa över roten, välj poster som tillåter win32 och x64 enligt os och cpu, dela efter dev och räkna unika paketnamn efter sista node_modules/ tillsammans med version. Valfria kompatibla poster ingår. Det är en inventering av låst urval, ingen mätning av installerad storlek.
+Count unique pairs of the first two words on each package line after removing the workspace's own packages. The differences between the sets
+give the packages added for building and testing. Compare the last set with the external entries in Cargo.lock. On a host other than Windows,
+the build set lacks the three packages named in [the current totals](#current-totals-after-the-win32job-210-update).
 
-Vid den ursprungliga jämförelsen på 09c2ad22 gick paketkontrollen, appens typkontroll, 46 apptester, produktionsbygget av appen, 16 Rust-bibliotekstester, två SSH-tester med provdata, återställningsprovet och Clippy igenom på Windows. Ett valfritt prestandaprov var avstängt. Inget installationspaket byggdes. Gamla Styr lästes enbart för jämförelsen.
+For npm, read `packages` in `app/package-lock.json`, skip the root, select entries that allow win32 and x64 according to os and cpu, split by dev,
+and count unique package names after the last node_modules/ together with their version. Compatible optional entries are included. This is an
+inventory of the locked selection, not a measurement of installed size.
+
+For the original comparison at 09c2ad22, the package check, the app's type check, 46 app tests, the app's production build, 16 Rust library tests,
+two SSH tests with test data, the recovery test and Clippy passed on Windows. An optional performance test was turned off. No installation package
+was built. Old Styr was only read for the comparison.
