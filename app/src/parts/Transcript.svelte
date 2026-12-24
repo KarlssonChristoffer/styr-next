@@ -311,9 +311,10 @@
     const sending: Said[] = out.map((o) => ({ key: o.uuid, item: { id: o.uuid, kind: "user", text: o.text } as unknown as Single }));
     return { rows: [...rows, ...sending], told: decided.told, view };
   }
-  /** Draws a row with some of those around it. A long thread is never drawn whole to show one place in it. */
-  export async function draw(key: Said["key"]): Promise<HTMLElement | null> {
+  /** Draws a row with some of those around it. A long thread is never drawn whole to show one place in it. `calm` as in `still`. */
+  export async function draw(key: Said["key"], calm = false): Promise<HTMLElement | null> {
     restoring = undefined;
+    if (calm) [quiet, end] = [true, false];
     const at = rows.findIndex((r) => r.key === key);
     if (at < 0 ? until : at < first || at >= first + shown.length) {
       end = false;

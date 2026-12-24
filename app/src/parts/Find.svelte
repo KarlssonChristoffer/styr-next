@@ -70,16 +70,21 @@
     if (!total) found.id = 0;
   }
   // What an agent writes is counted now and then, and never moves the user.
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  function recount() {
-    timer ??= setTimeout(async () => {
-      if (open && words && !counting) await look();
-      timer = undefined;
-    }, 300);
+  let [due, busy] = [false, false];
+  async function recount() {
+    due = true;
+    if (busy) return;
+    busy = true;
+    while (due && open && words) {
+      await new Promise((ok) => setTimeout(ok, 300));
+      due = counting;
+      if (!counting && open && words) await look();
+    }
+    busy = false;
   }
   $effect(() => {
     void [styr.talks[thread.id]?.rev, styr.outbox[thread.id]?.length];
-    if (open && words) untrack(recount);
+    if (open && words) untrack(() => void recount());
   });
 
   const offsets = (h: Hit) => {
@@ -113,7 +118,7 @@
     found.id = hit.id;
     const who = { user: "You: ", text: "Agent: " }[hit.item.kind as string] ?? "";
     told = `Match ${matches}. ${who}${around(text, offset)}`;
-    const row = await transcript().draw(hit.row);
+    const row = await transcript().draw(hit.row, true);
     if (!open || here?.hit !== hit || !row) return;
     transcript().bring(paint() ?? row);
   }
@@ -162,9 +167,10 @@
   let before: Element | null = null;
   let release: ((back: boolean) => Promise<void>) | undefined;
   async function show() {
-    if (styr.listing) styr.show(false);
+    const listing = styr.listing;
+    if (listing) styr.show(false);
     if (!open) {
-      before = document.activeElement;
+      before = listing ? null : document.activeElement;
       const { rows, view } = transcript().searched();
       const drawn = view.querySelectorAll<HTMLElement>(".row[data-key]");
       const top = drawn[firstBelow(drawn, view.getBoundingClientRect().top)]?.dataset.key;
@@ -176,8 +182,8 @@
       release = transcript().still();
       open = true;
       if (words) asked = search(false);
-      await tick();
     }
+    await tick();
     field?.focus();
     field?.select();
   }
@@ -193,7 +199,7 @@
   }
   onDestroy(() => {
     turn++;
-    clearTimeout(timer);
+    open = false;
   });
 
   const mac = /^Mac/.test(navigator.platform);
@@ -244,10 +250,11 @@
 <style>
   /* Above the text instead of over it, so it never hides a match. */
   .find { position: sticky; top: 0; z-index: 2; flex: none; display: flex; align-items: center; gap: 4px; width: 100%; max-width: none; margin: 0; padding: 6px max(24px, (100% - var(--column)) / 2); border: 0; border-bottom: 1px solid var(--line); background: var(--bg); color: var(--text); }
-  label { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; height: 32px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--r-m); background: var(--surface); color: var(--muted); }
+  label { display: flex; align-items: center; gap: 8px; flex: 0 1 400px; min-width: 0; height: 32px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--r-m); background: var(--surface); color: var(--muted); }
   label:focus-within { border-color: var(--accent); }
   input { flex: 1; min-width: 0; border: 0; background: none; color: var(--text); }
   input::placeholder { color: var(--muted); }
+  button { flex: none; }
   .count { flex: none; padding: 0 8px; font-size: 13px; color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .count:empty { display: none; }
   .counting { color: var(--muted); animation: late 0.2s 0.2s both; }

@@ -23,8 +23,8 @@ const bin = path.resolve(process.env.CARGO_TARGET_DIR || "target", "debug");
 const exe = name => path.join(bin, name + (process.platform === "win32" ? ".exe" : ""));
 const dist = path.resolve(process.env.APP_DIST || "app/dist");
 const MESSAGES = 10_000;
-/** Milliseconds. About three times the slowest seen, so a slow computer passes and a search that holds up the window does not. */
-const LIMITS = { firstCount: 3000, step: 1000, pause: 250 };
+/** Milliseconds. A few times the slowest seen, so a slow computer passes and a search that holds up the window does not. */
+const LIMITS = { firstCount: 2000, step: 1500, pause: 200 };
 let windowOrigin;
 
 async function until(what, get, ok = Boolean, ms = 9000) {
@@ -76,12 +76,13 @@ async function open(browser, server, id, { width = 1100, height = 720, scale = 1
   const page = await context.newPage();
   page.setDefaultTimeout(8000);
   const t = { page, context, id, acts: [], errors: [], api: server.api };
-  page.on("pageerror", e => t.errors.push(e.message));
+  // Firefox reports one from its own empty page, before the window has loaded.
+  page.on("pageerror", e => page.url() === "about:blank" || t.errors.push(e.message));
   page.on("request", r => {
     const what = r.method() !== "GET" && new URL(r.url()).pathname.match(/\/(stop|answer|send|withdraw)$/)?.[1];
     if (what) t.acts.push(what);
   });
-  await page.addInitScript(id => { if (location.protocol !== "about:") localStorage.open = id; }, id);
+  await page.addInitScript(id => { localStorage.open = id; }, id);
   await page.goto(`${windowOrigin}/#port=${server.port}&token=${server.token}`);
   t.box = page.locator("main .composer textarea");
   t.view = page.locator("main .view");
@@ -258,6 +259,16 @@ const cases = {
     await row.waitFor();
     await t.settle();
     assert(Math.abs((await row.locator("p").boundingBox()).y - y) < 60, "the row is where it was");
+    // The same in an early part of a long thread, which is still not drawn whole.
+    await t.page.locator("nav .thread").filter({ hasText: "Thread big" }).click();
+    await t.page.locator("main .view .row").filter({ hasText: `Reply ${MESSAGES - 1}:` }).waitFor();
+    await t.find("zebrafirst");
+    await t.lands("zebrafirst");
+    await t.page.locator("nav .thread").filter({ hasText: "Thread letters" }).click();
+    await t.page.getByText("ÅNGSTRÖM på ön").waitFor();
+    await t.page.locator("nav .thread").filter({ hasText: "Thread big" }).click();
+    await until("the first message", () => t.page.getByText("zebrafirst").evaluate(el => el.getBoundingClientRect().bottom > el.closest(".view").getBoundingClientRect().top));
+    assert(await t.rows() < 400);
   }],
   "Close stays at the match": ["big", async t => {
     await t.find("quagga");
@@ -359,7 +370,18 @@ const cases = {
     await until("more text", size, n => n > length + 100);
     await t.settle();
     assert(await t.view.evaluate(v => v.scrollHeight - v.scrollTop - v.clientHeight) < 48);
-    assert.deepEqual(t.acts, ["send"]);
+    // Sending goes to the end and follows. The next step reads in peace again.
+    await t.page.keyboard.press("Control+f");
+    await t.box.fill("okapi again");
+    await t.box.press("Enter");
+    await t.field.fill("okapi");
+    await t.counts("2 of 2");
+    await t.page.keyboard.press("Enter");
+    await t.counts("1 of 2");
+    const still = await t.lands("okapi");
+    await sleep(700);
+    assert.equal((await t.here()).y, still.y);
+    assert.deepEqual(t.acts, ["send", "send"]);
   }],
   "a screen reader is told the place and the line": ["steps", async t => {
     await t.find("giraffe");
@@ -388,7 +410,7 @@ for (const [name, size] of Object.entries({ "narrow": { width: 380, height: 700 
     for (const part of [t.field, ...["Previous match", "Next match", "Close"].map(name => t.dialog.getByRole("button", { name }))]) {
       const b = await part.boundingBox();
       assert(b.x >= 0 && b.y >= 0 && b.x + b.width <= edge.width && b.y + b.height <= edge.height, JSON.stringify(b));
-      if (part !== t.field) assert(b.width >= 24 && b.height >= 24);
+      if (part !== t.field) assert(b.width >= 24 && b.height >= 24, JSON.stringify(b));
     }
     assert(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await t.shot(name.replace(/\W+/g, "-"));
@@ -416,7 +438,7 @@ cases[timed] = ["big", async t => {
       at = now;
     }
     gaps.sort((a, b) => b - a);
-    return { longest: Math.round(gaps[1]), frames: gaps.length, wrote: last() - from };
+    return { longest: Math.round(gaps[0]), frames: gaps.length, wrote: last() - from };
   }, ms);
   const time = async act => { const from = performance.now(); await act(); return Math.round(performance.now() - from); };
   const plain = await watch(2000);
