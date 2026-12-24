@@ -272,8 +272,73 @@ async function outbox(browser, a, other, id) {
   await context.close();
 }
 
+// Lose history on reconnect, then fail one answer before delivery and one after acceptance.
+async function decisionFailures(a, b, api, id) {
+  const thread = "threads/" + id;
+  const questions = async () => (await api(thread)).items.filter(i => i.kind === "ask");
+  const unavailable = (route, error) => route.fulfill({
+    status: 503, headers: { "Access-Control-Allow-Origin": windowOrigin }, json: { error },
+  });
+  const posts = [];
+  let accepted;
+  await a.route("**/answer", async route => {
+    const request = route.request();
+    if (request.method() !== "POST") return route.fallback();
+    const { request: decision, choice } = request.postDataJSON();
+    posts.push({ path: new URL(request.url()).pathname, decision, choice });
+    if (posts.length === 2 && choice === "deny") accepted = (await route.fetch()).status();
+    await unavailable(route, "Decision unavailable: " + choice);
+  });
+
+  // Keep the old question on screen until the connection breaks. The other window
+  // then moves the agent to a new question using the very same engine request ID.
+  const history = "**/api/" + thread;
+  let reads = 0;
+  await a.route(history, route => route.request().method() === "GET" ? unavailable(route, "History unavailable " + ++reads) : route.fallback());
+  await a.evaluate(() => window.testSocket.close());
+  const refresh = a.getByRole("button", { name: "Refresh history" });
+  await refresh.waitFor();
+  await b.getByRole("button", { name: /^Deny command/ }).click();
+  await b.locator("main .ask").filter({ hasText: "echo SECOND" }).waitFor();
+  // The new item triggers one automatic reread. Wait until it has failed too.
+  await a.getByText("History unavailable 2", { exact: true }).waitFor();
+  assert.equal(await a.locator("main .ask").count(), 0);
+  await a.keyboard.press("Enter");
+  const [first, second] = await questions();
+  assert.equal(first.status, "denied");
+  assert.equal(second.status, "open");
+  assert.notEqual(first.request, second.request);
+  assert.equal(posts.length, 0);
+
+  await a.unroute(history);
+  await refresh.click();
+  await a.locator("main .ask").filter({ hasText: "echo SECOND" }).waitFor();
+  await sleep(500); // Ask ignores clicks during the first 400 ms of a new card.
+  const target = { path: "/api/" + thread + "/v1/answer", decision: second.request };
+  async function answer(name) {
+    const response = a.waitForResponse(r => r.url().endsWith("/answer") && r.request().method() === "POST");
+    await a.getByRole("button", { name }).click();
+    assert.equal((await response).status(), 503);
+  }
+  await answer(/^Allow once/);
+  await a.getByText("Decision unavailable: allow", { exact: true }).waitFor();
+  assert.deepEqual(posts, [{ ...target, choice: "allow" }]);
+  assert.equal((await questions())[1].status, "open");
+
+  // Only a new, explicit click can send another answer. This time lose the success response.
+  await answer(/^Deny command/);
+  await a.getByText("Decision unavailable: deny", { exact: true }).waitFor();
+  assert.equal(accepted, 200);
+  for (const page of [a, b]) await page.getByText("second denied", { exact: true }).waitFor();
+  await a.reload();
+  await a.getByText("second denied", { exact: true }).waitFor();
+  assert.equal(await a.locator("main .ask").count(), 0);
+  assert.deepEqual(posts, [{ ...target, choice: "allow" }, { ...target, choice: "deny" }]);
+  assert.deepEqual((await questions()).map(q => q.status), ["denied", "denied"]);
+}
+
 // Two real windows. The first approval reaches the server only after the second question opens.
-async function decisions(browser, { origin, token, api }, cwd) {
+async function decisions(browser, { origin, token, api }, cwd, failures = false) {
   const { id } = await api("threads", { cwd, text: "reuse request", images: [], uuid: crypto.randomUUID() });
   const context = await browser.newContext();
   let release;
@@ -282,6 +347,11 @@ async function decisions(browser, { origin, token, api }, cwd) {
     await serve(context, [origin]);
     async function open() {
       const page = await context.newPage();
+      if (failures) await page.addInitScript(() => {
+        window.WebSocket = class extends WebSocket {
+          constructor(...args) { super(...args); window.testSocket = this; }
+        };
+      });
       await page.addInitScript(id => localStorage.open = id, id);
       await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
       await page.locator("main .ask").filter({ hasText: "echo FIRST" }).waitFor();
@@ -289,6 +359,7 @@ async function decisions(browser, { origin, token, api }, cwd) {
     }
     const [a, b] = await Promise.all([open(), open()]);
     await sleep(500);
+    if (failures) return await decisionFailures(a, b, api, id);
     await a.route("**/answer", async route => { await gate; await route.fallback(); });
     const posted = a.waitForRequest("**/answer");
     const result = a.waitForResponse("**/answer");
@@ -370,6 +441,8 @@ async function runEngine(name, engine) {
         if (process.argv.includes("--decisions")) {
           await decisions(browser, server, cwd);
           console.log(name, "two decisions with one agent request ID");
+          await decisions(browser, server, cwd, true);
+          console.log(name, "reconnect and 503 before and after decision delivery");
           return;
         }
         for (const scenario of ["crowded", "exhausted", "replace", "full", "stale", "reload", "lost", "success", "switch", "older", "refused", "quota"]) {
