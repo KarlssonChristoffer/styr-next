@@ -41,7 +41,11 @@ The workspace uses neutral graphite surfaces, restrained separators and small st
 
 Nobody gets the key without first answering `/health` as Styr. The port and lock are then checked again. The health question carries no key, but can reach an unrelated program on an old port. A program that imitates Styr there could get the key. A Styr server with another data folder rejects it and keeps running. Only the lock counts as proof of a stop.
 
-`--quit` cannot see a server that has not taken the lock within that half second, or version 0.2.0, which has no lock. `installer.nsh` runs the installed program, so an upgrade uses the previous version's `--quit`. It ignores the exit code and continues after a failure.
+`--quit` cannot see a server that has not taken the lock within that half second, or version 0.2.0, which has no lock. The installer covers both cases by checking the program file.
+
+`installer.nsh` runs before Tauri's template replaces or removes any Styr file, both when installing and uninstalling. It runs the installed `styr.exe --quit` and stops on any answer other than 0, including when the program cannot start or takes over a minute. An upgrade uses the previous version's `--quit`, which can say 0 too early. The hook therefore also opens `styrd.exe` for writing, which Windows refuses while it runs, and asks again up to ten times. Without this, a silent install skips the locked server file and leaves two versions mixed. A clean install has neither file and goes straight on.
+
+A person can choose to try again. Silent (`/S`) and passive (`/P`) runs abort without a question. The hook uses `WriteErrorToConsole` and `$PassiveMode` from Tauri's template, so check it when upgrading the Tauri CLI. A renamed macro fails the build. WebView2 may already have been installed when the hook stops. `tests/package.test.mjs` checks the source of the hook, not its behavior on Windows.
 
 `cargo test --locked -p styr` checks this without ports or a server. It needs Tauri's build libraries, `app/dist` and the `shell/bin/styrd-<target>` file that `build.sh` makes. CI builds the shell but does not run these tests.
 
