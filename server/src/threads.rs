@@ -129,9 +129,10 @@ impl Threads {
         let mut unreadable = HashMap::new();
         let mut threads = store.threads()?;
         store.recover_pending(&mut threads)?;
+        let open_questions = store.threads_with_open_questions()?;
         for mut thread in threads {
             // No engine survives the server, so whatever ran was cut off.
-            let cut = matches!(thread.state, State::Working | State::NeedsYou);
+            let cut = matches!(thread.state, State::Working | State::NeedsYou) || open_questions.contains(&thread.id);
             if cut {
                 thread.state = State::Failed;
                 thread.activity = None;

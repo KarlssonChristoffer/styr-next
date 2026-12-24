@@ -21,6 +21,8 @@ impl Store {
                  WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' IN ('sending', 'queued');
              CREATE INDEX IF NOT EXISTS failed_messages ON items (thread)
                  WHERE json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'status' = 'failed';
+             CREATE INDEX IF NOT EXISTS open_questions ON items (thread)
+                 WHERE json_valid(data) AND data ->> 'kind' = 'ask' AND data ->> 'status' = 'open';
              CREATE TABLE IF NOT EXISTS sent (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY AUTOINCREMENT, media TEXT NOT NULL, bytes BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS trusted (folder TEXT PRIMARY KEY);
@@ -38,6 +40,17 @@ impl Store {
         let mut q = db.prepare("SELECT data FROM threads")?;
         let rows = q.query_map([], |r| r.get::<_, String>(0))?;
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+
+    /// A background question can reach disk before the thread changes from idle to waiting.
+    pub(crate) fn threads_with_open_questions(&self) -> Result<HashSet<String>> {
+        let db = self.db();
+        let mut query = db.prepare(
+            "SELECT DISTINCT thread FROM items
+             WHERE json_valid(data) AND data ->> 'kind' = 'ask' AND data ->> 'status' = 'open'",
+        )?;
+        let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn save_thread(&self, t: &Thread) -> Result<()> {
