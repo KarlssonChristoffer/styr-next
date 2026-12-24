@@ -28,26 +28,13 @@ const LONG_TEXT: usize = 20_000;
 const LONG_OUTPUT: usize = 12_000;
 /// Finished messages still remembered while the engine is not known to have read a reply sent before them.
 const FINISHED_KEPT: usize = 32;
-// Never evict an old tool ID: a late duplicate would then look like the first use.
-const TOOL_IDS: usize = 4096;
-const TOOL_ID_BYTES: usize = 128;
 
 /// The latest reply under one request ID, from the user or from Styr itself. Only the engine knows when it has read it.
 struct Reply {
-    /// See `plain_no`. False for what Styr said by itself.
-    plain_no: bool,
     /// The engine cancelled something under this ID after a reply, so it may never have taken that reply as read.
     cancelled: bool,
     /// Its place among the replies to this engine.
     number: u64,
-}
-
-/// Whether the user said a plain no. Then Styr's own words go back, and only an engine that has read them can repeat them.
-/// Nothing else a tool gives back is proof: it can run, or be refused with the same reason as the user's, without the answer,
-/// and the engine may cancel the question late or never.
-fn plain_no(ask: &Body) -> bool {
-    let Body::Ask { tool_id: Some(_), answer: Some(answer), .. } = ask else { return false };
-    answer["choice"] == "deny" && answer["message"].as_str().is_none_or(|m| m.trim().is_empty())
 }
 
 /// Tools running under one engine ID. Normally one. A result names only the ID, so once a second has joined, nobody can say
@@ -59,8 +46,6 @@ struct ToolUse {
     /// Results still to come.
     waiting: usize,
     shared: bool,
-    /// Only the first question of the first use in this process can rely on its result.
-    first_use: bool,
 }
 
 /// One thread while the server runs.
@@ -87,10 +72,6 @@ pub struct Live {
     /// What this engine has been told under each request ID. Kept when the ID is used again: without a receipt from the
     /// engine, a later cancellation can still mean that an earlier reply is unread.
     replies: HashMap<String, Reply>,
-    /// A duplicate result can arrive even after cancellation, another turn or a later message.
-    seen_tools: HashSet<String>,
-    /// Engine tool ID to the one request its first result can confirm. Independent of the window row UUID.
-    tool_requests: HashMap<String, String>,
     /// The number of the latest reply.
     replied: u64,
     /// Messages the engine is not known to have, by uuid, with the latest reply sent before each. It reads in order, so
@@ -160,48 +141,16 @@ impl Live {
         torn
     }
 
-    fn remember_reply(&mut self, request: &str, plain_no: bool) {
+    fn remember_reply(&mut self, request: &str) {
         self.replied += 1;
         let cancelled = self.replies.get(request).is_some_and(|r| r.cancelled);
-        self.replies.insert(request.into(), Reply { plain_no, cancelled, number: self.replied });
-    }
-
-    /// A new use revokes any previous evidence under this ID. Untracked IDs need a later message instead.
-    fn first_tool_use(&mut self, id: &str) -> bool {
-        self.tool_requests.remove(id);
-        id.len() <= TOOL_ID_BYTES && !id.trim().is_empty() && self.seen_tools.len() < TOOL_IDS && self.seen_tools.insert(id.into())
-    }
-
-    /// Frees the ID of a plain no that this result repeats. Not after a cancellation: what the engine did then is unclear.
-    fn has_result(&mut self, tool: &str, failed: bool, said: &str) {
-        // Even a mismatched result ends this use. A second result cannot prove anything about it.
-        let Some(request) = self.tool_requests.remove(tool) else {
-            // Even a result with no preceding question rules out relying on this ID later.
-            self.first_tool_use(tool);
-            return;
-        };
-        if !failed || said.trim() != REFUSED {
-            return;
-        }
-        if let Some(reply) = self.replies.get(&request) {
-            if !reply.cancelled && reply.plain_no {
-                self.replies.remove(&request);
-                self.forget_finished();
-            }
-        } else if let Some(item) = self.asks.get(&request)
-            && let Some(answer) = self.answering.get(item)
-            && answer.sent()
-            && self.open.get(item).is_some_and(|i| plain_no(&i.body))
-        {
-            answer.read.set(()).ok();
-        }
+        self.replies.insert(request.into(), Reply { cancelled, number: self.replied });
     }
 
     /// The engine has this message, and so every reply that was sent before it. Their IDs are free again.
     fn has_message(&mut self, uuid: &str) {
         if let Some(read) = self.after_reply.remove(uuid) {
             self.replies.retain(|_, reply| reply.number > read);
-            self.tool_requests.retain(|_, r| self.asks.contains_key(r) || self.replies.contains_key(r));
             self.forget_finished();
         }
     }
@@ -237,7 +186,7 @@ impl Live {
     fn reply(&mut self, request: &str, message: Value) {
         if let Some(proc) = &self.proc {
             proc.send(message);
-            self.remember_reply(request, false);
+            self.remember_reply(request);
         }
     }
 
@@ -255,8 +204,6 @@ impl Live {
             asks: HashMap::new(),
             answering: HashMap::new(),
             replies: HashMap::new(),
-            seen_tools: HashSet::new(),
-            tool_requests: HashMap::new(),
             replied: 0,
             after_reply: HashMap::new(),
             finished: VecDeque::new(),
@@ -777,8 +724,6 @@ impl Threads {
         }
         live.proc = Some(proc);
         live.replies.clear();
-        live.seen_tools.clear();
-        live.tool_requests.clear();
         live.after_reply.clear();
         live.finished.clear();
         live.run = run;
@@ -1124,7 +1069,6 @@ impl Threads {
             bail!(failure);
         }
         live.asks.remove(&engine_id);
-        let plain_no = live.open.get(&item).is_some_and(|i| plain_no(&i.body));
         self.edit(&mut live, item, false, |b| {
             if let Body::Ask { status: s, .. } = b {
                 *s = if arrived { status } else { "gone" }.into();
@@ -1133,8 +1077,8 @@ impl Threads {
         self.after_ask(&mut live);
         if arrived {
             // A cancellation may already have seen Written while we waited to regain the lock.
-            if live.run == run && mine.is_some_and(|a| a.read.get().is_none()) {
-                live.remember_reply(&engine_id, plain_no);
+            if live.run == run {
+                live.remember_reply(&engine_id);
             }
             return Ok(());
         }
@@ -1509,7 +1453,6 @@ impl Threads {
             match block["type"].as_str() {
                 Some("tool_use") => {
                     let (Some(tool_id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) else { continue };
-                    let first_use = live.first_tool_use(tool_id);
                     let mut row = None;
                     // Questions and plans show as a card of their own.
                     if !matches!(name, "AskUserQuestion" | "ExitPlanMode") {
@@ -1532,7 +1475,6 @@ impl Threads {
                         self.doing(live, "tool", Some(json!({ "name": name, "input": clip(&input, 300) })));
                     }
                     let used = live.tools.entry(tool_id.into()).or_default();
-                    used.first_use = first_use;
                     used.waiting += 1;
                     used.rows.extend(row);
                     if used.waiting > 1 {
@@ -1569,9 +1511,6 @@ impl Threads {
                 Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
                 _ => String::new(),
             };
-            if !live.tools.get(id).is_some_and(|u| u.shared) {
-                live.has_result(id, block["is_error"] == true, &said);
-            }
             let Some(used) = live.tools.get_mut(id) else { continue };
             used.waiting -= 1;
             if used.waiting > 0 {
@@ -1645,8 +1584,7 @@ impl Threads {
         let item = live.asks.get(request).copied();
         let stage = item.and_then(|item| live.answering.get(&item)).map(|answer| answer.take_back());
         if stage == Some(Stage::Written) {
-            let plain_no = item.and_then(|item| live.open.get(&item)).is_some_and(|i| plain_no(&i.body));
-            live.remember_reply(request, plain_no);
+            live.remember_reply(request);
         }
         // Also when no question is open: the reply that closed it may be unread all the same.
         if let Some(reply) = live.replies.get_mut(request) {
@@ -1664,7 +1602,6 @@ impl Threads {
             Some(Stage::Waiting | Stage::TakenBack) | None => {}
         }
         live.asks.remove(request);
-        live.tool_requests.retain(|_, r| r != request);
         let how = if live.stopping { "stopped" } else { "gone" };
         self.edit(live, item, false, |b| {
             close(b, how);
@@ -1675,8 +1612,8 @@ impl Threads {
     fn on_ask(self: &Arc<Self>, live: &mut Live, m: &Value) {
         let Some(request) = m["request_id"].as_str() else { return };
         // The old reply may still be unread. Do not invite a second answer or claim the tool was stopped in time.
-        // That the reply is whole in its input says nothing about that, and neither does a tool that ran. Only a later message
-        // the agent has read, or Styr's own words for a plain no given back by the tool, frees the ID.
+        // That the reply is whole in its input says nothing about that, and neither does any tool result: a tool can run or be
+        // refused without the reply. Only a later message the agent has read frees the ID.
         if let Some(reply) = live.replies.get(request) {
             let why = if reply.cancelled {
                 "The agent reused a cancelled question ID. Styr requested a stop. Check what ran before continuing."
@@ -1710,15 +1647,6 @@ impl Threads {
             "ExitPlanMode" => "plan",
             _ => "permission",
         };
-        // Some questions arrive without a tool start. Count those too, even if saving the question fails.
-        let receipt = q["tool_use_id"].as_str().filter(|id| {
-            if let Some(used) = live.tools.get_mut(*id) {
-                live.tool_requests.remove(*id);
-                std::mem::take(&mut used.first_use)
-            } else {
-                live.first_tool_use(id)
-            }
-        });
         // The window puts the decision on the row with this ID, so it names the one it is about or none.
         let tool_id = q["tool_use_id"].as_str().and_then(|id| match live.tools.get(id) {
             Some(used) if used.shared => None,
@@ -1748,9 +1676,6 @@ impl Threads {
             return;
         }
         self.announce(live, &item);
-        if let Some(id) = receipt.filter(|_| m["parent_tool_use_id"].as_str().is_none()) {
-            live.tool_requests.insert(id.into(), request.into());
-        }
         live.asks.insert(request.into(), item.id);
         live.open.insert(item.id, item);
         live.asked_at.get_or_insert(now());
@@ -2471,7 +2396,7 @@ mod tests {
         let mut live = handle.lock().await;
         for (step, name) in ["first", "second"].into_iter().enumerate() {
             live.after_reply.insert(format!("before {name}"), step as u64);
-            live.remember_reply(name, false);
+            live.remember_reply(name);
             hub.on_line(&mut live, &json!({ "type": "control_cancel_request", "request_id": name }));
         }
         live.after_reply.insert("last".into(), 2);
@@ -2486,22 +2411,6 @@ mod tests {
         assert_eq!(left("before second", "started"), ["second"]);
         assert_eq!(left("last", "cancelled"), ["second"]);
         assert_eq!(left("last", "queued"), [""; 0]);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn tool_receipts_stop_at_the_limit_without_forgetting_old_ids() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (_hub, handle, _) = with_waiting(&dir.path().join("test.db")).await?;
-        let mut live = handle.lock().await;
-        assert!(!live.first_tool_use(&"a".repeat(TOOL_ID_BYTES + 1)));
-        for i in 0..TOOL_IDS {
-            assert!(live.first_tool_use(&i.to_string()));
-        }
-        assert!(!live.first_tool_use("overflow"));
-        assert!(!live.first_tool_use("0"));
-        assert_eq!(live.seen_tools.len(), TOOL_IDS);
-        assert!(live.seen_tools.contains("0"));
         Ok(())
     }
 
