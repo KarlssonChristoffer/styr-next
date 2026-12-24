@@ -1162,10 +1162,13 @@ async fn an_answer_between_turns_lost_with_the_connection_is_told_and_not_sent_a
 }
 
 /// The server goes away instead, and takes the connection with it.
-async fn answer_lost_with_the_server(killed: bool) -> Result<()> {
+async fn answer_lost_with_the_server(killed: bool, follow_up: bool) -> Result<()> {
     let lab = Lab::new()?;
     let styr = Styr::start(&lab).await?;
     let (link, answered, request) = answered_between_turns(&lab, &styr, "allow").await?;
+    if follow_up {
+        styr.send("follow up").await?;
+    }
     if !killed {
         lab.linger()?;
     }
@@ -1180,6 +1183,11 @@ async fn answer_lost_with_the_server(killed: bool) -> Result<()> {
     );
     assert_eq!(back.asks(), answered.asks(), "the choice was changed");
 
+    if follow_up {
+        assert!(notes[0].contains("SSH") && notes[0].contains("interrupted"));
+        assert_eq!(back.messages().last(), Some(&("follow up", "uncertain")));
+        styr.needs_a_yes(&back.uuid("follow up")?).await?;
+    }
     let styr = styr.restart(&lab, killed).await?;
     let twice = styr.view().await?;
     assert_eq!((twice.told(), &twice.items), (back.told(), &back.items), "a second restart changed something");
@@ -1190,8 +1198,13 @@ async fn answer_lost_with_the_server(killed: bool) -> Result<()> {
 
 #[tokio::test]
 async fn an_answer_between_turns_lost_with_the_server_is_told_once_and_not_sent_again() -> Result<()> {
-    tokio::try_join!(answer_lost_with_the_server(false), answer_lost_with_the_server(true))?;
+    tokio::try_join!(answer_lost_with_the_server(false, false), answer_lost_with_the_server(true, false))?;
     Ok(())
+}
+
+#[tokio::test]
+async fn an_interrupted_follow_up_does_not_hide_the_unconfirmed_answer() -> Result<()> {
+    answer_lost_with_the_server(true, true).await
 }
 
 /// Without an answer that may be lost, a connection that goes while the thread rests is no failure. `later` is a message the agent

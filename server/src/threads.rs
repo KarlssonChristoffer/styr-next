@@ -371,19 +371,17 @@ impl Threads {
         let mut threads = store.threads()?;
         let mut interrupted = store.threads_with_open_questions()?;
         interrupted.extend(threads.iter().filter(|t| matches!(t.state, State::Working | State::NeedsYou)).map(|t| t.id.clone()));
-        // The connection went with the server, and with it perhaps an answer that already reads as given.
-        let answered: HashSet<_> =
-            threads.iter().filter(|t| t.answer_unconfirmed && !interrupted.contains(&t.id)).map(|t| t.id.clone()).collect();
-        interrupted.extend(answered.iter().cloned());
-        store.recover_pending(&mut threads, &interrupted)?;
+        // A later message or another open question can interrupt work while a previous answer is still in doubt.
+        let mut recover = interrupted.clone();
+        recover.extend(threads.iter().filter(|t| t.answer_unconfirmed).map(|t| t.id.clone()));
+        store.recover_pending(&mut threads, &recover)?;
         for mut thread in threads {
-            // No engine survives the server, so whatever ran was cut off.
-            if interrupted.contains(&thread.id) {
+            if recover.contains(&thread.id) {
                 thread.state = State::Failed;
                 thread.activity = None;
                 thread.wants = None;
                 thread.unread = true;
-                thread.answer_unconfirmed = false;
+                let answered = std::mem::take(&mut thread.answer_unconfirmed);
                 let items = match store.items(&thread.id) {
                     Ok(items) => items,
                     Err(error) if error.is::<serde_json::Error>() => {
@@ -404,14 +402,12 @@ impl Threads {
                     }
                     close(&mut item.body, "gone").then_some(item)
                 });
-                let text = if !answered.contains(&thread.id) {
-                    INTERRUPTED
-                } else if thread.cwd.starts_with("ssh://") {
-                    ANSWER_AT_RESTART
+                let text = if answered {
+                    let warning = if thread.cwd.starts_with("ssh://") { ANSWER_AT_RESTART } else { LOCAL_ANSWER_AT_RESTART };
+                    if interrupted.contains(&thread.id) { format!("Work was interrupted. {warning}") } else { warning.to_string() }
                 } else {
-                    LOCAL_ANSWER_AT_RESTART
-                }
-                .to_string();
+                    INTERRUPTED.to_string()
+                };
                 store.recover_interrupted(&mut thread, closed, Item { id: 0, ts: now(), body: Body::Note { text } })?;
             }
             lives.insert(thread.id.clone(), Arc::new(Mutex::new(Live::new(thread))));
@@ -1068,8 +1064,7 @@ impl Threads {
                 // An answer is stuck on its way and could still arrive after a no. Ending the engine takes a moment, in which
                 // it could read again.
                 live.stopping = true;
-                self.drop_engine(&mut live);
-                self.end_turn(&mut live, "stopped", None);
+                self.stop_engine(&mut live);
                 return Ok(());
             }
             // Something it left running asked. There is no turn to stop, only a question to say no to.
@@ -1124,13 +1119,17 @@ impl Threads {
         let kept = live.sent.iter().filter(|(uuid, _)| read && !live.withdrawn.contains(*uuid));
         let mut waiting: Vec<_> = kept.map(|(uuid, item)| (*item, uuid.clone())).collect();
         waiting.sort_unstable();
+        self.stop_engine(live);
+        waiting.into_iter().map(|(_, uuid)| uuid).collect()
+    }
+
+    fn stop_engine(self: &Arc<Self>, live: &mut Live) {
         self.drop_engine(live);
         // This stop discards the agent's exit event. Tell the user here if a local answer may still be in the pipe.
         if live.unconfirmed > 0 && !live.thread.cwd.starts_with("ssh://") {
             self.add(live, Body::Note { text: ANSWER_AT_CRASH.into() });
         }
         self.end_turn(live, "stopped", None);
-        waiting.into_iter().map(|(_, uuid)| uuid).collect()
     }
 
     async fn read_next(self: Arc<Self>, id: String, waiting: Vec<String>) {
