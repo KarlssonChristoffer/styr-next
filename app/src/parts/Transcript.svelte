@@ -234,6 +234,8 @@
     if (!inner || !shown.length) return;
     // The scroll event waits for the next frame, so a move just before leaving may not have arrived.
     scrolled();
+    // Missing pictures may hold the row off its place. Until the reader moves, the saved place still stands.
+    if (restoring?.isConnected) return;
     if (end) {
       styr.places.delete(thread.id);
       return;
