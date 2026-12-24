@@ -116,6 +116,23 @@
     watch.observe(view);
     return () => watch.disconnect();
   });
+  // Images arrive after the row is mounted. Compensate only for size changes
+  // above the current reading position, never by restoring an old scrollTop.
+  function watchPictures(row: HTMLElement) {
+    let previous: DOMRectReadOnly | undefined;
+    const watch = new ResizeObserver(([{ contentRect }]) => {
+      const before = previous;
+      previous = contentRect;
+      if (end || !before || before.width !== contentRect.width || !row.isConnected) return;
+      const delta = contentRect.height - before.height;
+      if (delta && row.getBoundingClientRect().top + before.height <= view.getBoundingClientRect().top) {
+        view.scrollTop += delta;
+        top = view.scrollTop;
+      }
+    });
+    watch.observe(row);
+    return () => watch.disconnect();
+  }
   // Opens where there is something to read: at the start of an answer nobody has seen, else where the user left it.
   $effect(() => {
     if (!inner) return;
@@ -212,10 +229,10 @@
           {#each group.rows as row, offset (row.key)}
             {const i = $derived(group.start + offset)}
             {#if "tools" in row}
-              <div class="row tools"><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
+              <div class="row tools" {@attach row.tools.some(t => t.images?.length) && watchPictures}><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && i === shown.findLastIndex((r) => !("item" in r) || r.item.kind !== "user" || r.item.status !== "queued") && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
             {:else if row.item.kind === "user"}
               {const m = $derived(row.item)}
-              <div class="row mine" data-key={row.key}>
+              <div class="row mine" data-key={row.key} {@attach m.images?.length && watchPictures}>
                 {#if receipts[m.status]}
                   <Mine text={m.text} images={m.images}>{#snippet receipt()}
                     {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === shown.at(-1)}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}

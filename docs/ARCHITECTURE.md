@@ -75,13 +75,15 @@ When an ask is gone, a saved answer records an attempt only. Show the choice or 
 A tool row uses the past tense only for a tool that finished, and the present only while it runs. Pending, denied, stopped and failed tools use the neutral form (“Run npm test · you denied”), because the engine's error alone does not tell whether anything happened. A collapsed group describes its finished steps and counts the others by state. If none finished it says how many steps there were. No question records when it was answered, so a tool row omits its time whenever a question could have been waiting during it, including one from another tool or a subagent. A written refusal names its command when no tool row does.
 
 ## Reading the window
-<!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/deny-reflow.test.cjs, tests/take-back.test.cjs, tests/reply-redraw.test.cjs -->
+<!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/deny-reflow.test.cjs, tests/take-back.test.cjs, tests/reply-redraw.test.cjs, tests/reading-jump.test.cjs -->
 
 The window and sample preview use English even with a Swedish browser locale. Dates and times use en-GB in the device's time zone. Keep agent output, command descriptions and user messages in their original language. A message matching the retry prompt still shows its text and images. Permission scope describes what choosing “Allow in this thread” would grant before the user decides. Both Swedish and English server messages identify a pending queue warning or an unexpected Claude Code exit.
 
 The header uses the folder picker’s “Separate copy” label for worktrees, whether the folder name is clickable or plain text. Show all and Show less expand and collapse long messages without changing their text.
 
 Transcript.svelte stacks rows in normal block flow so a growing reply does not trigger flex sizing for every message. The earlier messages button has its own padded container to keep its spacing separate from the first row's margin. Block groups of about 128 rows limit layout work when the last reply grows. Their boundaries count from the start of the full history and move forward past tool groups and user/reply pairs to preserve adjacent labels and spacing. Opening older messages reuses the visible groups. Scrolling keeps the expanded rows in the document for selection and search. While the reader is above the end, appended rows can grow the visible history beyond its current limit so older rows stay in place. Returning to the end resumes following replies with that expanded limit.
+
+Only rows with pictures watch for late image resizing. If a row was above the viewport and changes height at the same width, the window adds the height difference to the current scroll position. This respects wheel movement between images. At the end, normal reply following takes precedence.
 
 Transcript.svelte reuses single rows by item identity and checks completed text for blanks only when it changes. Whole-item replacements get fresh rows. Tool groups, permissions and queue order still follow the full history. Reply.svelte derives its `text` and `done` props before using them, so only a reply whose text or state changed is parsed and sanitized again.
 
@@ -175,6 +177,8 @@ Set `SHOTS` to a temporary file prefix for Chrome screenshots of the window fixt
 These probes cannot certify native behavior, connectivity or authentication.
 
 Run `node tests/deny-reflow.test.cjs` separately with the same workshop build and NODE_PATH. This probe narrows the permission controls a pixel at a time and checks that focus never moves or resizes a button, then presses Deny where it only just wraps. It covers two and three buttons.
+
+Run `node tests/reading-jump.test.cjs` separately with the built app and the same NODE_PATH. It checks late and already decoded images in narrow and wide windows after opening older messages or a search result, scrolling in both directions and following the end. HTTP and WebSocket traffic stays within the browser test.
 
 ### Windows response timing
 <!-- covers: tests/response.cjs, tests/withdraw-recovery.test.cjs, tests/recovery-options.cjs, tests/recovery-options.test.cjs, tools/measure-window.ps1 -->
