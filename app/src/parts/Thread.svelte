@@ -132,7 +132,7 @@
   .loose { color: var(--amber); }
   .back { color: var(--accent); }
   .talk { position: relative; display: flex; flex-direction: column; min-height: 0; }
-  .decision { flex: none; width: min(var(--column), 100% - 48px); margin: 0 auto; max-height: 44vh; overflow-y: auto; border-radius: var(--r-l); border: 1px solid var(--amber); }
+  .decision { flex: none; width: min(var(--column), 100% - 48px); margin: 0 auto; max-height: 44vh; overflow-y: auto; border-radius: var(--r-l); border: 1px solid var(--line-strong); }
   @media (max-height: 640px) { .decision { width: calc(100% - 32px); } }
   .decision + .foot :global(textarea) { max-height: 16vh; }
   .foot { flex: none; width: 100%; max-width: calc(var(--column) + 48px); margin: auto auto 0; padding: 0 24px 20px; }

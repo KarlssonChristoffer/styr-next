@@ -65,6 +65,10 @@ async function probe(page, name) {
       assert(rect.x + rect.width <= width && rect.y + rect.height <= height);
     }
   }
+  await page.locator(".foot textarea").focus();
+  await page.keyboard.press("ArrowUp");
+  assert.match(await page.locator(".ask .marked.main").innerText(), /Neka/);
+  await page.keyboard.press("Escape");
   const selection = await style(row("review"), "backgroundColor");
   await row("running").click();
   assert.equal(await style(row("running"), "backgroundColor"), selection);

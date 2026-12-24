@@ -4,7 +4,7 @@
   import { drafts } from "../lib/drafts.svelte";
   import { styr } from "../lib/styr.svelte";
   import type { Thread } from "../lib/types";
-  import { byNeed, limit, project, shelf, sshFolder, status, TESTS, when } from "../lib/words";
+  import { byNeed, limit, project, shelf, sshFolder, status, when } from "../lib/words";
   import Icon from "./Icon.svelte";
   import Mark from "./Mark.svelte";
 
@@ -85,7 +85,7 @@
   // A read receipt can move the selected row to another group. Keep the viewport on the queue.
   const follow = (t: Thread) => t.id === styr.current && !(t.id === styr.held && shelf(t) === "rest");
   const lost = (t: Thread) => styr.outbox[t.id]?.some((o) => o.error);
-  const mark = (t: Thread) => (t.archived ? "done" : t.state === "needs_you" ? "you" : t.state === "failed" ? "failed" : t.state === "working" ? "working" : t.unsent ? "you" : t.unread || t.question ? "unread" : "rest");
+  const mark = (t: Thread) => (t.archived ? "done" : t.state === "needs_you" ? "you" : t.state === "failed" ? "failed" : t.state === "working" ? "working" : t.unsent || t.question ? "you" : t.unread ? "unread" : "rest");
 </script>
 
 <nav aria-label="Trådar" style:width={width ? width + "px" : undefined}>
@@ -107,7 +107,7 @@
             <button class={["thread", { here: t.id === styr.current, waiting: t.state === "needs_you", strong: g.id === "you", at: !!query && flat[at] === t }]} {@attach (query ? flat[at] === t : follow(t)) && into} aria-current={t.id === styr.current} onclick={() => go(t)} title={[t.title, status(t), t.cwd].filter(Boolean).join("\n")}>
               {const host = $derived(sshFolder(t.cwd)?.[1])}
               {const label = $derived(project(t.cwd))}
-              <span class="signal"><Mark state={mark(t)} /></span>
+              <span class={["signal", mark(t)]} aria-hidden="true"></span>
               <span class="title">{t.title}{#if twins.has(t.title) && when(t.created, now) !== when(t.updated, now)}<i>{when(t.created, now)}</i>{/if}</span>
               <time>{when(t.state === "working" && t.activity ? t.activity.since : t.updated, now)}</time>
               {const summary = $derived(status(t))}
@@ -116,11 +116,11 @@
                 {#if drafts[t.id] && t.state !== "needs_you"}<span class="draft">Utkast</span>{/if}
                 <span class="meta">
                 {#if lines[t.id] && !named(t)}{lines[t.id]}
-                {:else if lost(t)}<span class="you">Meddelandet kom inte fram</span>
+                {:else if lost(t)}Meddelandet kom inte fram
                 {:else if t.state === "needs_you" && t.wants?.what === "permission" && t.wants.text && /^(Bash|PowerShell)$/.test(t.wants.tool)}
-                  <span class="you">Kommando <code>{t.wants.text}</code></span>
+                  Vill köra ett kommando
                 {:else if summary}
-                  <span class={[mark(t), { passed: t.pr?.checks === "passed" && summary === TESTS.passed }]}>{summary}</span>
+                  {summary}
                 {/if}
                 </span>
               </span>
@@ -142,7 +142,7 @@
   .edge { position: absolute; top: 0; bottom: 0; right: -3px; z-index: 5; width: 6px; cursor: col-resize; touch-action: none; }
   .edge:hover, .edge:active { background: rgb(119 186 255 / 25%); }
   nav { width: clamp(320px, 24vw, 440px); position: relative; display: flex; flex-direction: column; flex: none; padding: 0 12px; background: var(--side); border-right: 1px solid var(--line); }
-  .bar, strong, .new, .signal { display: flex; align-items: center; }
+  .bar, strong, .new { display: flex; align-items: center; }
   .bar { justify-content: space-between; padding: 18px 6px; }
   strong { gap: 10px; font-size: 23px; letter-spacing: -0.7px; }
   .new { gap: 6px; padding: 9px 12px; border-radius: var(--r-m); background: var(--raised); font-weight: 550; }
@@ -150,8 +150,6 @@
   .project span { color: var(--muted); font-weight: 400; }
   .search:focus-within { border-color: var(--accent); }
   .search kbd { font-size: 11px; }
-  .thread.waiting { background: rgb(243 188 112 / 7%); }
-  .thread.waiting.here { background: var(--amber-bg); }
   .new:hover { background: var(--hover); }
   .thread:hover:not(.here) { background: rgb(255 255 255 / 4%); }
   .new.here { background: var(--accent-bg); color: var(--accent); }
@@ -165,38 +163,38 @@
   /* A heading stays in sight, at the edge its threads are beyond. */
   h2.head { position: sticky; top: 0; bottom: 0; z-index: 1; background: var(--side); }
   @media (max-height: 640px) { h2.head { position: static; } }
-  .signal { grid-area: 1 / 1; }
-  .head.you { color: var(--amber); }
+  .signal { grid-area: 1 / 3; width: 8px; height: 8px; border-radius: 50%; }
+  .signal.you { background: var(--amber); }
+  .signal.unread { background: var(--accent); }
+  .signal.failed { background: var(--red); }
+  .signal.working { border: 2px solid var(--muted); }
+  .head.you { color: var(--text-2); font-weight: 600; }
   .head i { font: 12px/18px var(--mono); opacity: .8; }
   .head kbd { margin-left: auto; font-size: 11px; font-weight: 400; color: var(--muted); }
   .turn { transition: transform 120ms; }
   .turn.open { transform: rotate(90deg); }
   .title i { margin-left: 8px; font-style: normal; font-weight: 400; font-size: 12px; color: var(--muted); }
-  .thread { scroll-margin-top: 48px; display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; gap: 0 8px; margin-bottom: 4px; align-items: center; width: 100%; padding: 8px 12px; border-radius: var(--r-m); }
+  .thread { scroll-margin-top: 48px; display: grid; grid-template-columns: minmax(0, 1fr) auto 8px; gap: 0 8px; margin-bottom: 4px; align-items: center; width: 100%; padding: 8px 12px; border-radius: var(--r-m); }
   .thread:focus-visible { outline-offset: -2px; }
-  .title { grid-area: 1 / 2; font-weight: 480; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+  .title { grid-area: 1 / 1; font-weight: 480; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
   .strong .title, .here .title { color: var(--text); }
   .meta { margin-left: auto; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 18px; color: var(--muted); }
   .waiting .details { flex-wrap: wrap; }
   .waiting .meta { flex-basis: 100%; max-width: 100%; display: -webkit-box; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; -webkit-line-clamp: 2; line-clamp: 2; }
-  .details { grid-area: 2 / 2 / 3 / -1; display: flex; gap: 0 8px; min-width: 0; align-items: baseline; }
+  .details { grid-area: 2 / 1 / 3 / -1; display: flex; gap: 0 8px; min-width: 0; align-items: baseline; }
   .draft { font-size: 12px; }
   @media (min-width: 1540px) { .title { font-size: 16px; } .project, .meta { font-size: 14px; } }
   .meta:empty { display: none; }
-  .waiting .meta code { font-size: .95em; }
-  .meta .you { color: var(--amber); }
   .draft { color: var(--text-2); }
-  .meta .passed { color: var(--green); }
-  .meta .failed { color: var(--red); }
-  time { grid-area: 1 / 3; justify-self: end; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  time { grid-area: 1 / 2; justify-self: end; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .toast { display: flex; align-items: baseline; gap: 12px; margin: 8px 0 12px; padding: 10px 12px; border-radius: var(--r-m); background: var(--raised); border: 1px solid var(--line-strong); }
   .toast span { flex: 1; overflow-wrap: anywhere; }
   .toast button { color: var(--accent); font-weight: 500; }
   .limit { border-top: 1px solid var(--line); font-size: 12px; line-height: 16px; }
   p { padding: 12px; color: var(--muted); }
   @media (max-width: 960px) {
-    .title { grid-column-end: -1; }
-    time { grid-row: 2; align-self: start; }
+    .title { grid-column-end: 3; }
+    time { grid-area: 2 / 2 / 3 / -1; align-self: start; }
     .project { max-width: calc(100% - 40px); }
     .details { flex-wrap: wrap; }
     .meta { flex-basis: 100%; max-width: none; margin: 0; }

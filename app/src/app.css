@@ -1,4 +1,4 @@
-/* Graphite surfaces, Geist, one lavender accent. Colour otherwise only means state. */
+/* Graphite surfaces, Geist, blue focus. Colour otherwise only means state. */
 :root {
   --bg: #191919;
   --side: #202020;
@@ -15,7 +15,6 @@
   --green: #99d891;
   --green-bg: rgb(132 194 154 / 11%);
   --amber: #f3bc70;
-  --amber-bg: rgb(221 170 94 / 13%);
   --red: #e5806f;
   --red-bg: rgb(229 128 111 / 12%);
   --r-s: 6px;
