@@ -153,11 +153,15 @@ async fn a_message_in_the_middle_steers_without_stopping() {
     let t = styr.begin("långsamt").await;
     styr.until(&t, "tool runs", |t, _| t["activity"]["phase"] == "tool" && t["activity"]["tool"]["input"].is_object()).await;
     styr.send(&t, "gör den blå").await;
-    styr.until(&t, "queued", |_, i| i.iter().any(|x| x["status"] == "queued")).await;
-    // The tool ends only now, so neither it nor the message can be missed by a test that is late.
+    let queued = styr
+        .until(&t, "queued", |t, i| {
+            t["activity"]["phase"] == "tool" && i.iter().any(|x| x["text"] == "gör den blå" && x["status"] == "queued")
+        })
+        .await;
     std::fs::write(dir.path().join("go"), "").unwrap();
     let items = styr.done(&t).await;
-    assert!(said(&items).contains("Uppfattat: gör den blå"));
+    assert_eq!(message_uuid(&items, "gör den blå", "read"), message_uuid(&queued, "gör den blå", "queued"));
+    assert_eq!(said(&items).matches("Uppfattat: gör den blå").count(), 1);
     assert_eq!(of(&items, "turn").len(), 1);
     assert!(of(&items, "user").iter().all(|u| u["status"] == "read"));
 }

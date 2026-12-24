@@ -244,8 +244,13 @@ async fn sending_again_after_a_stop_goes_on_in_the_same_copy() -> Result<()> {
     styr.post(&format!("/api/threads/{id}/stop"), json!({})).await?;
     until("the stop", async || (styr.message(&id).await.ok()?.1 == "failed").then_some(())).await?;
     styr.again(&id).await?;
-    until("the next agent", async || (project(dir).join("stuck").exists() || styr.thread().await.ok()?["state"] == "idle").then_some(()))
-        .await?;
+    // A refused start is terminal. Report the reason instead of waiting for an agent that cannot arrive.
+    let next = until("the next agent", async || {
+        let thread = styr.thread().await.ok()?;
+        (project(dir).join("stuck").exists() || thread["state"] == "idle" || thread["state"] == "failed").then_some(thread)
+    })
+    .await?;
+    ensure!(next["state"] != "failed", "could not resume the copy: {}", next["error"]);
     in_only_copy(&styr, dir).await?;
     styr.done(&id).await?;
     styr.quit().await
