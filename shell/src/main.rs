@@ -6,6 +6,9 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, windows))]
+mod startup_test;
+
 fn home() -> PathBuf {
     std::env::var_os("STYR_HOME").map(PathBuf::from).unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".styr"))
 }
@@ -30,25 +33,102 @@ fn running(dir: &Path) -> Option<u16> {
     if std::fs::File::options().write(true).open(dir.join("lock")).ok()?.try_lock().is_ok() {
         return None;
     }
-    let port: u16 = std::fs::read_to_string(dir.join("port")).ok()?.trim().parse().ok()?;
-    ask(port, "GET", "/health", "")?.contains("\"styr\"").then_some(port)
+    let port = recorded_port(dir)?;
+    healthy(&ask(port, "GET", "/health", "")?).then_some(port)
 }
 
-/// Closes the window and stops the server, for the installer. Their files are free when this returns.
-fn quit(dir: &Path) {
+fn healthy(reply: &str) -> bool {
+    let Some((headers, body)) = reply.split_once("\r\n\r\n") else { return false };
+    headers.starts_with("HTTP/1.1 200 ")
+        && serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|data| data["styr"].as_str().is_some_and(|version| !version.trim().is_empty()))
+}
+
+/// How long `--quit` waits for the server to let go: as long as the window lets it start.
+const QUIT_WAIT: Duration = Duration::from_secs(15);
+/// How long the lock has to stay free: a server on its way up may not hold it yet, and one on its way out is still closing.
+const QUIT_SETTLE: Duration = Duration::from_millis(500);
+
+/// Closes the window and stops the server, for the installer. Only succeeds once the server has let go of its files.
+fn quit(dir: &Path) -> Result<(), String> {
     // The window first: it starts the server again when it loses it.
     #[cfg(windows)]
     if std::env::var_os("STYR_HOME").is_none() {
         close_windows();
     }
-    let Some(port) = running(dir) else { return };
-    let token = std::fs::read_to_string(dir.join("token")).unwrap_or_default();
-    ask(port, "POST", "/api/quit", token.trim());
+    stop_server(dir, QUIT_WAIT, &ask_briefly)
+}
+
+/// The launcher holds startup.lock before the server owns lock. Both must stay free.
+/// A replacement may take over between polls, without an observable unlocked interval.
+fn stop_server(dir: &Path, wait: Duration, ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>) -> Result<(), String> {
     let began = Instant::now();
-    while running(dir).is_some() && began.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(100));
+    let mut free_since = None;
+    let mut acknowledged = None;
+    let startup = dir.join("startup.lock");
+    let lifetime = dir.join("lock");
+    loop {
+        let starting = !unheld(&startup)?;
+        let released = unheld(&lifetime)?;
+        // A new launcher may already hold startup.lock while the previous server releases its port.
+        if released {
+            acknowledged = None;
+        }
+        if !starting && released {
+            if free_since.get_or_insert_with(Instant::now).elapsed() >= QUIT_SETTLE {
+                return Ok(());
+            }
+        } else {
+            free_since = None;
+            if began.elapsed() >= wait {
+                return Err(format!("The Styr server is still using {}. Try again in a moment.", dir.display()));
+            }
+            if !starting
+                && let Some(port) = recorded_port(dir)
+                && acknowledged != Some(port)
+                && ask_to_stop(dir, port, ask).is_some()
+            {
+                acknowledged = Some(port);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    std::thread::sleep(Duration::from_millis(500));
+}
+
+fn unheld(path: &Path) -> Result<bool, String> {
+    let why = |e: std::io::Error| format!("Styr could not check {}. {e}", path.display());
+    let file = match std::fs::File::options().write(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(why(e)),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => Err(why(e)),
+    }
+}
+
+fn recorded_port(dir: &Path) -> Option<u16> {
+    std::fs::read_to_string(dir.join("port")).ok()?.trim().parse().ok()
+}
+
+/// Recheck both locks and the port after the unauthenticated health check, before sending the key.
+fn ask_to_stop(dir: &Path, to: u16, ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>) -> Option<()> {
+    ask(to, "GET", "/health", "").filter(|reply| healthy(reply))?;
+    let token = std::fs::read_to_string(dir.join("token")).ok().filter(|t| !t.trim().is_empty())?;
+    if !unheld(&dir.join("startup.lock")).ok()? || unheld(&dir.join("lock")).ok()? || recorded_port(dir)? != to {
+        return None;
+    }
+    ask(to, "POST", "/api/quit", token.trim()).filter(|said| said.starts_with("HTTP/1.1 200 ")).map(|_| ())
+}
+
+/// `ask`, given up on after a while also when the other end keeps talking. The program ends soon after, and the thread with it.
+fn ask_briefly(port: u16, method: &str, path: &str, token: &str) -> Option<String> {
+    let (tell, told) = std::sync::mpsc::channel();
+    let (method, path, token) = (method.to_string(), path.to_string(), token.to_string());
+    std::thread::spawn(move || tell.send(ask(port, &method, &path, &token)));
+    told.recv_timeout(Duration::from_millis(1500)).ok()?
 }
 
 /// Where the window was when it closed, so it opens there again.
@@ -102,26 +182,76 @@ fn start() -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| format!("Styr could not start the server ({}). {e}", program.display()))
 }
 
+// None means another process holds the lock. A file error must not look like contention.
+fn try_guard(path: &Path) -> Result<Option<std::fs::File>, String> {
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("Styr could not open {}. {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("Styr could not lock {}. {e}", path.display())),
+    }
+}
+
+// Only the launcher holding startup.lock may clear or interpret error.txt.
+// Keep the handle until the server answers or this attempt fails.
+fn server_port(dir: &Path) -> Result<u16, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Styr could not create its data folder. {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let poll = Duration::from_millis(50);
+    let timeout = "The Styr server is not responding.";
+    let _guard = loop {
+        if let Some(guard) = try_guard(&dir.join("startup.lock"))? {
+            break guard;
+        }
+        if Instant::now() >= deadline {
+            return Err("Another Styr window is still starting the server.".into());
+        }
+        std::thread::sleep(poll);
+    };
+
+    // A previous launcher may have exited while its server was opening the database.
+    // Probe the lifetime lock briefly and release it before spawning styrd.
+    while try_guard(&dir.join("lock"))?.is_none() {
+        if let Some(port) = running(dir) {
+            return Ok(port);
+        }
+        if Instant::now() >= deadline {
+            return Err(timeout.into());
+        }
+        std::thread::sleep(poll);
+    }
+    if Instant::now() >= deadline {
+        return Err(timeout.into());
+    }
+    let note = dir.join("error.txt");
+    if let Err(e) = std::fs::remove_file(&note)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("Styr could not clear the previous startup error. {e}"));
+    }
+    start()?;
+    while Instant::now() < deadline {
+        std::thread::sleep(poll);
+        if let Some(port) = running(dir) {
+            return Ok(port);
+        }
+        if let Ok(why) = std::fs::read_to_string(&note) {
+            return Err(format!("The Styr server did not start. {why}"));
+        }
+    }
+    Err(timeout.into())
+}
+
 /// Where the server is and the key to it. Starts it first when it is not running.
 #[tauri::command(async)]
 fn server() -> Result<serde_json::Value, String> {
     let dir = home();
-    let mut port = running(&dir);
-    if port.is_none() {
-        std::fs::remove_file(dir.join("error.txt")).ok();
-        start()?;
-        let began = Instant::now();
-        while port.is_none() && began.elapsed() < Duration::from_secs(15) {
-            std::thread::sleep(Duration::from_millis(50));
-            port = running(&dir);
-            if port.is_none()
-                && let Ok(why) = std::fs::read_to_string(dir.join("error.txt"))
-            {
-                return Err(format!("The Styr server did not start. {why}"));
-            }
-        }
-    }
-    let port = port.ok_or("The Styr server is not responding.")?;
+    let port = server_port(&dir)?;
     let token = std::fs::read_to_string(dir.join("token")).map_err(|e| format!("Styr could not read the server key. {e}"))?;
     Ok(serde_json::json!({ "port": port, "token": token.trim() }))
 }
@@ -221,7 +351,11 @@ fn window_context(isolated: bool) -> tauri::Context<tauri::Wry> {
 
 fn main() {
     if std::env::args().any(|a| a == "--quit") {
-        return quit(&home());
+        if let Err(why) = quit(&home()) {
+            eprintln!("{why}");
+            std::process::exit(1);
+        }
+        return;
     }
     let isolated = std::env::var_os("STYR_HOME").is_some();
     #[cfg(windows)]
@@ -265,5 +399,238 @@ fn isolated_windows_are_invisible_to_default_start_and_quit() {
         for window in windows {
             assert_eq!(window.window_classname.as_deref(), Some(expected));
         }
+    }
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const STYR: &str = "HTTP/1.1 200 OK\r\n\r\n{\"styr\":\"0.3.0\"}";
+    const DONE: &str = "HTTP/1.1 200 OK\r\n\r\n{}";
+    const DENIED: &str = "HTTP/1.1 401 Unauthorized\r\n\r\n";
+
+    /// A data folder whose lock the test holds, as a server would. Nothing here opens a port.
+    struct Server {
+        dir: PathBuf,
+        lock: RefCell<Option<std::fs::File>>,
+        heard: RefCell<Vec<(u16, String, String)>>,
+    }
+
+    impl Server {
+        fn new(name: &str, port: Option<u16>) -> Server {
+            let dir = std::env::temp_dir().join(format!("styr-stop-{}-{name}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("token"), "key\n").unwrap();
+            let server = Server { dir, lock: None.into(), heard: vec![].into() };
+            server.hold();
+            if let Some(port) = port {
+                server.write_port(port);
+            }
+            server
+        }
+
+        fn hold(&self) {
+            let file = std::fs::File::options().create(true).truncate(false).write(true).open(self.dir.join("lock")).unwrap();
+            file.try_lock().unwrap();
+            *self.lock.borrow_mut() = Some(file);
+        }
+
+        fn let_go(&self) {
+            self.lock.borrow_mut().take();
+        }
+
+        fn write_port(&self, port: u16) {
+            std::fs::write(self.dir.join("port"), port.to_string()).unwrap();
+        }
+
+        fn stop(&self, answer: impl Fn(u16, &str) -> Option<&'static str>) -> Result<(), String> {
+            stop_server(&self.dir, Duration::from_millis(800), &|port, _, path, token| {
+                self.heard.borrow_mut().push((port, path.into(), token.into()));
+                answer(port, path).map(String::from)
+            })
+        }
+
+        /// Which ports were asked to stop, each time with the key.
+        fn told_to_stop(&self) -> Vec<u16> {
+            let heard = self.heard.borrow();
+            assert!(heard.iter().all(|(_, path, token)| (path == "/api/quit") == (token == "key")), "the key went with another question");
+            heard.iter().filter(|(_, path, _)| path == "/api/quit").map(|(port, ..)| *port).collect()
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.let_go();
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    #[test]
+    fn startup_counts_as_busy_before_the_server_holds_its_lock() {
+        let server = Server::new("launching", None);
+        server.let_go();
+        let startup = try_guard(&server.dir.join("startup.lock")).unwrap().unwrap();
+        assert!(server.stop(|_, _| None).is_err(), "reported success during startup");
+        drop(startup);
+        assert!(server.stop(|_, _| None).is_ok());
+    }
+
+    #[test]
+    fn a_replacement_on_a_new_port_is_checked_after_a_confirmed_stop() {
+        let server = Server::new("handover", Some(1));
+        let stopped = server.stop(|port, path| match (port, path) {
+            (1, "/api/quit") => {
+                // Both lock transitions happen between polls.
+                server.let_go();
+                server.hold();
+                server.write_port(2);
+                Some(DONE)
+            }
+            (2, "/api/quit") => {
+                server.let_go();
+                Some(DONE)
+            }
+            _ => Some(STYR),
+        });
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(server.told_to_stop(), [1, 2]);
+    }
+
+    #[test]
+    fn a_new_owner_can_reuse_a_port_after_an_observed_unlock() {
+        let server = Server::new("reuse", Some(1));
+        let replacement: RefCell<Option<std::thread::JoinHandle<std::fs::File>>> = RefCell::new(None);
+        let stopped = stop_server(&server.dir, Duration::from_secs(3), &|_, _, path, _| {
+            if path == "/health" {
+                return Some(STYR.into());
+            }
+            if let Some(worker) = replacement.take() {
+                drop(worker.join().unwrap());
+            } else {
+                let startup = try_guard(&server.dir.join("startup.lock")).unwrap().unwrap();
+                server.let_go();
+                let lock = server.dir.join("lock");
+                replacement.replace(Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let owner = std::fs::File::options().write(true).open(lock).unwrap();
+                    owner.lock().unwrap();
+                    drop(startup);
+                    owner
+                })));
+            }
+            Some(DONE.into())
+        });
+        assert_eq!(stopped, Ok(()));
+        assert!(replacement.into_inner().is_none());
+    }
+
+    #[test]
+    fn an_unidentified_replacement_never_receives_the_key() {
+        let server = Server::new("unknown", Some(1));
+        let stopped = server.stop(|port, path| match (port, path) {
+            (1, "/api/quit") => {
+                server.write_port(2);
+                Some(DONE)
+            }
+            (2, "/health") => Some("HTTP/1.1 200 OK\r\n\r\n{\"name\":\"styr\"}"),
+            _ => Some(STYR),
+        });
+        assert!(stopped.is_err());
+        assert_eq!(server.told_to_stop(), [1]);
+    }
+
+    #[test]
+    fn a_running_server_is_asked_once_and_waited_for() {
+        let server = Server::new("running", Some(1));
+        let stopped = server.stop(|_, path| {
+            if path == "/api/quit" {
+                server.let_go();
+                return Some(DONE);
+            }
+            Some(STYR)
+        });
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(server.told_to_stop(), [1]);
+    }
+
+    #[test]
+    fn a_yes_without_letting_go_is_a_failure() {
+        let server = Server::new("yes", Some(1));
+        assert!(server.stop(|_, path| Some(if path == "/health" { STYR } else { DONE })).is_err());
+        assert_eq!(server.told_to_stop(), [1]);
+    }
+
+    #[test]
+    fn a_stranger_on_an_old_port_never_gets_the_key() {
+        let server = Server::new("stranger", Some(1));
+        assert!(server.stop(|_, _| Some(DONE)).is_err());
+        assert!(server.told_to_stop().is_empty());
+        assert!(server.stop(|_, _| Some("HTTP/1.1 404 Not Found\r\n\r\nno \"styr\" here")).is_err());
+        assert!(server.told_to_stop().is_empty());
+    }
+
+    #[test]
+    fn the_server_is_found_when_it_replaces_an_old_port() {
+        let server = Server::new("replaced", Some(1));
+        // Port 1 belongs to a Styr with another data folder, which turns the key away.
+        let stopped = server.stop(|port, path| match (port, path) {
+            (1, "/api/quit") => {
+                server.write_port(2);
+                Some(DENIED)
+            }
+            (2, "/api/quit") => {
+                server.let_go();
+                Some(DONE)
+            }
+            _ => Some(STYR),
+        });
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(server.told_to_stop(), [1, 2]);
+    }
+
+    #[test]
+    fn a_server_that_stops_or_moves_while_asked_is_not_sent_the_key() {
+        let server = Server::new("stops", Some(1));
+        let stopped = server.stop(|_, _| {
+            server.let_go();
+            Some(STYR)
+        });
+        assert_eq!(stopped, Ok(()));
+        assert!(server.told_to_stop().is_empty());
+
+        let server = Server::new("moves", Some(1));
+        let stopped = server.stop(|port, path| {
+            match (port, path) {
+                (1, _) => server.write_port(2),
+                (_, "/api/quit") => server.let_go(),
+                _ => {}
+            }
+            Some(STYR)
+        });
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(server.told_to_stop(), [2]);
+    }
+
+    #[test]
+    fn a_server_that_starts_during_the_wait_is_stopped_too() {
+        let server = Server::new("again", None);
+        server.let_go();
+        std::thread::scope(|s| {
+            let dir = server.dir.clone();
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                let file = std::fs::File::options().write(true).open(dir.join("lock")).unwrap();
+                // As the server does: whoever looks holds it for a blink.
+                while file.try_lock().is_err() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            });
+            let began = Instant::now();
+            assert_eq!(server.stop(|_, _| None), Ok(()));
+            assert!(began.elapsed() >= Duration::from_millis(1100), "returned after {:?}", began.elapsed());
+        });
     }
 }
