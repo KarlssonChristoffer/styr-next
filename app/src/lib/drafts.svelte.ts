@@ -11,6 +11,7 @@ export let recoveredFirst = false;
 
 let prefix = "";
 let creating: Content | undefined;
+const unsaved = new Set<string>();
 const stored = new Map<string, string>();
 const pending = new Map<string, Withdrawal[]>();
 const receivers = new Map<string, (text: string, images: Picture[]) => void>();
@@ -32,6 +33,55 @@ function update(id: string, { text, images }: Content) {
 
 function prepend(message: Content, draft: Content): Content {
   return { text: [message.text, draft.text].filter(Boolean).join("\n"), images: [...message.images, ...draft.images] };
+}
+
+// A reload can cancel a queued Web Lock. Keep the last edit in this tab only,
+// without touching the shared record or granting ourselves the lock.
+export function checkpointDrafts() {
+  for (const id of unsaved) {
+    try {
+      const key = prefix + id;
+      const base = stored.get(id) ?? null;
+      if (localStorage.getItem(key) !== base) continue;
+      const draft = id === "new" && creating ? prepend(creating, current(id)) : current(id);
+      // The exact base is needed for conflict detection. Do not spend the
+      // tab's quota on another copy of attachments it already contains.
+      const saved: Picture[] = base ? JSON.parse(base).images : [];
+      const images = draft.images.map(image => {
+        const index = saved.findIndex(p => p.media === image.media && p.data === image.data);
+        return index < 0 ? image : index;
+      });
+      sessionStorage.setItem(key, JSON.stringify({ base, text: draft.text, images }));
+    } catch {
+      // Storage can be full or unavailable. Never evict another draft.
+    }
+  }
+}
+
+function resumeEdits() {
+  let keys: string[];
+  try {
+    keys = Object.keys(sessionStorage);
+  } catch {
+    return; // A disabled session store must not block opening shared drafts.
+  }
+  for (const key of keys) {
+    if (!key.startsWith(prefix)) continue;
+    const id = key.slice(prefix.length);
+    try {
+      const raw = sessionStorage.getItem(key);
+      sessionStorage.removeItem(key);
+      if (!raw || !id || Object.hasOwn(Object.prototype, id)) continue;
+      const { base, text, images } = JSON.parse(raw);
+      // A newer window or withdrawal wins. keep checks again under the lock.
+      if (base !== (stored.get(id) ?? null) || localStorage.getItem(key) !== base) continue;
+      const saved: Picture[] = base ? JSON.parse(base).images : [];
+      const draft = { text, images: images.map((p: Picture | number) => typeof p === "number" ? saved[p] : p) };
+      if (valid(draft)) void keep(id, draft.text, draft.images);
+    } catch {
+      // Ignore a malformed checkpoint and retain the shared draft.
+    }
+  }
 }
 
 // Use a stable identifier across port changes. Unscoped legacy keys have no proven owner.
@@ -56,6 +106,7 @@ export async function openDrafts(token: string) {
       // A damaged record must not prevent other threads opening or be silently overwritten.
     }
   }
+  resumeEdits();
 }
 
 // Serialize competing windows and compare the entire last observed record under the lock.
@@ -90,6 +141,7 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
     localStorage.removeItem(prefix + id);
     stored.delete(id);
   }
+  unsaved.delete(id);
   if (waiting.length) pending.set(id, waiting);
   else pending.delete(id);
   return true;
@@ -97,6 +149,7 @@ function save(id: string, content: Content, waiting: Withdrawal[]) {
 
 export function keep(id: string, text: string, images: Picture[] = []) {
   update(id, { text, images });
+  unsaved.add(id);
   return write(id, waiting => save(id, current(id), waiting));
 }
 

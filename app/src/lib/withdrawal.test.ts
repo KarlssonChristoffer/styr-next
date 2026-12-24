@@ -6,13 +6,17 @@ const yes = async () => true;
 
 beforeEach(() => {
   vi.stubGlobal("navigator", { locks: { request: (_: string, commit: () => boolean) => commit() } });
+  vi.stubGlobal("localStorage", memoryStore());
+  vi.stubGlobal("sessionStorage", memoryStore());
+});
+function memoryStore() {
   const values: Record<string, string> = {};
-  vi.stubGlobal("localStorage", Object.assign(values, {
+  return Object.assign(values, {
     setItem(key: string, value: string) { values[key] = value; },
     removeItem(key: string) { delete values[key]; },
     getItem(key: string) { return values[key] ?? null; },
-  }));
-});
+  });
+}
 afterEach(() => vi.unstubAllGlobals());
 
 async function boot(token = "test-server") {
@@ -182,4 +186,56 @@ test("a second first send cannot replace an in-flight creation, and edits during
   expect(after.drafts.created).toBe("D");
   expect(after.pictures.created).toEqual(b.images);
   expect(after.drafts.new).toBeUndefined();
+});
+
+test("an edit waiting for its lock resumes only for its server and keeps pending withdrawals", async () => {
+  const d = await boot();
+  await d.prepareWithdrawal("a", b);
+  const locks = navigator.locks;
+  vi.stubGlobal("navigator", { locks: { request: () => new Promise(() => {}) } });
+  void d.keep("a", "C", c);
+  d.checkpointDrafts();
+  vi.stubGlobal("navigator", { locks });
+  const other = await boot("another-server");
+  expect(other.drafts.a).toBeUndefined();
+  expect(other.pictures.a).toBeUndefined();
+  const resumed = await boot();
+  expect(resumed.drafts.a).toBe("C");
+  expect(resumed.hasWithdrawals("a")).toBe(true);
+  await resumed.reconcileWithdrawals("a", [], yes);
+  const after = await boot();
+  expect(after.drafts.a).toBe("B\nC");
+  expect(after.pictures.a).toEqual([...b.images, ...c]);
+  expect(after.hasWithdrawals("a")).toBe(false);
+});
+
+test("a newer write from another window beats a reload checkpoint", async () => {
+  const first = await boot();
+  await first.keep("a", "old");
+  const second = await boot();
+  const locks = navigator.locks;
+  vi.stubGlobal("navigator", { locks: { request: () => new Promise(() => {}) } });
+  void first.keep("a", "stale");
+  first.checkpointDrafts();
+  vi.stubGlobal("navigator", { locks });
+  await second.keep("a", "new", c);
+  const resumed = await boot();
+  expect(resumed.drafts.a).toBe("new");
+  expect(resumed.pictures.a).toEqual(c);
+  expect(Object.keys(sessionStorage).filter(key => key.startsWith("thread-draft:"))).toEqual([]);
+});
+
+test("a pending edit reuses a saved attachment instead of storing its bytes twice", async () => {
+  const d = await boot();
+  await d.keep("a", "old", c);
+  const locks = navigator.locks;
+  vi.stubGlobal("navigator", { locks: { request: () => new Promise(() => {}) } });
+  void d.keep("a", "last", [...c, ...b.images]);
+  d.checkpointDrafts();
+  const key = Object.keys(sessionStorage).find(key => key.startsWith("thread-draft:"))!;
+  expect(sessionStorage.getItem(key)!.split(c[0].data)).toHaveLength(2);
+  vi.stubGlobal("navigator", { locks });
+  const resumed = await boot();
+  expect(resumed.drafts.a).toBe("last");
+  expect(resumed.pictures.a).toEqual([...c, ...b.images]);
 });
