@@ -56,8 +56,10 @@ At server startup an indexed SQLite update marks user items still sending or que
 
 The optional SQLite benchmark uses synthetic data. Run `cargo test --release --locked -p styrd --lib history_speed -- --ignored --nocapture`. It excludes HTTP, the webview and rendering.
 
+When an ask is gone, a saved answer records an attempt only. Show the choice or original reply with unconfirmed delivery and omit the decision on the tool row. Without an answer the question simply expired. A denied request without an answer still represents Stop. For a question explicitly declined through the API, show the supplied message verbatim or indicate that the user declined to answer. See app/src/lib/words.test.ts and tests/approval-style.test.cjs.
+
 ## Reading the window
-<!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/take-back.test.cjs -->
+<!-- covers: app/src/app.css, app/src/parts/, tests/window.test.cjs, tests/read-thread.test.cjs, tests/approval-style.test.cjs, tests/deny-reflow.test.cjs, tests/take-back.test.cjs -->
 
 The window and sample preview use English even with a Swedish browser locale. Dates and times use en-GB in the device's time zone. Keep agent output, command descriptions and user messages in their original language. A message matching the retry prompt still shows its text and images. Permission scope describes what choosing “Allow in this thread” would grant before the user decides. Both Swedish and English server messages identify a pending queue warning or an unexpected Claude Code exit.
 
@@ -93,7 +95,7 @@ Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The or
 - Before a desktop release use the signed-in engine in a private scratch project. Check actual consent, denied actions, close/reopen, stop, crash and restart. Collect no raw prompts, credentials or profile files. Test upgrade and restore separately. Record the exact commit and outcomes in the PR.
 - CI uses read-only checkout, pinned actions and locked dependencies. Packaging needs the window and both Linux and Windows server tests. After the installer is built, the Windows job runs the shell's Rust tests (`cargo test --release --locked -p styr`) with the same server binary and window files; a failure stops the upload. macOS remains a separate required review result. Review CI edits and dependency changes manually. Never install a package from an unreviewed branch on a live machine.
 
-### Four browser probes without a listener
+### Five browser probes without a listener
 
 From the same clean checkout, run `npm ci --prefix app` and `npm run build --prefix app`. From the repository root,
 pack the built window and tests together with `tar -cf probes.tar app/dist tests`. Copy `probes.tar` into a fresh private
@@ -103,17 +105,18 @@ in a separate shell. A missing file or failed probe must fail the run.
 ```sh
 tar -xf probes.tar || exit 1
 export NODE_PATH=/usr/local/lib/node_modules/@playwright/cli/node_modules
-for probe in tests/window.test.cjs tests/read-thread.test.cjs tests/approval-style.test.cjs tests/take-back.test.cjs
+for probe in tests/window.test.cjs tests/read-thread.test.cjs tests/approval-style.test.cjs tests/deny-reflow.test.cjs tests/take-back.test.cjs
 do
     node "$probe" || exit 1
 done
 ```
 
-All four probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebKit. Check all three results per file.
+All five probes intercept HTTP and WebSocket traffic in Firefox, Chrome and WebKit. Check all three results per file.
 
 - `window` covers SSH selection, draft recovery, withdrawal across thread switches, layout, search and permission decisions.
 - `read-thread` checks the unread list, scroll position, navigation to the next question and live completion.
-- `approval-style` checks permission controls, keyboard focus and status placement at three widths.
+- `approval-style` checks permission controls, keyboard focus and status placement at three widths. The decision panel reserves room for its heading and controls. Commands and permission rules scroll together. Focus the details to scroll with arrows, Page Up/Down or Home/End. On short screens the panel scrolls to the selected action. If it disappears again, the first confirmation key reveals it. Release Enter or Space and press again to decide. Key repeats and Ctrl, Alt or Meta shortcuts on the buttons cannot confirm a permission. See `tools/preview/decisions.test.cjs` for two and three actions.
+- `deny-reflow` narrows the permission controls a pixel at a time and checks that focus never moves or resizes a button, then presses Deny where it only just wraps. It covers two and three buttons.
 - `take-back` checks competing notices and two confirmed withdrawals before the corresponding WebSocket removals.
 
 Set `SHOTS` to a temporary file prefix for Chrome screenshots of the window fixtures and approval views in all three engines.

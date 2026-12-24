@@ -39,6 +39,9 @@
   let sending = $state(false);
   /** The option a digit or an arrow points at. Enter takes it. */
   let mark = $state(-1);
+  let panel: HTMLElement;
+  let visibleHeight = $state(0);
+  let contentHeight = $state(0);
   let typed = "";
   const at = $derived(questions.findIndex((q) => !(q.question in given)));
   const q = $derived(questions[Math.max(0, at)]);
@@ -102,26 +105,67 @@
   export function words(text: string): Promise<boolean> {
     return ask.what === "question" ? reply(text) : answer("deny", text);
   }
+  // On a very short screen even the choices may need to scroll.
+  function reveal(button: HTMLElement) {
+    button.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  function markedButton() {
+    return panel.querySelectorAll<HTMLButtonElement>(q ? ".options button" : "footer button")[mark];
+  }
   function key(e: KeyboardEvent) {
     const el = e.target;
     if (!(el instanceof HTMLElement) || !(el.closest(".ask") || el.matches(".composer textarea"))) return;
-    if (e.ctrlKey || e.altKey || e.metaKey || sending || ((el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) && el.value)) return;
+    const modified = e.ctrlKey || e.altKey || e.metaKey;
+    const onButton = el instanceof HTMLButtonElement;
+    // A held key can activate a newly revealed button. Firefox also clicks on Ctrl+Enter.
+    const confirmChoice = !q && mark >= 0 && (e.key === "Enter" || (onButton && e.key === " "));
+    if (confirmChoice && (e.repeat || (onButton && modified))) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    if (modified || sending || ((el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) && el.value)) return;
+    if (el.closest(".what")) {
+      // Keep navigation inside the details independent of decision shortcuts.
+      if (el.classList.contains("what")) {
+        const step = Math.max(20, el.clientHeight - 20);
+        const delta = { ArrowDown: 20, ArrowUp: -20, PageDown: step, PageUp: -step, Home: -el.scrollHeight, End: el.scrollHeight }[e.key];
+        if (delta !== undefined) {
+          e.preventDefault();
+          reveal(el);
+          el.scrollTop += delta;
+        }
+      }
+      return;
+    }
     if (e.key === "Escape" && (mark >= 0 || picked.length)) {
       // The first Esc lets go of the choice. The next one stops the agent.
       e.preventDefault();
       e.stopPropagation();
       [mark, typed, picked] = [-1, "", []];
-      if (el instanceof HTMLButtonElement) focusComposer();
+      if (onButton) focusComposer();
       return;
+    }
+    // Scrolling or resizing can hide the selection again before confirmation.
+    if (confirmChoice) {
+      const button = markedButton();
+      const bounds = panel.closest(".decision")?.getBoundingClientRect();
+      const rect = button?.getBoundingClientRect();
+      if (bounds && rect && (rect.top < bounds.top || rect.bottom > bounds.bottom)) {
+        e.preventDefault();
+        e.stopPropagation();
+        reveal(button);
+        return;
+      }
     }
     const n = q ? q.options.length : acts.length;
     if (Number(e.key) >= 1 && Number(e.key) <= n) {
       mark = Number(e.key) - 1;
-      if (!(el instanceof HTMLButtonElement)) typed += e.key;
+      if (!onButton) typed += e.key;
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       mark = mark < 0 ? (e.key === "ArrowDown" ? 0 : n - 1) : (mark + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
       typed = "";
-    } else if (e.key === "Enter" && !(el instanceof HTMLButtonElement)) {
+    } else if (e.key === "Enter" && !onButton) {
       if (mark >= 0 && !q) acts[mark].run();
       else if (mark >= 0) choose(q.options[mark].label);
       else if (picked.length) reply(picked.join(", "));
@@ -129,7 +173,7 @@
       typed = "";
       if (q?.multiSelect) mark = -1;
     } else {
-      if (!q && el instanceof HTMLButtonElement) return;
+      if (!q && onButton) return;
       // "2 of them should be blue": the digit was the start of an answer in the user's own words.
       if (typed && e.key.length === 1) type(typed);
       if (e.key.length === 1 || e.key === "Backspace") {
@@ -139,8 +183,10 @@
       return;
     }
     // Enter and Space activate the focused button, so move focus with the highlight.
-    if (!q && el instanceof HTMLButtonElement && mark >= 0) {
-      el.closest(".ask")?.querySelectorAll<HTMLButtonElement>("footer button")[mark]?.focus();
+    if (mark >= 0) {
+      const button = markedButton();
+      if (!q && onButton) button?.focus();
+      if (button) reveal(button);
     }
     e.preventDefault();
     e.stopPropagation();
@@ -154,7 +200,7 @@
 <!-- Before the message box gets the key: Enter there would mean send. -->
 <svelte:window onkeydowncapture={key} />
 
-<section class="ask" aria-label="Waiting for you">
+<section bind:this={panel} class="ask" aria-label="Waiting for you">
   {#if ask.what === "question" && q}
     <header>
       <h2>{q.question}</h2>
@@ -176,39 +222,48 @@
       <span class="place" title={cwd}>{project(cwd)}</span>
       {#if more}<span>{more} more waiting</span>{/if}
     </header>
-    <div class="what">
-      {#if ask.what === "plan"}
-        <Reply text={ask.input.plan ?? ""} />
-      {:else if command}
-        {#if ask.input.description}<p class="why">{ask.input.description}</p>{/if}
-        <pre>{command}</pre>
-        {#if extra.length}<pre class="extra">{extra.map(([k, v]) => `${k}: ${written(v)}`).join("\n")}</pre>{/if}
-      {:else if lines}
-        <p>{file}</p>
-        <pre class="diff">{#each lines as l, i (i)}<span class={l.sign === "+" ? "plus" : l.sign === "-" ? "minus" : ""}>{l.sign} {l.text}{"\n"}</span>{/each}</pre>
-      {:else}
-        <pre>{Object.entries(ask.input).map(([k, v]) => `${k}: ${written(v)}`).join("\n")}</pre>
-      {/if}
-      {#if ask.reason && !/requires approval/i.test(ask.reason)}<p>{ask.reason}</p>{/if}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (Only overflowing details need a tab stop for keyboard scrolling.) -->
+    <div class="what" role="region" aria-label="Request details" bind:clientHeight={visibleHeight}
+      tabindex={contentHeight > visibleHeight ? 0 : undefined}>
+      <div class="details" bind:clientHeight={contentHeight}>
+        {#if ask.what === "plan"}
+          <Reply text={ask.input.plan ?? ""} />
+        {:else if command}
+          {#if ask.input.description}<p class="why">{ask.input.description}</p>{/if}
+          <pre>{command}</pre>
+          {#if extra.length}<pre class="extra">{extra.map(([k, v]) => `${k}: ${written(v)}`).join("\n")}</pre>{/if}
+        {:else if lines}
+          <p>{file}</p>
+          <pre class="diff">{#each lines as l, i (i)}<span class={l.sign === "+" ? "plus" : l.sign === "-" ? "minus" : ""}>{l.sign} {l.text}{"\n"}</span>{/each}</pre>
+        {:else}
+          <pre>{Object.entries(ask.input).map(([k, v]) => `${k}: ${written(v)}`).join("\n")}</pre>
+        {/if}
+        {#if ask.reason && !/requires approval/i.test(ask.reason)}<p>{ask.reason}</p>{/if}
+        {#if ask.what === "permission" && covers}<p class="covers">What “Allow in this thread” would permit<br />{covers}</p>{/if}
+      </div>
     </div>
     <footer>
       {#each acts as a, i (a.name)}
-        <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1 && (typing || mark !== i), marked: mark === i }]} disabled={sending}
+        <button class={["btn", { main: !typing && i === Math.max(0, mark), quiet: i === acts.length - 1 && (typing || mark !== i), deny: i === acts.length - 1, marked: mark === i }]} disabled={sending}
           onfocus={() => (mark = i)} onblur={() => (mark = -1)} onclick={a.run}>{a.name}{#if !typing}<kbd>{i + 1}</kbd>{/if}</button>
       {/each}
-      {#if typing}<span class="hint">Press Enter to send your reply instead</span>{:else if mark >= 0}<span class="hint">Enter to select</span>{/if}
-      {#if ask.what === "permission" && covers}<p class="covers">What “Allow in this thread” would permit<br />{covers}</p>{/if}
+      {#if typing}<span class="hint">Press Enter to send your reply instead</span>{:else if mark >= 0}<span class="hint shortcut">Enter to select</span>{/if}
     </footer>
   {/if}
 </section>
 
 <style>
   .ask { background: var(--side); }
+  /* Reserve the controls first. Only the request needs to scroll on a long command. */
+  .ask:has(> .what) { display: flex; flex-direction: column; min-height: 0; }
+  header, footer { flex: none; }
   header { display: flex; align-items: baseline; gap: 12px; padding: 14px 16px 10px; }
   h2 { flex: 1; overflow-wrap: anywhere; color: var(--text); font-size: 16px; line-height: 22px; font-weight: 600; }
   header span { color: var(--muted); font-size: 12px; }
   .place { max-width: 46%; overflow-wrap: anywhere; }
-  footer .quiet { border: 1px solid var(--line-strong); color: var(--text); }
+  /* Deny keeps its border's width when focus fills it. Losing 2 px could move it to another row before release. */
+  footer .deny { border: 1px solid transparent; }
+  footer .quiet { border-color: var(--line-strong); color: var(--text); }
   .options { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 0 8px 12px; }
   .options button { display: flex; gap: 12px; padding: 8px; overflow-wrap: anywhere; border-radius: var(--r-m); }
   .options button:hover:not(:disabled), .options button[aria-pressed="true"] { background: var(--hover); }
@@ -217,20 +272,27 @@
   kbd { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 4px; background: var(--raised); color: var(--text-2); font-size: 12px; flex: none; }
   b { display: block; font-weight: 500; }
   small { display: block; margin-top: 2px; font-size: 13px; line-height: 18px; color: var(--muted); }
-  .what { max-height: min(44vh, 480px); overflow-y: auto; margin: 0 16px; }
+  .what { min-height: 48px; max-height: 480px; overflow-y: auto; margin: 0 16px; }
+  .details { display: flow-root; }
   .what .why { overflow-wrap: anywhere; margin: 0 0 8px; font-size: 14px; color: var(--text-2); }
   .what p:not(.why) { margin: 8px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
   pre { margin: 0; padding: 10px 12px; border-radius: var(--r-s); background: var(--bg); font-size: 14px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; }
   .plus, .minus { display: block; margin: 0 -12px; padding: 0 12px; }
   .plus { background: var(--green-bg); color: var(--green); }
   .minus { background: var(--red-bg); color: var(--red); }
-  footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 14px; }
+  footer { container-type: inline-size; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 14px; }
   footer .btn { font-size: 14px; }
   footer kbd { width: 18px; height: 18px; background: color-mix(in srgb, currentColor 10%, transparent); color: inherit; font-size: 12px; }
   .btn.marked { box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--accent); }
   .extra { margin-top: 4px; color: var(--text-2); }
   .hint { margin-left: auto; font-size: 12px; color: var(--muted); }
-  .covers { width: 100%; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  /* If the focus hint would wrap, pressing a button can move it before release. */
+  @container (max-width: 620px) {
+    .shortcut { display: none; }
+  }
+  @media (max-width: 380px) {
+    footer .btn { padding-inline: 6px; gap: 4px; }
+  }
   @media (max-height: 640px) {
     header, footer { padding: 8px 12px; }
     .what { margin: 0 12px; max-height: 22vh; }
