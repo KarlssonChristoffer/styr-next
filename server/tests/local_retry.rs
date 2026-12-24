@@ -1,11 +1,9 @@
 //! A local message that an agent may already have acted on stays uncertain when the retry the user confirmed is not read, also
 //! after a restart. One that no agent ever got keeps its ordinary retry. The real server on a loopback port and a data folder of
-//! its own. The fake agent is wrapped in a shell script that notes what it was sent and what it finished, so this runs on Unix only.
-#![cfg(unix)]
+//! its own. The fake agent records incoming messages separately from successful turns.
 mod common;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -22,12 +20,17 @@ impl Styr {
     async fn start(dir: &Path, agent: &str) -> Result<Self> {
         let home = dir.join("home");
         std::fs::remove_file(home.join("port")).ok();
+        let program = if agent == "missing" { dir.join("missing-agent") } else { env!("CARGO_BIN_EXE_fake_claude").into() };
         let process = common::styrd()
             .env("STYR_HOME", &home)
             .env("HOME", dir)
             .env("STYR_PORT", "0")
-            .env("STYR_CLAUDE", dir.join(agent))
-            .env("NOTES", dir)
+            .env("USERPROFILE", dir)
+            .env("STYR_CLAUDE", program)
+            .env("FAKE_RETRY", agent)
+            .env("FAKE_RETRY_NOTES", dir)
+            .env_remove("FAKE_PACE")
+            .env_remove("FAKE_COPY")
             .env_remove("STYR_DEV_ORIGIN")
             .spawn()?;
         let port = until("the server", async || std::fs::read_to_string(home.join("port")).ok()?.parse().ok()).await?;
@@ -120,18 +123,6 @@ fn noted(dir: &Path) -> (usize, usize) {
 fn new_project() -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     std::fs::create_dir(dir.path().join("project"))?;
-    let works = |out: &str| {
-        format!(
-            "#!/bin/sh\ntee -a \"$NOTES/sent\" | '{}' \"$@\" | while IFS= read -r line; do\n  case \"$line\" in *'\"type\":\"assistant\"'*) \
-             printf '%s\\n' \"$line\" >> \"$NOTES/done\" ;; esac\n  {out}\ndone\n",
-            env!("CARGO_BIN_EXE_fake_claude")
-        )
-    };
-    let broken = "#!/bin/sh\necho 'could not start' >&2\nexit 3\n".to_string();
-    for (name, script) in [("agent", works("printf '%s\\n' \"$line\"")), ("unheard", works(":")), ("broken", broken)] {
-        std::fs::write(dir.path().join(name), script)?;
-        std::fs::set_permissions(dir.path().join(name), PermissionsExt::from_mode(0o755))?;
-    }
     Ok(dir)
 }
 
@@ -147,8 +138,12 @@ async fn finished_unheard(dir: &Path) -> Result<String> {
 /// After a yes the message has not been read, and `sent` agents in all were sent it. Whatever happens next needs a new yes, which
 /// gives one more delivery.
 async fn still_uncertain(styr: Styr, dir: &Path, id: &str, sent: usize) -> Result<()> {
-    until("the retry to end", async || matches!(styr.message(id, TEXT).await.ok()?.1.as_str(), "failed" | "uncertain").then_some(()))
-        .await?;
+    until("the retry to end", async || {
+        let status = styr.message(id, TEXT).await.ok()?.1;
+        (matches!(status.as_str(), "failed" | "uncertain") || noted(dir).1 > 1).then_some(())
+    })
+    .await?;
+    ensure!(noted(dir).1 == 1, "work repeated without another confirmation: {:?} (sent, finished)", noted(dir));
     styr.needs_a_yes(dir, id).await?;
     styr.quit().await?;
     // Another retry that fails, and another restart, make it no more certain.
