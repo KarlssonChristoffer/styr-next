@@ -467,7 +467,106 @@ async fn other_kinds_of_repositories_and_a_conflict() {
     assert!(file(&all, "a.txt")["patch"].as_str().unwrap().contains("<<<<<<<"), "{all:#}");
 }
 
-// From an independent review. Each of these fails on caf7a4c.
+/// Where a filter is named only decides who made it, not whether its files can be compared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filter_is_known_wherever_it_is_named() {
+    let styr = Styr::start().await;
+    let t = styr.in_folder().await;
+    let mine = styr.dir.with_file_name("my attributes");
+    std::fs::write(&mine, "b.txt filter=mine\n*.none filter=mine\n").unwrap();
+    git(&styr.dir, &["config", "core.attributesFile", mine.to_str().unwrap()]);
+    put(&styr.dir, ".git/info/attributes", "a.txt filter=strip\n");
+    // What the project says goes before what the user says everywhere.
+    put(&styr.dir, ".gitattributes", "*.none -filter\n");
+    for name in ["a.txt", "b.txt", "c.txt", "d.none"] {
+        put(&styr.dir, name, "changed\n");
+    }
+    let all = styr.changes(&t).await;
+    for (name, filtered) in [("a.txt", true), ("b.txt", true), ("c.txt", false), ("d.none", false)] {
+        let file = file(&all, name);
+        assert_eq!((file["filtered"] == true, file["patch"].is_null()), (filtered, filtered), "{file:#}");
+    }
+    assert_eq!(all["minus"], 0, "lines nobody compared are not in the sum");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_in_two_parts_is_read() {
+    let styr = Styr::start().await;
+    git(&styr.dir, &["update-index", "--split-index"]);
+    let t = styr.in_folder().await;
+    put(&styr.dir, "a.txt", "one\n2\nthree\n");
+    let all = styr.changes(&t).await;
+    assert_eq!(paths(&all), ["a.txt"], "{all:#}");
+}
+
+/// Git sees such a change only by reading the file, since the index is not newer than it. A copy of the index must keep its time.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_in_the_same_moment_as_the_index_is_seen() {
+    let styr = Styr::start().await;
+    git(&styr.dir, &["config", "core.trustctime", "false"]);
+    let set = |name: &str| {
+        // Long ago, since Git may only look at whole seconds.
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::File::options().write(true).open(styr.dir.join(name)).unwrap().set_modified(time).unwrap();
+    };
+    set("a.txt");
+    git(&styr.dir, &["update-index", "--refresh"]);
+    let t = styr.in_folder().await;
+    put(&styr.dir, "a.txt", "one\nTWO\nthree\n");
+    set("a.txt");
+    set(".git/index");
+    assert_eq!(paths(&styr.changes(&t).await), ["a.txt"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_start_is_kept_through_a_restart_and_what_a_crash_left_is_not() {
+    let mut styr = Styr::start().await;
+    put(&styr.dir, "mine.txt", "mine\n");
+    let t = styr.in_folder().await;
+    let db = styr._home.path().join("styr.db");
+    put(styr._home.path(), "changes/left/index", "from a crash");
+    styr.threads = Threads::new(Store::open(&db).unwrap()).unwrap();
+    styr.open().await;
+    put(&styr.dir, "a.txt", "changed\n");
+    let all = styr.changes(&t).await;
+    assert_eq!((&all["since"], &all["before"]), (&json!("start"), &json!(1)));
+    assert_eq!(paths(&all), ["a.txt"]);
+    assert_eq!(std::fs::read_dir(styr._home.path().join("changes")).unwrap().count(), 0);
+}
+
+/// Never "no changes" when Styr does not know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_repository_says_so_and_leaves_nothing_behind() {
+    let styr = Styr::start().await;
+    let t = styr.in_folder().await;
+    let index = std::fs::read(styr.dir.join(".git/index")).unwrap();
+    put(&styr.dir, ".git/index", "not an index");
+    let all = styr.changes(&t).await;
+    assert_eq!(all, json!({ "no": "failed" }));
+    put(&styr.dir, ".git/index", index);
+    assert_eq!(styr.changes(&t).await["total"], 0);
+    std::fs::rename(styr.dir.join(".git/objects"), styr.dir.join(".git/lost")).unwrap();
+    assert!(styr.changes(&t).await["no"].is_string());
+    assert_eq!(std::fs::read_dir(styr._home.path().join("changes")).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_changed_again_are_counted_among_all_and_not_only_the_listed() {
+    let styr = Styr::start().await;
+    put(&styr.dir, "z.txt", "mine\n");
+    let t = styr.in_folder().await;
+    assert!(styr.changes(&t).await["mixed"].is_null());
+    put(&styr.dir, "z.txt", "mine\nand the agent's\n");
+    for n in 0..500 {
+        put(&styr.dir, &format!("many/{n:03}.txt"), "x\n");
+    }
+    let all = styr.changes(&t).await;
+    assert!(!paths(&all).contains(&"z.txt"));
+    assert_eq!((&all["total"], &all["mixed"], &all["plus"]), (&json!(501), &json!(1), &json!(500)));
+}
+
+// From an independent review. Each of these fails on 70f4e47.
 
 /// A copy is checked out in the same second as its index, so Git compares the content of its files once more. Without the
 /// filter none of them is what the index says.
@@ -553,29 +652,6 @@ async fn review_an_untouched_file_from_before_with_a_name_that_is_not_utf8_is_le
     assert_eq!((&all["total"], &all["before"]), (&json!(0), &json!(1)), "{all:#}");
 }
 
-/// `git update-index --split-index` or `core.splitIndex`: most of the index is in a second file beside it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn review_a_split_index_can_be_read() {
-    let styr = Styr::start().await;
-    git(&styr.dir, &["update-index", "--split-index"]);
-    let t = styr.begin("hej", false).await;
-    let all = styr.changes(&t).await;
-    assert!(all["no"].is_null(), "{all:#}");
-}
-
-/// `.git/info/attributes` belongs to the repository as `.gitattributes` does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn review_attributes_in_the_git_folder_count() {
-    let styr = Styr::start().await;
-    put(&styr.dir, ".git/info/attributes", "*.win text eol=crlf\n");
-    put(&styr.dir, "a.win", "one\r\ntwo\r\n");
-    git(&styr.dir, &["add", "-A"]);
-    git(&styr.dir, &["commit", "-qm", "Windows"]);
-    let t = styr.begin("hej", true).await;
-    let all = styr.changes(&t).await;
-    assert_eq!(all["total"], 0, "{all:#}");
-}
-
 /// A file far above the 2 MB limit must not be read to its end. It has no content on the disk, so this costs no space.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -587,4 +663,20 @@ async fn review_one_huge_file_does_not_hide_everything_else() {
     let all = styr.changes(&t).await;
     assert!(all["no"].is_null(), "{all:#}");
     assert_eq!(file(&all, "huge.img")["large"], true);
+}
+
+/// A pipe with the name of the index's other part. Opening it waits for a writer that never comes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_reading_the_index_ends_with_the_time_for_the_look() {
+    let styr = Styr::start().await;
+    let t = styr.in_folder().await;
+    let index = std::fs::read(styr.dir.join(".git/index")).unwrap();
+    let sum: String = index[index.len() - 20..].iter().map(|b| format!("{b:02x}")).collect();
+    let pipe = styr.dir.join(".git").join(format!("sharedindex.{sum}"));
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let said = tokio::time::timeout(Duration::from_secs(18), styr.changes(&t)).await;
+    // Lets the reader go, or this test would never end either.
+    drop(std::fs::File::options().read(true).write(true).open(&pipe).unwrap());
+    assert!(said.is_ok(), "a look has 15 seconds");
 }

@@ -25,7 +25,7 @@ test("nothing in a file or a name can pass for something else", () => {
 test("the quiet line", () => {
   expect(headline(all())).toBe("No changed files");
   expect(headline(all({ total: 1 }))).toBe("1 changed file");
-  expect(headline(all({ total: 3, files: [file({ mixed: true })] }))).toBe("3 changed files, 1 also changed before");
+  expect(headline(all({ total: 3, mixed: 1 }))).toBe("3 changed files, 1 also changed before");
   expect(headline(all({ total: 2, since: "commit" }))).toBe("2 uncommitted files");
   expect(headline(all({ total: 2500, more_new: true }))).toBe("At least 2500 changed files");
 });
@@ -60,7 +60,7 @@ test("a reason from a newer server is still a sentence", () => {
   expect(why("something new")).toMatch(/could not/i);
 });
 
-// From an independent review. Fails on caf7a4c.
+// From an independent review. Fails on 70f4e47.
 test("letters that look like nothing are shown, also those that count as letters in code", () => {
   for (const letter of ["\u3164", "\u00ad", "\u115f", "\u{e0061}"]) expect(visible(`a${letter}b`)).not.toBe(`a${letter}b`);
 });
