@@ -30,7 +30,7 @@ const pages = { width: 1000, height: 700 };
 const long = "Beta\n" + "More to read\n".repeat(40);
 
 /** One thread in its own folder, with Alpha queued and `control` on it reached as a keyboard user does. */
-async function start(browser, server, home, { first = "långsamt", alpha = "Alpha", control = command, viewport = pages, before } = {}) {
+async function start(browser, server, home, { first = "långsamt", alpha = "Alpha", control = command, viewport = pages, before, fromClient = false } = {}) {
   const { origin, token, api } = server;
   const cwd = fs.mkdtempSync(path.join(home, "project-"));
   await api("trust", { cwd });
@@ -63,7 +63,13 @@ async function start(browser, server, home, { first = "långsamt", alpha = "Alph
     return el.matches("button") ? el.innerText.trim() : el.tagName;
   });
   t.tabTo = async name => {
-    for (let i = 0; i < 40 && await t.focus() !== name; i++) await page.keyboard.press("Shift+Tab");
+    // After blur, Firefox can wrap backwards to the search field repeatedly. Walk forward
+    // to the requested button or the composer, then approach earlier controls from there.
+    let forward = await t.focus() === "BODY";
+    for (let i = 0; i < 40 && await t.focus() !== name; i++) {
+      if (await t.focus() === "TEXTAREA") forward = false;
+      await page.keyboard.press(forward ? "Tab" : "Shift+Tab");
+    }
     assert.equal(await t.focus(), name, "the control can be reached with Tab");
   };
   // Every action a key could cause, whoever it was meant for.
@@ -84,7 +90,8 @@ async function start(browser, server, home, { first = "långsamt", alpha = "Alph
   await page.goto(`${windowOrigin}/#port=${new URL(origin).port}&token=${token}`);
   t.box = page.locator("main .composer textarea");
   t.write = async text => { await t.box.fill(text); await t.box.press("Enter"); };
-  await t.write(alpha);
+  if (fromClient) await t.queue(alpha);
+  else await t.write(alpha);
   await t.shows(alpha);
   if (before) await before(t);
   await t.tabTo(control);
@@ -194,6 +201,26 @@ for (const followed of [true, false]) {
   }];
 }
 Object.assign(decisionCases, {
+  "another client reveals a different decision while the queue button has focus": [
+    { first: "kvar lov", fromClient: true },
+    async (t, check) => {
+      const open = async () => (await t.items()).filter(i => i.kind === "ask" && i.status === "open");
+      const [first, second] = await until("two decisions", open, items => items.length === 2);
+      const card = t.page.locator("main .ask");
+      await card.filter({ hasText: "git fetch" }).waitFor();
+      check("chosen focus", await t.focus(), command);
+      await t.api(`threads/${t.id}/v1/answer`, { request: first.request, choice: "deny" });
+      await card.filter({ hasText: "git push" }).waitFor();
+      await t.settle();
+      check("remaining decision", (await open()).map(i => i.request), [second.request]);
+      const writes = watch(t);
+      await t.page.keyboard.press("Enter");
+      await sleep(350);
+      check("first Enter", writes, []);
+      check("still open", (await open()).map(i => i.request), [second.request]);
+      check("Alpha", (await t.find("Alpha")).status, "queued");
+    },
+  ],
   "a mouse click interrupts a decision at once": [deciding, async (t, check) => {
     await decide(t);
     await t.button().click();
