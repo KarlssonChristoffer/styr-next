@@ -522,3 +522,44 @@ test("a conflict with one unavailable picture still offers the others", async ()
   expect(after.localCopies.a).toEqual({ text: "recover", images: c, missing: true });
   expect(after.drafts.a).toBe("saved");
 });
+
+test("two incomplete edits retain distinct text when no image can be stored", async () => {
+  const d = await boot();
+  await d.keep("a", "saved");
+  const key = Object.keys(localStorage).find(k => k.endsWith(":a"))!;
+  sessionStorage.setItem(key, JSON.stringify({ text: "earlier", incomplete: true }));
+  const again = await boot();
+  vi.stubGlobal("navigator", { locks: { request: () => new Promise(() => {}) } });
+  const put = sessionStorage.setItem;
+  sessionStorage.setItem = (key, raw) => {
+    if (JSON.parse(raw).images) throw new Error("full");
+    put(key, raw);
+  };
+  void again.keep("a", "newer", c);
+  again.checkpointDrafts();
+  const after = await boot();
+  expect(after.incomplete.a).toBe("earlier");
+  expect(after.localCopies.a).toMatchObject({ text: "newer", missing: true, images: [] });
+  expect(after.drafts.a).toBe("saved");
+});
+
+test("a later save retires only the checkpoint that was actually resumed", async () => {
+  const d = await boot();
+  await d.keep("a", "saved");
+  const key = Object.keys(localStorage).find(k => k.endsWith(":a"))!;
+  const revision = JSON.parse(localStorage.getItem(key)!).revision;
+  const raw = JSON.stringify({ revision, text: "pending", images: [] });
+  const put = localStorage.setItem;
+  for (const replace of [true, false]) {
+    sessionStorage.setItem(key, raw);
+    localStorage.setItem = () => { throw new Error("full"); };
+    const again = await boot();
+    expect(again.drafts.a).toBe("pending");
+    localStorage.setItem = put;
+    const newer = JSON.stringify({ revision, text: "even newer", images: [] });
+    if (replace) sessionStorage.setItem(key, newer);
+    expect(await again.keep("a", "finished")).toBe(true);
+    expect(sessionStorage.getItem(key)).toBe(replace ? newer : null);
+    localStorage.setItem(key, JSON.stringify({ revision, text: "saved", images: [], pending: [] }));
+  }
+});

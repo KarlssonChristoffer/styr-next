@@ -179,11 +179,17 @@ For the opt-in browser test, use an isolated workspace with the built app, Playw
 The outgoing store keeps one entry per UUID. Reconnecting never replays unconfirmed user actions automatically.
 
 ### Reused withdrawn IDs
-<!-- covers: tests/withdraw-recovery.test.cjs -->
+<!-- covers: tests/withdraw-recovery.test.cjs, tests/outbox-withdrawn.test.cjs, app/src/lib/outbox.ts, app/src/lib/styr.svelte.ts, app/src/parts/Transcript.svelte -->
 
 With the same isolated browser setup, run `node tests/withdraw-recovery.test.cjs --withdrawn-id`. Pair with server 769e001f. After a real withdrawal and server restart, the test forces a saved draft to reuse that ID. A same-thread 200 without an item and a different-thread 400 must both leave the text and exact GIF visibly unconfirmed across reload and another server restart. No automatic retry.
 
 With server b300a92 or its replacement receipt API, run the same command with --replacement instead. Both withdrawn IDs must be rejected. After an explicit Send now and restart, GET /api/threads/{id}/withdraw?uuid=... can identify the latest replacement. Confirm only a user item in this thread with the same text and exact ordered image media and bytes. A missing replacement on an older server leaves the outbox entry available for manual review.
+
+A lost send response can leave the sender's only copy in the outbox after another client takes back a queued follow-up. A positive withdrawal receipt identifies the ID in that thread but says nothing about the local text or pictures. Keep that content in place. Offer Send again only for a verified withdrawal without a replacement. Recheck when clicked and require a durable write before posting. Neither opening a thread nor receiving a receipt sends anything.
+
+Keep the original storage key as the slot. Replace its value in one write under a Web Lock after comparing the stored attempt, thread and content. Derive a new UUID from the server scope, thread, previous attempt and exact content so two windows seeing the same old value choose the same successor. Further network retries use that saved successor. A stale window cannot delete a visible successor by its earlier ID. Older clients skip records with a changed ID, so resolve outstanding retries before downgrading.
+
+Run `node tests/outbox-withdrawn.test.cjs firefox` and repeat with chrome and webkit using the isolated setup above. Two browser profiles share a scratch server and fake agent. Check a lost response, withdrawal on the other client, unavailable receipts, refused storage writes, a failed new attempt and reload. Keep unrelated messages, newer drafts and local-only words and pictures.
 
 ### Large draft attachments
 <!-- covers: app/src/lib/pictureStore.ts, app/src/lib/drafts.svelte.ts, app/src/lib/outbox.ts, app/src/lib/styr.svelte.ts, app/src/parts/Composer.svelte, app/src/parts/Transcript.svelte, tests/withdraw-recovery.test.cjs -->
@@ -201,3 +207,9 @@ An unavailable image leaves the original record in place. Display recoverable te
 A duplicated tab inherits its source checkpoint. Each open document takes a Web Lock on its pin or publishes an independent pin if another document holds it. A damaged reference prevents unsafe collection. A separate review observed about 14 MB retained after two tabs closed permanently. There is no automatic expiry because a restored tab may still need those bytes.
 
 If the shared revision changes during reload, keep the interrupted edit apart from the shared draft. Never resolve numeric image positions against a different revision. Show the available text and pictures even if some pictures are missing. A new edit made during recovery can coexist with the interrupted copy. The --tab-pictures probe also copies session storage into another tab, dismisses that copy and exercises a concurrent save during reload and edits during a storage failure.
+
+Only a checkpoint resumed into the message box is eligible for automatic removal. If the first write fails, a later successful draft save or send still retires it, provided its exact session value has not changed. Independent local copies and newer checkpoints stay intact.
+
+When another recovery is already visible, try the new conflict copy inline, then reference staged pictures if the remaining session quota is smaller than the copy. If the shared pin cannot be published, the tab can still recover its own references on reload. Another tab may collect those unpinned bytes first. Keep the storage warning and copy unsaved attachments before leaving. If the images cannot be checkpointed, save a separate text-only warning when possible. No local recovery can be promised if both stores refuse even the text.
+
+A newly created pin belongs to its creator before the lock callback runs. Text-only edits reuse it. The --tab-pictures probe fills real local storage, checks both old and new pictures at 3 and 5 MiB, frees space before a later send, and tests immediate reload with normal and delayed pin locks. After dismissal a sole tab checks both the pin count and IndexedDB picture count.

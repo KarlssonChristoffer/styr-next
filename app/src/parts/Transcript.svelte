@@ -197,8 +197,13 @@
           <Mine text={o.text} sources={o.images.map((p) => `data:${p.media};base64,${p.data}`)}>
             {#snippet receipt()}
               {#if o.error}
-                <span class="bad">Delivery unconfirmed. {o.error}</span>
-                <button onclick={() => styr.deliver(thread.id, o.uuid)}>Try again</button>
+                {#if o.takenBack}
+                  <span class="bad">{o.error}</span>
+                  <button onclick={() => styr.resend(thread.id, o.uuid)}>Send again</button>
+                {:else}
+                  <span class="bad">Delivery unconfirmed. {o.error}</span>
+                  <button onclick={() => styr.deliver(thread.id, o.uuid)}>Try again</button>
+                {/if}
                 <button onclick={() => styr.forget(thread.id, o.uuid)}>Remove</button>
               {:else}<span>Sending</span>{/if}
             {/snippet}
