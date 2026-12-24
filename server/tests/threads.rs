@@ -215,6 +215,57 @@ async fn a_waiting_message_can_be_taken_back_or_read_at_once() {
     assert_eq!(said(&items), "Du skrev: viktigt");
 }
 
+/// The agent hears neither the stop nor the withdrawal, so it is ended after eight seconds, in the middle of the
+/// withdrawal, and a new one gets what still waits. With `full` one of the waiting messages cannot be handed over.
+async fn taken_back_while_a_deaf_agent_is_replaced(full: bool) {
+    let dir = TempDir::new().unwrap();
+    let styr = Styr::start(&dir).await;
+    let t = styr.begin("döv").await;
+    styr.until(&t, "read", |_, i| i[0]["status"] == "read").await;
+    for text in ["ångrat", "andra", "tredje"] {
+        styr.send(&t, text).await;
+    }
+    let items = styr.until(&t, "all wait", |_, i| i.iter().filter(|x| x["status"] == "queued").count() == 3).await;
+    if full {
+        let db = rusqlite::Connection::open(dir.path().join("styr.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_again BEFORE INSERT ON items
+             WHEN NEW.data ->> 'text' = 'andra' AND NEW.data ->> 'status' = 'sending'
+             BEGIN SELECT RAISE(ABORT, 'full'); END;",
+        )
+        .unwrap();
+    }
+    let since = std::time::Instant::now();
+    assert_eq!(styr.post(&format!("/api/threads/{t}/stop"), json!({ "read": true })).await.0, 200);
+    tokio::time::sleep(Duration::from_millis(6500)).await;
+    let (status, body) = styr.post(&format!("/api/threads/{t}/withdraw"), json!({ "uuid": items[1]["uuid"] })).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(since.elapsed() >= Duration::from_secs(8), "the agent must be replaced during the withdrawal");
+
+    let settled = |i: &[Value]| of(i, "user").iter().all(|u| u["status"] == "read" || u["status"] == "failed");
+    let items = styr
+        .until(&t, "the new agent is done", |t, i| {
+            t["state"] == "idle" && settled(i) && said(i).contains("tredje") && i.last().unwrap()["kind"] != "text"
+        })
+        .await;
+    let mut users: Vec<_> = of(&items, "user").iter().map(|u| (u["text"].as_str().unwrap(), u["status"].as_str().unwrap())).collect();
+    users.sort_unstable();
+    let (second, answers) = if full { ("failed", "Du skrev: tredje") } else { ("read", "Du skrev: andraDu skrev: tredje") };
+    assert_eq!(users, [("andra", second), ("döv", "read"), ("tredje", "read")]);
+    assert_eq!(said(&items), answers);
+    assert_eq!(styr.thread(&t).await["unsent"], i32::from(full));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_taken_back_never_reaches_the_next_agent() {
+    taken_back_while_a_deaf_agent_is_replaced(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_the_next_agent_cannot_get_is_kept() {
+    taken_back_while_a_deaf_agent_is_replaced(true).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_list_says_what_is_wanted_and_the_clock_leaves_out_the_wait() {
     let dir = TempDir::new().unwrap();

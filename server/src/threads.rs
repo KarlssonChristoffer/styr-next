@@ -604,7 +604,9 @@ impl Threads {
             }
             // It did not stop by itself. What the user wanted read goes to the next engine instead.
             let read = live.read_now;
-            let mut waiting: Vec<_> = live.sent.iter().map(|(uuid, item)| (*item, uuid.clone())).collect();
+            // Except what is being taken back. Chosen before the turn ends, which forgets that and lets `withdraw` finish.
+            let kept = live.sent.iter().filter(|(uuid, _)| !live.withdrawn.contains(*uuid));
+            let mut waiting: Vec<_> = kept.map(|(uuid, item)| (*item, uuid.clone())).collect();
             waiting.sort_unstable();
             hub.drop_engine(&mut live);
             hub.end_turn(&mut live, "stopped", None);
