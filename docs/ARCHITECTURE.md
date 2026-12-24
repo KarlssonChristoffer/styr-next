@@ -32,6 +32,8 @@ Thread rows pair the task with its time, then the project with activity. Command
 ## Folder approval and agent checks
 <!-- covers: server/src/trust.rs, server/src/ssh.rs, server/tests/live.rs, server/tests/threads.rs, shell/build.rs, shell/capabilities/window.json -->
 
+On local and SSH launches, including resume, claude.rs appends a short description of the Styr window with --append-system-prompt. Archiving stays a user action in Thread.svelte once work stops (Arkivera or Ctrl+E). No tool or settings change is involved.
+
 Canonical local paths inherit approved ancestors. Remote addresses match one stored string exactly. No SSH warmup, remote worktree request or native file manager opening for remote paths. Check trust before Git file suggestions and before resuming the process. A change to a host alias or a remote symlink cannot be detected from the stored address alone.
 
 The opt-in test with a real agent is separate from CI. Run only on a signed-in development machine with permission to use the account. Run `cargo test --locked -p styrd --test live -- --ignored --nocapture`. It creates an empty Git project, asks Claude for a working copy, stops the engine, opens the same SQLite file again, and checks remembered context and the exact working directory. No listener or installed instance is needed. It does not exercise Tauri, the installer or GitHub authentication.
