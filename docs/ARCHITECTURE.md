@@ -32,7 +32,7 @@ Thread rows pair the task with its time, then the project with activity. A comma
 ## Folder approval and agent checks
 <!-- covers: server/src/trust.rs, server/src/ssh.rs, server/tests/live.rs, server/tests/threads.rs, shell/build.rs, shell/capabilities/window.json -->
 
-On local and SSH launches, including resume, claude.rs appends a short description of the Styr window with --append-system-prompt. Archiving stays a user action in Thread.svelte once work stops (Arkivera or Ctrl+E). No tool or settings change is involved.
+On local and SSH launches, including resume, claude.rs appends a short description of the Styr window with --append-system-prompt. Archiving stays a user action in Thread.svelte once work stops (Arkivera or Ctrl+E). The server refuses archiving while a sending or queued message needs the engine, even between turns. A question alone can still be archived. See archive_between_turns_keeps_the_queue_withdrawable in server/tests/threads.rs. No tool or settings change is involved.
 
 Canonical local paths inherit approved ancestors. Remote addresses match one stored string exactly. No SSH warmup, remote worktree request or native file manager opening for remote paths. Check trust before Git file suggestions and before resuming the process. A change to a host alias or a remote symlink cannot be detected from the stored address alone.
 
