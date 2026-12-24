@@ -7,6 +7,7 @@
   import Ask from "./Ask.svelte";
   import Choices from "./Choices.svelte";
   import Composer from "./Composer.svelte";
+  import Find from "./Find.svelte";
   import Icon from "./Icon.svelte";
   import Now from "./Now.svelte";
   import Transcript from "./Transcript.svelte";
@@ -103,6 +104,7 @@
   {/if}
 </header>
 
+<Find {thread} transcript={() => transcript} focusComposer={() => composer.focus()} />
 <div class="talk" inert={!readyToSend}><Transcript {thread} ontakeback={takeBack} bind:this={transcript} /></div>
 {#if needsUpdate}
   <p class="decision update" role="status">Update the Styr server and reopen this window to answer safely.</p>
@@ -162,12 +164,15 @@
     h1 { font-size: 16px; }
     .foot { max-width: calc(var(--column) + 32px); padding: 0 16px 8px; }
   }
+  /* Too low for the name, the find box, a question and the text at once. */
+  @media (height < 480px) { header:has(+ :global(.find)) { display: none; } }
   /* Zoomed in, a panel within the chat would hide some of the answers. Let the chat scroll as one page instead. */
   @media (width < 552px) and (height < 400px) {
     header { padding-block: 4px; }
     .names { display: flex; align-items: center; gap: 12px; }
     .names p { flex: none; max-width: 50%; }
-    .talk { min-height: 72px; }
+    /* Below the find box, which stays at the top. */
+    .talk { min-height: 72px; scroll-margin-top: 40px; }
     .decision { max-height: none; }
   }
 </style>

@@ -1,6 +1,6 @@
 import { marked, type Token } from "marked";
 import { changes } from "./diff";
-import type { AskItem, Item, ToolItem } from "./types";
+import type { Item, ToolItem } from "./types";
 import { answered, asked, inside, plain, printed, replied, tool } from "./words";
 
 /** A row in the transcript: one thing said, or the steps between two texts. A message not yet on the server has its UUID as key. */

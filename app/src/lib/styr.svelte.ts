@@ -58,7 +58,7 @@ class Styr {
   /** Set while a thread is opened to read an answer nobody has seen, so it opens at its start. */
   fresh: string | null = null;
   /** Where the user was in each thread they left; nothing means at the end. */
-  places = new Map<string, { first: number; key: number; offset: number; top: number; most: number }>();
+  places = new Map<string, { first: number; key: number; offset: number; top: number; most: number; until?: number }>();
   rememberPlace?: () => void;
   /** Words to go to in the thread that opens, after a search. */
   seek = $state("");

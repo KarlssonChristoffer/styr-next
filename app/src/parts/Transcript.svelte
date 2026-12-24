@@ -3,6 +3,9 @@
   import { onMount, tick, untrack } from "svelte";
   import { styr } from "../lib/styr.svelte";
   import type { Item, Thread, ToolItem, UserItem } from "../lib/types";
+  import { fold, type Row as Said } from "../lib/find";
+  import { found } from "../lib/found.svelte";
+  import { firstBelow, marks } from "../lib/marks";
   import { keepsList } from "../lib/steps";
   import { ago, decisions, GO_ON, plain, took, unmarked, waits } from "../lib/words";
   import Answered from "./Answered.svelte";
@@ -19,6 +22,8 @@
   /** How many rows a long thread shows before asking for more. */
   const place = untrack(() => styr.places.get(thread.id));
   let most = $state(place?.most ?? 120);
+  /** Where the drawn rows end, when a search has gone to an earlier part. Otherwise they reach the newest. */
+  let until = $state(place?.until);
   const decided = $derived(decisions(items ?? []));
   const waited = $derived(waits(items ?? []));
   // Whole updates replace the item. Keep the same keyed row for every untouched item
@@ -70,7 +75,8 @@
   });
   const { rows, waiting, lastQueued, turn, asks, pendingCount } = $derived(history);
   const asked = $derived(asks.join());
-  const shown = $derived(rows.slice(-most));
+  const first = $derived(Math.max(0, (until ?? rows.length) - most));
+  const shown = $derived(rows.slice(first, until));
 
   // Keep each unconfirmed message in its own group through sending, queueing
   // and failure. A failed message can split a range of 128 stored IDs.
@@ -78,9 +84,8 @@
     const result: { page: number | string; start: number; rows: Row[] }[] = [];
     // Include the hidden part of the first range when finding its split.
     // Otherwise Show earlier messages can change a visible group's key.
-    const first = rows.length - shown.length;
     let split = 0;
-    for (let i = Math.max(0, first - 128); i < rows.length; i++) {
+    for (let i = Math.max(0, first - 128); i < first + shown.length; i++) {
       const row = rows[i];
       const range = Math.floor((row.key - 1) / 128);
       let page: number | string = range;
@@ -112,10 +117,10 @@
   $effect.pre(() => {
     const count = rows.length;
     if (!previousCount && count && place) {
-      const first = rows.findIndex(row => row.key === place.first);
-      if (first >= 0) most = Math.max(most, count - first);
+      const from = rows.findIndex(row => row.key === place.first);
+      if (from >= 0) most = Math.max(most, (until ?? count) - from);
     }
-    if (previousCount && !end && count > previousCount && count > most) {
+    if (previousCount && !end && !until && count > previousCount && count > most) {
       most = count - Math.max(0, previousCount - most);
     }
     previousCount = count;
@@ -200,7 +205,8 @@
     restoring = undefined;
     if (top !== view.scrollTop) fraction = 0;
     // Only the user moving up leaves the end; the view changing size under them does not.
-    if (view.scrollHeight - view.scrollTop - view.clientHeight < 48) end = true;
+    below = !!until || view.scrollHeight - view.scrollTop - view.clientHeight >= 48;
+    if (!below && !quiet) end = true;
     else if (view.scrollTop < top - 1) end = false;
     top = view.scrollTop;
   }
@@ -214,12 +220,20 @@
     followRequested = !inner;
     styr.places.delete(thread.id);
     end = true;
+    quiet = false;
+    if (until) {
+      [until, most, smooth] = [undefined, 120, false];
+      void tick().then(() => end && view?.scrollTo({ top: view.scrollHeight, behavior: "instant" }));
+    }
     view?.scrollTo({ top: view.scrollHeight, behavior: smooth ? "smooth" : "instant" });
   }
   $effect(() => {
     if (!inner) return;
     // Both the text growing and the box shrinking, when a question opens under it, move the end.
-    const watch = new ResizeObserver(() => end && view?.scrollTo({ top: view.scrollHeight, behavior: "instant" }));
+    const watch = new ResizeObserver(() => {
+      if (end) view?.scrollTo({ top: view.scrollHeight, behavior: "instant" });
+      else if (view) below = !!until || view.scrollHeight - view.scrollTop - view.clientHeight >= 48;
+    });
     watch.observe(inner);
     watch.observe(view);
     return () => watch.disconnect();
@@ -271,61 +285,110 @@
   $effect(() => {
     const words = styr.seek;
     if (!inner || !words) return;
-    untrack(() => seek(words));
+    untrack(() => void seek(words));
     styr.seek = "";
   });
   /** Goes to the newest place with these words, and marks them. */
-  function seek(words: string) {
-    const at = rows.findLastIndex((r) => {
+  async function seek(words: string) {
+    const row = rows.findLast((r) => {
       if (!("item" in r) || (r.item.kind !== "user" && r.item.kind !== "text")) return false;
       const small = r.item.text.toLowerCase();
       return small.includes(words) || (r.item.kind === "text" && unmarked(small).includes(words));
     });
-    if (at < 0) return;
+    if (!row) return;
+    found.id = row.key;
+    const el = await draw(row.key);
+    if (!el) return;
+    const hits = marks(el, fold(words));
+    bring(hits[0] ?? el, true);
+    end = !until && view.scrollHeight - top - view.clientHeight < 48;
+    // Older browsers have no highlights; the place is still right.
+    CSS.highlights?.set("hit", new Highlight(...hits));
+    setTimeout(() => CSS.highlights?.delete("hit"), 4000);
+  }
+  /** Everything the find box looks through, in the order it is read, and where that shows. */
+  export function searched() {
+    const sending: Said[] = out.map((o) => ({ key: o.uuid, item: { id: o.uuid, kind: "user", text: o.text } as unknown as Single }));
+    return { rows: [...rows, ...sending], told: decided.told, view };
+  }
+  /** Draws a row with some of those around it. A long thread is never drawn whole to show one place in it. */
+  export async function draw(key: Said["key"]): Promise<HTMLElement | null> {
     restoring = undefined;
-    most = Math.max(most, rows.length - at + 10);
-    void tick().then(() => {
-      const row = inner?.querySelector<HTMLElement>(`[data-key="${rows[at].key}"]`);
-      if (!row) return;
-      const walk = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
-      const hits: Range[] = [];
-      // Bold and code split a line into several nodes, and the words can go across them.
-      const lines: { box: Element | null; nodes: Text[] }[] = [];
-      while (walk.nextNode()) {
-        const node = walk.currentNode as Text;
-        const box = node.parentElement!.closest("p, li, pre, td, th, h1, h2, h3, h4, h5, h6");
-        const last = lines.at(-1);
-        if (last && last.box === box) last.nodes.push(node);
-        else lines.push({ box, nodes: [node] });
-      }
-      for (const { nodes } of lines) {
-        const from = nodes.map((n) => n.data).join("").toLowerCase().indexOf(words);
-        if (from < 0) continue;
-        const range = new Range();
-        let before = 0;
-        for (const node of nodes) {
-          const [start, stop] = [from - before, from + words.length - before];
-          if (start >= 0 && start < node.length) range.setStart(node, start);
-          if (stop > 0 && stop <= node.length) range.setEnd(node, stop);
-          before += node.length;
-        }
-        hits.push(range);
-      }
-      const box = (hits[0] ?? row).getBoundingClientRect();
+    const at = rows.findIndex((r) => r.key === key);
+    if (at < 0 ? until : at < first || at >= first + shown.length) {
       end = false;
-      view.scrollTop += box.top - view.getBoundingClientRect().top - view.clientHeight / 3;
-      fraction = 0;
-      top = view.scrollTop;
-      end = view.scrollHeight - top - view.clientHeight < 48;
-      // Older browsers have no highlights; the place is still right.
-      CSS.highlights?.set("hit", new Highlight(...hits));
-      setTimeout(() => CSS.highlights?.delete("hit"), 4000);
-    });
+      until = at >= 0 && at + 60 < rows.length ? at + 60 : undefined;
+      most = at < 0 ? 120 : Math.max(120, (until ?? rows.length) - at + 60);
+    }
+    await tick();
+    return inner?.querySelector<HTMLElement>(`.row[data-key="${key}"]`) ?? null;
+  }
+  /** Scrolls to a place that is drawn. One already in sight stays where it is, unless `always`. */
+  export function bring(to: Range | HTMLElement, always = false) {
+    // Long output and wide tables scroll on their own.
+    for (let el = to instanceof Range ? to.startContainer.parentElement : null; el && el !== view; el = el.parentElement) {
+      if (!/auto|scroll/.test(getComputedStyle(el).overflow)) continue;
+      const [a, b] = [to.getBoundingClientRect(), el.getBoundingClientRect()];
+      if (a.top < b.top || a.bottom > b.bottom) el.scrollTop += a.top - b.top - el.clientHeight / 3;
+      if (a.left < b.left || a.right > b.right) el.scrollLeft += a.left - b.left - el.clientWidth / 3;
+    }
+    const [a, b] = [to.getBoundingClientRect(), view.getBoundingClientRect()];
+    // The button that jumps to the bottom covers the last lines.
+    const [over, under] = [Math.min(24, view.clientHeight / 6), Math.min(56, view.clientHeight / 4)];
+    if (always || a.top < b.top + over || a.bottom > b.bottom - under) align(view.scrollTop + a.top - b.top - view.clientHeight / 3);
+    // In a low, narrow window the whole chat scrolls, and can have taken this out of sight.
+    view.parentElement?.scrollIntoView({ block: "nearest" });
+  }
+  /** While the find box is open nothing but the user moves the text, not even at the end. `below` says that there is more. */
+  let quiet = $state(false);
+  let below = $state(false);
+  /** Keeps the text still until the returned function goes `back` to where the reader is now, or stays. */
+  export function still() {
+    scrolled();
+    const from = end ? undefined : reading();
+    const page = view.closest("main"), down = page?.scrollTop ?? 0;
+    /** The box takes its height from the top of the text. What can be read stays on its line. */
+    const steady = async (change: () => void) => {
+      const edge = view.getBoundingClientRect().top;
+      change();
+      await tick();
+      if (view) align(view.scrollTop + view.getBoundingClientRect().top - edge);
+    };
+    void steady(() => { quiet = true; end = false; });
+    return async (back: boolean) => {
+      if (!back) {
+        await steady(() => (quiet = false));
+        if (view) scrolled();
+        return;
+      }
+      quiet = false;
+      if (page) void tick().then(() => (page.scrollTop = down));
+      if (!from) return toEnd();
+      until = from.until;
+      most = Math.max(from.most, (until ?? rows.length) - rows.findIndex((r) => r.key === from.first));
+      await tick();
+      const row = inner?.querySelector(`.row[data-key="${from.key}"]`);
+      if (row) align(view.scrollTop + row.getBoundingClientRect().top - view.getBoundingClientRect().top - from.offset);
+    };
+  }
+  /** The first row in sight and where it is, or nothing when none is drawn. */
+  function reading() {
+    if (!inner) return;
+    const edge = view.getBoundingClientRect().top;
+    const nodes = inner.querySelectorAll<HTMLElement>(".page > .row");
+    const anchor = nodes[Math.min(firstBelow(nodes, edge), nodes.length - 1)];
+    if (!anchor) return;
+    return {
+      first: Number(nodes[0].dataset.key), key: Number(anchor.dataset.key),
+      offset: anchor.getBoundingClientRect().top - edge - (top === view.scrollTop ? fraction : 0),
+      top: view.scrollTop, most, until,
+    };
   }
   // Only measure on departure. A pixel count alone includes images that
   // may still be loading when the same thread is opened again.
   function rememberPlace() {
     if (!inner || !shown.length) return;
+    quiet = false;
     // The scroll event waits for the next frame, so a move just before leaving may not have arrived.
     scrolled();
     // Missing pictures may hold the row off its place. Until the reader moves, the saved place still stands.
@@ -334,21 +397,8 @@
       styr.places.delete(thread.id);
       return;
     }
-    const edge = view.getBoundingClientRect().top;
-    const nodes = inner.querySelectorAll<HTMLElement>(".page > .row");
-    let low = 0, high = nodes.length;
-    while (low < high) {
-      const mid = (low + high) >> 1;
-      if (nodes[mid].getBoundingClientRect().bottom <= edge) low = mid + 1;
-      else high = mid;
-    }
-    const anchor = nodes[low] ?? nodes[nodes.length - 1];
-    if (!anchor) return;
-    styr.places.set(thread.id, {
-      first: Number(nodes[0].dataset.key), key: Number(anchor.dataset.key),
-      offset: anchor.getBoundingClientRect().top - edge - (top === view.scrollTop ? fraction : 0),
-      top: view.scrollTop, most,
-    });
+    const now = reading();
+    if (now) styr.places.set(thread.id, now);
   }
   async function older() {
     restoring = undefined;
@@ -356,6 +406,13 @@
     most += 200;
     await tick();
     if (view) view.scrollTop = view.scrollHeight - before;
+  }
+
+  /** The start stays, so nothing in sight moves. */
+  function later() {
+    const [from, to] = [first, until! + 200];
+    until = to < rows.length ? to : undefined;
+    most = Math.min(to, rows.length) - from;
   }
 
   let now = $state(Date.now());
@@ -391,18 +448,18 @@
     {#if !styr.historyIssue[thread.id]}<p class="loading">Loading thread</p>{/if}
   {:else}
     <div class="inner" bind:this={inner}>
-      {#if rows.length > shown.length}<div class="older"><button class="btn quiet" onclick={older}>Show earlier messages</button></div>{/if}
+      {#if first > 0}<div class="older"><button class="btn quiet" onclick={older}>Show earlier messages</button></div>{/if}
       {#each groups as group (group.page)}
-        <div class="page" data-last={kind(group.rows.at(-1))} data-next={kind(shown[group.start + group.rows.length])}>
+        <div class="page" data-last={kind(group.rows.at(-1))} data-next={kind(rows[first + group.start + group.rows.length])}>
           {#each group.rows as row, offset (row.key)}
             {const i = $derived(group.start + offset)}
             {#if "tools" in row}
-              <div class="row tools" data-key={row.key} {@attach row.tools.some(t => t.images?.length) && watchPictures}><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && i === shown.length - pendingCount - 1 && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
+              <div class="row tools" data-key={row.key} {@attach row.tools.some(t => t.images?.length) && watchPictures}><Tools items={row.tools} leave={decided.beside} {waited} live={thread.state !== "idle" && first + i === rows.length - pendingCount - 1 && row.tools.some((t) => t.status === "running" || thread.state === "working")} /></div>
             {:else if row.item.kind === "user"}
               {const m = $derived(row.item)}
               <div class="row mine" data-key={row.key} {@attach m.images?.length && watchPictures}>
                 {#if receipts[m.status]}
-                  <Mine text={m.text} images={m.images}>{#snippet receipt()}
+                  <Mine text={m.text} images={m.images} whole={found.id === m.id}>{#snippet receipt()}
                     {#if m.status !== "queued"}<span>{receipts[m.status]}</span>{:else if row === lastQueued}<span>{waiting > 1 ? `${waiting} messages queued` : "Queued"} until the current step ends</span>{/if}
                     {#if m.status === "queued" && row === lastQueued}<button class="interrupt" bind:this={interrupt} onkeydown={(e) => e.repeat && e.key === "Enter" && e.preventDefault()} onpointerdown={() => (pressed = asked)} onclick={interruptNow} title="Interrupt the current step so the agent can read this now">Interrupt and send</button>{/if}
                     {#if m.status === "failed"}<button onclick={() => styr.again(thread.id, m.uuid)}>Send now</button>{/if}
@@ -413,11 +470,11 @@
                       {#if m.status === "uncertain"}<button onclick={() => reviewing = m}>Review retry</button>{/if}
                       {#if m.status !== "sending"}<button onclick={() => ontakeback(m)}>{m.status === "uncertain" ? "Move to draft" : "Take back"}</button>{/if}
                     {/if}{/snippet}</Mine>
-                {:else}<Mine text={m.text} images={m.images} />{/if}
+                {:else}<Mine text={m.text} images={m.images} whole={found.id === m.id} />{/if}
               </div>
             {:else if row.item.kind === "text"}
               <div class="row answer" data-key={row.key}>
-                {const next = $derived(shown[i + 1])}
+                {const next = $derived(rows[first + i + 1])}
                 {#if next && "item" in next && next.item.kind === "turn" && next.item.result === "done"}
                   <div class="result"><Icon name="check" />Result</div>
                 {:else}
@@ -427,22 +484,23 @@
             {:else if row.item.kind === "ask"}
               <div class="row" data-key={row.key}><Answered ask={row.item} alone={!decided.told.has(row.item.id)} /></div>
             {:else if row.item.kind === "note"}
-              <p class="row note" data-key={row.key}>{row.item.text}</p>
+              <p class={["row note", { whole: found.id === row.key }]} data-find data-key={row.key}>{row.item.text}</p>
             {:else}
               {const t = $derived(row.item)}
               <div class="row turn" data-key={row.key}>
-                {#if t.error}<div class="error">{#if plain(t.error)}<p>{plain(t.error)}</p><details><summary>Show error</summary>{t.error}</details>{:else}<p>{t.error}</p>{/if}</div>{/if}
+                {#if t.error}<div class="error">{#if plain(t.error)}<p data-find>{plain(t.error)}</p><details open={found.id === t.id}><summary>Show error</summary><span data-find>{t.error}</span></details>{:else}<p data-find>{t.error}</p>{/if}</div>{/if}
                 <span>{t.result === "done" ? "Done" : t.result === "stopped" ? "You stopped the agent" : t.result === "interrupted" ? "Stopped to read your message" : "Interrupted"}{t.ms > 1000 && t.result !== "interrupted" ? ` after ${took(t.ms)}` : ""}</span><span>·</span><span>{ago(t.ts, now)}</span>
                 {#if t.result === "done"}<button onclick={() => copy(rows.indexOf(row))} aria-label="Copy reply" title="Copy reply"><Icon name={copied === row.key ? "check" : "copy"} size={14} /></button>{/if}
-                {#if t.result === "failed" && i === shown.length - 1}<button class="again" onclick={() => styr.send(thread.id, GO_ON, [])}>Try again</button>{/if}
+                {#if t.result === "failed" && first + i === rows.length - 1}<button class="again" onclick={() => styr.send(thread.id, GO_ON, [])}>Try again</button>{/if}
               </div>
             {/if}
           {/each}
         </div>
       {/each}
-      {#each out as o (o.uuid)}
-        <div class="row mine">
-          <Mine text={o.text} sources={o.images.map((p) => `data:${p.media};base64,${p.data}`)}>
+      {#if until}<div class="older later"><button class="btn quiet" onclick={later}>Show later messages</button></div>
+      {:else}{#each out as o (o.uuid)}
+        <div class="row mine" data-key={o.uuid}>
+          <Mine text={o.text} whole={found.id === o.uuid} sources={o.images.map((p) => `data:${p.media};base64,${p.data}`)}>
             {#snippet receipt()}
               {#if o.error}
                 {#if o.takenBack}
@@ -457,11 +515,11 @@
             {/snippet}
           </Mine>
         </div>
-      {/each}
+      {/each}{/if}
     </div>
   {/if}
 </div>
-{#if !end}<button class="to-end" onclick={() => toEnd(true)} aria-label="Jump to bottom" title="Jump to bottom (Ctrl+End)"><Icon name="down" />{thread.state === "working" ? "Writing more" : thread.unread ? "New reply · Jump to bottom" : "Jump to bottom"}</button>{/if}
+{#if !end && (below || !quiet)}<button class="to-end" onclick={() => toEnd(true)} aria-label="Jump to bottom" title="Jump to bottom (Ctrl+End)"><Icon name="down" />{thread.state === "working" ? "Writing more" : thread.unread ? "New reply · Jump to bottom" : "Jump to bottom"}</button>{/if}
 
 <style>
   .view { min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: auto; }
@@ -469,6 +527,7 @@
   .loading { padding: 32px; text-align: center; color: var(--muted); animation: late 0.4s 0.3s both; }
   @keyframes late { from { opacity: 0; } }
   .older { display: flex; justify-content: center; padding-bottom: 16px; }
+  .later { padding: 16px 0 40px; }
   .row { margin-top: 20px; }
   .author { display: none; }
   .page[data-last="user"] + .page > .answer:first-child .author,
@@ -491,6 +550,7 @@
   .mine .interrupt { scroll-margin: 8px; }
   .bad { color: var(--red); }
   .note { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .note.whole { display: block; overflow: visible; }
   .turn { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 24px; margin-top: 12px; font-size: 13px; color: var(--muted); }
   .turn button { display: grid; place-items: center; min-width: 24px; height: 24px; border-radius: 4px; }
   .turn button:hover { background: var(--hover); color: var(--text); }

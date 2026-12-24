@@ -1,5 +1,6 @@
 <!-- What the agent did between two texts. One sentence when it is done, line by line while it happens. -->
 <script lang="ts">
+  import { found } from "../lib/found.svelte";
   import type { ToolItem } from "../lib/types";
   import { outcome, sum, tally } from "../lib/words";
   import Icon from "./Icon.svelte";
@@ -7,7 +8,13 @@
   import ToolLine from "./ToolLine.svelte";
 
   let { items, live, leave, waited }: { items: ToolItem[]; live: boolean; leave: Map<number, string>; waited: [number, number][] } = $props();
-  let open = $state(false);
+  let opened = $state(false);
+  const holds = $derived(items.some((i) => i.id === found.id));
+  const open = $derived(opened || holds);
+  function fold() {
+    opened = !open;
+    if (holds) found.id = 0;
+  }
   const n = $derived(tally(items, leave));
   // While it works the last few steps show; the rest are a click away.
   const hidden = $derived(open ? 0 : live ? Math.max(0, items.length - 4) : items.length);
@@ -20,7 +27,7 @@
 
 <div class="tools">
   {#if !single && (hidden > 0 || open)}
-    <button class="sum" onclick={() => (open = !open)} aria-expanded={open}>
+    <button class="sum" onclick={fold} aria-expanded={open}>
       <span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>
       <span class="text">{!told ? `${hidden} more ${hidden === 1 ? "step" : "steps"}` : sum(items)}</span>
       {#if came}<span class="came">· {came}</span>{/if}
