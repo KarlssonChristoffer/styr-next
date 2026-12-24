@@ -275,7 +275,7 @@ impl Store {
         Ok(true)
     }
 
-    /// Replace a failed message without a crash window. Keep both receipts and reuse the stored pictures.
+    /// Replace a reviewed message without a crash window. Keep both receipts and reuse the stored pictures.
     pub(crate) fn retry_message(&self, thread: &str, old: i64, item: &mut Item) -> Result<usize> {
         let Body::User { uuid, .. } = &item.body else { anyhow::bail!("Message not found.") };
         let mut db = self.db();

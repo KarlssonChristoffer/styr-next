@@ -2280,7 +2280,7 @@ mod tests {
             )?;
             let hub = Threads::new(Store::open(&path)?)?;
             assert_eq!(hub.read(&broken.id).await?.1.len(), 5);
-            assert_eq!(kept(&path, &broken.id)?, ["1 keep me failed [7]"]);
+            assert_eq!(kept(&path, &broken.id)?, ["1 keep me uncertain [7]"]);
             assert!(!hub.has_engine(&broken.id).await);
         }
         Ok(())
