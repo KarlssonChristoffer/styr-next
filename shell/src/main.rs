@@ -33,7 +33,7 @@ fn running(dir: &Path) -> Option<u16> {
     if std::fs::File::options().write(true).open(dir.join("lock")).ok()?.try_lock().is_ok() {
         return None;
     }
-    let port = recorded_port(dir)?;
+    let (port, _) = port_record(dir)?;
     healthy(&ask(port, "GET", "/health", "")?).then_some(port)
 }
 
@@ -84,11 +84,11 @@ fn stop_server(dir: &Path, wait: Duration, ask: &dyn Fn(u16, &str, &str, &str) -
                 return Err(format!("The Styr server is still using {}. Try again in a moment.", dir.display()));
             }
             if !starting
-                && let Some(port) = recorded_port(dir)
-                && acknowledged != Some(port)
-                && ask_to_stop(dir, port, ask).is_some()
+                && let Some(record) = port_record(dir)
+                && acknowledged != Some(record)
+                && ask_to_stop(dir, record, ask).is_some()
             {
-                acknowledged = Some(port);
+                acknowledged = Some(record);
             }
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -109,15 +109,24 @@ fn unheld(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn recorded_port(dir: &Path) -> Option<u16> {
-    std::fs::read_to_string(dir.join("port")).ok()?.trim().parse().ok()
+/// The port and when it was written. Each server writes it once, after taking its lock, so a new time means a new server
+/// even on the same port. Without a time only the port tells them apart.
+type PortRecord = (u16, Option<std::time::SystemTime>);
+
+fn port_record(dir: &Path) -> Option<PortRecord> {
+    let mut file = std::fs::File::open(dir.join("port")).ok()?;
+    let written = file.metadata().and_then(|m| m.modified()).ok();
+    let mut port = String::new();
+    file.read_to_string(&mut port).ok()?;
+    Some((port.trim().parse().ok()?, written))
 }
 
-/// Recheck both locks and the port after the unauthenticated health check, before sending the key.
-fn ask_to_stop(dir: &Path, to: u16, ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>) -> Option<()> {
+/// Recheck both locks and the port record after the unauthenticated health check, before sending the key.
+fn ask_to_stop(dir: &Path, record: PortRecord, ask: &dyn Fn(u16, &str, &str, &str) -> Option<String>) -> Option<()> {
+    let (to, _) = record;
     ask(to, "GET", "/health", "").filter(|reply| healthy(reply))?;
     let token = std::fs::read_to_string(dir.join("token")).ok().filter(|t| !t.trim().is_empty())?;
-    if !unheld(&dir.join("startup.lock")).ok()? || unheld(&dir.join("lock")).ok()? || recorded_port(dir)? != to {
+    if !unheld(&dir.join("startup.lock")).ok()? || unheld(&dir.join("lock")).ok()? || port_record(dir)? != record {
         return None;
     }
     ask(to, "POST", "/api/quit", token.trim()).filter(|said| said.starts_with("HTTP/1.1 200 ")).map(|_| ())
@@ -496,6 +505,121 @@ mod quit_tests {
         });
         assert_eq!(stopped, Ok(()));
         assert_eq!(server.told_to_stop(), [1, 2]);
+    }
+
+    #[test]
+    fn a_replacement_on_the_same_port_is_stopped_after_a_missed_unlock() {
+        let server = Server::new("same-port", Some(1));
+        let asked = std::cell::Cell::new(0);
+        let stopped = server.stop(|_, path| {
+            if path == "/api/quit" {
+                asked.set(asked.get() + 1);
+                server.let_go();
+                if asked.get() == 1 {
+                    // Both lock transitions happen between polls. A real server takes longer than this to leave.
+                    std::thread::sleep(Duration::from_millis(50));
+                    server.hold();
+                    server.write_port(1);
+                }
+                return Some(DONE);
+            }
+            Some(STYR)
+        });
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(server.told_to_stop(), [1, 1], "each server is asked once");
+    }
+
+    #[test]
+    fn a_new_server_on_the_same_port_is_checked_before_it_gets_the_key() {
+        let server = Server::new("same-port-moves", Some(1));
+        let checks = std::cell::Cell::new(0);
+        let stopped = server.stop(|_, path| {
+            if path == "/api/quit" {
+                server.let_go();
+                return Some(DONE);
+            }
+            checks.set(checks.get() + 1);
+            if checks.get() == 1 {
+                std::thread::sleep(Duration::from_millis(50));
+                server.write_port(1);
+            }
+            Some(STYR)
+        });
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(checks.get(), 2, "the first answer came from an earlier server");
+        assert_eq!(server.told_to_stop(), [1]);
+    }
+
+    #[test]
+    fn a_stranger_on_a_reused_port_never_gets_the_key() {
+        let server = Server::new("same-port-stranger", Some(1));
+        let left = std::cell::Cell::new(false);
+        let stopped = server.stop(|_, path| {
+            if path == "/api/quit" {
+                std::thread::sleep(Duration::from_millis(50));
+                server.write_port(1);
+                left.set(true);
+                return Some(DONE);
+            }
+            Some(if left.get() { DONE } else { STYR })
+        });
+        assert!(stopped.is_err());
+        assert_eq!(server.told_to_stop(), [1]);
+    }
+
+    /// Two real servers after each other on one loopback port. The second is up before the first request returns, so no
+    /// poll can see the lock free. Needs `cargo build -p styrd` first.
+    #[test]
+    #[ignore = "starts private servers on loopback"]
+    fn two_real_servers_in_a_row_on_one_port_are_both_stopped() {
+        struct Running(std::process::Child);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                self.0.kill().ok();
+                self.0.wait().ok();
+            }
+        }
+        let home = Server::new("real", None);
+        home.let_go();
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let exe = std::env::current_exe().unwrap();
+        let styrd = exe.parent().unwrap().parent().unwrap().join(if cfg!(windows) { "styrd.exe" } else { "styrd" });
+        let start = || {
+            let mut child = Running(
+                std::process::Command::new(&styrd)
+                    .env("STYR_HOME", &home.dir)
+                    .env("STYR_PORT", port.to_string())
+                    .env("STYR_CLAUDE", home.dir.join("unused"))
+                    .env_remove("STYR_DEV_ORIGIN")
+                    .spawn()
+                    .expect("build styrd first"),
+            );
+            let began = Instant::now();
+            while running(&home.dir) != Some(port) {
+                assert!(child.0.try_wait().unwrap().is_none(), "the private server ended early");
+                assert!(began.elapsed() < Duration::from_secs(10), "the private server did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            child
+        };
+        let servers = RefCell::new(vec![start()]);
+        let stops = std::cell::Cell::new(0);
+        let stopped = stop_server(&home.dir, Duration::from_secs(5), &|to, method, path, token| {
+            let said = ask_briefly(to, method, path, token);
+            if path == "/api/quit" {
+                stops.set(stops.get() + 1);
+                if stops.get() == 1 {
+                    servers.borrow_mut()[0].0.wait().unwrap();
+                    servers.borrow_mut().push(start());
+                }
+            }
+            said
+        });
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(stops.get(), 2, "each server is asked once");
+        for server in servers.borrow_mut().iter_mut() {
+            assert!(server.0.try_wait().unwrap().is_some(), "a server is still running");
+        }
     }
 
     #[test]
