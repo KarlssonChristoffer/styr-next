@@ -2,7 +2,7 @@ import { forgetSaved, remember, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
-import { drafts, pictures, keep, beginCreation, endCreation, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals } from "./drafts.svelte";
+import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals } from "./drafts.svelte";
 import { byNeed, shelf, TESTS, wants } from "./words";
 
 export interface Picture {
@@ -51,6 +51,7 @@ class Styr {
   list = $derived(Object.values(this.threads).sort((a, b) => b.updated - a.updated));
 
   #server = { port: 0, token: "" };
+  #creating = false;
   #withdrawing = new Set<string>();
   #ready = false;
   /** The thread from last time has been opened again. */
@@ -310,6 +311,11 @@ class Styr {
   }
 
   async create(cwd: string, text: string, images: Picture[], model: string | null, mode: string | null, copy = false): Promise<boolean> {
+    if (this.#creating) {
+      this.say("Wait for the first thread to open before starting another.");
+      return false;
+    }
+    this.#creating = true;
     try {
       if (!await beginCreation(text, images)) {
         this.say("Could not save your message. Check other windows and available space.");
@@ -320,8 +326,7 @@ class Styr {
       this.held = id;
       // What was written while the thread was being made belongs in it.
       endCreation();
-      if (await keep(id, drafts.new ?? "", pictures.new)) await keep("new", "");
-      else this.say("Could not save your draft. Keep this window open.");
+      if (!await transferNewDraft(id)) this.say("Could not move the draft. Check other windows and available space.");
       this.fresh = null;
       this.current = id;
       localStorage.open = id;
@@ -331,6 +336,7 @@ class Styr {
       this.say((e as Error).message);
       return false;
     } finally {
+      this.#creating = false;
       endCreation();
     }
   }

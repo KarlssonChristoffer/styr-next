@@ -64,8 +64,13 @@ async function write(id: string, change: (waiting: Withdrawal[]) => boolean) {
   if (!prefix) return false;
   const key = prefix + id;
   const commit = () => {
-    if (localStorage.getItem(key) !== (stored.get(id) ?? null)) return false;
-    return change(pending.get(id) ?? []);
+    try {
+      if (localStorage.getItem(key) !== (stored.get(id) ?? null)) return false;
+      return change(pending.get(id) ?? []);
+    } catch {
+      // Firefox also reports exceptions escaping a lock callback as window errors.
+      return false;
+    }
   };
   try {
     return await navigator.locks.request(key, commit);
@@ -102,6 +107,18 @@ export function beginCreation(text: string, images: Picture[]) {
 
 export function endCreation() {
   creating = undefined;
+}
+
+// Read the latest text and pictures inside the destination lock. A keystroke can arrive
+// between the server's acknowledgement and this lock being granted.
+export async function transferNewDraft(id: string) {
+  const saved = await write(id, waiting => {
+    const draft = current("new");
+    save(id, draft, waiting);
+    update(id, draft);
+    return true;
+  });
+  return saved && await keep("new", "");
 }
 
 export function prepareWithdrawal(id: string, entry: Withdrawal) {

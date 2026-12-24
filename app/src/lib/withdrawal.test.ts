@@ -151,3 +151,35 @@ test("unknown legacy ownership is never guessed, migrated or cleared", async () 
   expect(localStorage.getItem("draft:new")).toBe("unknown new");
   expect(localStorage.getItem("draft:a")).toBe("unknown thread");
 });
+test("a second first send cannot replace an in-flight creation, and edits during handoff survive", async () => {
+  const d = await boot();
+  const { styr } = await import("./styr.svelte");
+  vi.stubGlobal("window", { setTimeout: () => 0 });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => release = resolve);
+  let holding = false;
+  vi.stubGlobal("navigator", { locks: { request: async (key: string, commit: () => boolean) => {
+    if (key.endsWith(":created")) {
+      holding = true;
+      await gate;
+    }
+    return commit();
+  } } });
+  let accepted!: (r: Response) => void;
+  const fetch = vi.fn().mockReturnValueOnce(new Promise<Response>(resolve => accepted = resolve))
+    .mockResolvedValue(Response.json({ rev: 1, items: [] }));
+  vi.stubGlobal("fetch", fetch);
+  const started = styr.create("/tmp/example", "A", [], null, null);
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+  expect(await styr.create("/tmp/example", "B", [], null, null)).toBe(false);
+  await d.keep("new", "C", c);
+  accepted(Response.json({ id: "created" }));
+  await vi.waitFor(() => expect(holding).toBe(true));
+  await d.keep("new", "D", b.images);
+  release();
+  expect(await started).toBe(true);
+  const after = await boot();
+  expect(after.drafts.created).toBe("D");
+  expect(after.pictures.created).toEqual(b.images);
+  expect(after.drafts.new).toBeUndefined();
+});
