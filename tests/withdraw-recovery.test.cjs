@@ -954,6 +954,82 @@ async function interruptedFirst(browser, { origin, token, api }, cwd) {
   } finally { await context.close(); }
 }
 
+// Force a saved revision collision. Ordinary take-back generates a fresh revision.
+async function reusedWithdrawal(browser, home, cwd, otherThread) {
+  const context = await browser.newContext();
+  const uuid = crypto.randomUUID();
+  const text = "Keep this message and picture";
+  const images = [{ media: "image/gif", data: c }];
+  let id;
+  let posts = 0;
+  context.on("request", r => {
+    if (r.method() === "POST" && r.url().endsWith("/send")) posts++;
+  });
+  async function check(page, api) {
+    await page.locator("main .row.mine .bad").waitFor();
+    const row = page.locator("main .row.mine").filter({ hasText: text });
+    assert.equal(await row.count(), 1);
+    assert.equal(await row.locator("button img").getAttribute("src"), "data:image/gif;base64," + c);
+    assert.equal(await page.locator("main .composer textarea").inputValue(), "");
+    const saved = await page.evaluate(uuid => {
+      const key = Object.keys(localStorage).find(k => k.startsWith("server-outgoing:") && k.endsWith(":" + uuid));
+      return key && JSON.parse(localStorage[key]);
+    }, uuid);
+    assert.equal(saved.thread, id);
+    assert.equal(saved.message.text, text);
+    assert.deepEqual(saved.message.images, images);
+    assert(!(await api("threads/" + id)).items.some(i => i.uuid === uuid || i.text === text));
+    assert.equal(posts, 1);
+  }
+  async function open({ origin, token }) {
+    await serve(context, [origin]);
+    const page = await context.newPage();
+    page.setDefaultTimeout(9000);
+    await page.addInitScript(id => localStorage.open = id, id);
+    await page.goto(windowOrigin + "/#port=" + new URL(origin).port + "&token=" + token);
+    await page.locator("main .composer textarea").waitFor();
+    return page;
+  }
+  try {
+    await withServer(home, async ({ api }) => {
+      await api("trust", { cwd });
+      const create = text => api("threads", { cwd, text, images: [], uuid: crypto.randomUUID() });
+      const original = await create("långsamt original");
+      const thread = "threads/" + original.id;
+      await api(thread + "/send", { uuid, text: "Taken back", images: [{ media: "image/gif", data: b }] });
+      await api(thread + "/withdraw", { uuid });
+      assert(!(await api(thread)).items.some(i => i.uuid === uuid));
+      id = otherThread ? (await create("Another thread")).id : original.id;
+    });
+    fs.rmSync(path.join(home, "port"), { force: true });
+    await withServer(home, async server => {
+      const page = await open(server);
+      const scope = require("node:crypto").createHash("sha256").update(server.token).digest("hex");
+      await page.evaluate(({ key, draft }) => localStorage.setItem(key, JSON.stringify(draft)), {
+        key: "thread-draft:" + scope + ":" + id, draft: { text, images, pending: [], revision: uuid }
+      });
+      await page.reload();
+      await page.locator("main .composer img").waitFor();
+      const response = page.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
+      await page.locator("main button.send").click();
+      const receipt = await response;
+      assert.deepEqual(receipt.request().postDataJSON(), { uuid, text, images });
+      console.log("withdrawn ID", otherThread ? "other thread" : "same thread", receipt.status());
+      assert.equal(receipt.status(), otherThread ? 400 : 200);
+      await check(page, server.api);
+      await page.reload();
+      await check(page, server.api);
+      await page.close();
+    });
+    fs.rmSync(path.join(home, "port"), { force: true });
+    await withServer(home, async server => {
+      const page = await open(server);
+      await check(page, server.api);
+      await page.close();
+    });
+  } finally { await context.close(); }
+}
+
 async function withServer(home, use) {
   const child = spawn(exe("styrd"), [], { stdio: "ignore", windowsHide: true,
     env: { ...process.env, STYR_HOME: home, STYR_PORT: "0", STYR_DEV_ORIGIN: windowOrigin, STYR_CLAUDE: exe("fake_claude"), FAKE_PACE: process.argv.includes("--revision") ? "1" : "25" } });
@@ -988,6 +1064,18 @@ async function runEngine(name, engine) {
   await new Promise(resolve => windowServer.listen(0, "127.0.0.1", resolve));
   windowOrigin = "http://127.0.0.1:" + windowServer.address().port;
   try {
+    if (process.argv.includes("--withdrawn-id")) {
+      const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
+      try {
+        for (const other of [false, true]) {
+          const data = path.join(home, other ? "other" : "same");
+          fs.mkdirSync(data);
+          await reusedWithdrawal(browser, data, cwd, other);
+        }
+        console.log(name, "withdrawn ID recovery");
+      } finally { await browser.close(); }
+      return;
+    }
     await withServer(home, async server => {
       const { api, origin, token } = server;
       await api("trust", { cwd });

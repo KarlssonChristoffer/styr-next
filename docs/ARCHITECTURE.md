@@ -158,3 +158,8 @@ Run `node tests/withdraw-recovery.test.cjs --revision` in the same isolated setu
 For the opt-in browser test, use an isolated workspace with the built app, Playwright and its three browsers. With permission for temporary loopback ports, run `cargo build --locked -p styrd --bins` and `node tests/withdraw-recovery.test.cjs` from the root with the same Cargo target directory. It starts a private server and fake agent and checks lost responses, reloads, a stale second window, thread changes, rejection, replacing large images, a confirmed send with full session storage, an image competing with another server’s checkpoint, quota and a simulated older server. The four listener-free probes above remain separate.
 
 The outgoing store keeps one entry per UUID. Reconnecting never replays unconfirmed user actions automatically.
+
+### Reused withdrawn IDs
+<!-- covers: tests/withdraw-recovery.test.cjs -->
+
+With the same isolated browser setup, run `node tests/withdraw-recovery.test.cjs --withdrawn-id`. Pair with server 769e001f. After a real withdrawal and server restart, the test forces a saved draft to reuse that ID. A same-thread 200 without an item and a different-thread 400 must both leave the text and exact GIF visibly unconfirmed across reload and another server restart. No automatic retry.
