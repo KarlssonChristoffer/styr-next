@@ -22,7 +22,7 @@ const SAMPLE: &str = "Knappen i kassan heter nu **Betala** i stället för *Fort
 
 const LIMIT: &str = "You've hit your session limit · resets 3:45pm";
 
-/// Only local_retry sets this folder. Count a queued message separately from a completed turn.
+/// Only local_retry and message_order set this folder. Count a queued message separately from one it began with and a completed turn.
 fn retry_note(file: &str, message: &Value) {
     let Some(dir) = std::env::var_os("FAKE_RETRY_NOTES") else { return };
     let path = std::path::PathBuf::from(dir).join(file);
@@ -37,6 +37,12 @@ fn say(v: Value) {
     }
     let mut out = std::io::stdout().lock();
     writeln!(out, "{v}").and_then(|()| out.flush()).unwrap_or_else(|_| std::process::exit(0));
+}
+
+/// Begins with a message. Noted first, so what a test reads is never less than what the server can have heard.
+fn begin(m: &Value) {
+    retry_note("began", &json!({"agent":std::process::id(),"uuid":m["uuid"]}));
+    say(json!({"type":"command_lifecycle","command_uuid":m["uuid"],"state":"started"}));
 }
 
 struct Fake {
@@ -170,7 +176,7 @@ impl Fake {
         say(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":output}]}}));
         // Real Claude Code hands over waiting messages here, between two steps.
         while let Some(next) = self.waiting.pop_front() {
-            say(json!({"type":"command_lifecycle","command_uuid":next["uuid"],"state":"started"}));
+            begin(&next);
             self.text(&format!("Uppfattat: {}\n\n", words(&next)))?;
             say(json!({"type":"command_lifecycle","command_uuid":next["uuid"],"state":"completed"}));
         }
@@ -757,7 +763,7 @@ fn main() {
             }
             continue;
         };
-        say(json!({"type":"command_lifecycle","command_uuid":m["uuid"],"state":"started"}));
+        begin(&m);
         say(
             json!({"type":"system","subtype":"init","session_id":me.session,"model":after("--model").unwrap_or_else(|| "claude-fake".into()),"permissionMode":me.mode,"cwd":me.cwd}),
         );

@@ -9,8 +9,23 @@
 3. A few things done really well are better than many half-finished ones.
 
 **Not trying to be:** monitoring, logs, statistics, machine management, a key vault, pull request review or a separate
-way to give agents rules. Those already exist elsewhere. Styr uses `claude` as installed, with its
+way to give agents rules. Those already exist elsewhere. Styr uses the agent as installed, with its own
 rules, commands and sign-in.
+
+## Any agent, any harness
+
+Styr must work with any coding agent and any harness, meaning the program that runs the agent. This is a requirement, set on
+2026-12-24.
+
+**Today only Claude Code works.** `server/src/claude.rs` is the only engine, and `server/src/threads.rs` reads Claude's
+`stream-json` messages directly. Finding the program, permission modes, "Allow in this thread", folder trust, separate copies and
+SSH starts are also built around Claude Code, and so are the window's tool names, model names and error texts. The parts of
+[AGENTS.md](../AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md) that name Claude are written for this code. Their rules still
+apply, but they don't limit which agents Styr is for.
+
+**How to get there is not decided.** One proposal is a common engine interface in the server, with Claude Code as one engine and
+the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) as a way to reach others. Don't build it, or add a dependency
+for it, before Christoffer has said yes. Until then, avoid spreading Claude-specific details to more places than a change needs.
 
 ## What the new version should be able to do
 
@@ -26,6 +41,7 @@ This repository contains only the new Styr. The old Hub remains in the public re
 - [ ] A real task goes from prompt to pull request on Windows.
 - [ ] Threads on another machine over regular SSH. Nothing about a particular machine or network is written into the code.
 - [ ] Dictation.
+- [ ] Run a thread with an agent other than Claude Code.
 
 **Left out on purpose:** self-updating, sharing keys between machines, custom background agents, statistics, themes, the phone app.
 
@@ -38,7 +54,8 @@ This repository contains only the new Styr. The old Hub remains in the public re
 
 - 2026-12-24: Styr talks directly to the `claude` program (`stream-json`), not through an intermediate layer. Short trials produced the first
   text after 1.2–2.2 s from a cold start and 0.6–0.7 s in a thread that was already running. The old Styr's log showed 8.8 and 3.7 s to
-  the first sign of life, with longer, real prompts.
+  the first sign of life, with longer, real prompts. This is how Styr reaches Claude Code. It doesn't make Styr
+  [Claude only](#any-agent-any-harness).
 - 2026-12-24: "Allow in this thread" uses Claude Code's own rules. Styr does not interpret commands itself.
 - 2026-12-24: A small server holds the threads and a window shows them, so work continues when the window is closed.
 
