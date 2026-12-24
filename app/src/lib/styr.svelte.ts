@@ -447,7 +447,10 @@ class Styr {
         ? await this.#firstWithdrawn(id, first.uuid).catch(() => { throw new Error(uncertain); })
         : undefined;
       if (returned) {
-        if (await retireReturnedFirst(id, returned)) {
+        if (await retireReturnedFirst(id, returned, async outgoing => {
+          const history: Talk = await this.call("GET", `/api/threads/${id}`);
+          return !!await this.#confirmedRow(id, history.items, outgoing);
+        })) {
           this.say("You took this message back in the original thread. Continue there. Nothing was sent.");
           return true;
         }
@@ -467,9 +470,10 @@ class Styr {
       this.held = id;
       endCreation(true);
       const transfer = await transferNewDraft(id);
-      if (first.settingsChanged) this.say("Settings changed. Styr used the original message ID to avoid sending twice. Check the thread settings.");
-      if (transfer === "separate") this.say("Your next draft was saved separately under New thread.");
-      if (transfer === "unsaved") this.say("Message sent. Check New thread and keep this window open. The draft could not be saved.");
+      const notices: string[] = [];
+      if (first.settingsChanged) notices.push("Settings changed. Styr used the original message ID to avoid sending twice. Check the thread settings.");
+      if (transfer === "separate") notices.push("Your next draft was saved separately under New thread.");
+      if (transfer === "unsaved") notices.push("Message sent. Check New thread and keep this window open. The draft could not be saved.");
       this.fresh = null;
       this.current = id;
       // A reconnect may have left that read behind or dropped its history. A read that failed is not repeated.
@@ -478,8 +482,9 @@ class Styr {
         localStorage.open = id;
       } catch {
         // A full store cannot turn a confirmed message back into an unsent draft.
-        if (transfer === "done") this.say("Message sent. Styr could not remember the open thread.");
+        if (transfer === "done") notices.push("Message sent. Styr could not remember the open thread.");
       }
+      if (notices.length) this.say(notices.join(" "));
       this.folders = [cwd, ...this.folders.filter((f) => f !== cwd)];
       return true;
     } catch (e) {

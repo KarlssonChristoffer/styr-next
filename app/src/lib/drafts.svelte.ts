@@ -18,7 +18,7 @@ let attempt: Attempt | undefined;
 const unsaved = new Set<string>();
 // A successful write can still lose a race with a different browser process.
 const edited = new Set<string>();
-const stored = new Map<string, { raw: string; revision: string; returned?: string[] }>();
+const stored = new Map<string, { raw: string; revision: string; returned?: string[]; first?: string }>();
 const pending = new Map<string, Withdrawal[]>();
 const receivers = new Map<string, (text: string, images: Picture[]) => void>();
 
@@ -262,7 +262,7 @@ export async function openDrafts(token: string) {
   for (const key of Object.keys(localStorage)) {
     if (!key.startsWith(prefix)) continue;
     const id = key.slice(prefix.length);
-    if (!id || id.startsWith("picture-pin:") || Object.hasOwn(Object.prototype, id)) continue;
+    if (!id || id.startsWith("picture-pin:") || id.startsWith("first-sent:") || Object.hasOwn(Object.prototype, id)) continue;
     let raw;
     try {
       raw = localStorage.getItem(key);
@@ -273,7 +273,7 @@ export async function openDrafts(token: string) {
       // Older records lack a revision. Identify them without rewriting another window's draft.
       const revision = typeof data.revision === "string" ? data.revision :
         Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw)))).join(".");
-      stored.set(id, { raw, revision, returned: data.returned });
+      stored.set(id, { raw, revision, returned: data.returned, first: data.attempt?.uuid });
       if (data.creating) recoveredFirst = true;
       if (id === "new" && typeof data.attempt?.uuid === "string" && typeof data.attempt.digest === "string") attempt = data.attempt;
       update(id, data.creating ? prepend(data.creating, data) : data);
@@ -325,9 +325,27 @@ async function write(id: string, change: (waiting: Withdrawal[]) => boolean, pub
   }
 }
 
+// A thread may send a taken-back first message while a different window still has
+// its unconfirmed creation. Keep only the IDs. Clearing a draft never writes this link.
+const sentPrefix = (first: string) => prefix + "first-sent:" + first + ":";
+
+function linkReturned(id: string, outgoing: string) {
+  const returned = stored.get(id)?.returned;
+  if (!returned?.length) return;
+  const first = JSON.parse(localStorage.getItem(prefix + "new") ?? "null")?.attempt?.uuid;
+  if (typeof first !== "string") return;
+  const key = sentPrefix(first) + id;
+  const before = localStorage.getItem(key);
+  const links: Record<string, string> = JSON.parse(before ?? "{}");
+  for (const uuid of returned) links[uuid] = outgoing;
+  localStorage.setItem(key, JSON.stringify(links));
+  return () => before === null ? localStorage.removeItem(key) : localStorage.setItem(key, before);
+}
+
 // Draft, images, interrupted creation and pending UUIDs change in one storage operation.
 function save(id: string, content: Content, waiting: Withdrawal[], takenBack?: string) {
   const first = id === "new" ? creating : undefined;
+  const oldAttempt = id === "new" ? stored.get(id)?.first : undefined;
   if (content.text || content.images.length || waiting.length || first) {
     const previous = stored.get(id);
     // Keep the receipt with the draft across edits, including edits made in another window.
@@ -338,12 +356,15 @@ function save(id: string, content: Content, waiting: Withdrawal[], takenBack?: s
       const revision = crypto.randomUUID();
       const raw = pack({ ...data, revision });
       localStorage.setItem(prefix + id, raw);
-      stored.set(id, { raw, revision, returned });
+      stored.set(id, { raw, revision, returned, first: data.attempt?.uuid });
     }
   } else {
     localStorage.removeItem(prefix + id);
     stored.delete(id);
     edited.delete(id);
+  }
+  if (oldAttempt && oldAttempt !== stored.get(id)?.first) {
+    for (const key of Object.keys(localStorage)) if (key.startsWith(sentPrefix(oldAttempt))) localStorage.removeItem(key);
   }
   unsaved.delete(id);
   if (!Object.hasOwn(incomplete, id)) markEdit(id, "styrImages", false);
@@ -369,7 +390,11 @@ export async function claimDraft(id: string, expected: Content, ready: () => boo
     if (!ready() || !sameDraft(current(id), expected)) return false;
     const uuid = savedId(id, { ...expected, text: expected.text.trim() }) ?? crypto.randomUUID();
     // A full outbox must leave the shared record and the composer untouched.
-    if (!dispatch(uuid)) return false;
+    const undo = linkReturned(id, uuid);
+    if (!dispatch(uuid)) {
+      undo?.();
+      return false;
+    }
     const empty = { text: "", images: [] };
     save(id, empty, waiting);
     update(id, empty);
@@ -389,6 +414,7 @@ export function retireSent(id: string, uuid: string, sent: Content) {
     const draft = current(id);
     const text = draft.text.trim();
     if (interrupted[id] || incomplete[id] !== undefined || !sameDraft({ ...draft, text }, sent) || savedId(id, { ...draft, text }) !== uuid) return false;
+    linkReturned(id, uuid);
     const empty = { text: "", images: [] };
     save(id, empty, waiting);
     update(id, empty);
@@ -456,14 +482,21 @@ export function endCreation(settled = false) {
 }
 
 // A take-back in another window can own the message even if its text was edited since.
-export async function retireReturnedFirst(id: string, uuid: string) {
+export async function retireReturnedFirst(id: string, uuid: string, confirmed: (outgoing: string) => Promise<boolean>) {
   const owns = await navigator.locks.request(prefix + id, () => {
+    const links = attempt && localStorage.getItem(sentPrefix(attempt.uuid) + id);
+    const outgoing = links && JSON.parse(links)[uuid];
+    if (typeof outgoing === "string" && outgoing) return outgoing;
     const raw = localStorage.getItem(prefix + id);
     if (!raw) return false;
     const draft: Saved = JSON.parse(raw);
     return (Array.isArray(draft.returned) && draft.returned.includes(uuid)) || draft.pending.some(entry => entry.uuid === uuid);
   });
   if (!owns) return false;
+  // Release the draft lock before checking the other window's delivery.
+  if (typeof owns === "string" && !await confirmed(owns)) {
+    throw new Error("Check the original thread. Styr could not confirm the other window’s send. Nothing was sent again.");
+  }
   const before = attempt;
   const saved = await write("new", waiting => {
     endCreation(true);

@@ -541,21 +541,49 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
       await action("Take back").click();
       const target = other.locator("main .composer textarea");
       await other.waitForFunction(t => document.querySelector("main .composer textarea")?.value === t, text);
-      if (owner === "edited") await editOther("changed after take-back");
+      const resending = owner === "sent" || owner === "sentEdit";
+      const cleared = owner === "clear";
+      if (owner === "edited" || owner === "sentEdit") await editOther("changed after take-back");
+      if (resending) {
+        const accepted = other.waitForResponse(r => r.url().endsWith("/send") && r.request().method() === "POST");
+        await other.locator("main button.send:enabled").click();
+        assert.equal((await accepted).status(), 200);
+        const [sent] = await messages(server, original);
+        assert.notEqual(sent.uuid, posts[0].uuid);
+        await checkMessage(server, original, sent.uuid, owner === "sentEdit" ? "changed after take-back" : text);
+      }
+      if (cleared) {
+        await action("Remove image").click();
+        await target.fill("");
+        await other.waitForFunction(id => !Object.keys(localStorage).some(k => k.startsWith("thread-draft:") && k.endsWith(":" + id)), original);
+      }
       await page.locator("main button.send:enabled").click();
       await page.locator("nav .toast").filter({ hasText: "took this message back" }).waitFor();
+      if (cleared) {
+        await page.locator("main button.send:enabled").waitFor();
+        assert.equal(await box.inputValue(), text);
+        assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + b);
+        assert.equal((await messages(server, original)).length, 0);
+        await page.reload();
+        await page.locator("nav button.new").click();
+        assert.equal(await box.inputValue(), text);
+        assert.equal(await picture.getAttribute("src"), "data:image/gif;base64," + b);
+        return;
+      }
       assert.equal(await box.inputValue(), "");
       assert.equal(await picture.count(), 0);
       await other.reload();
-      assert.equal(await target.inputValue(), owner === "edited" ? "changed after take-back" : text);
-      assert.equal(await other.locator("main .composer img").getAttribute("src"), "data:image/gif;base64," + b);
+      assert.equal(await target.inputValue(), resending ? "" : owner === "edited" ? "changed after take-back" : text);
+      const restored = other.locator("main .composer img");
+      if (resending) assert.equal(await restored.count(), 0);
+      else assert.equal(await restored.getAttribute("src"), "data:image/gif;base64," + b);
       await page.reload();
       await page.locator("nav button.new").click();
       assert.equal(await box.inputValue(), "");
       assert.equal(await picture.count(), 0);
       assert.equal(posts.length, 2);
       assert.equal(posts[1].uuid, posts[0].uuid);
-      assert.equal((await messages(server, original)).length, 0);
+      assert.equal((await messages(server, original)).length, resending ? 1 : 0);
       assert.equal((await server.api("state")).threads.length, 1);
       return;
     }
@@ -598,7 +626,9 @@ async function firstMessage(browser, home, cwd, { restart = false, change, withd
     if (defaults) {
       const field = defaults === "folder" ? "cwd" : "model";
       assert.notEqual(posts[0][field], posts[1][field]);
-      await page.locator("nav .toast").filter({ hasText: "Settings changed" }).waitFor();
+      const notice = page.locator("nav .toast").filter({ hasText: "Settings changed" });
+      await notice.waitFor();
+      if (concurrent) assert.match(await notice.innerText(), /saved separately/);
     }
     assert.equal(posts[0].uuid === posts.at(-1).uuid, !fresh, "Only an unchanged retry keeps its message ID");
     assert.equal(current === original, !fresh);
@@ -1624,6 +1654,10 @@ async function runEngine(name, engine) {
         }
         if (process.argv.includes("--first")) {
           for (const [what, how] of Object.entries({
+            sent: { restart: true, withdraw: true, owner: "sent" },
+            sentEdit: { restart: true, withdraw: true, owner: "sentEdit" },
+            clear: { restart: true, withdraw: true, owner: "clear" },
+            combinedNotice: { restart: true, defaults: "model", concurrent: true },
             twice: { restart: true, withdraw: true, owner: "twice" },
             direct: { restart: true, withdraw: true, owner: "direct" },
             editedOwner: { restart: true, withdraw: true, owner: "edited" },

@@ -332,6 +332,40 @@ test("a confirmed take-back keeps the other window's edits and typing during the
   expect(ids()).toEqual([uuid, uuid]);
 });
 
+test("a returned message handed to the outbox needs its own row before New thread retires", async () => {
+  answer = "lost";
+  await (await boot()).submit();
+  const uuid = ids()[0];
+  const b = await boot();
+  const thread = "thread-0";
+  const draft = { text: "edited in B", images: [png] };
+  await b.prepareWithdrawal(thread, { text: request.text, images: [gif], uuid });
+  await b.settleWithdrawal(thread, uuid, true);
+  await b.keep(thread, draft.text, draft.images);
+  const links = () => Object.keys(localStorage).filter(key => key.includes(":first-sent:"));
+  expect(await b.claimDraft(thread, draft, () => true, () => false)).toBe(false);
+  expect(links()).toHaveLength(0);
+  let outgoing = "";
+  expect(await b.claimDraft(thread, draft, () => true, id => { outgoing = id; return true; })).toBe(true);
+  expect(links()).toHaveLength(1);
+  expect(localStorage.getItem(links()[0])).not.toContain(draft.text);
+  withdrawn = true;
+  answer = "ok";
+  threads.clear();
+  threads.set(uuid, { ...request, uuid: "another-message" });
+  const a = await boot();
+  expect(await a.submit()).toBe(false);
+  expect(a.styr.toast?.text).toContain("could not confirm");
+  expect(JSON.parse(record()!).attempt.uuid).toBe(uuid);
+  expect(a.drafts.new).toBe(request.text);
+  expect(a.pictures.new).toEqual([gif]);
+  threads.set(uuid, { ...request, ...draft, uuid: outgoing });
+  expect(await (await boot()).submit()).toBe(true);
+  expect(ids()).toEqual([uuid, uuid, uuid]);
+  expect(record()).toBeUndefined();
+  expect(links()).toHaveLength(0);
+});
+
 test("identical content belonging to another withdrawal cannot retire the first message", async () => {
   answer = "lost";
   await (await boot()).submit();
@@ -404,9 +438,11 @@ test.each([false, true])("a retry preserves another window's draft after restart
   await other.keep("thread-0", "existing", [png]);
   const w = await boot();
   answer = "ok";
-  const sent = w.submit();
+  const sent = w.submit({ model: "sonnet" });
   if (edits) await w.keep("new", "next", [gif]);
   expect(await sent).toBe(true);
+  expect(w.styr.toast?.text).toContain("Settings changed");
+  if (edits) expect(w.styr.toast?.text).toContain("saved separately");
   const reopened = await boot();
   expect(reopened.drafts["thread-0"]).toBe("existing");
   expect(reopened.pictures["thread-0"]).toEqual([png]);
