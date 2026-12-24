@@ -106,6 +106,7 @@ async function outbox(browser, a, other, id) {
   const context = await browser.newContext();
   const thread = "threads/" + id;
   const uuid = crypto.randomUUID();
+  const privateText = "private A " + uuid;
   const legacy = JSON.stringify({ thread: id, message: { uuid, text: "unknown owner", images: [] } });
   let attempts = 0;
   let retry = false;
@@ -135,11 +136,11 @@ async function outbox(browser, a, other, id) {
     await page.locator(".row.mine .bad").waitFor();
   }
   const first = await open(a);
-  await fail(first, "private A", b);
+  await fail(first, privateText, b);
   await first.close();
   const second = await open(other);
   assert.equal(await second.locator(".row.mine .bad").count(), 0);
-  assert.equal(await second.getByText("private A").count(), 0);
+  assert.equal(await second.getByText(privateText).count(), 0);
   assert.equal(await second.locator(".row.mine img").count(), 0);
   await second.evaluate(({ uuid, legacy }) => localStorage.setItem("outgoing:" + uuid, legacy), { uuid, legacy });
   await fail(second, "private B", c);
@@ -153,8 +154,8 @@ async function outbox(browser, a, other, id) {
   assert.equal(await again.locator(".row.mine .bad").count(), 0);
   await again.close();
   const back = await open(a);
-  await back.getByText("private A", { exact: true }).waitFor();
-  assert.equal(await back.locator(".row.mine button img").getAttribute("src"), "data:image/gif;base64," + b);
+  await back.getByText(privateText, { exact: true }).waitFor();
+  assert.equal(await back.locator(".row.mine").filter({ hasText: privateText }).locator("button img").getAttribute("src"), "data:image/gif;base64," + b);
   assert.equal(await back.getByText("unknown owner").count(), 0);
   assert.equal(await back.evaluate(uuid => localStorage.getItem("outgoing:" + uuid), uuid), legacy);
   assert.equal(attempts, 2);
@@ -167,14 +168,14 @@ async function outbox(browser, a, other, id) {
   assert.equal((await response).status(), 200);
   await back.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("server-outgoing:")));
   await back.reload();
-  await back.getByText("private A", { exact: true }).waitFor();
+  await back.getByText(privateText, { exact: true }).waitFor();
   assert.equal(await back.locator(".row.mine .bad").count(), 0);
   assert.equal(await back.evaluate(uuid => localStorage.getItem("outgoing:" + uuid), uuid), legacy);
   assert.equal(attempts, 3);
   assert.equal((await copies(other)).length, 0);
   const sent = await copies(a);
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].text, "private A");
+  assert.equal(sent[0].text, privateText);
   const image = await fetch(a.origin + "/api/images/" + sent[0].images[0], { headers: { authorization: "Bearer " + a.token } });
   assert.equal(image.status, 200);
   assert.equal(Buffer.from(await image.arrayBuffer()).toString("base64"), b);
