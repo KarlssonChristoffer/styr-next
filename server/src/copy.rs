@@ -83,19 +83,28 @@ fn outside(at: &Path) -> String {
 }
 
 /// The copy an earlier start left, or None when it never came to that and one can be made. An error means that neither is
-/// certain. Only looks, and never changes anything.
-pub async fn left(project: &str, name: &str, copying: Option<Copying>) -> Result<Option<PathBuf>> {
+/// certain. Only looks, and never changes anything. `identity` is which project the thread was made in, when that is known.
+pub async fn left(project: &str, name: &str, copying: Option<Copying>, identity: Option<&str>) -> Result<Option<PathBuf>> {
     let copies = Path::new(project).join(".claude").join("worktrees");
     let place = copies.join(name);
+    is_own(project, name, identity)?;
     let found = match copying {
         Some(Copying::Started(pid)) => match ended(pid).await {
-            Ok(()) => look(project, &place, name, true).await,
+            Ok(()) => match look(project, &place, name, true).await {
+                // It may be in the project that was here then.
+                Ok(None) if identity.is_none() => Err(anyhow::anyhow!(
+                    "There is no separate copy here, and Styr cannot be sure that this is still the project this thread was started in."
+                )),
+                found => found,
+            },
             Err(why) => Err(why),
         },
         Some(Copying::Planned) => look(project, &place, name, false).await,
         Some(Copying::Starting) => Err(anyhow::anyhow!("Styr cannot be sure that the agent from the interrupted start has ended.")),
         None => Err(anyhow::anyhow!("Styr cannot be sure which separate copy an older version of it started for this thread.")),
     };
+    // Waiting and looking take a while.
+    is_own(project, name, identity)?;
     // The older version let the agent choose the name.
     let place = if copying.is_none() { &copies } else { &place };
     found.map_err(|why| {
@@ -104,6 +113,16 @@ pub async fn left(project: &str, name: &str, copying: Option<Copying>) -> Result
             place.display()
         )
     })
+}
+
+/// Another project at the same path says nothing about what was started, not even when it is a copy with everything in it.
+fn is_own(project: &str, name: &str, identity: Option<&str>) -> Result<()> {
+    ensure!(
+        identity.is_none_or(|own| crate::identity::of(project).as_deref() == Some(own)),
+        "Nothing was started or removed. This is not the project this thread was started in: {project}. That one was moved or \
+         replaced, and earlier work may be in its .claude/worktrees/{name}. Put it back and send again, or use a new thread."
+    );
+    Ok(())
 }
 
 /// `started` is whether an agent ever was, and has ended.

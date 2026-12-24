@@ -2,6 +2,7 @@
 //! window as a numbered message, so a window that missed one notices and reads the thread again.
 use crate::claude::{self, Answer, Out, Proc, Stage, Start};
 use crate::copy::{self, Copying};
+use crate::identity;
 use crate::model::{Activity, Body, Image, Item, State, Thread, clip, clip_str, last_question, now, title_of};
 use crate::store::Store;
 use crate::trust;
@@ -401,6 +402,7 @@ impl Threads {
             cwd: cwd.into(),
             copy: false,
             copying: None,
+            project: None,
             model,
             mode,
             model_now: None,
@@ -547,6 +549,7 @@ impl Threads {
         l.spare = false;
         l.thread.copy = copy;
         l.thread.copying = copy.then_some(Copying::Planned);
+        l.thread.project = if copy { identity::of(cwd) } else { None };
         l.thread.title = title_of(title);
         l.thread.created = now();
         l.thread.updated = now();
@@ -638,7 +641,7 @@ impl Threads {
             return Ok(None);
         }
         let name = copy::name(&live.thread.id);
-        if let Some(found) = copy::left(&live.thread.cwd, &name, live.thread.copying).await? {
+        if let Some(found) = copy::left(&live.thread.cwd, &name, live.thread.copying, live.thread.project.as_deref()).await? {
             // From disk, since their locks may be held. One that is put away has no agent.
             let others = self.store.threads()?;
             if others.iter().any(|t| t.id != live.thread.id && !t.archived && copy::inside(&t.cwd, &found)) {
@@ -651,10 +654,15 @@ impl Threads {
             live.thread.cwd = found.to_string_lossy().into();
             live.thread.copy = false;
             live.thread.copying = None;
+            live.thread.project = None;
             let text = "Styr continues in the separate copy from the interrupted start. The agent may already have worked there.";
             self.add(live, Body::Note { text: text.into() });
             self.changed(live);
             return Ok(None);
+        }
+        // From an older version, but never started. From here on it is this project.
+        if live.thread.project.is_none() {
+            live.thread.project = identity::of(&live.thread.cwd);
         }
         // On disk before anything runs, so a copy never exists that nobody knows was asked for.
         let before = live.thread.copying.replace(Copying::Starting);
@@ -1259,6 +1267,7 @@ impl Threads {
                     live.thread.cwd = cwd;
                     live.thread.copy = false;
                     live.thread.copying = None;
+                    live.thread.project = None;
                 }
                 // The engine can start a turn of its own, when something it left running is done.
                 live.turn.get_or_insert(now());

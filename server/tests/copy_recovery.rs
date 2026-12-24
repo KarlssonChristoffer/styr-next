@@ -649,3 +649,145 @@ async fn a_link_that_stays_in_the_project_still_holds_copies() -> Result<()> {
     }
     Ok(())
 }
+
+/// Puts another project where the thread's own was. Gives where that one is now.
+fn replace(dir: &Path, with: &str) -> Result<PathBuf> {
+    let (at, moved) = (project(dir), dir.join("moved"));
+    std::fs::rename(&at, &moved)?;
+    match with {
+        "another project" => {
+            std::fs::create_dir(&at)?;
+            git(&at, &["init", "--quiet"])?;
+            std::fs::write(at.join("other.txt"), "other")?;
+            git(&at, &["add", "other.txt"])?;
+            git(&at, &["commit", "--quiet", "-m", "other"])?;
+        }
+        // The same commits, so nothing Git tells sets it apart.
+        "a fresh clone" => drop(git(dir, &["clone", "--quiet", "moved", "project"])?),
+        // Only the folder is the same one.
+        "a new .git" => {
+            std::fs::rename(&moved, &at)?;
+            std::fs::create_dir(&moved)?;
+            for part in [".git", ".claude"].iter().filter(|part| at.join(part).exists()) {
+                std::fs::rename(at.join(part), moved.join(part))?;
+            }
+            git(&at, &["init", "--quiet"])?;
+            git(&at, &["add", "a.txt"])?;
+            git(&at, &["commit", "--quiet", "-m", "one"])?;
+        }
+        // It has everything, also what says that the copy is the thread's own.
+        _ => {
+            std::fs::create_dir(&at)?;
+            for (from, _) in all_in(&moved)? {
+                let to = at.join(from.strip_prefix(&moved)?);
+                if from.is_dir() {
+                    std::fs::create_dir(&to)?;
+                } else {
+                    std::fs::copy(&from, &to)?;
+                }
+            }
+        }
+    }
+    Ok(moved)
+}
+
+/// The project was moved after the interruption and another one took its path. Nothing may start there, and the message must
+/// not go out a second time.
+#[tokio::test]
+async fn a_project_that_took_the_place_of_the_threads_own_gets_no_agent() -> Result<()> {
+    for with in ["another project", "a fresh clone", "a new .git", "everything copied"] {
+        for how in ["held", "none"] {
+            let what = format!("{with}, {how}");
+            let dir = new_project()?;
+            let dir = dir.path();
+            let id = interrupted(dir, how).await?;
+            let made = copies(dir)?;
+            if how == "held" {
+                std::fs::write(made[0].join("b.txt"), "work")?;
+            }
+            let moved = replace(dir, with).context(what.clone())?;
+            let before = (all_in(&moved)?, all_in(&project(dir))?);
+
+            let styr = Styr::start(dir, "").await?;
+            styr.refused(&id, "not the project this thread was started in").await.context(what.clone())?;
+            assert!((all_in(&moved)?, all_in(&project(dir))?) == before, "{what}: nothing is touched in either");
+            styr.quit().await?;
+
+            // With its own project back, the thread goes on where it was.
+            if with == "a new .git" {
+                std::fs::rename(project(dir).join(".git"), dir.join("replaced"))?;
+                for part in std::fs::read_dir(&moved)? {
+                    let part = part?;
+                    std::fs::rename(part.path(), project(dir).join(part.file_name()))?;
+                }
+            } else {
+                std::fs::rename(project(dir), dir.join("replaced"))?;
+                std::fs::rename(&moved, project(dir))?;
+            }
+            let styr = Styr::start(dir, "").await?;
+            styr.again(&id).await?;
+            styr.done(&id).await.context(what.clone())?;
+            let copy = in_only_copy(&styr, dir).await.context(what.clone())?;
+            if how == "held" {
+                assert_eq!(copy, made[0], "{what}");
+                assert_eq!(std::fs::read_to_string(copy.join("b.txt"))?, "work", "{what}");
+            }
+            styr.quit().await?;
+        }
+    }
+    Ok(())
+}
+
+/// The path is another way to the same project, so it is no reason to refuse.
+#[tokio::test]
+async fn a_moved_project_that_its_old_path_still_leads_to_goes_on() -> Result<()> {
+    for how in ["held", "none"] {
+        let dir = new_project()?;
+        let dir = dir.path();
+        let id = interrupted(dir, how).await?;
+        std::fs::rename(project(dir), dir.join("moved"))?;
+        link(&project(dir), &dir.join("moved"))?;
+        let styr = Styr::start(dir, "").await?;
+        styr.again(&id).await?;
+        styr.done(&id).await.context(how)?;
+        in_only_copy(&styr, dir).await.context(how)?;
+        styr.quit().await?;
+    }
+    Ok(())
+}
+
+/// Earlier versions did not save which project it was. A copy that is there still proves itself. When there is none, it may
+/// just as well be in a project that was moved. Before the first start there is nothing to lose.
+#[tokio::test]
+async fn a_thread_that_does_not_know_its_project_goes_on_only_when_that_is_safe() -> Result<()> {
+    for (how, replaced, goes_on) in [("held", false, true), ("none", false, false), ("held", true, false), ("planned", false, true)] {
+        let what = format!("{how}, replaced: {replaced}");
+        let dir = new_project()?;
+        let dir = dir.path();
+        let id = interrupted(dir, if how == "planned" { "none" } else { how }).await?;
+        let db = rusqlite::Connection::open(dir.join("home/styr.db"))?;
+        let data: String = db.query_row("SELECT data FROM threads", [], |r| r.get(0))?;
+        let mut thread: Value = serde_json::from_str(&data)?;
+        thread.as_object_mut().context("thread")?.remove("project");
+        if how == "planned" {
+            thread["copying"] = json!("planned");
+        }
+        db.execute("UPDATE threads SET data = ?1", [thread.to_string()])?;
+        drop(db);
+        if replaced {
+            replace(dir, "a fresh clone")?;
+        }
+        let before = copies(dir)?;
+        let styr = Styr::start(dir, "").await?;
+        if goes_on {
+            styr.again(&id).await?;
+            styr.done(&id).await.context(what.clone())?;
+            in_only_copy(&styr, dir).await.context(what)?;
+        } else {
+            styr.refused(&id, "cannot be sure").await.context(what.clone())?;
+            assert_eq!(copies(dir)?, before, "{what}");
+        }
+        styr.quit().await?;
+    }
+    Ok(())
+}
