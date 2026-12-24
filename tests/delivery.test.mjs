@@ -35,3 +35,12 @@ test("the startup probe copies the target-specific server used by the installer"
   assert.ok(probe.includes('concat!("bin/styrd-", env!("TAURI_ENV_TARGET_TRIPLE"), ".exe")'), "Use the packaged sidecar");
   assert.doesNotMatch(probe, /bin\.join\("styrd\.exe"\)/);
 });
+
+test("Linux, Windows and macOS require the overlapping server suite", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/styr.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  for (const [name, script] of [["window", "test-server.test.sh"], ["server", "test-server.sh"], ["macos", "test-server.sh"]]) {
+    const job = workflow.split(/^  (?=[\w-]+:\n)/m).find(block => block.startsWith(name + ":\n"));
+    const steps = job?.split(/^      - /m).slice(1).map(step => step.trimEnd());
+    assert.ok(steps?.includes("run: bash tools/" + script), name + " requires " + script);
+  }
+});

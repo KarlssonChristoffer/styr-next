@@ -24,6 +24,7 @@ jobs:
         with: { node-version: 24, cache: npm, cache-dependency-path: app/package-lock.json }
       - run: npm ci --prefix app
       - run: node --test tests/package.test.mjs tests/delivery.test.mjs
+      - run: bash tools/test-server.test.sh
       - run: npm run check --prefix app
       - run: npm test --prefix app
       - run: npm run build --prefix app
@@ -42,7 +43,7 @@ jobs:
       - run: cargo fmt --check -p styrd
         if: matrix.os == 'ubuntu-latest'
       - run: cargo clippy --locked -p styrd --all-targets -- -D warnings
-      - run: cargo test --locked -p styrd
+      - run: bash tools/test-server.sh
 
   installer:
     needs: [window, server]
@@ -73,4 +74,4 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: { persist-credentials: false }
-      - run: cargo test --locked -p styrd
+      - run: bash tools/test-server.sh

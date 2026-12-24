@@ -104,6 +104,14 @@ Windows CI runs `cargo test --release --locked -p styr` after `build.sh`. The or
 
 ## Evidence
 
+<!-- covers: tools/test-server.sh, tools/test-server.test.sh, tests/delivery.test.mjs, .github/workflows/styr.yml -->
+Run `bash tools/test-server.sh` from the repository root for the full server suite, as in CI.
+The idle retry test runs on the real server clock while the other tests run. Two locked Cargo runs select
+the same exact name and its complement across all targets. The script waits for both, requires one successful
+timer result and returns a failing Cargo status from either run. With arguments it passes them directly to
+`cargo test --locked -p styrd`, so target and name filters still work. For example, use
+`bash tools/test-server.sh --test copy_decisions`. The window job checks the split and failure handling offline.
+
 <!-- covers: tests/sqlite-upgrade.test.sh, server/tests/copy_recovery.rs -->
 Run `bash tests/sqlite-upgrade.test.sh` in a Linux checkout with the full history and cached crates. It builds the committed HEAD and both old revisions (ff3580e8 and 4aeaab57) offline. Each old server library and fake agent creates a separate database. The old store also writes two synthetic pending messages. Upgrade and two more process starts compare the history, archive flag, statuses, picture bytes and receipts. No listener or browser storage is involved. In copy_recovery, unknown_project checks the original UUID and receipt after an unconfirmed retry and after confirmation when the original project identity is missing.
 
