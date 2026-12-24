@@ -1,8 +1,8 @@
-import { forgetSaved, remember, restore } from "./outbox";
+import { forgetSaved, isSaved, remember, restore } from "./outbox";
 import * as native from "./native";
 import { take, type Talk } from "./talk";
 import type { Engine, Item, Json, News, Thread, UserItem } from "./types";
-import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals } from "./drafts.svelte";
+import { beginCreation, endCreation, transferNewDraft, recoveredFirst, openDrafts, hasWithdrawals, prepareWithdrawal, settleWithdrawal, reconcileWithdrawals, retireSent, sameDraft } from "./drafts.svelte";
 import { byNeed, shelf, TESTS, wants } from "./words";
 
 export interface Picture {
@@ -84,6 +84,8 @@ class Styr {
       this.#server = await native.server();
       const scope = await openDrafts(this.#server.token);
       this.outbox = restore(scope);
+      // Not waited for: another window can hold a draft. Until it is cleared, `send` recognizes the message.
+      for (const [id, out] of Object.entries(this.outbox)) for (const o of out) void retireSent(id, o.uuid, o);
     } catch (e) {
       this.problem = e instanceof Error ? e.message : String(e);
       return;
@@ -483,13 +485,19 @@ class Styr {
   }
 
   send(id: string, text: string, images: Picture[], uuid: string = crypto.randomUUID()) {
+    const waiting = this.outbox[id]?.find((o) => o.uuid === uuid);
+    const same = !!waiting && sameDraft(waiting, { text, images });
+    // An ID belongs to one message. Other words or pictures are a new one.
+    if (waiting && !same) uuid = crypto.randomUUID();
     const out: Outgoing = { uuid, text, images, error: null };
-    if (!remember(id, out)) {
+    // The caller clears the draft next, so the message must be in storage, also when it was there before.
+    if (!(same && isSaved(uuid)) && !remember(id, out)) {
       this.say("Message not sent. Keep this window open and free some storage.");
       return false;
     }
-    this.outbox[id] = [...(this.outbox[id] ?? []), out];
-    void this.deliver(id, out.uuid);
+    if (!same) this.outbox[id] = [...(this.outbox[id] ?? []), out];
+    // Without an error it is on its way already.
+    if (!same || waiting?.error) void this.deliver(id, uuid);
     return true;
   }
 
