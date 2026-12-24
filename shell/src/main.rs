@@ -6,6 +6,9 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, windows))]
+mod startup_test;
+
 fn home() -> PathBuf {
     std::env::var_os("STYR_HOME").map(PathBuf::from).unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".styr"))
 }
@@ -102,26 +105,76 @@ fn start() -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| format!("Styr could not start the server ({}). {e}", program.display()))
 }
 
+// None means another process holds the lock. A file error must not look like contention.
+fn try_guard(path: &Path) -> Result<Option<std::fs::File>, String> {
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("Styr could not open {}. {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("Styr could not lock {}. {e}", path.display())),
+    }
+}
+
+// Only the launcher holding startup.lock may clear or interpret error.txt.
+// Keep the handle until the server answers or this attempt fails.
+fn server_port(dir: &Path) -> Result<u16, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Styr could not create its data folder. {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let poll = Duration::from_millis(50);
+    let timeout = "The Styr server is not responding.";
+    let _guard = loop {
+        if let Some(guard) = try_guard(&dir.join("startup.lock"))? {
+            break guard;
+        }
+        if Instant::now() >= deadline {
+            return Err("Another Styr window is still starting the server.".into());
+        }
+        std::thread::sleep(poll);
+    };
+
+    // A previous launcher may have exited while its server was opening the database.
+    // Probe the lifetime lock briefly and release it before spawning styrd.
+    while try_guard(&dir.join("lock"))?.is_none() {
+        if let Some(port) = running(dir) {
+            return Ok(port);
+        }
+        if Instant::now() >= deadline {
+            return Err(timeout.into());
+        }
+        std::thread::sleep(poll);
+    }
+    if Instant::now() >= deadline {
+        return Err(timeout.into());
+    }
+    let note = dir.join("error.txt");
+    if let Err(e) = std::fs::remove_file(&note)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("Styr could not clear the previous startup error. {e}"));
+    }
+    start()?;
+    while Instant::now() < deadline {
+        std::thread::sleep(poll);
+        if let Some(port) = running(dir) {
+            return Ok(port);
+        }
+        if let Ok(why) = std::fs::read_to_string(&note) {
+            return Err(format!("The Styr server did not start. {why}"));
+        }
+    }
+    Err(timeout.into())
+}
+
 /// Where the server is and the key to it. Starts it first when it is not running.
 #[tauri::command(async)]
 fn server() -> Result<serde_json::Value, String> {
     let dir = home();
-    let mut port = running(&dir);
-    if port.is_none() {
-        std::fs::remove_file(dir.join("error.txt")).ok();
-        start()?;
-        let began = Instant::now();
-        while port.is_none() && began.elapsed() < Duration::from_secs(15) {
-            std::thread::sleep(Duration::from_millis(50));
-            port = running(&dir);
-            if port.is_none()
-                && let Ok(why) = std::fs::read_to_string(dir.join("error.txt"))
-            {
-                return Err(format!("The Styr server did not start. {why}"));
-            }
-        }
-    }
-    let port = port.ok_or("The Styr server is not responding.")?;
+    let port = server_port(&dir)?;
     let token = std::fs::read_to_string(dir.join("token")).map_err(|e| format!("Styr could not read the server key. {e}"))?;
     Ok(serde_json::json!({ "port": port, "token": token.trim() }))
 }
