@@ -720,7 +720,60 @@ async fn blocked_at_shutdown_requires_confirmation_after_restart() -> Result<()>
     read_but_not_saved_as_read(Recovery::StillBlocked).await
 }
 
+/// The agent has read a message sent after the answer, but SQLite refuses every thread save that says so. The disk then still
+/// says that the agent works and may not have the answer. Once the minute's retry has saved the thread, a killed server must not
+/// tell either.
+async fn thread_not_saved_until_the_minute() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let started = std::time::Instant::now();
+    let styr = Styr::start(dir).await?;
+    let t = styr.begin("kvar busy").await?;
+    // An answer during the turn is never marked.
+    let turn_over = |t: &Value, items: &[Value]| t["state"] == "needs_you" && items.iter().any(|i| i["kind"] == "turn");
+    styr.until(&t, "asks at rest", turn_over).await?;
+    let request = styr.until_asked(&t).await?;
+    styr.answer(&t, &request).await?;
+    let sql = database(dir)?;
+    sql.execute_batch(
+        "CREATE TRIGGER queue_fault BEFORE UPDATE ON threads WHEN OLD.answer_unconfirmed = 1 AND NEW.answer_unconfirmed = 0
+         BEGIN SELECT RAISE(FAIL, 'queue_fault'); END;",
+    )?;
+    styr.post(&format!("/api/threads/{t}/send"), json!({ "text": "vidare", "uuid": uuid::Uuid::new_v4().to_string() })).await?;
+    std::fs::write(dir.join("go"), "")?;
+    styr.until_done(&t, 2).await?;
+    let before = (styr.thread().await?, styr.items(&t).await?);
+    ensure!(before.0["state"] == "idle", "{}", before.0);
+    let disk = || -> Result<(String, bool)> {
+        Ok(sql.query_row("SELECT data ->> 'state', answer_unconfirmed FROM threads", [], |row| Ok((row.get(0)?, row.get(1)?)))?)
+    };
+    ensure!(disk()? == ("working".into(), true), "the failed save must still be pending: {:?}", disk()?);
+    Fault::end(dir)?;
+    // No API calls, new turns or orderly shutdown can help the periodic save.
+    tokio::time::timeout(Duration::from_secs(80), async {
+        while disk()? != ("idle".into(), false) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("the thread was never saved again")??;
+    ensure!(started.elapsed() >= Duration::from_secs(59), "saved before the one-minute tick");
+    let mut styr = styr;
+    for _ in 0..2 {
+        styr = styr.crash_and_start().await?;
+        let after = (styr.thread().await?, styr.items(&t).await?);
+        for key in ["state", "error", "unread", "title"] {
+            ensure!(after.0[key] == before.0[key], "{key} changed: {}", after.0);
+        }
+        ensure!(after.1 == before.1, "a false warning: {:#?}", after.1);
+    }
+    Ok(())
+}
+
+/// Two servers share the wait. tools/test-server.sh runs this test by its exact name beside the others.
 #[tokio::test]
 async fn idle_minute_saves_read_receipts_before_a_crash() -> Result<()> {
-    read_but_not_saved_as_read(Recovery::Minute).await
+    tokio::try_join!(read_but_not_saved_as_read(Recovery::Minute), thread_not_saved_until_the_minute())?;
+    Ok(())
 }

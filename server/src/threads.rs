@@ -138,6 +138,10 @@ pub struct Live {
     /// Messages the agent has read while the disk still says otherwise. They stay in `open` until that is saved: a restart
     /// would offer them again, and the agent would do the same work twice.
     unsaved: HashSet<i64>,
+    /// The last save of `thread` failed, so the disk has an older one. `save_read` tries again.
+    thread_unsaved: bool,
+    /// A warning about an unread answer that SQLite refused. The thread keeps its marker on disk until this is saved.
+    warning: Option<Item>,
     /// Do not forward these to a replacement engine. Only withdraw can delete them.
     withdrawn: HashSet<String>,
     background: HashSet<String>,
@@ -290,6 +294,8 @@ impl Live {
             finished: VecDeque::new(),
             sent: HashMap::new(),
             unsaved: HashSet::new(),
+            thread_unsaved: false,
+            warning: None,
             withdrawn: HashSet::new(),
             background: HashSet::new(),
             turn: None,
@@ -508,11 +514,43 @@ impl Threads {
         Ok((live.rev, items))
     }
 
+    /// Every save of a listed thread goes through here, so a failed one is remembered and the next takes all that is newer too.
+    fn save_thread(&self, live: &mut Live) -> Result<()> {
+        if let Some(mut item) = live.warning.take() {
+            match self.store.add_item(&live.thread.id, &mut item) {
+                Ok(()) => {
+                    // The window has it without a number.
+                    self.say_in(live, json!({ "t": "drop", "id": 0 }));
+                    self.announce(live, &item);
+                }
+                Err(e) => {
+                    saved(Err(e));
+                    live.warning = Some(item);
+                }
+            }
+        }
+        let result = if live.warning.is_some() {
+            self.store.save_thread(&Thread { answer_unconfirmed: true, ..live.thread.clone() })
+        } else {
+            self.store.save_thread(&live.thread)
+        };
+        live.thread_unsaved = result.is_err() || live.warning.is_some();
+        result
+    }
+
+    /// Tells that an answer may not have been read. Until that is on disk, a restart must still be able to tell it.
+    fn warn(&self, live: &mut Live, text: &str) {
+        let item = self.add(live, Body::Note { text: text.into() });
+        if item.id == 0 {
+            live.warning = Some(item);
+        }
+    }
+
     fn changed(&self, live: &mut Live) {
         if live.spare {
             return;
         }
-        saved(self.store.save_thread(&live.thread));
+        saved(self.save_thread(live));
         let thread = json!(live.thread);
         self.say_in(live, json!({ "t": "thread", "data": thread }));
     }
@@ -531,7 +569,7 @@ impl Threads {
         kept
     }
 
-    /// Tries again to save what the agent has read. The windows know already.
+    /// Tries again to save what the agent has read, and the thread if its last save failed. The windows know already.
     fn save_read(&self, live: &mut Live) {
         for id in live.unsaved.iter().copied().collect::<Vec<_>>() {
             if let Some(item) = live.open.get(&id) {
@@ -544,6 +582,9 @@ impl Threads {
                 }
             }
             live.unsaved.remove(&id);
+        }
+        if live.thread_unsaved {
+            saved(self.save_thread(live));
         }
     }
 
@@ -860,7 +901,7 @@ impl Threads {
                 Err(_) => Some(Copying::Planned),
             };
             // Unless this is saved, a restart finds only that something was started, and starts nothing.
-            saved(self.store.save_thread(&live.thread));
+            saved(self.save_thread(live));
         }
         let proc = proc?;
         #[cfg(windows)]
@@ -908,7 +949,7 @@ impl Threads {
         }
         // On disk before anything runs, so a copy never exists that nobody knows was asked for.
         let before = live.thread.copying.replace(Copying::Starting);
-        if let Err(e) = self.store.save_thread(&live.thread) {
+        if let Err(e) = self.save_thread(live) {
             live.thread.copying = before;
             return Err(e).context("Styr could not save that a separate copy is being made, so nothing was started.");
         }
@@ -1129,7 +1170,7 @@ impl Threads {
         self.drop_engine(live);
         // This stop discards the agent's exit event. Tell the user here if a local answer may still be in the pipe.
         if live.unconfirmed > 0 && !live.thread.cwd.starts_with("ssh://") {
-            self.add(live, Body::Note { text: ANSWER_AT_CRASH.into() });
+            self.warn(live, ANSWER_AT_CRASH);
         }
         self.end_turn(live, "stopped", None);
     }
@@ -1288,7 +1329,7 @@ impl Threads {
     fn mark_answer_unconfirmed(&self, live: &mut Live) -> bool {
         let prior = live.thread.answer_unconfirmed;
         live.thread.answer_unconfirmed = true;
-        if let Err(error) = self.store.save_thread(&live.thread) {
+        if let Err(error) = self.save_thread(live) {
             saved(Err(error));
             if let Err(error) = self.store.preserve_answer_warning(&live.thread.id) {
                 saved(Err(error));
@@ -1372,6 +1413,7 @@ impl Threads {
             if archived {
                 live.thread.unread = false;
                 live.thread.answer_unconfirmed = false;
+                live.warning = None;
                 self.drop_engine(&mut live);
                 self.forget_asks(&mut live);
             }
@@ -1521,7 +1563,7 @@ impl Threads {
                 live.has_message(uuid);
                 // Even a late receipt with no remaining item can settle an answer.
                 if marked && !live.thread.answer_unconfirmed {
-                    saved(self.store.save_thread(&live.thread));
+                    saved(self.save_thread(live));
                 }
             }
             Some("completed" | "cancelled") => live.finished_message(uuid),
@@ -1957,7 +1999,7 @@ impl Threads {
         let ms = live.turn.take().map_or(0, |t| (now() - t - waited).max(0));
         // Stop can close ssh itself or the connection can go while we wait for the interrupt.
         if live.stopping && live.proc.is_none() && live.thread.answer_unconfirmed && live.thread.cwd.starts_with("ssh://") {
-            self.add(live, Body::Note { text: SSH_ANSWER_AT_STOP.into() });
+            self.warn(live, SSH_ANSWER_AT_STOP);
         }
         live.stopping = false;
         let result = if std::mem::take(&mut live.read_now) && result == "stopped" { "interrupted" } else { result };
@@ -2056,7 +2098,7 @@ impl Threads {
             self.changed(live);
         }
         if crashed {
-            self.add(live, Body::Note { text: ANSWER_AT_CRASH.into() });
+            self.warn(live, ANSWER_AT_CRASH);
         }
         if live.turn.is_some() || !live.sent.is_empty() || unheard {
             let stopped = live.stopping;
@@ -3137,6 +3179,32 @@ mod tests {
         assert!(hub.store.threads()?[0].answer_unconfirmed);
         hub.on_line(&mut live, &message_state(&uuid, "started"));
         assert!(!hub.store.threads()?[0].answer_unconfirmed);
+        Ok(())
+    }
+
+    /// The minute's retry keeps trying, saves the newest state and leaves a thread that is already saved alone.
+    #[tokio::test]
+    async fn a_refused_thread_save_is_tried_again_with_the_newest_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let (hub, handle, id, _line) = with_silent_engine(&path).await?;
+        let disk = || -> Result<Thread> { hub.store.threads()?.pop().context("thread") };
+        let sql = rusqlite::Connection::open(&path)?;
+        sql.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE ON threads BEGIN SELECT RAISE(FAIL, 'refused'); END;")?;
+        let old = disk()?;
+        hub.patch(&id, &json!({ "title": "first" })).await?;
+        hub.stop_idle(IDLE_STOP).await;
+        hub.patch(&id, &json!({ "title": "second" })).await?;
+        hub.stop_idle(IDLE_STOP).await;
+        assert_eq!(disk()?.title, old.title);
+        assert!(handle.lock().await.thread_unsaved, "a retry that failed was taken for a save");
+        sql.execute_batch("DROP TRIGGER refuse")?;
+        hub.stop_idle(IDLE_STOP).await;
+        assert_eq!(disk()?.title, "second");
+        assert!(!handle.lock().await.thread_unsaved);
+        sql.execute_batch("UPDATE threads SET data = json_set(data, '$.title', 'untouched')")?;
+        hub.stop_idle(IDLE_STOP).await;
+        assert_eq!(disk()?.title, "untouched", "saved without a failure to make up for");
         Ok(())
     }
 

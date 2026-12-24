@@ -548,6 +548,54 @@ async fn an_answer_is_told_when_a_signal_ends_the_agent_at_rest() -> Result<()> 
     Ok(())
 }
 
+/// SQLite refuses the end of an agent that never read the answer. Saving the thread later must not lose the warning or repeat it.
+async fn told_once_when_the_crash_is_not_saved(items: bool, recovers: bool, killed: bool) -> Result<()> {
+    let (mut styr, answered) = answered_at_rest("allow", false).await?;
+    let sql = rusqlite::Connection::open(styr.dir.path().join("home").join("styr.db"))?;
+    let refuse = |name, what| format!("CREATE TRIGGER {name} BEFORE {what} BEGIN SELECT RAISE(FAIL, 'refused'); END;");
+    sql.execute_batch(&refuse("refuse_thread", "UPDATE ON threads"))?;
+    if items {
+        sql.execute_batch(&refuse("refuse_item", "INSERT ON items"))?;
+    }
+    styr.end_agent(End::Code(3))?;
+    styr.until("the crash", |v| v.state == "failed").await?;
+    let release = "DROP TRIGGER refuse_thread; DROP TRIGGER IF EXISTS refuse_item;";
+    if recovers {
+        sql.execute_batch(release)?;
+        // Any later change saves the thread, also one that has nothing to do with the answer.
+        if killed {
+            assert_eq!(styr.view().await?.doubts(), 0, "the warning was never refused");
+            let to = format!("{}/threads/{}", styr.base, styr.id);
+            styr.http.patch(to).bearer_auth(&styr.key).json(&json!({ "title": "renamed" })).send().await?.error_for_status()?;
+            assert_eq!(styr.view().await?.doubts(), 1, "the warning was not saved with the thread");
+        }
+        styr.restart(killed).await?;
+    } else {
+        // Refused to the end. The next server must be able to write.
+        styr.post("/quit", json!({})).await?;
+        tokio::time::timeout(Duration::from_secs(20), styr.child.wait()).await??;
+        sql.execute_batch(release)?;
+        (styr.child, styr.base, styr.key) = launch(&styr.dir).await?;
+    }
+    drop(sql);
+    let back = styr.view().await?;
+    assert_eq!((back.asks(), &back.state), (answered.asks(), &json!("failed")));
+    assert_eq!(back.doubts(), 1, "items refused: {items}, recovers: {recovers}, killed: {killed}");
+    assert_eq!(styr.read("allow")?, 0);
+    styr.goes_on(false, 1).await
+}
+
+#[tokio::test]
+async fn a_crash_that_could_not_be_saved_still_warns_exactly_once() -> Result<()> {
+    tokio::try_join!(
+        told_once_when_the_crash_is_not_saved(false, true, false),
+        told_once_when_the_crash_is_not_saved(true, true, false),
+        told_once_when_the_crash_is_not_saved(true, true, true),
+        told_once_when_the_crash_is_not_saved(true, false, false),
+    )?;
+    Ok(())
+}
+
 /// An agent that ends by itself without an error is an ordinary end, and the thread goes on resting.
 async fn rests_after_a_clean_end(choice: &str, killed: bool) -> Result<()> {
     let (mut styr, answered) = answered_then_ended(choice, true, End::Code(0)).await?;
