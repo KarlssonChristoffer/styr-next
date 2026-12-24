@@ -24,6 +24,9 @@ impl Store {
              CREATE INDEX IF NOT EXISTS open_questions ON items (thread)
                  WHERE json_valid(data) AND data ->> 'kind' = 'ask' AND data ->> 'status' = 'open';
              CREATE TABLE IF NOT EXISTS sent (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS first_messages (thread TEXT PRIMARY KEY, uuid TEXT NOT NULL) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS replacements (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL, latest TEXT NOT NULL) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS replaced_by ON replacements (latest);
              CREATE TABLE IF NOT EXISTS withdrawn (uuid TEXT PRIMARY KEY, thread TEXT NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY AUTOINCREMENT, media TEXT NOT NULL, bytes BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS trusted (folder TEXT PRIMARY KEY);
@@ -111,9 +114,20 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn was_withdrawn(&self, thread: &str, uuid: &str) -> Result<bool> {
+    /// A replacement is a pointer to a row to verify, never proof that the agent read it.
+    pub(crate) fn resolution(&self, thread: &str, uuid: &str) -> Result<(bool, Option<String>)> {
+        let db = self.db();
+        Ok((Self::withdrawn(&db, thread, uuid)?, Self::replacement(&db, thread, uuid)?))
+    }
+
+    fn withdrawn(db: &Connection, thread: &str, uuid: &str) -> Result<bool> {
         let query = "SELECT EXISTS(SELECT 1 FROM withdrawn WHERE uuid = ?1 AND thread = ?2)";
-        Ok(self.db().query_row(query, params![uuid, thread], |row| row.get(0))?)
+        Ok(db.query_row(query, params![uuid, thread], |row| row.get(0))?)
+    }
+
+    fn replacement(db: &Connection, thread: &str, uuid: &str) -> Result<Option<String>> {
+        let query = "SELECT latest FROM replacements WHERE uuid = ?1 AND thread = ?2";
+        Ok(db.query_row(query, params![uuid, thread], |row| row.get(0)).optional()?)
     }
 
     pub fn delete_item(&self, id: i64) -> Result<()> {
@@ -235,24 +249,39 @@ impl Store {
         let mut db = self.db();
         let all = db.transaction()?;
         let new = Self::insert_message(&all, thread, item, pictures)?;
-        if !new && Self::is_another(&all, thread, item, pictures)? {
-            anyhow::bail!("This message ID already belongs to another message. Nothing was sent. Send it as a new message.");
+        if !new {
+            let Body::User { uuid, text, .. } = &item.body else { anyhow::bail!("Message not found.") };
+            anyhow::ensure!(
+                Self::receipt(&all, uuid)?.as_deref() == Some(thread),
+                "This message ID belongs to another thread. Nothing was sent."
+            );
+            Self::check_retry(&all, thread, uuid, text, pictures, false)?;
         }
         all.commit()?;
         Ok(new)
     }
 
-    /// True only when what is saved under the message's ID proves that it was another one. The receipt always knows the
-    /// thread. The content is gone once the message was taken back or sent again, and can be damaged: that proves nothing.
-    fn is_another(db: &Connection, thread: &str, item: &Item, pictures: &[Image]) -> Result<bool> {
-        let Body::User { uuid, text, .. } = &item.body else { return Ok(false) };
-        if Self::receipt(db, uuid)?.is_some_and(|t| t != thread) {
-            return Ok(true);
+    fn check_retry(db: &Connection, thread: &str, uuid: &str, text: &str, pictures: &[Image], first: bool) -> Result<()> {
+        let replacement = Self::replacement(db, thread, uuid)?;
+        let current = replacement.as_deref().unwrap_or(uuid);
+        if Self::withdrawn(db, thread, current)? {
+            // A lost creation response still needs the thread ID to check its withdrawal receipt.
+            anyhow::ensure!(first, "This message was taken back. Nothing was sent. Send it as a new message.");
+            return Ok(());
         }
+        anyhow::ensure!(
+            !Self::is_another(db, thread, current, text, pictures)?,
+            "This message ID already belongs to another message. Nothing was sent. Send it as a new message."
+        );
+        Ok(())
+    }
+
+    /// Check only what the stored message can prove. Never infer a replacement from similar content.
+    fn is_another(db: &Connection, thread: &str, uuid: &str, text: &str, pictures: &[Image]) -> Result<bool> {
         let saved = "SELECT data FROM items WHERE thread = ?1 AND json_valid(data) AND data ->> 'kind' = 'user' AND data ->> 'uuid' = ?2";
         let saved: Option<String> = db.query_row(saved, params![thread, uuid], |r| r.get(0)).optional()?;
         let Some(Ok(Body::User { text: was, images, .. })) = saved.map(|data| serde_json::from_str(&data)) else { return Ok(false) };
-        if was != *text || images.len() != pictures.len() {
+        if was != text || images.len() != pictures.len() {
             return Ok(true);
         }
         for (id, p) in images.iter().zip(pictures) {
@@ -264,9 +293,18 @@ impl Store {
         Ok(false)
     }
 
-    /// The thread a message went to, when it is here already.
-    pub(crate) fn thread_of_message(&self, uuid: &str) -> Result<Option<String>> {
-        Self::receipt(&self.db(), uuid)
+    pub(crate) fn thread_of_message(&self, uuid: &str, text: &str, pictures: &[Image]) -> Result<Option<String>> {
+        Self::creation_receipt(&self.db(), uuid, text, pictures)
+    }
+
+    fn creation_receipt(db: &Connection, uuid: &str, text: &str, pictures: &[Image]) -> Result<Option<String>> {
+        let Some(thread) = Self::receipt(db, uuid)? else { return Ok(None) };
+        // Older databases did not record which UUID opened a thread. Preserve their lost-response recovery.
+        let query = "SELECT uuid FROM first_messages WHERE thread = ?1";
+        let first: Option<String> = db.query_row(query, [&thread], |row| row.get(0)).optional()?;
+        anyhow::ensure!(first.is_none_or(|id| id == uuid), "This message ID did not start a thread. Nothing was sent.");
+        Self::check_retry(db, &thread, uuid, text, pictures, true)?;
+        Ok(Some(thread))
     }
 
     fn receipt(db: &Connection, uuid: &str) -> Result<Option<String>> {
@@ -281,8 +319,10 @@ impl Store {
         let mut db = self.db();
         let all = db.transaction()?;
         if !Self::insert_message(&all, &thread.id, item, pictures)? {
-            return Self::receipt(&all, &uuid);
+            let Body::User { text, .. } = &item.body else { anyhow::bail!("Message not found.") };
+            return Self::creation_receipt(&all, &uuid, text, pictures);
         }
+        all.execute("INSERT INTO first_messages (thread, uuid) VALUES (?1, ?2)", params![thread.id, uuid])?;
         all.execute("INSERT INTO threads (id, data) VALUES (?1, ?2)", params![thread.id, serde_json::to_string(thread)?])?;
         all.commit()?;
         Ok(None)
@@ -301,11 +341,14 @@ impl Store {
     }
 
     /// Replace a failed message without a crash window. Keep both receipts and reuse the stored pictures.
-    pub(crate) fn retry_message(&self, thread: &str, old: i64, item: &mut Item) -> Result<usize> {
+    pub(crate) fn retry_message(&self, thread: &str, old: i64, previous: &str, item: &mut Item) -> Result<usize> {
         let Body::User { uuid, .. } = &item.body else { anyhow::bail!("Message not found.") };
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.execute("INSERT INTO sent (uuid, thread) VALUES (?1, ?2)", params![uuid, thread])?;
+        // Keep every earlier ID one lookup away, even through repeated retries and restarts.
+        tx.execute("UPDATE replacements SET latest = ?1 WHERE thread = ?2 AND latest = ?3", params![uuid, thread, previous])?;
+        tx.execute("INSERT INTO replacements (uuid, thread, latest) VALUES (?1, ?2, ?3)", params![previous, thread, uuid])?;
         Self::insert_item(&tx, thread, item)?;
         let removed = tx.execute("DELETE FROM items WHERE thread = ?1 AND id = ?2", params![thread, old])?;
         anyhow::ensure!(removed == 1, "This message is no longer available.");
