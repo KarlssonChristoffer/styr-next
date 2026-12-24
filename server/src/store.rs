@@ -302,6 +302,7 @@ mod tests {
             0 => Body::User { uuid: format!("bench-{n}"), text: "Å fix this. ".repeat(16), images: vec![], status: "read".into() },
             1..=6 => Body::Tool {
                 tool_id: format!("tool-{n}"),
+                outcome_unknown: false,
                 name: "Bash".into(),
                 input: json!({ "command": "cargo test -p styrd", "description": "Run the tests" }),
                 output: "test result: ok. 16 passed\n".repeat(74),

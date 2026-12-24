@@ -54,6 +54,7 @@ export interface TextItem extends Base {
 export interface ToolItem extends Base {
   kind: "tool";
   tool_id: string;
+  outcome_unknown?: boolean;
   name: string;
   input: Json;
   output: string;

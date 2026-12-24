@@ -12,7 +12,7 @@
   const said = $derived(tool(item.name, item.input));
   const came = $derived(result(item));
   const path = (p: string) => inside(p, styr.thread?.cwd ?? "");
-  const running = $derived(item.status === "running");
+  const running = $derived(item.status === "running" && !item.outcome_unknown);
   const no = $derived(leave === "you denied");
   const asks = $derived(leave === "waiting for you" && running);
   /** A question may hold it up, so nothing here says that it runs. */
@@ -34,12 +34,15 @@
 
 <div class="tool">
   <button class="line" onclick={() => (open = !open)} aria-expanded={open}>
-    <span class={["sign", !no && item.status]}>
+    <span class={["sign", !no && !item.outcome_unknown && item.status]}>
       {#if asks}<Mark state="you" />{:else if running && !no && !unclear}<Mark state="working" />{:else if item.status === "failed" && !no}<Icon name="x" size={14} />{:else}<span class={["turn", { open }]}><Icon name="chevron" size={14} /></span>{/if}
     </span>
     <span class="said">{verb(item, leave)} {#if said.what}<span class={{ code: said.code }}>{said.what}</span>{/if}</span>
     {#if lines}<span class="count"><b>+{plus}</b> <s>−{minus}</s></span>{/if}
-    {#if no || asks}<span>· {leave}</span>
+    {#if item.outcome_unknown}
+      <span>· outcome unknown</span>
+      {#if leave && leave !== UNCLEAR}<span>· {leave}</span>{/if}
+    {:else if no || asks}<span>· {leave}</span>
     {:else}
       {#if item.status === "failed"}<span class="bad">· failed</span>{:else if item.status === "stopped"}<span>· stopped</span>{:else if item.status === "ok" && !said.done && said.group === "run" && !came}<span>· done</span>{/if}
       {#if leave}<span>· {leave}</span>{/if}

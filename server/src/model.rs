@@ -96,6 +96,9 @@ pub enum Body {
     /// `status`: running, ok, failed, stopped. `inside`: what a helper agent does now.
     Tool {
         tool_id: String,
+        /// Overlapping engine IDs make the outcome unknowable. Status only tracks the lifecycle in this case.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        outcome_unknown: bool,
         name: String,
         input: Value,
         output: String,

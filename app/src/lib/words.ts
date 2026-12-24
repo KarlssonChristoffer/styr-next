@@ -129,13 +129,14 @@ export const UNCLEAR = "not finished";
 /** The word before what a tool worked with. `leave` is what `decisions` put beside it. */
 export function verb(t: ToolItem, leave = ""): string {
   const said = tool(t.name, t.input);
-  const held = leave === "you denied" || leave === "waiting for you" || leave === UNCLEAR;
+  const held = t.outcome_unknown || leave === "you denied" || leave === "waiting for you" || leave === UNCLEAR;
   if (t.status === "ok") return said.done;
   return t.status === "running" && !held ? said.now : said.ask;
 }
 
 /** What an opened tool line says when there is no output to show. */
 export function silent(t: ToolItem, leave = ""): string {
+  if (t.outcome_unknown) return "Outcome unknown";
   if (t.status === "running") return "";
   if (leave === "you denied") return "Not run";
   if (t.status === "stopped") return "Stopped before completion";
@@ -151,7 +152,7 @@ export function waits(items: Item[]): [number, number][] {
 /** How long a tool took, when that is worth telling and none of it can have been spent waiting for the user. */
 export function lasted(t: ToolItem, waits: [number, number][]): string {
   const { ts, ended } = t;
-  if (!ended || ended - ts <= 5000 || waits.some(([from, to]) => from <= ended && to >= ts)) return "";
+  if (t.outcome_unknown || !ended || ended - ts <= 5000 || waits.some(([from, to]) => from <= ended && to >= ts)) return "";
   return took(ended - ts);
 }
 
@@ -165,11 +166,12 @@ export function outcome(tools: ToolItem[]): string {
 
 /** How the steps in a group stand, `leave` by item number, beside the sentence about those that finished. Only `allowed` overlaps the others. */
 export function tally(tools: ToolItem[], leave: Map<number, string>) {
-  const n = { allowed: 0, denied: 0, waiting: 0, failed: 0, stopped: 0, running: 0, unfinished: 0 };
+  const n = { allowed: 0, denied: 0, waiting: 0, failed: 0, stopped: 0, running: 0, unfinished: 0, unknown: 0 };
   for (const t of tools) {
     const said = leave.get(t.id) ?? "";
     if (said.startsWith("you allowed")) n.allowed++;
-    if (said === "you denied") n.denied++;
+    if (t.outcome_unknown) n.unknown++;
+    else if (said === "you denied") n.denied++;
     else if (t.status === "running" && said === "waiting for you") n.waiting++;
     else if (t.status === "running" && said === UNCLEAR) n.unfinished++;
     else if (t.status !== "ok") n[t.status]++;

@@ -29,6 +29,7 @@
         {#if n.denied}<span class="count">· you denied {n.denied}</span>{/if}
         {#if n.waiting}<span class="count">· {n.waiting} waiting for you</span>{/if}
         {#if n.unfinished}<span class="count">· {n.unfinished} not finished</span>{/if}
+        {#if n.unknown}<span class="count">· {n.unknown} {n.unknown === 1 ? "outcome" : "outcomes"} unknown</span>{/if}
         {#if n.running}<span class="count">· {n.running} running</span>{/if}
         {#if n.stopped}<span class="count">· {n.stopped} stopped</span>{/if}
         {#if n.failed}<span class="count bad">· {n.failed} failed</span>{/if}

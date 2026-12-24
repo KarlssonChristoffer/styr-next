@@ -673,6 +673,7 @@ fn tool_rows(items: &[Value]) -> Vec<(&str, &str, &str)> {
 
 /// Two rows nobody can match with a result: neither may show one, and both must say why.
 fn assert_unattributed(items: &[Value], commands: [&str; 2]) {
+    assert!(of(items, "tool").iter().all(|t| t["outcome_unknown"] == true));
     let rows = tool_rows(items);
     assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), commands);
     for (_, status, output) in rows {
@@ -701,6 +702,7 @@ async fn overlapping_tool_ids_never_give_a_result_to_the_wrong_command() {
         // The turn is still going, so what the first result did is seen before the second comes.
         let items = styr.until(&t, "two rows", |_, i| of(i, "tool").len() == 2 && of(i, "note").len() == 1).await;
         assert!(tool_rows(&items).iter().all(|r| r.1 == "running" && !r.2.contains("RESULT")), "{items:#?}");
+        assert!(of(&items, "tool").iter().all(|t| t["outcome_unknown"] == true));
         assert!(of(&items, "tool").iter().all(|t| t["steps"] == 0), "a helper's step was given to a command");
         std::fs::write(dir.path().join("next"), "").unwrap();
         let items = styr.until(&t, "both ended", |_, i| tool_rows(i).iter().all(|r| r.1 != "running")).await;
@@ -732,6 +734,7 @@ async fn a_restart_between_the_results_of_a_shared_tool_id_confirms_neither() {
     let styr = Styr::start(&dir).await;
     let items = styr.items(&t).await;
     let rows = tool_rows(&items);
+    assert!(of(&items, "tool").iter().all(|t| t["outcome_unknown"] == true));
     assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), ["SAME", "SAME", "THIRD"]);
     assert!(rows.iter().all(|r| r.1 == "stopped" && r.2.contains("cannot tell which result")), "{rows:?}");
     assert_eq!(styr.thread(&t).await["state"], "failed");

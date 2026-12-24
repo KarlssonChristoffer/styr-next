@@ -158,10 +158,10 @@ impl Live {
 }
 
 /// The output of every tool that shared an ID. The window hides output under 200 characters from a stopped tool.
-const SHARED_TOOL: &str = "The agent used the same ID for more than one running tool, so Styr cannot tell which result belongs to \
+const SHARED_TOOL: &str = "The agent used the same ID for overlapping tool requests, so Styr cannot tell which result belongs to \
                            which command. This one may have finished, failed, been refused or never run. Check what it did before \
                            relying on it.";
-const SHARED_TOOL_NOTE: &str = "The agent used the same ID for more than one running tool. Styr shows them as stopped, because it \
+const SHARED_TOOL_NOTE: &str = "The agent used the same ID for overlapping tool requests. Styr \
                                 cannot tell which result belongs to which command. Check what ran before continuing.";
 
 const UNREADABLE: &str = "Styr cannot read the thread history. The thread is still here. Restore its history before continuing.";
@@ -1249,6 +1249,7 @@ impl Threads {
                         let input = clip(&block["input"], LONG_TEXT);
                         let body = Body::Tool {
                             tool_id: uuid::Uuid::new_v4().to_string(),
+                            outcome_unknown: live.tools.contains_key(tool_id),
                             name: name.into(),
                             input: input.clone(),
                             output: String::new(),
@@ -1271,7 +1272,8 @@ impl Threads {
                         // Saved on the rows at once, so it also holds after a stop or a restart.
                         for row in used.rows.clone() {
                             self.edit(live, row, true, |b| {
-                                if let Body::Tool { output, .. } = b {
+                                if let Body::Tool { output, outcome_unknown, .. } = b {
+                                    *outcome_unknown = true;
                                     *output = SHARED_TOOL.into();
                                 }
                             });
@@ -1758,6 +1760,7 @@ mod tests {
     fn finds_the_pull_request_the_agent_opened() {
         let tool = |command: &str| Body::Tool {
             tool_id: "t".into(),
+            outcome_unknown: false,
             name: "Bash".into(),
             input: json!({ "command": command }),
             output: String::new(),

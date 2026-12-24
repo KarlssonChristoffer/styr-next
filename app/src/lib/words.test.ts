@@ -17,6 +17,14 @@ test("several tools become one sentence", () => {
 const use = (id: string, status: ToolItem["status"], name = "Bash", input: object = { command: "npm test" }) =>
   ({ ...ran(name, input), tool_id: id, status, output: "", ts: 1000, ended: status === "running" ? null : 9000 }) as ToolItem;
 
+test.each(["running", "stopped"] as const)("shared tool outcomes stay unknown while internally %s", status => {
+  const pair = [0, 1].map(id => ({ ...use(String(id), status), id, outcome_unknown: true }));
+  expect(words.tally(pair, new Map())).toMatchObject({ running: 0, stopped: 0, unknown: 2 });
+  expect(pair.map(t => words.verb(t))).toEqual(["Run", "Run"]);
+  expect(words.lasted(pair[0], [])).toBe("");
+  expect(words.silent(pair[0])).toBe("Outcome unknown");
+});
+
 test("a group claims only what finished", () => {
   const edit = (id: string, status: ToolItem["status"]) => use(id, status, "Edit", { file_path: "/a/" + id + ".ts" });
   expect(sum([edit("one", "ok"), edit("two", "failed"), use("b", "stopped"), use("c", "running")])).toBe("Edited one.ts");
@@ -31,7 +39,7 @@ test("a group counts each unfinished step once", () => {
   const all = [use("a", "ok"), use("b", "failed"), use("c", "failed"), use("d", "stopped"), use("e", "running"), use("f", "running"), use("g", "running")];
   all.forEach((t, i) => (t.id = i));
   const leave = new Map([[0, "you allowed"], [2, "you denied"], [5, "waiting for you"], [6, "you denied"]]);
-  expect(words.tally(all, leave)).toEqual({ allowed: 1, denied: 2, waiting: 1, failed: 1, stopped: 1, running: 1, unfinished: 0 });
+  expect(words.tally(all, leave)).toEqual({ allowed: 1, denied: 2, waiting: 1, failed: 1, stopped: 1, running: 1, unfinished: 0, unknown: 0 });
 });
 
 test("a tool line says it happened only when it did", () => {
@@ -244,7 +252,7 @@ function pending(name: string, whole: object, about: object, status: AskItem["st
   const said = beside.get(1) ?? "";
   return { row: `${words.verb(row, said)} · ${said}`, told: told.has(2), counts: words.tally([row], beside) };
 }
-const none = { allowed: 0, denied: 0, waiting: 0, failed: 0, stopped: 0, running: 0, unfinished: 0 };
+const none = { allowed: 0, denied: 0, waiting: 0, failed: 0, stopped: 0, running: 0, unfinished: 0, unknown: 0 };
 
 test.each([
   ["ASCII", "a".repeat(20_000), "a".repeat(20_001)],
@@ -312,7 +320,7 @@ test("two different decisions about one row are both told, and neither is picked
 test("a group counts a decision once when its tool ID is reused", () => {
   const all = [step(0, "failed"), asked(50, "denied", deny), step(200, "ok")].map((i, id) => ({ ...i, id })) as Item[];
   const tools = all.filter((i): i is ToolItem => i.kind === "tool");
-  expect(words.tally(tools, words.decisions(all).beside)).toEqual({ allowed: 0, denied: 1, waiting: 0, failed: 0, stopped: 0, running: 0, unfinished: 0 });
+  expect(words.tally(tools, words.decisions(all).beside)).toEqual({ allowed: 0, denied: 1, waiting: 0, failed: 0, stopped: 0, running: 0, unfinished: 0, unknown: 0 });
 });
 
 test("a reused tool ID never shows a time that can include waiting", () => {
