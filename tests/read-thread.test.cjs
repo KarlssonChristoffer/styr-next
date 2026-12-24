@@ -36,7 +36,7 @@ async function checkList(browser) {
   await seen;
   await page.waitForFunction(() => document.title === "(1) Styr");
   assert.equal(await waiting.innerText(), "1", "read answer is no longer waiting");
-  assert.equal(await page.locator("nav h2:not(.you) + button[aria-current=true]").count(), 1);
+  assert.equal(await page.locator("nav h2:has-text('Senaste svar') + button[aria-current=true]").count(), 1);
   assert.equal(await page.locator("nav .scroll").evaluate(el => el.scrollTop), 0, "a read receipt must not scroll the list");
   assert.equal(await selected.locator(".title").innerText(), "Läs rapporten");
   await page.keyboard.press("Control+j");
@@ -44,6 +44,7 @@ async function checkList(browser) {
   assert.equal(await waiting.innerText(), "1", "a question still needs an answer");
 
   await page.locator("nav").getByText("Jobb 0", { exact: true }).click();
+  await page.locator("main .stop").waitFor();
   await page.getByText("Rapporten är klar.", { exact: true }).waitFor();
   socket.send(JSON.stringify({ t: "thread", thread: "job0", rev: 2, data: { ...threads[2], state: "idle" } }));
   await page.locator("main .stop").waitFor({ state: "hidden" });
@@ -53,7 +54,7 @@ async function checkList(browser) {
 
 (async () => {
   for (const [name, engine] of Object.entries({ firefox, chrome: chromium, webkit })) {
-    if (process.argv[2] && process.argv[2] !== name) continue;
+    if (process.argv[2] === "chrome" && name !== "chrome") continue;
     const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
     try {
       await checkList(browser);

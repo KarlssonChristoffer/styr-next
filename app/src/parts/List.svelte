@@ -46,12 +46,11 @@
   });
   const named = (t: Thread) => `${t.title} ${t.cwd} ${t.branch ?? ""}`.toLowerCase().includes(query.trim().toLowerCase());
   const found = $derived(styr.list.filter((t) => named(t) || lines[t.id]));
-  const on = (t: Thread) => (t.id === styr.held && shelf(t) === "rest" ? "you" : shelf(t));
   const groups = $derived([
-    { id: "you", name: "Väntar på dig", threads: found.filter((t) => on(t) === "you").sort(byNeed) },
-    { id: "working", name: "Arbetar", threads: found.filter((t) => on(t) === "working") },
-    { id: "rest", name: "Senaste svar", threads: found.filter((t) => on(t) === "rest") },
-    { id: "done", name: "Arkiverade", threads: found.filter((t) => on(t) === "done") },
+    { id: "you", name: "Väntar på dig", threads: found.filter((t) => shelf(t) === "you").sort(byNeed) },
+    { id: "working", name: "Arbetar", threads: found.filter((t) => shelf(t) === "working") },
+    { id: "rest", name: "Senaste svar", threads: found.filter((t) => shelf(t) === "rest") },
+    { id: "done", name: "Arkiverade", threads: found.filter((t) => shelf(t) === "done") },
   ]);
   /** Names more than one thread has. Those also show when they began. */
   const twins = $derived.by(() => {
@@ -83,8 +82,8 @@
     e.stopPropagation();
   }
   const into = (el: HTMLElement) => el.scrollIntoView({ block: "nearest" });
-  /** A thread the user has read stays where it is until they leave it. */
-  const read = (t: Thread) => t.id === styr.held && shelf(t) === "rest";
+  // A read receipt can move the selected row to another group. Keep the viewport on the queue.
+  const follow = (t: Thread) => t.id === styr.current && !(t.id === styr.held && shelf(t) === "rest");
   const lost = (t: Thread) => styr.outbox[t.id]?.some((o) => o.error);
   const mark = (t: Thread) => (t.archived ? "done" : t.state === "needs_you" ? "you" : t.state === "failed" ? "failed" : t.state === "working" ? "working" : t.unsent ? "you" : t.unread || t.question ? "unread" : "rest");
 </script>
@@ -105,7 +104,7 @@
         {:else}<h2 class={["head", { you: g.id === "you" }]} title={g.id === "you" ? "Ctrl+J går till nästa" : undefined}>{g.name} <i>{g.threads.length}</i>{#if g.id === "you"}<kbd>Ctrl J</kbd>{/if}</h2>{/if}
         {#if g.id !== "done" || done || query}
           {#each g.threads as t (t.id)}
-            <button class={["thread", { here: t.id === styr.current, waiting: t.state === "needs_you", strong: g.id === "you" && !read(t), at: !!query && flat[at] === t }]} {@attach (query ? flat[at] === t : t.id === styr.current) && into} aria-current={t.id === styr.current} onclick={() => go(t)} title={[t.title, status(t), t.cwd].filter(Boolean).join("\n")}>
+            <button class={["thread", { here: t.id === styr.current, waiting: t.state === "needs_you", strong: g.id === "you", at: !!query && flat[at] === t }]} {@attach (query ? flat[at] === t : follow(t)) && into} aria-current={t.id === styr.current} onclick={() => go(t)} title={[t.title, status(t), t.cwd].filter(Boolean).join("\n")}>
               {const host = $derived(sshFolder(t.cwd)?.[1])}
               {const label = $derived(project(t.cwd))}
               <span class="signal"><Mark state={mark(t)} /></span>
