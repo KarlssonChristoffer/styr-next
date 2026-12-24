@@ -24,6 +24,18 @@ type InThread = Extract<News, { thread: string }>;
 
 class Rejected extends Error {}
 
+// A malformed user row must never look like a missing message.
+function withdrawalSnapshot(talk: Talk): Item[] {
+  const error = "Incomplete thread history.";
+  if (!Number.isSafeInteger(talk?.rev) || talk.rev < 0 || !Array.isArray(talk.items)) throw new Error(error);
+  for (const item of talk.items) {
+    if (!Number.isSafeInteger(item?.id) || typeof item.kind !== "string" || !item.kind) throw new Error(error);
+    if (item.kind !== "user") continue;
+    if (typeof item.uuid !== "string" || !item.uuid || /\s/.test(item.uuid) || typeof item.status !== "string" || !item.status) throw new Error(error);
+  }
+  return [...talk.items];
+}
+
 class Styr {
   threads = $state<Record<string, Thread>>({});
   folders = $state<string[]>([]);
@@ -239,10 +251,15 @@ class Styr {
     if (this.#loading.has(id)) return;
     const waiting: InThread[] = [];
     this.#loading.set(id, waiting);
+    let dropped = false;
     try {
       const talk: Talk = await this.call("GET", `/api/threads/${id}`);
-      if (hasWithdrawals(id) && (!Array.isArray(talk.items) || !Number.isInteger(talk.rev))) throw new Error("Incomplete thread history.");
+      // The server answers under the thread's lock. `take` below can stop between a move's drop and its item.
+      const snapshot = hasWithdrawals(id) ? withdrawalSnapshot(talk) : null;
       for (const news of waiting) {
+        if (snapshot && news.t === "drop" && news.rev > talk.rev) {
+          dropped ||= talk.items.some((i) => i.id === news.id && i.kind === "user" && hasWithdrawals(id, i.uuid));
+        }
         if (take(talk, news) !== "gap") continue;
         if (!retryGap) throw new Error("Thread out of sync. Reopen the window.");
         this.#refresh.add(id);
@@ -250,12 +267,16 @@ class Styr {
       }
       this.talks[id] = talk;
       this.#arrived(id, talk.items);
-      if (hasWithdrawals(id)) void this.#recover(id, talk.items);
+      if (snapshot) void this.#recover(id, snapshot);
     } catch (e) {
+      // A discarded replay cannot request another read through its buffered drops.
+      dropped = false;
       if (this.link === "on") this.say((e as Error).message);
     } finally {
       this.#loading.delete(id);
       if (this.#refresh.delete(id)) await this.#read(id, false);
+      // Only a new drop of a saved message, after the snapshot, asks for another one.
+      else if (dropped) await this.#read(id, retryGap);
     }
   }
 

@@ -183,3 +183,167 @@ test("a second first send cannot replace an in-flight creation, and edits during
   expect(after.pictures.created).toEqual(b.images);
   expect(after.drafts.new).toBeUndefined();
 });
+
+const queued = { ...b, id: 1, ts: 1, images: [], kind: "user", status: "queued" } as const;
+const tick = () => new Promise(resolve => setTimeout(resolve));
+
+/** A second window with a saved pending copy. The test answers every thread read and receipt itself. */
+async function secondWindow() {
+  const first = await boot();
+  await first.keep("a", "C", c);
+  await first.prepareWithdrawal("a", b);
+  const d = await boot();
+  const { styr } = await import("./styr.svelte");
+  vi.stubGlobal("window", { setTimeout: () => 0 });
+  const reads: ((body: object) => void)[] = [];
+  const receipt = vi.fn(() => ({ withdrawn: false }));
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/api/state")) return Response.json({ threads: [{ id: "a", title: "a", state: "idle", updated: 1 }], folders: [], limit: null, claude: true });
+    if (url.includes("/withdraw?")) return Response.json(receipt());
+    return new Promise<Response>(resolve => reads.push(body => resolve(Response.json(body))));
+  }));
+  await styr.load();
+  styr.open("a");
+  await vi.waitFor(() => expect(reads).toHaveLength(1));
+  return { d, styr, reads, receipt };
+}
+
+test("half of a move buffered during a read cannot clear the saved copy", async () => {
+  const { d, styr, reads, receipt } = await secondWindow();
+  styr.hear({ t: "drop", thread: "a", rev: 6, id: 1 });
+  reads[0]({ rev: 5, items: [queued] });
+  await vi.waitFor(() => expect(reads).toHaveLength(2));
+  await tick();
+  expect(receipt).not.toHaveBeenCalled();
+  expect(d.hasWithdrawals("a")).toBe(true);
+
+  // The second half arrives late. The server's own withdrawal is still waiting on the engine.
+  const moved = { ...queued, id: 2, status: "failed" } as const;
+  styr.hear({ t: "item", thread: "a", rev: 7, item: { ...moved, images: [] } });
+  reads[1]({ rev: 7, items: [moved] });
+  await vi.waitFor(() => expect(styr.talks.a.rev).toBe(7));
+  await tick();
+  expect(reads).toHaveLength(2);
+  expect(receipt).not.toHaveBeenCalled();
+  expect(d.hasWithdrawals("a")).toBe(true);
+
+  // Now it commits, which earns the receipt.
+  receipt.mockReturnValue({ withdrawn: true });
+  styr.hear({ t: "drop", thread: "a", rev: 8, id: 2 });
+  await vi.waitFor(() => expect(reads).toHaveLength(3));
+  reads[2]({ rev: 8, items: [] });
+  await vi.waitFor(() => expect(d.hasWithdrawals("a")).toBe(false));
+  expect(d.drafts.a).toBe("B\nC");
+  expect(d.pictures.a).toEqual([...b.images, ...c]);
+});
+
+test("a move and withdrawal buffered during one read are restored once after a fresh read", async () => {
+  const { d, styr, reads, receipt } = await secondWindow();
+  receipt.mockReturnValue({ withdrawn: true });
+  styr.hear({ t: "drop", thread: "a", rev: 6, id: 1 });
+  styr.hear({ t: "item", thread: "a", rev: 7, item: { ...queued, id: 2, status: "failed", images: [] } });
+  styr.hear({ t: "drop", thread: "a", rev: 8, id: 2 });
+  reads[0]({ rev: 5, items: [queued] });
+  await vi.waitFor(() => expect(reads).toHaveLength(2));
+  reads[1]({ rev: 8, items: [] });
+  await vi.waitFor(() => expect(d.hasWithdrawals("a")).toBe(false));
+  await tick();
+  expect(reads).toHaveLength(2);
+  expect(d.drafts.a).toBe("B\nC");
+  expect(d.pictures.a).toEqual([...b.images, ...c]);
+  expect((await boot()).drafts.a).toBe("B\nC");
+});
+
+test("drops already in the snapshot or of other messages need no further read", async () => {
+  const { d, styr, reads } = await secondWindow();
+  const other = { ...queued, id: 3, uuid: "other" };
+  styr.hear({ t: "drop", thread: "a", rev: 5, id: 1 });
+  styr.hear({ t: "drop", thread: "a", rev: 6, id: 3 });
+  reads[0]({ rev: 5, items: [{ ...queued, id: 2 }, other] });
+  await vi.waitFor(() => expect(styr.talks.a?.rev).toBe(6));
+  await tick();
+  expect(reads).toHaveLength(1);
+  expect(d.hasWithdrawals("a")).toBe(true);
+});
+
+test("a gap after a follow-up read for a drop is still retried once", async () => {
+  const { d, styr, reads } = await secondWindow();
+  styr.hear({ t: "drop", thread: "a", rev: 6, id: 1 });
+  reads[0]({ rev: 5, items: [queued] });
+  await vi.waitFor(() => expect(reads).toHaveLength(2));
+  styr.hear({ t: "drop", thread: "a", rev: 9, id: 9 });
+  reads[1]({ rev: 7, items: [{ ...queued, id: 2 }] });
+  await vi.waitFor(() => expect(reads).toHaveLength(3));
+  reads[2]({ rev: 9, items: [{ ...queued, id: 2, status: "read" }] });
+  await vi.waitFor(() => expect(d.hasWithdrawals("a")).toBe(false));
+  expect(d.drafts.a).toBe("C");
+});
+
+test.each([false, true])("a stale reconcile leaves a newer pending copy of the same message, receipt %s", async withdrawn => {
+  const d = await boot();
+  await d.keep("a", "C", c);
+  await d.prepareWithdrawal("a", b);
+  // The newer copy gets the lock after the stale result was checked, but before it is written.
+  const newer = { ...b, text: "newer" };
+  let first = true;
+  vi.stubGlobal("navigator", { locks: { request: async (_: string, commit: () => boolean) => {
+    if (first) {
+      first = false;
+      expect(await d.prepareWithdrawal("a", newer)).toBe(true);
+    }
+    return commit();
+  } } });
+  expect(await d.reconcileWithdrawals("a", [], async () => withdrawn)).toBe(true);
+  expect(d.hasWithdrawals("a")).toBe(true);
+  expect(d.drafts.a).toBe("C");
+  const resumed = await boot();
+  await resumed.reconcileWithdrawals("a", [], yes);
+  expect(resumed.drafts.a).toBe("newer\nC");
+});
+
+test("a second revision gap stops even when the missing update concerns a pending withdrawal", async () => {
+  const { d, styr, reads, receipt } = await secondWindow();
+  styr.hear({ t: "drop", thread: "a", rev: 8, id: 1 });
+  reads[0]({ rev: 5, items: [queued] });
+  await vi.waitFor(() => expect(reads).toHaveLength(2));
+  styr.hear({ t: "drop", thread: "a", rev: 11, id: 2 });
+  reads[1]({ rev: 9, items: [{ ...queued, id: 2, status: "failed" }] });
+  await vi.waitFor(() => expect(styr.toast?.text).toContain("out of sync"));
+  expect(reads).toHaveLength(2);
+  expect(styr.talks.a).toBeUndefined();
+  expect(receipt).not.toHaveBeenCalled();
+  expect(d.hasWithdrawals("a")).toBe(true);
+});
+
+test("a contiguous drop on the retry still gets a fresh snapshot", async () => {
+  const { d, styr, reads, receipt } = await secondWindow();
+  receipt.mockReturnValue({ withdrawn: true });
+  styr.hear({ t: "drop", thread: "a", rev: 8, id: 1 });
+  reads[0]({ rev: 5, items: [queued] });
+  await vi.waitFor(() => expect(reads).toHaveLength(2));
+  styr.hear({ t: "drop", thread: "a", rev: 10, id: 2 });
+  reads[1]({ rev: 9, items: [{ ...queued, id: 2, status: "failed" }] });
+  await vi.waitFor(() => expect(reads).toHaveLength(3));
+  reads[2]({ rev: 10, items: [] });
+  await vi.waitFor(() => expect(d.drafts.a).toBe("B\nC"));
+  expect(receipt).toHaveBeenCalledTimes(1);
+  expect(d.pictures.a).toEqual([...b.images, ...c]);
+  expect(d.hasWithdrawals("a")).toBe(false);
+});
+
+test.each([
+  { rev: -1, items: [] },
+  { rev: 5, items: [{ ...queued, uuid: undefined }] },
+  { rev: 5, items: [{ ...queued, uuid: " \t " }] },
+  { rev: 5, items: [{ ...queued, uuid: " 0a55f465-4d81-46f2-b52f-411808e1f44a" }] },
+  { rev: 5, items: null },
+])("invalid history cannot settle a withdrawal ($rev, $items)", async history => {
+  const { d, styr, reads, receipt } = await secondWindow();
+  reads[0](history);
+  await tick();
+  expect(receipt).not.toHaveBeenCalled();
+  expect(styr.talks.a).toBeUndefined();
+  expect(d.hasWithdrawals("a")).toBe(true);
+  expect(d.drafts.a).toBe("C");
+  expect(styr.toast?.text).toContain("Incomplete thread history");
+});
