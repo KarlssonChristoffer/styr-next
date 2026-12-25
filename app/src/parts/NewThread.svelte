@@ -134,9 +134,9 @@
   h1 { font-size: 23px; letter-spacing: -0.5px; line-height: 32px; font-weight: 500; }
   .where :global(.pick) { min-width: 0; }
   .where :global(.trigger) { height: 40px; color: var(--accent); }
-  /* The whole path is in the title and below the box. */
+  /* The path is under the box, and in the title of a recent folder. */
   .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .folder { min-width: 0; display: inline-flex; align-items: center; gap: 8px; font-size: 23px; letter-spacing: -0.5px; font-weight: 500; }
+  .folder { min-width: 0; display: inline-flex; align-items: center; gap: 8px; font-size: 23px; line-height: 32px; letter-spacing: -0.5px; font-weight: 500; }
   .folder :global(svg:last-child) { rotate: 90deg; }
   p { margin-top: 12px; padding: 0 16px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
   form { margin-bottom: 16px; }

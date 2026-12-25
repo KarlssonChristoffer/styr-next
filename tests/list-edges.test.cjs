@@ -7,18 +7,18 @@ const { chromium, firefox, webkit } = require("playwright-core");
 const origin = "http://127.0.0.1:1430";
 const now = Date.now();
 const long = "customer-invoice-reconciliation-service-for-the-nordic-region-with-a-name-that-never-seems-to-end";
-const folders = ["/tmp/" + long, "ssh://build-server/home/dev/" + long, "/tmp/" + long.replaceAll("-", ""), "/tmp/short"];
+const folders = ["/tmp/" + long, "ssh://build-server/home/dev/" + long, "/tmp/" + long.replaceAll("-", ""), "/tmp/shipping-api_project"];
 const states = [...Array(9).fill("working"), ...Array(9).fill("idle")];
 const threads = states.map((state, i) => ({ id: "t" + i, title: "Thread " + i, cwd: "/tmp/short", created: now - i * 1000, updated: now - i * 1000, state,
   activity: state === "working" ? { phase: "waiting", since: now } : null }));
 
-async function open(browser, viewport, list, current) {
+async function open(browser, viewport, list, current, folder = folders[0]) {
   const page = await browser.newPage({ viewport });
   page.setDefaultTimeout(10000);
   await page.addInitScript(([folder, current]) => {
     localStorage.folder = folder;
     if (current) localStorage.open = current;
-  }, [folders[0], current]);
+  }, [folder, current]);
   await page.routeWebSocket("**/ws", ws => ws.onMessage(() => ws.send(JSON.stringify({ t: "hello" }))));
   await page.route("**/*", route => {
     const url = new URL(route.request().url());
@@ -51,9 +51,9 @@ async function covered(browser) {
   return hidden;
 }
 
-/** The buttons for choosing a folder whose name reaches outside them. */
-async function outside(browser, width) {
-  const page = await open(browser, { width, height: 820 }, [], null);
+/** The buttons for choosing a folder whose name reaches outside them, or loses the tails of its letters. */
+async function outside(browser, width, folder) {
+  const page = await open(browser, { width, height: 820 }, [], null, folder);
   await page.locator(".recent button").first().waitFor();
   const found = await page.evaluate(() => [...document.querySelectorAll(".where .trigger, .recent button")].flatMap(button => {
     const r = button.getBoundingClientRect();
@@ -65,7 +65,8 @@ async function outside(browser, width) {
       range.selectNodeContents(text);
       const t = range.getBoundingClientRect();
       const cut = getComputedStyle(text.parentElement).overflowX === "hidden" ? text.parentElement.getBoundingClientRect() : t;
-      if (t.top < r.top || t.bottom > r.bottom || cut.right > r.right || r.right > innerWidth) bad.push(text.data.slice(0, 30));
+      if (t.top < r.top || t.bottom > r.bottom || cut.right > r.right || r.right > innerWidth ||
+        text.parentElement.scrollHeight > text.parentElement.clientHeight && getComputedStyle(text.parentElement).overflowY === "hidden") bad.push(text.data.slice(0, 30));
     }
     return bad;
   }));
@@ -79,7 +80,9 @@ async function outside(browser, width) {
     const browser = await engine.launch(name === "chrome" ? { channel: "chrome" } : {});
     try {
       const names = {};
-      for (const width of [1400, 760, 500, 380]) names[width] = await outside(browser, width);
+      for (const width of [1400, 760, 500, 380]) {
+        names[width] = [...await outside(browser, width, folders[0]), ...await outside(browser, width, folders.at(-1))];
+      }
       assert.deepEqual({ covered: await covered(browser), names }, { covered: [], names: { 1400: [], 760: [], 500: [], 380: [] } });
       console.log(name, "the open thread is in sight and long folder names stay in their buttons");
     } finally { await browser.close(); }
