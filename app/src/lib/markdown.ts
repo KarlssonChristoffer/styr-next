@@ -42,10 +42,10 @@ export function html(block: string, colour: boolean, exact = false, whole?: Room
   return box.innerHTML;
 }
 
-/** Marks beside a slash. In a path they match files, and markdown would take them for emphasis or drop a backslash. */
-const inPath = (s: string) => s.match(/[\\/][*_~]|[*_~][\\/]/g)?.length ?? 0;
+/** Marks beside a slash or between digits. In a path they match files and in a sum they multiply, but markdown takes them for emphasis. */
+const telling = (s: string) => s.match(/[\\/][*_~]|[*_~][\\/]|\d[*_~]+(?=\d)/g)?.length ?? 0;
 
-/** Whether drawing a text leaves out any of its words, such as where a link leads, or a mark in a path. Code in a known language is drawn as such. */
+/** Whether drawing a text leaves out any of its words, such as where a link leads, or a mark in a path or a sum. Code in a known language is drawn as such. */
 export function leavesOut(text: string): boolean {
   const words = (s: string) => s.replace(/[^\p{L}\p{N}]+/gu, "");
   const source = text.replace(/^([ \t>]*(?:`{3,}|~{3,}))([\w+#-]+)[ \t]*$/gm, (all, fence, lang) => (hljs.getLanguage(lang) ? fence : all));
@@ -55,7 +55,7 @@ export function leavesOut(text: string): boolean {
     for (const list of page.querySelectorAll("ol")) items(list).forEach((item, i) => item.prepend(`${first(list) + i}. `));
     return page.textContent;
   }).join("\n");
-  return words(source) !== words(seen) || inPath(source) > inPath(seen);
+  return words(source) !== words(seen) || telling(source) > telling(seen);
 }
 
 const first = (list: Element) => Number.parseInt(list.getAttribute("start") ?? "1", 10) || 0;

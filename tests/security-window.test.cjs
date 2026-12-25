@@ -350,10 +350,12 @@ test("a plan has nothing out of sight beside deep quotes, lists or tables", asyn
   assert.deepEqual(missed, []);
 });
 
-test("a plan tells when marks in a path have been taken for markdown", async () => {
-  const page = await card("ExitPlanMode", { plan: "Run rm -rf build/*tmp* now" }, "plan");
-  assert.equal(await page.locator(".ask details").evaluate(el => el.open), true);
-  await page.close();
+test("a plan tells when marks in a path have been or a sum have been taken for markdown", async () => {
+  for (const plan of ["Run rm -rf build/*tmp* now", "Budget 5*3*2 euro", "Limit 2**10**"]) {
+    const page = await card("ExitPlanMode", { plan }, "plan");
+    assert.equal(await page.locator(".ask details").evaluate(el => el.open), true, plan);
+    await page.close();
+  }
 });
 
 test("hidden characters spread over a whole request do not hold up the window", async () => {
