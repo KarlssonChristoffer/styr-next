@@ -528,11 +528,11 @@ impl Threads {
                     }
                     close(&mut item.body, "gone").then_some(item)
                 });
+                let also = if left_running { " Commands it started in the background may still be running." } else { "" };
                 let text = if answered {
                     let warning = if thread.cwd.starts_with("ssh://") { ANSWER_AT_RESTART } else { LOCAL_ANSWER_AT_RESTART };
-                    if interrupted.contains(&thread.id) { format!("Work was interrupted. {warning}") } else { warning.to_string() }
+                    if interrupted.contains(&thread.id) { format!("Work was interrupted. {warning}{also}") } else { warning.to_string() }
                 } else {
-                    let also = if left_running { " Commands it started in the background may still be running." } else { "" };
                     format!("{INTERRUPTED}{also}")
                 };
                 store.recover_interrupted(&mut thread, closed, Item { id: 0, ts: now(), body: Body::Note { text } })?;

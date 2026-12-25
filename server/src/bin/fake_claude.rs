@@ -24,7 +24,8 @@ fn retry_note(file: &str, message: &Value) {
     let Some(dir) = std::env::var_os("FAKE_RETRY_NOTES") else { return };
     let path = std::path::PathBuf::from(dir).join(file);
     let mut notes = std::fs::File::options().create(true).append(true).open(path).expect("retry notes");
-    writeln!(notes, "{message}").expect("record retry");
+    // One write, so an agent and the one that replaces it never share a line.
+    notes.write_all(format!("{message}\n").as_bytes()).expect("record retry");
 }
 
 fn say(v: Value) {
