@@ -13,6 +13,7 @@ use styrd::{store::Store, threads::Threads};
 /// `two-in-line`: ends its first turn with two messages in line. A cancelled one is dropped, and then the other begins at once.
 /// `another-between`: ends its first turn with one message in line, and reads that one only when it has got another.
 /// `dies-after-reading`: reads one more message in its first turn and ends without finishing it.
+/// `slow-to-stop`: takes in one more message after the first interrupt, and ends its turn only when it has heard more.
 /// `slow-to-cancel`: like it, but has begun with the first of them before it reads that it is cancelled.
 static AGENT: LazyLock<PathBuf> = LazyLock::new(|| {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("small-losses-agent");
@@ -42,9 +43,20 @@ elif [ -f another-between ]; then
     exit 0
 elif [ -f dies-after-reading ]; then
     begin
-    hear; one=$(id "$line"); state "$one" queued; state "$one" started
+    hear; one=$(id "$line"); state "$one" queued
+    printf '%s\n' '{{"type":"assistant","message":{{"model":"<synthetic>","content":[{{"type":"text","text":"between"}}]}}}}'
+    state "$one" started
     printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t","name":"Bash","input":{{"command":"ls"}}}}]}}}}'
     exit 3
+elif [ -f slow-to-stop ]; then
+    begin
+    hear
+    hear; one=$(id "$line"); state "$one" queued
+    hear
+    state "$one" cancelled
+    printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":true}}'
+    while hear; do :; done
+    exit 0
 elif [ -f slow-to-cancel ]; then
     begin
     hear; one=$(id "$line"); state "$one" queued
@@ -238,5 +250,39 @@ async fn a_message_read_before_the_agent_died_stays_in_its_turn() -> Result<()> 
     let place = |is: &dyn Fn(&Body) -> bool| items.iter().position(|i| is(&i.body));
     let message = place(&|b| matches!(b, Body::User { uuid, .. } if *uuid == read));
     assert!(message < place(&|b| matches!(b, Body::Tool { .. })), "it is shown after what the agent did next: {items:#?}");
+    Ok(())
+}
+
+/// A message is written while the agent winds down after a stop. A second stop is for that one.
+#[tokio::test]
+async fn a_second_stop_also_stops_what_was_sent_after_the_first() -> Result<()> {
+    let styr = Styr::start("slow-to-stop").await?;
+    let first = styr.send("go").await?;
+    styr.until("the turn", 5, |_, i| status(i, &first) == Some("read")).await?;
+    styr.threads.stop(&styr.id, false, None, None).await?;
+    let message = styr.send("not this either").await?;
+    styr.until("it is in line", 5, |_, i| status(i, &message) == Some("queued")).await?;
+    styr.threads.stop(&styr.id, false, None, None).await?;
+    let items = styr.until("the turn is stopped", 5, |_, i| turns(i) == ["stopped"]).await?;
+    assert_eq!(status(&items, &message), Some("failed"));
+    assert!(styr.heard().contains("cancel_async_message"));
+    Ok(())
+}
+
+/// A server killed between two saves must not leave a message as read where it was written, above others the agent read before it.
+#[tokio::test]
+async fn a_message_is_saved_as_read_and_moved_at_once() -> Result<()> {
+    let styr = Styr::start("dies-after-reading").await?;
+    styr.sql.execute_batch(
+        "CREATE TABLE was (status TEXT);
+         CREATE TRIGGER moved BEFORE DELETE ON items BEGIN INSERT INTO was VALUES (OLD.data ->> 'status'); END;",
+    )?;
+    styr.send("go").await?;
+    // Something between them, so that it has to move.
+    let read = styr.send("read in the turn").await?;
+    styr.until("the end of the agent", 10, |t, i| t.state == State::Failed && status(i, &read) == Some("read")).await?;
+    let mut was = styr.sql.prepare("SELECT status FROM was")?;
+    let was: Vec<String> = was.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    assert_eq!(was, ["queued"], "it was saved as read before it had its new place");
     Ok(())
 }

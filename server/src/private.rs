@@ -6,6 +6,7 @@ use anyhow::Result;
 use std::path::Path;
 
 /// What Styr keeps in its folder and says something about the user. SQLite gives its extra files the access of the database.
+#[cfg(unix)]
 const FILES: [&str; 6] = ["styr.db", "styr.db-wal", "styr.db-shm", "styr.db-journal", "token", "error.txt"];
 
 /// Makes the data folder if it is missing, for this user only. `chosen` is a folder the user has set. When it is there already,
