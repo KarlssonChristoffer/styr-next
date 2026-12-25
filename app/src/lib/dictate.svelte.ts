@@ -165,13 +165,14 @@ export function dictate(name: string, box: () => HTMLTextAreaElement) {
     it.place = (words) => free(element) && (insert(element, words), true);
     return () => {
       if (shown === here) shown = undefined;
+      // The microphone closes with the thread, whatever else has happened to its draft.
+      it.stop();
       // It went along to a new thread.
       if (all.get(name) !== it) return;
       left = { text: element.value, at: element.selectionEnd };
       places.set(it, left);
       it.place = (words) => deliver(name, words, left);
-      // The microphone closes with the thread. What was said there still goes there, and never to another one.
-      it.stop();
+      // What was said there still goes there, and never to another one.
       it.flush();
     };
   });

@@ -542,6 +542,47 @@ const cases = {
     await t.say("words", "men inte bilderna");
     assert.deepEqual(t.acts.map(([w, b]) => [w, b.text]), [], "half a message was sent");
   },
+  async "words said before the user opens the new thread from the list stay under New thread, and its microphone closes"(t) {
+    const other = await t.thread("Annan tråd");
+    assert.ok(other);
+    const title = "Första " + crypto.randomUUID().slice(0, 8);
+    let release;
+    const held = new Promise(done => { release = done; });
+    await t.page.keyboard.press("Control+n");
+    await t.page.getByText("New thread in").waitFor();
+    // The thread is in the list before its first message is confirmed.
+    await t.page.route("**/api/threads", async r => {
+      if (r.request().method() !== "POST") return r.continue();
+      const response = await r.fetch();
+      await held;
+      await r.fulfill({ response });
+    });
+    await t.box.fill(title);
+    await t.page.locator(".composer .send:enabled").waitFor();
+    await t.page.keyboard.press("Enter");
+    await until("sent", async () => (await t.text()) === "");
+    await t.box.focus();
+    await t.page.keyboard.type("Skrivet");
+    await t.listen();
+    await t.go(title);
+    release();
+    await t.page.getByText("Your next draft was saved separately under New thread.").waitFor();
+    await t.say("words", "sist");
+    await t.say("done");
+    assert.equal(await t.text(), "");
+    await sleep(500);
+    await t.box.focus();
+    await t.listen();
+    await t.say("words", "här");
+    await t.go("Annan tråd");
+    assert.equal(await t.page.evaluate(() => window.speech.open), false, "the microphone closes with the thread");
+    await t.say("done");
+    await t.go(title);
+    assert.equal(await t.text(), "här");
+    await t.page.keyboard.press("Control+n");
+    await t.page.getByText("New thread in").waitFor();
+    assert.equal(await t.text(), "Skrivet sist");
+  },
   async "last words go to the new thread also when nothing was written before it opened"(t) {
     await t.page.keyboard.press("Control+n");
     await t.page.getByText("New thread in").waitFor();

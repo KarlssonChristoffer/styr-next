@@ -162,6 +162,7 @@ Once the files are there the message box has a microphone button, and Ctrl+D (or
 - If you switch threads, the microphone closes and the last words go to the thread you said them in. That thread's message is held
   back until they have come, also if you leave and come back.
 - If you speak while your first message is still opening its thread, the words follow the text you had begun into that thread.
+  If you open the thread from the list before that, both stay under New thread, and Styr says so.
 - If you close the window, the microphone closes and the words you could read are saved in their drafts. What you had said but could not
   read yet is lost.
 - Only one Styr window listens at a time, and the next one waits until the first has closed its microphone. Minimizing the window or covering the chat with the list also turns it off.

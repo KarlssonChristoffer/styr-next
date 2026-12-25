@@ -400,6 +400,18 @@ test("a full destination leaves the next draft separate from the confirmed messa
   expect(posts).toHaveLength(1);
 });
 
+test("a draft does not move behind the message box of a thread that is already open", async () => {
+  const w = await boot();
+  const received = vi.fn();
+  const closed = w.receiveDraft("thread-0", received);
+  await w.keep("new", "next", [png]);
+  expect(await w.transferNewDraft("thread-0")).toBe("separate");
+  expect([w.drafts.new, w.drafts["thread-0"]]).toEqual(["next", undefined]);
+  closed();
+  expect(await w.transferNewDraft("thread-0")).toBe("done");
+  expect([w.drafts.new, w.drafts["thread-0"]]).toEqual([undefined, "next"]);
+});
+
 test("a pending withdrawal is preserved when a draft moves into its thread", async () => {
   const w = await boot();
   await w.prepareWithdrawal("thread-0", { text: "pending", images: [gif], uuid: "pending" });

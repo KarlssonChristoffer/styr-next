@@ -545,7 +545,8 @@ export async function transferNewDraft(id: string) {
     const empty = !draft.text && !draft.images.length;
     // A retry can reopen an existing thread. Never combine unrelated unsent messages.
     const destination = current(id);
-    if (destination.text || destination.images.length || incomplete[id] !== undefined) return empty;
+    // Nor put anything behind a message box that is already on the screen: it would not show it, and the next key would replace it.
+    if (destination.text || destination.images.length || incomplete[id] !== undefined || receivers.has(id)) return empty;
     if (!empty) {
       save(id, draft, waiting);
       update(id, draft);
