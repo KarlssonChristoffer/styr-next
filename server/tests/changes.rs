@@ -602,7 +602,16 @@ async fn review_another_project_at_the_same_path_is_not_what_the_thread_changed(
     let clone = styr.dir.with_file_name("clone");
     git(styr.dir.parent().unwrap(), &["clone", "-q", styr.dir.to_str().unwrap(), clone.to_str().unwrap()]);
     put(&clone, "theirs.txt", "never touched by this thread\n");
-    std::fs::rename(&styr.dir, styr.dir.with_file_name("moved")).unwrap();
+    // Windows does not move a folder while the resting agent is in it.
+    styr.threads.stop_idle(-1).await;
+    let moved = styr.dir.with_file_name("moved");
+    for _ in 0..200 {
+        if std::fs::rename(&styr.dir, &moved).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(moved.exists(), "the folder is still in use");
     std::fs::rename(&clone, &styr.dir).unwrap();
     let all = styr.changes(&t).await;
     assert!(!all.to_string().contains("theirs.txt"), "{all:#}");
