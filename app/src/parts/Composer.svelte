@@ -159,10 +159,9 @@
       images = [];
       return true;
     }
-    let ok = undefined as void | boolean;
     const claim = async () => {
       if (!await claimDraft(name, { text: original, images: i }, () => box?.isConnected && !blocked, dispatch)) return false;
-      ok = await outgoing.delivery;
+      await outgoing.delivery;
       return true;
     };
     // First messages already reserve their draft in beginCreation.
@@ -174,6 +173,7 @@
       if (!conflict && styr.toast === notice) styr.say("Draft not sent. Check the message, other windows and available storage.");
       return;
     }
+    const ok = await outgoing.delivery;
     busy = false;
     // Not taken: the words come back instead of being lost.
     if (ok === false) await returnDraft(name, t, i);
