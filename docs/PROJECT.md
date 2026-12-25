@@ -29,7 +29,7 @@ for it, before Christoffer has said yes. Until then, avoid spreading Claude-spec
 
 ## Windows first
 
-Windows comes first. That is where the app is built, packaged and tried. Agents should still work on Linux and Mac, so keep the code
+Windows comes first. That is what the app is packaged for and where it has to be proven. Agents should still work on Linux and Mac, so keep the code
 and tests for both. The server tests on Linux are among the required jobs. Mac is not actively built for now, and its server tests run only
 when someone starts them by hand. Until such a run has passed, don't say that a change works on Mac.
 
