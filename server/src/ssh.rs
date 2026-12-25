@@ -137,7 +137,8 @@ const CANNOT_RUN: &str = "The remote computer could not run Claude Code. Check t
 const HOST_KEY: &str = "SSH could not verify the remote computer. Check the host key in your terminal, and whether the job is already \
                         running there.";
 const DENIED: &str = "SSH denied access. Check the username and SSH key in your settings, and whether the job is already running there.";
-const LOST: &str = "SSH failed or disconnected. Check whether the job is already running on the remote computer before you try again.";
+pub(crate) const LOST: &str =
+    "SSH failed or disconnected. Check whether the job is already running on the remote computer before you try again.";
 
 /// Every reason of Styr's own for how `ssh` ended.
 pub(crate) const REASONS: [&str; 6] = [NO_AGENT, NO_FOLDER, CANNOT_RUN, HOST_KEY, DENIED, LOST];

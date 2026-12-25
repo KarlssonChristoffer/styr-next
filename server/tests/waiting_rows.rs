@@ -13,7 +13,7 @@ use styrd::{store::Store, threads::Threads};
 /// the file, with the agent's own output, and exits with an error. With a file named `closes`, it closes its input without having read
 /// anything as soon as there is one named `now`. With `reads-and-closes` it reads one message, closes its input and only then replies.
 /// With `talks-on` it does the same, tells so in a file named `closed`, and never stops talking. With `falls-silent` it reads one
-/// message, closes its output and stays.
+/// message, closes its output and stays. If there is one named `leaves-late`, it exits with an error a second later.
 #[cfg(unix)]
 static AGENT: LazyLock<PathBuf> = LazyLock::new(|| {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("waiting-rows-agent");
@@ -49,7 +49,12 @@ elif [ -f falls-silent ]; then
     uuid=${{message#*uuid\":\"}}
     printf '{{"type":"command_lifecycle","command_uuid":"%s","state":"started"}}\n' "${{uuid%%\"*}}"
     echo $$ > pid
+    echo 'connect ECONNRESET' >&2
     exec 1>&-
+    if [ -f leaves-late ]; then
+        sleep 1
+        exit 3
+    fi
     exec sleep 60
 elif [ -f talks-on ]; then
     read -r init
@@ -547,6 +552,20 @@ async fn an_agent_that_closes_its_output_is_ended() -> Result<()> {
     std::fs::remove_file(styr.at("falls-silent"))?;
     styr.threads.again(&styr.id, &waits).await?;
     styr.until("the reply", 10, |t, _| t.state == State::Idle).await?;
+    Ok(())
+}
+
+/// It closed its output on its way out, so its own exit code tells why.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_that_exits_soon_after_closing_its_output_is_not_ended() -> Result<()> {
+    let styr = Styr::start().await?;
+    std::fs::write(styr.at("falls-silent"), "")?;
+    std::fs::write(styr.at("leaves-late"), "")?;
+    styr.send("go").await?;
+    styr.until("the turn fails", 8, |t, _| t.state == State::Failed).await?;
+    let error = styr.thread().await?.error.context("no error")?;
+    assert!(error.contains("no network connection"), "{error}");
     Ok(())
 }
 

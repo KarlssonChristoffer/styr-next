@@ -448,7 +448,9 @@ pub fn start(s: &Start, out: impl Fn(Out) -> Pin<Box<dyn Future<Output = ()> + S
         let certain = launch.as_ref().is_none_or(|launch| launch.never_started(code, &said, heard));
         let why = match launch {
             _ if deaf.load(Ordering::SeqCst) && said.trim().is_empty() => Why::Known(CLOSED),
-            _ if silent && said.trim().is_empty() => Why::Known(SILENT),
+            // Styr ended it, so what it wrote before is not why. Over SSH only the connection was ended.
+            Some(_) if silent => Why::Known(crate::ssh::LOST),
+            None if silent => Why::Known(SILENT),
             Some(launch) => launch.reason(code, &said),
             None => Why::of(&said),
         };
