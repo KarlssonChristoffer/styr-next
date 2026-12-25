@@ -360,11 +360,7 @@ impl Threads {
         let text = "Claude Code said that going on uses paid extra usage, so Styr stopped the agent. Some may already have been used. \
                     Whether to go on is up to you.";
         self.add(live, Body::Note { text: text.into() });
-        if live.stopping {
-            // What the stop was to have read next would be paid too.
-            live.read_now = false;
-            return self.halt_waiting(live, None);
-        }
+        // Also when it is stopping already: what it was to read next would be paid too.
         saved(self.stop_now(live, false, None));
     }
 
