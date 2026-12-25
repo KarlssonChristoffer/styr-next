@@ -42,8 +42,10 @@ impl NewKey {
         let key = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let mut made = Self { key, told: None, new: dir.join("token.new") };
         let write = || {
+            // One that is left keeps the access it has, so it is never written to.
+            std::fs::remove_file(&made.new).ok();
             let mut open = std::fs::OpenOptions::new();
-            open.write(true).create(true).truncate(true);
+            open.write(true).create_new(true);
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
             let mut to = open.open(&made.new)?;

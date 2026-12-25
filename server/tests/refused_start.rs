@@ -277,6 +277,19 @@ async fn a_new_key_that_cannot_be_saved_stops_the_start_before_the_threads_chang
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_key_is_private_also_when_an_open_one_was_left() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let left = dir.path().join("token.new");
+    std::fs::write(&left, "")?;
+    std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o644))?;
+    let (_server, _) = started(dir.path()).await?;
+    assert_eq!(std::fs::metadata(dir.path().join("token"))?.permissions().mode() & 0o777, 0o600);
+    Ok(())
+}
+
 /// A key that is there but cannot be read now is the user's own, and is not written over.
 #[tokio::test]
 async fn a_key_that_cannot_be_read_stops_the_start() -> Result<()> {
