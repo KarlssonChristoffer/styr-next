@@ -150,8 +150,9 @@ fn main() -> Result<()> {
     let mut ours = false;
     match runtime.block_on(serve(&dir, &mut ours)) {
         Ok(held) => {
-            // Closes every connection. A window sends its key until it sees that, so the port goes only after.
-            drop(runtime);
+            // Closes every connection. A window sends its key until it sees that, so the port goes only after. Not longer than this:
+            // on Windows, reading what an agent said cannot be called off, and what the agent left running can hold that open.
+            runtime.shutdown_timeout(std::time::Duration::from_secs(3));
             drop(held);
             Ok(())
         }
