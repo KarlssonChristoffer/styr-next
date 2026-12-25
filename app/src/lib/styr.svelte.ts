@@ -395,9 +395,18 @@ class Styr {
   }
 
   /**
+   * Runs what answers a request while no other window can send answers to it or decide what became of them. Browsers do
+   * not promise that locks are granted in the order windows ask for them, so asking first is not enough: the lock must
+   * be held before anyone can see the answers. Always taken before the draft's lock. A closed window lets go of it.
+   */
+  turn<T>(request: string, run: () => Promise<T>): Promise<T> {
+    return navigator.locks.request("answer:" + request, run) as Promise<T>;
+  }
+
+  /**
    * Answers one question in a request, and sends all of them after the last one. `seen` is the `changesTo` the user
-   * could see. False when the user's own words could not be taken, and then nothing has changed. They may otherwise be
-   * left to this: if the server did not get them, they go back to the draft.
+   * could see. The user's own words need the caller to hold the `turn`. False when they could not be taken, and then
+   * nothing has changed. They may otherwise be left to this: if the server did not get them, they go back to the draft.
    */
   reply(id: string, ask: AskItem, text: string, own: boolean, seen: number): false | Promise<boolean> {
     const { request } = ask;
@@ -410,29 +419,24 @@ class Styr {
     if (!whole) return own ? claimAnswer(id, said, seen) && Promise.resolve(true) : keepAnswer(id, said, seen);
     said.sent = question;
     said.attempt = crypto.randomUUID();
-    let decide!: (go: boolean | Promise<boolean>) => void;
-    const taken = new Promise<boolean>((resolve) => (decide = resolve));
-    // Whoever sees these answers waits for this lock before they decide that the answers never arrived. So get in line
-    // before anyone can see them. A closed window lets go of it.
-    const sending = navigator.locks.request("answer:" + request, async () => {
-      if (!await taken) return;
-      draftChanged(id); // Takes in what other windows have saved.
-      if (answersTo(id, request)?.attempt !== said.attempt) return;
-      this.#answered.add(request);
-      try {
-        sessionStorage.setItem("answered", request);
-      } catch {
-        // Only for the words in a notice.
-      }
-      await this.answer(id, { request, choice: "allow", answers: said.given });
-    });
-    if (own && !claimAnswer(id, said, seen)) {
-      decide(false);
-      return false;
+    if (own) return claimAnswer(id, said, seen) && this.#deliver(id, said);
+    return this.turn(request, async () => await keepAnswer(id, said, seen) && this.#deliver(id, said));
+  }
+
+  /** Sends a saved set. Only while holding the `turn`. */
+  async #deliver(id: string, { request, given, sent, attempt }: Begun) {
+    // Gets its turn when this one is over.
+    void this.confirm(id, request, sent);
+    draftChanged(id); // Takes in what other windows have saved.
+    if (answersTo(id, request)?.attempt !== attempt) return true;
+    this.#answered.add(request);
+    try {
+      sessionStorage.setItem("answered", request);
+    } catch {
+      // Only for the words in a notice.
     }
-    decide(own || keepAnswer(id, said, seen));
-    void this.confirm(id, request, question);
-    return sending.then(() => taken);
+    await this.answer(id, { request, choice: "allow", answers: given });
+    return true;
   }
 
   /** Finds out what became of answers that were sent, by this window or another one, and gives back what the server never got. */
@@ -441,7 +445,7 @@ class Styr {
     const { attempt } = answersTo(id, request) ?? {};
     const waits = () => sent !== undefined && answersTo(id, request)?.attempt === attempt && Object.hasOwn(answersTo(id, request)?.given ?? {}, sent);
     try {
-      await navigator.locks.request("answer:" + request, async () => {
+      await this.turn(request, async () => {
         if (!waits()) return;
         const { items }: Talk = await this.call("GET", `/api/threads/${id}`);
         const ask = items.find((i): i is AskItem => i.kind === "ask" && i.request === request);

@@ -9,13 +9,15 @@
   import { base } from "../lib/words";
   import Icon from "./Icon.svelte";
 
-  let { name, cwd, placeholder, onsend, ontype, choices, top, blocked = false, sendLabel = "Send" }: {
+  let { name, cwd, placeholder, onsend, hold = (run) => run(), ontype, choices, top, blocked = false, sendLabel = "Send" }: {
     /** Which draft this is: a thread's id, or "new". */
     name: string;
     /** The folder `@` finds files in. */
     cwd: string;
     placeholder: string;
     onsend: (text: string, images: Picture[], uuid?: string) => void | false | Promise<boolean>;
+    /** Runs what takes the draft and waits for its delivery, when it has to wait for its turn. False when it was not taken. */
+    hold?: (run: () => Promise<boolean>) => Promise<boolean>;
     ontype?: () => void;
     choices?: Snippet;
     top?: Snippet;
@@ -157,15 +159,21 @@
       images = [];
       return true;
     }
+    let ok = undefined as void | boolean;
+    const claim = async () => {
+      if (!await claimDraft(name, { text: original, images: i }, () => box?.isConnected && !blocked, dispatch)) return false;
+      ok = await outgoing.delivery;
+      return true;
+    };
     // First messages already reserve their draft in beginCreation.
     if (name === "new") dispatch();
-    else if (!await claimDraft(name, { text: original, images: i }, () => box?.isConnected && !blocked, dispatch)) {
+    // Only words answer a question. With pictures it is a message.
+    else if (!await (i.length ? claim() : hold(claim))) {
       busy = false;
       conflict = draftChanged(name);
       if (!conflict && styr.toast === notice) styr.say("Draft not sent. Check the message, other windows and available storage.");
       return;
     }
-    const ok = await outgoing.delivery;
     busy = false;
     // Not taken: the words come back instead of being lost.
     if (ok === false) await returnDraft(name, t, i);

@@ -44,6 +44,8 @@
     if (!styr.send(thread.id, text, images, uuid)) return false;
     transcript.toEnd();
   }
+  /** Words that answer a question are taken only while no other window can answer it. */
+  const hold = (run: () => Promise<boolean>) => (ask && card ? card.turn(run) : run());
   function finish() {
     if (!readyToSend || thread.archived || thread.state === "working") return;
     if (loose && !sure) sure = true;
@@ -123,7 +125,7 @@
     </div>
   {/if}
   {#if thread.state === "working" || (readyToSend && (working || ask))}<Now {thread} />{/if}
-  <Composer blocked={!readyToSend || needsUpdate} name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} ontype={() => styr.warm(thread.id)} bind:this={composer}>
+  <Composer blocked={!readyToSend || needsUpdate} name={thread.id} cwd={thread.cwd} {placeholder} onsend={send} {hold} ontype={() => styr.warm(thread.id)} bind:this={composer}>
     {#snippet choices()}
       <Choices model={thread.model} mode={thread.mode} modelNow={thread.model_now} modeNow={thread.mode_now} onmodel={(model) => styr.change(thread.id, { model })} onmode={(mode) => styr.change(thread.id, { mode })} />
     {/snippet}

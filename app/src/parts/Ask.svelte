@@ -34,7 +34,9 @@
   /** A click meant for the card before this one must not answer it. */
   let born = performance.now();
   let picked = $state<string[]>([]);
-  const sending = $derived(!!flying[ask.request] || now.sent !== undefined);
+  /** The user's own words wait for their turn. Meanwhile a click must not answer the question before them. */
+  let waiting = $state(false);
+  const sending = $derived(!!flying[ask.request] || waiting || now.sent !== undefined);
   /** The option a digit or an arrow points at. Enter takes it. */
   let mark = $state(-1);
   let panel: HTMLElement;
@@ -111,10 +113,18 @@
   /** Saved before the next question shows. False when the user's own words could not be, and then nothing has changed. */
   function reply(text: string, own = false): false | Promise<boolean> {
     if (sending || performance.now() - born < 400) return Promise.resolve(false);
+    const { request } = ask;
+    const last = questions.every((x) => x === q || x.question in now.given);
     const taken = styr.reply(thread, ask, text, own, seen);
     if (!taken) return false;
     fresh();
-    if (sending) void taken.then(focusComposer);
+    if (last) {
+      flying[request] = true;
+      void taken.finally(() => {
+        delete flying[request];
+        focusComposer();
+      });
+    }
     else {
       // An option with the same words would keep focus from the last question without being chosen in this one.
       // Enter in the message box would send a draft, so with one there nothing gets the focus.
@@ -134,7 +144,24 @@
     fresh();
     void returnAnswer(thread, ask.request, question).then(focusComposer);
   }
-  /** What the user wrote in the message box, taken as the answer. */
+  /**
+   * Runs what takes and sends the user's own words, while no other window can answer. False when the question closed
+   * before it was their turn: they were meant for it, and must not go to the agent as a message instead.
+   */
+  export async function turn(run: () => Promise<boolean>): Promise<boolean> {
+    if (ask.what !== "question") return run();
+    if (sending) return false;
+    waiting = true;
+    try {
+      return await styr.turn(ask.request, async () => {
+        waiting = false;
+        return !!panel?.isConnected && run();
+      });
+    } finally {
+      waiting = false;
+    }
+  }
+  /** What the user wrote in the message box, taken as the answer. `turn` holds the turn meanwhile. */
   export function words(text: string): false | Promise<boolean> {
     // A digit alone may be meant for a button. Give it back rather than guess.
     if (/^\d$/.test(text) && (!q || (text > "0" && Number(text) <= q.options.length))) {

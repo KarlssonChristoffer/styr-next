@@ -300,10 +300,19 @@ const cases = {
     await choose(t.page, {}, "first words");
     await choose(t.page, {}, "second words");
     // The first press moves the other answer's button to where the second one lands.
-    const { x, y, width, height } = await t.page.getByRole("button", { name: "Change the answer to: " + asked }).boundingBox();
-    await t.page.mouse.click(x + width / 2, y + height / 2);
-    await sleep(200);
-    await t.page.mouse.click(x + width / 2, y + height / 2, { clickCount: 2 });
+    // Both in the page, so that a busy computer cannot make the double click slower than one.
+    const gap = await t.page.getByRole("button", { name: "Change the answer to: " + asked }).evaluate(async (el, asked) => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      const press = () => document.elementFromPoint(x + width / 2, y + height / 2).click();
+      const start = performance.now();
+      press();
+      while (document.querySelector(".ask h2").textContent !== asked) await new Promise(requestAnimationFrame);
+      window.under = document.elementFromPoint(x + width / 2, y + height / 2).getAttribute("aria-label");
+      press();
+      return performance.now() - start;
+    }, asked);
+    assert.match(await t.page.evaluate(() => window.under), /^Change/, "the second press is on the other answer");
+    assert.ok(gap < 400, `too slow for a double click: ${gap} ms`);
     await sleep(500);
     assert.equal(await heading(t.page), asked);
     assert.equal(await t.box.inputValue(), "first words");
@@ -327,6 +336,28 @@ const cases = {
     await sleep(500);
     assert.deepEqual(t.decisions()[0].answer.answers, chosen);
     assert.deepEqual([await t.box.inputValue(), await boxOf(other).inputValue()], ["", ""], "the words are sent");
+  },
+  "the last of several answers is sent when another window gets the lock first": async t => {
+    // Browsers do not grant a lock in the order windows ask for it. The other window sees the answers and gets in line.
+    await t.page.evaluate(() => {
+      const request = LockManager.prototype.request;
+      LockManager.prototype.request = async function (name, ...rest) {
+        if (name.startsWith("answer:")) await new Promise(done => setTimeout(done, 150));
+        return request.call(this, name, ...rest);
+      };
+    });
+    for (const [n, words] of [undefined, OWN].entries()) {
+      await asks(t, "fråga " + n);
+      const other = await second(t), chosen = {};
+      for (let i = 0; i < 2; i++) await choose(t.page, chosen);
+      await choose(t.page, chosen, words);
+      await until("the answers are sent", () => t.decisions()[n].status === "answered");
+      assert.deepEqual(t.decisions()[n].answer.answers, chosen);
+      await sleep(500);
+      assert.deepEqual([await t.box.inputValue(), await boxOf(other).inputValue()], ["", ""]);
+      await other.close();
+      await until("the turn ends", () => t.thread().state === "idle");
+    }
   },
   "one of several windows says that its question was answered in another": async t => {
     await asks(t, "fråga");

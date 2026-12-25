@@ -19,7 +19,9 @@ function store() {
 /** Real turns, unlike in the other tests: here the order is what matters. */
 function locks() {
   const lines = new Map<string, Promise<unknown>>();
-  return { request(name: string, run: () => unknown) {
+  return { async request(name: string, run: () => unknown) {
+    // Browsers let another window that asks later go first.
+    if (name.startsWith("answer:")) await pause(random(4));
     const turn = (lines.get(name) ?? Promise.resolve()).then(run);
     lines.set(name, turn.catch(() => {}));
     return turn;
@@ -113,7 +115,11 @@ test.each([841, 1297, ...Array.from({ length: 18 }, (_, n) => n + 1)])("what is 
     if (text && !w.d.draftChanged("a")) {
       if (!said.includes(text)) said.push(text);
       await w.d.keep("a", text);
-      const claimed = await w.d.claimDraft("a", { text, images: [] }, () => true, () => !!(taken = w.styr.reply("a", server, text, true, w.seen)));
+      const claimed = await w.styr.turn("r", async () => {
+        const claimed = await w.d.claimDraft("a", { text, images: [] }, () => true, () => !!(taken = w.styr.reply("a", server, text, true, w.seen)));
+        await taken;
+        return claimed;
+      });
       if (!claimed) taken = false;
       if (taken) chosen[question] = text;
     } else if (!text) {
