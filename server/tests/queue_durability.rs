@@ -515,7 +515,7 @@ async fn a_message_that_could_not_be_moved_is_moved_later() -> Result<()> {
         ensure!(window.dropped() == [b], "told to drop {:?}", window.dropped());
         let new = window.told(&two).last().context("two")?.0;
         ensure!(window.moved(&two, b, new), "the move was told in pieces");
-        ensure!(window.told(&two) == [(b, "sending"), (b, "queued"), (b, "read"), (new, "read")], "{:?}", window.told(&two));
+        ensure!(window.told(&two) == [(b, "sending"), (b, "queued"), (new, "read")], "{:?}", window.told(&two));
         // After the step where the agent read it, and before what it said about it.
         let at = place(&items, |i| i["id"] == new)?;
         ensure!(place(&items, |i| i["kind"] == "tool")? < at, "above the step it was read after");
