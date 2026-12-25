@@ -51,6 +51,8 @@
   .block:first-child :global(:is(h1, h2, h3, h4)) { margin-top: 0; }
   .reply :global(p + p), .reply :global(li > p + *) { margin-top: 12px; }
   .reply :global(:is(ul, ol)) { padding-left: 24px; }
+  .reply :global(ol:is([data-digits="3"], [data-digits="4"])) { padding-left: 3.5em; }
+  .reply :global(ol[data-digits]:not([data-digits="1"], [data-digits="2"], [data-digits="3"], [data-digits="4"])) { padding-left: 7.5em; }
   .reply :global(li + li) { margin-top: 4px; }
   .reply :global(li::marker) { color: var(--muted); }
   .reply :global(a) { color: var(--accent); text-underline-offset: 3px; text-decoration-color: rgb(119 186 255 / 40%); }

@@ -392,3 +392,34 @@ test("a question named like something every object has is still asked", async ()
   assert.equal(await page.locator(".ask h2").innerText(), "toString");
   await page.close();
 });
+
+test("a plan shows the numbers that it says", async () => {
+  const wrong = [];
+  for (const [plan, start, source] of [
+    ["Keep this many:\n\n0. as agreed", "0", false],
+    ["Limit in dollars:\n\n5000. as agreed", "5000", false],
+    ["Limit in dollars:\n\n999999999. as agreed", "999999999", false],
+    ["1. build\n\n```sh\nnpm test\n```\n\n2. deploy", "2", false],
+    // The page would draw 7 and 8.
+    ["7. build\n7. deploy", "7", true],
+    ["> 1. a\n>\n>    5. b\n>    9. c", "5", true],
+  ]) {
+    const page = await card("ExitPlanMode", { plan }, "plan");
+    const list = page.locator(".ask ol").last();
+    const said = JSON.stringify([await list.getAttribute("start"), await page.locator(".ask details").evaluate(el => el.open)]);
+    if (said !== JSON.stringify([start, source])) wrong.push(`${plan}: ${said}`);
+    // Room for the number inside the card, as wide as it is when written there.
+    const cut = await list.evaluate((el, n) => {
+      const span = document.createElement("span");
+      span.textContent = n + ". ";
+      span.style.whiteSpace = "pre";
+      el.querySelector("li").append(span);
+      const width = span.getBoundingClientRect().width;
+      span.remove();
+      return width > el.querySelector("li").getBoundingClientRect().left - el.closest(".what").getBoundingClientRect().left;
+    }, start);
+    if (cut) wrong.push(`${plan}: the number is cut off`);
+    await page.close();
+  }
+  assert.deepEqual(wrong, []);
+});

@@ -42,3 +42,7 @@ test("a name of any length is looked through once, and still found at its end", 
     expect(performance.now() - from).toBeLessThan(1500);
   }
 });
+
+test("what hangs on to a name does not hide it", () => {
+  for (const text of ["github.com.", "github.com.\u0301", "github.com.-x", "-1.2.3.4", "1.2.3.4-"]) expect(beside(text, "https://evil.example/")).toBe("evil.example");
+});

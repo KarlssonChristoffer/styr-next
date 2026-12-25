@@ -79,10 +79,10 @@
     }));
   });
   const shown = $derived(whole.map((w) => w.part));
-  /** The drawn plan goes on to the side, out of sight, as deep quotes and wide tables do. */
+  /** The drawn plan goes on to the side, out of sight, as deep quotes and wide tables do. Stays so, or the source would close under the reader. */
   let wide = $state(false);
   function fits(box: HTMLElement) {
-    const look = () => (wide = [...box.querySelectorAll(".block")].some((b) => b.scrollWidth > b.clientWidth + 1));
+    const look = () => (wide ||= [...box.querySelectorAll(".block")].some((b) => b.scrollWidth > b.clientWidth + 1));
     look();
     const watch = new ResizeObserver(look);
     watch.observe(box);
@@ -392,6 +392,7 @@
   /* No line of a plan goes on out of sight to the side. What still does makes its block wider, which `fits` looks for. */
   .what :global(.reply pre) { overflow-x: visible; }
   .what :global(.reply pre), .source { white-space: break-spaces; overflow-wrap: anywhere; }
+  .what :global(ol[data-digits="2"]) { padding-left: 2.2em; }
   .what details { margin: 12px 0 8px; font-size: 13px; }
   .what summary { color: var(--text-2); cursor: pointer; }
   .source { margin-top: 4px; font-family: var(--mono); line-height: 20px; }

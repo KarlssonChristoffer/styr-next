@@ -35,9 +35,10 @@ function likeAddress(text: string): boolean {
       else names.push([]);
     }
     return names.some((labels) => {
+      while (labels.length && !/^[\p{L}\p{N}]/u.test(labels.at(-1)!)) labels.pop();
       if (labels.length < 2) return false;
       const last = labels.at(-1)!;
-      if (/^\d+$/.test(last)) return labels.length === 4 && labels.every((l) => /^\d+$/.test(l));
+      if (/^\d+-*$/.test(last)) return labels.length === 4 && labels.every((l) => /^[-\p{M}]*\d+-*$/u.test(l));
       if (!/^\p{L}/u.test(last) || last.length < 2 || FILES.test(last)) return false;
       return !(EITHER.test(last) && /[\\/]/.test(before));
     });

@@ -26,7 +26,7 @@ const SAFE = /^(?:https?:|mailto:|#)/i;
 // What markdown needs and no more. A reply can neither draw a box over the window, fetch anything nor say something else
 // to a screen reader or a tooltip than it shows.
 const TAGS = "a abbr b blockquote br caption cite code col colgroup dd del details div dl dt em h1 h2 h3 h4 h5 h6 hr i ins kbd li ol p pre q s samp small span strong sub summary sup table tbody td tfoot th thead tr u ul var".split(" ");
-const ONLY = { ALLOWED_URI_REGEXP: SAFE, ALLOWED_TAGS: TAGS, ALLOWED_ATTR: ["align", "class", "colspan", "href", "open", "rowspan", "start"], ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false, RETURN_DOM_FRAGMENT: true };
+const ONLY = { ALLOWED_URI_REGEXP: SAFE, ALLOWED_TAGS: TAGS, ALLOWED_ATTR: ["align", "class", "colspan", "href", "open", "rowspan", "start"], ADD_URI_SAFE_ATTR: ["start"], ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false, RETURN_DOM_FRAGMENT: true };
 
 const escaped = (raw: string) => raw.replace(/&/g, "&amp;").replace(/</g, "&lt;");
 const raw = ({ raw }: { raw: string }) => escaped(raw);
@@ -45,13 +45,21 @@ export function html(block: string, colour: boolean, exact = false, whole?: Room
 /** Marks beside a slash. In a path they match files, and markdown would take them for emphasis or drop a backslash. */
 const inPath = (s: string) => s.match(/[\\/][*_~]|[*_~][\\/]/g)?.length ?? 0;
 
-/** Whether drawing a text leaves out any of its words, such as where a link leads, or a mark in a path. The number of a list item is drawn, and so is code in a known language. */
+/** Whether drawing a text leaves out any of its words, such as where a link leads, or a mark in a path. Code in a known language is drawn as such. */
 export function leavesOut(text: string): boolean {
   const words = (s: string) => s.replace(/[^\p{L}\p{N}]+/gu, "");
-  const source = text.replace(/^[ \t>]*\d{1,9}[.)](?=\s)/gm, "").replace(/^([ \t>]*(?:`{3,}|~{3,}))([\w+#-]+)[ \t]*$/gm, (all, fence, lang) => (hljs.getLanguage(lang) ? fence : all));
-  const seen = blocks(text, true).map((b) => drawn(b, false, true).textContent).join("\n");
+  const source = text.replace(/^([ \t>]*(?:`{3,}|~{3,}))([\w+#-]+)[ \t]*$/gm, (all, fence, lang) => (hljs.getLanguage(lang) ? fence : all));
+  const seen = blocks(text, true).map((b) => {
+    const page = drawn(b, false, true);
+    // The page counts on from the first number, whatever the others say.
+    for (const list of page.querySelectorAll("ol")) items(list).forEach((item, i) => item.prepend(`${first(list) + i}. `));
+    return page.textContent;
+  }).join("\n");
   return words(source) !== words(seen) || inPath(source) > inPath(seen);
 }
+
+const first = (list: Element) => Number.parseInt(list.getAttribute("start") ?? "1", 10) || 0;
+const items = (list: Element) => [...list.children].filter((el) => el.tagName === "LI");
 
 function drawn(block: string, colour: boolean, exact: boolean): DocumentFragment {
   const how = { async: false, gfm: true, breaks: true } as const;
@@ -64,6 +72,8 @@ function drawn(block: string, colour: boolean, exact: boolean): DocumentFragment
     if (colour && hljs.getLanguage(lang)) code.innerHTML = hljs.highlight(code.textContent ?? "", { language: lang }).value;
     if (lang) code.parentElement!.dataset.lang = lang;
   }
+  // The numbers stand to the left of the text, where a long one needs more room not to be cut off.
+  for (const list of page.querySelectorAll("ol")) list.dataset.digits = String(Math.min(10, String(first(list) + items(list).length - 1).length));
   for (const link of page.querySelectorAll("a[href]")) {
     const to = address(link.getAttribute("href")!);
     link.setAttribute("title", to);
