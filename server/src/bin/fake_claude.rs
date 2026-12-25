@@ -8,7 +8,7 @@
 //! only the beginning of a yes gets through. "reuse request" asks twice with that ID. "too much: " and "deep", "long", "wide", "endless",
 //! "open" or "errors" says more than Styr can take in. "background: " starts one task for each name after it, separated by commas, and
 //! ends its turn. One named "stuck" does not hear a stop, "ambient" is no work, an interrupt ends "helper", stopping "helper" or "late" by ID wakes the
-//! agent until an interrupt, and with "old" first it says so the way older versions do.
+//! agent until an interrupt, "brief" is done as soon as the turn is and then wakes it for a word, and with "old" first it says so the way older versions do.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -818,5 +818,12 @@ fn main() {
             Err(Interrupted) => say(json!({"type":"result","subtype":"error_during_execution","is_error":true})),
         }
         say(json!({"type":"command_lifecycle","command_uuid":m["uuid"],"state":"completed"}));
+        if me.tasks.iter().any(|t| t == "brief") {
+            me.tasks.retain(|t| t != "brief");
+            me.tell_tasks();
+            say(json!({"type":"system","subtype":"init","session_id":me.session,"model":"claude-fake","permissionMode":me.mode}));
+            let over = me.text("brief is done").is_err();
+            say(json!({"type":"result","subtype":if over { "error_during_execution" } else { "success" },"is_error":over}));
+        }
     }
 }

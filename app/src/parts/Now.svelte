@@ -23,9 +23,11 @@
   /** The turn is done. Esc is for the agent, so it does not end these. */
   const between = $derived(!asks && thread.state !== "working");
   /** This takes the place of "Stop agent", so the second half of a double click must not count. */
-  let shown = 0;
+  let was: boolean | undefined;
+  let shown = -Infinity;
   $effect.pre(() => {
-    if (between) shown = performance.now();
+    if (between && was === false) shown = performance.now();
+    was = between;
   });
   const stopBackground = () => performance.now() - shown > 600 && styr.stopBackground(thread.id);
   const said = $derived(asks ? { text: "Waiting for your reply", what: "", code: false } : a ? doing(a) : between ? { ...leftRunning(thread), code: false } : { text: "Working", what: "", code: false });

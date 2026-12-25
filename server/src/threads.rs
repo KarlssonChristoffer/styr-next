@@ -500,7 +500,7 @@ impl Threads {
             if recover.contains(&thread.id) {
                 thread.state = State::Failed;
                 thread.activity = None;
-                thread.background.clear();
+                let left_running = !std::mem::take(&mut thread.background).is_empty();
                 thread.wants = None;
                 thread.unread = true;
                 if interrupted.contains(&thread.id) {
@@ -532,7 +532,8 @@ impl Threads {
                     let warning = if thread.cwd.starts_with("ssh://") { ANSWER_AT_RESTART } else { LOCAL_ANSWER_AT_RESTART };
                     if interrupted.contains(&thread.id) { format!("Work was interrupted. {warning}") } else { warning.to_string() }
                 } else {
-                    INTERRUPTED.to_string()
+                    let also = if left_running { " Commands it started in the background may still be running." } else { "" };
+                    format!("{INTERRUPTED}{also}")
                 };
                 store.recover_interrupted(&mut thread, closed, Item { id: 0, ts: now(), body: Body::Note { text } })?;
             }
@@ -1192,6 +1193,8 @@ impl Threads {
         }
         let item_id = item.id;
         self.announce(live, &item);
+        // The user goes on, so what this leads to is wanted, also when the agent begins the turn.
+        live.quiet_until = 0;
         live.open.insert(item_id, item);
         live.thread.updated = now();
         live.thread.question = None;
@@ -1408,6 +1411,8 @@ impl Threads {
             }
             if let Some(proc) = live.proc.take() {
                 live.background.stop().for_each(|m| proc.send(m));
+                // The user asked for it, so there is nothing to tell.
+                live.forget_background();
                 let (keep, let_go) = oneshot::channel::<()>();
                 live.retiring = Some(keep);
                 tokio::spawn(async move {
@@ -1416,8 +1421,6 @@ impl Threads {
                 });
             }
         }
-        // The user asked for it, so there is nothing to tell.
-        live.forget_background();
         self.drop_engine(live);
     }
 

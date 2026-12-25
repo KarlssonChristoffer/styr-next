@@ -130,6 +130,17 @@ async fn an_agent_that_wakes_right_after_the_stop_is_stopped_too() -> Result<()>
     Ok(())
 }
 
+/// The user has gone on since the stop, so what the new work leads to is wanted.
+#[tokio::test]
+async fn new_work_after_the_stop_may_wake_the_agent() -> Result<()> {
+    let styr = Styr::with("npm run dev").await?;
+    styr.stop().await?;
+    styr.until("the end of it", 5, |t, _| t.background.is_empty()).await?;
+    styr.send("background: brief").await?;
+    styr.until("both turns", 5, |t, i| t.state == State::Idle && turns(i) == ["done", "done", "done"]).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_task_that_does_not_stop_goes_with_its_agent() -> Result<()> {
     let styr = Styr::with("stuck").await?;
@@ -202,6 +213,8 @@ async fn work_lost_in_a_restart_is_told() -> Result<()> {
     let again = Threads::new(Store::open(&styr.dir.path().join("styr.db"))?)?;
     let thread = again.list().await.pop().context("no thread")?;
     assert_eq!((thread.state, thread.background.len(), thread.unread), (State::Failed, 0, true));
-    assert_eq!(notes(&again.read(&styr.id).await?.1), 1);
+    let told = |i: &Item| matches!(&i.body, Body::Note { text } if text.contains("may still be running"));
+    let items = again.read(&styr.id).await?.1;
+    assert_eq!((notes(&items), items.iter().any(told)), (1, true));
     Ok(())
 }
