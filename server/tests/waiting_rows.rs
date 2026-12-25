@@ -20,7 +20,6 @@ static AGENT: LazyLock<PathBuf> = LazyLock::new(|| {
     let script = format!(
         r#"#!/bin/sh
 if [ -f leaves ]; then
-    sh ./leaves &
     printf '%s\n' '{{"type":"system","subtype":"init","session_id":"s"}}' '{{"type":"stream_event","event":{{"type":"content_block_start","content_block":{{"type":"text"}}}}}}' > say
     i=0
     while [ $i -lt 400 ]; do
@@ -28,6 +27,8 @@ if [ -f leaves ]; then
         printf '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"text":"%s "}}}}}}\n' $i >> say
     done
     cat say
+    # Only now: what it prints could otherwise land in the middle of a line above.
+    sh ./leaves &
     exit 3
 elif [ -f closes ]; then
     while [ ! -f now ]; do sleep 0.02; done

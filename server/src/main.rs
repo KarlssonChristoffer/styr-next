@@ -136,24 +136,38 @@ fn tell(dir: &Path, why: &str, ours: bool) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let dir = home()?;
-    // Whether this server had the folder to itself.
-    let mut ours = false;
-    let served = serve(&dir, &mut ours).await;
-    if let Err(e) = &served {
-        tell(&dir, &format!("{e:#}"), ours);
-    }
-    served
+/// What a server that stops lets go of last, in this order.
+struct Held {
+    /// The same port as the listener's, so nobody else can have it.
+    _port: std::net::TcpListener,
+    _lock: std::fs::File,
 }
 
-async fn serve(dir: &Path, ours: &mut bool) -> Result<()> {
+fn main() -> Result<()> {
+    let dir = home()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    // Whether this server had the folder to itself.
+    let mut ours = false;
+    match runtime.block_on(serve(&dir, &mut ours)) {
+        Ok(held) => {
+            // Closes every connection. A window sends its key until it sees that, so the port goes only after.
+            drop(runtime);
+            drop(held);
+            Ok(())
+        }
+        Err(e) => {
+            tell(&dir, &format!("{e:#}"), ours);
+            Err(e)
+        }
+    }
+}
+
+async fn serve(dir: &Path, ours: &mut bool) -> Result<Held> {
     private::folder(dir, std::env::var_os("STYR_HOME").is_some())
         .with_context(|| format!("Styr could not make its data folder {}.", dir.display()))?;
     let port: u16 = std::env::var("STYR_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7979);
     // First of all: a second server stops here, before it touches the port file and the threads of the first.
-    let held = hold(dir).await?;
+    let lock = hold(dir).await?;
     *ours = true;
     let earlier = std::fs::read_to_string(dir.join("port")).ok().and_then(|p| p.trim().parse().ok());
     // The port of an earlier server can belong to any program now. No window may be sent there while this one starts.
@@ -166,7 +180,7 @@ async fn serve(dir: &Path, ours: &mut bool) -> Result<()> {
         Err(e) if earlier == Some(port) => {
             // Version 0.2.0 holds no lock, so it may be what runs there. Its window and its `--quit` need the file. The lock goes
             // first: together they would vouch for whatever answers on the port.
-            drop(held);
+            drop(lock);
             *ours = false;
             if !dir.join("port").exists() {
                 std::fs::rename(dir.join("used"), dir.join("port")).ok();
@@ -178,6 +192,9 @@ async fn serve(dir: &Path, ours: &mut bool) -> Result<()> {
         opened => opened.with_context(|| format!("Port {port} is already in use."))?,
     };
     let port = listener.local_addr()?.port();
+    let listener = listener.into_std()?;
+    let held = Held { _port: listener.try_clone()?, _lock: lock };
+    let listener = tokio::net::TcpListener::from_std(listener)?;
     #[cfg(windows)]
     if let Err(e) = tie_children() {
         eprintln!("styrd: {e:#}");
@@ -229,5 +246,5 @@ async fn serve(dir: &Path, ours: &mut bool) -> Result<()> {
     threads.shut_down().await;
     // Lets the answer to "quit" out, and the engines go.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    Ok(())
+    Ok(held)
 }
