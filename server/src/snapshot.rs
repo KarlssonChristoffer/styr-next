@@ -271,7 +271,7 @@ struct Plan {
 enum Keep {
     /// Unless the project has it.
     New,
-    /// Also when the project has it: a file is about to go, and Git may clean up the project.
+    /// All of it, in an empty folder. For `store_anew`.
     All,
     /// Nothing. Only tells the name of the content.
     Nothing,
@@ -389,8 +389,11 @@ impl Copy {
 
     fn objects(&self, folder: &Path, keep: Keep) -> Command {
         let mut git = self.git(folder);
-        git.env("GIT_OBJECT_DIRECTORY", plain(&self.store.join("objects")));
-        if keep != Keep::All {
+        git.env("GIT_OBJECT_DIRECTORY", plain(&self.store.join(if keep == Keep::All { "fresh" } else { "objects" })));
+        if keep == Keep::All {
+            // One file for each, whatever the user has set. Nothing larger is stored.
+            git.args(["-c", "core.bigFileThreshold=1g"]);
+        } else {
             git.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", listed(&plain(&self.objects)));
         }
         git
@@ -574,12 +577,14 @@ impl Copy {
             |line: &Name| Some(String::from_utf8_lossy(line.split(|b| *b == b'\t').next()?.rsplit(|b| *b == b' ').next()?).into_owned());
         let committed: HashSet<String> = committed.iter().filter_map(id).collect();
         let loose = files.at.iter().filter_map(|(name, entry)| match entry {
-            Entry::File(id, _) if !committed.contains(id) && !self.object(id).exists() => Some((name, id)),
+            Entry::File(id, _) if !committed.contains(id) && !fs::metadata(self.object(id)).is_ok_and(|about| about.len() > 0) => {
+                Some((name, id))
+            }
             _ => None,
         });
         let (names, ids): (Vec<&Name>, Vec<&String>) = loose.unzip();
         if !names.is_empty() {
-            let stored = self.hash(&self.root, &names, Keep::All)?;
+            let stored = self.store_anew(&names, false)?;
             ensure!(stored.iter().map(Option::as_ref).eq(ids.into_iter().map(Some)), "The files keep changing.");
         }
         Ok(())
@@ -893,55 +898,64 @@ impl Copy {
 
         // First of all what is about to go, in our own store whatever the project has.
         let going: Vec<&Name> = plan.remove.union(&plan.write).filter(|n| matches!(now.files.at.get(*n), Some(Entry::File(..)))).collect();
-        let ids = self.hash(&self.root, &going, Keep::All)?;
+        let ids = self.store_anew(&going, true).context("Nothing was put back. The files could not be saved first.")?;
         let same = going
             .iter()
             .zip(ids)
             .all(|(name, id)| matches!(now.files.at.get(*name), Some(Entry::File(had, _)) if Some(had) == id.as_ref()));
         ensure!(same, CHANGED);
-        self.sync(&going, &now.files)?;
         let about = Point { at, back: true, to: Some(id.into()), ..Point::default() };
         let before = self.commit(self.save(&about, &now.files)?)?;
 
         let (new, old) = (self.store.join(format!("new-{before}")), self.store.join(format!("old-{before}")));
         let mut moves = Moves::default();
         let done = self.stage(&target, &plan, &new).and_then(|()| self.swap(&plan, &now, &new, &old, &mut moves));
-        fs::remove_dir_all(&new).ok();
         if let Err(why) = done {
+            // Unless all can be moved back, whatever is left there stays.
             let whole = moves.back();
             if let Err(stuck) = whole {
                 bail!(
                     "{why:#} Some files were put back and some could not be moved again: {stuck:#}. Nothing is lost. Choose in the thread how to go on."
                 );
             }
+            fs::remove_dir_all(&new).ok();
             // Empty now: all that was moved here has been moved back.
             fs::remove_dir(&old).ok();
             fs::remove_file(self.store.join("points").join(&before)).ok();
             bail!("Nothing was put back. {why:#}");
         }
+        fs::remove_dir_all(&new).ok();
         Ok((before, changes))
     }
 
-    /// Makes sure that what is about to go is on the disk. Git leaves that to the system, also for content it had already, and
-    /// the only other place for it is emptied when all is done.
-    fn sync(&self, going: &[&Name], files: &Files) -> Result<()> {
+    /// Stores what is in some files anew, also when it seems to be stored already: a power cut can leave content that is there
+    /// but empty, and Git does not look. With `lasting` it is on the disk when this ends, which Git leaves to the system.
+    fn store_anew(&self, names: &[&Name], lasting: bool) -> Result<Vec<Option<String>>> {
+        let fresh = self.store.join("fresh");
+        fs::remove_dir_all(&fresh).ok();
+        fs::create_dir_all(&fresh)?;
+        let ids = self.hash(&self.root, names, Keep::All)?;
         let mut folders = BTreeSet::from([self.store.join("objects")]);
-        for name in going {
-            let Some(Entry::File(id, _)) = files.at.get(*name) else { continue };
-            let object = self.object(id);
-            // Very large content can be in a pack, which Git does write to the disk itself.
-            if look_at(&object)?.is_none() {
-                continue;
-            }
-            // Windows only does this for a file that may be written to, and Git makes them read-only.
+        for id in ids.iter().flatten().collect::<BTreeSet<_>>() {
+            let (new, object) = (fresh.join(&id[..2]).join(&id[2..]), self.object(id));
+            // Git makes them read-only, and Windows then neither forces them to the disk nor replaces them.
             #[cfg(windows)]
-            set_mode(&object, 0o644)?;
-            let file = File::options().read(true).write(cfg!(windows)).open(&object)?;
-            file.sync_all().context("Nothing was put back. The files could not be saved first.")?;
-            folders.extend(object.parent().map(Path::to_path_buf));
+            for file in [&new, &object] {
+                set_mode(file, 0o644).ok();
+            }
+            if lasting {
+                File::options().read(true).write(cfg!(windows)).open(&new)?.sync_all()?;
+            }
+            let folder = self.store.join("objects").join(&id[..2]);
+            fs::create_dir_all(&folder)?;
+            fs::rename(&new, &object)?;
+            folders.insert(folder);
         }
-        folders.iter().for_each(|folder| sync_folder(folder));
-        Ok(())
+        if lasting {
+            folders.iter().for_each(|folder| sync_folder(folder));
+        }
+        fs::remove_dir_all(&fresh).ok();
+        Ok(ids)
     }
 
     /// Writes what is to come, beside the store. The copy is not touched, so a full disk stops here.
@@ -1107,33 +1121,41 @@ impl Copy {
 
 /// Everything that was moved, so it can be moved back.
 #[derive(Default)]
-struct Moves(Vec<(PathBuf, PathBuf, bool)>);
+struct Moves(Vec<(PathBuf, PathBuf, Option<Stamp>)>);
 
 impl Moves {
     /// Out of the copy, into a folder where nobody else puts anything.
     fn go(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
         fs::rename(from, to)?;
-        self.0.push((from.into(), to.into(), false));
+        self.0.push((from.into(), to.into(), None));
         Ok(())
     }
 
     /// Into the copy.
     fn put(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
         put_new(from, to)?;
-        self.0.push((from.into(), to.into(), true));
+        // If it cannot be looked at now, it will not look the same later either.
+        let stamp = fs::symlink_metadata(to).as_ref().map(Stamp::of).unwrap_or_default();
+        self.0.push((from.into(), to.into(), Some(stamp)));
         Ok(())
     }
 
     /// Goes on past one that is stuck, so as few as possible are out of place.
     fn back(&mut self) -> Result<()> {
         let mut stuck = Ok(());
-        while let Some((from, to, was_put)) = self.0.pop() {
+        while let Some((from, to, put)) = self.0.pop() {
             let one = || -> Result<()> {
                 if let Some(folder) = from.parent() {
                     fs::create_dir_all(folder)?;
                 }
                 ensure!(look_at(&from)?.is_none(), "something new is there");
-                if was_put { fs::rename(&to, &from) } else { put_new(&to, &from) }?;
+                let Some(put) = put else { return Ok(put_new(&to, &from)?) };
+                fs::rename(&to, &from)?;
+                if !look_at(&from)?.is_some_and(|about| put.moved(&Stamp::of(&about))) {
+                    // Somebody has worked in it since. That stays where it was written.
+                    put_new(&from, &to)?;
+                    bail!("it was changed meanwhile");
+                }
                 Ok(())
             };
             if let Err(e) = one() {
@@ -1153,7 +1175,18 @@ fn put_new(from: &Path, to: &Path) -> std::io::Result<()> {
     let made = if link { Err(std::io::ErrorKind::Unsupported.into()) } else { fs::hard_link(from, to) };
     match made {
         // It is in place. The other name for it is in our own folder and goes with that.
-        Ok(()) => drop(fs::remove_file(from)),
+        Ok(()) => {
+            // Some versions of Windows do not remove a read-only file, and both names share that.
+            #[cfg(windows)]
+            if fs::remove_file(from).is_err() {
+                let was = mode(&fs::symlink_metadata(from)?);
+                set_mode(from, 0o644)?;
+                fs::remove_file(from).ok();
+                set_mode(to, was)?;
+            }
+            #[cfg(not(windows))]
+            fs::remove_file(from).ok();
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
         // Not every disk can give a file two names.
         Err(_) if fs::symlink_metadata(to).is_err() => fs::rename(from, to)?,

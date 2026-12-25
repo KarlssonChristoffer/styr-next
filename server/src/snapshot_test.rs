@@ -715,3 +715,42 @@ fn a_way_back_that_was_cut_off_can_still_be_finished_after_many_messages() {
     place.back(&id).expect("finished");
     assert_eq!(fs::read(place.root.join("work.txt")).expect("there"), b"first");
 }
+
+/// Git takes content for stored when there is a file for it, also one that a power cut left empty.
+#[test]
+fn content_that_a_power_cut_emptied_is_stored_again() {
+    let place = place(&[("a.txt", "a")]);
+    let empty = || {
+        for folder in fs::read_dir(place.copy.store.join("objects")).expect("objects").flatten().filter(|e| e.file_name().len() == 2) {
+            for object in fs::read_dir(folder.path()).expect("a folder").flatten() {
+                set_mode(&object.path(), 0o644).expect("permissions");
+                fs::write(object.path(), "").expect("empty");
+            }
+        }
+    };
+    let first = place.take();
+    put(&place.root, "a.txt", "never committed");
+    place.take();
+    empty();
+    let second = place.take();
+    fs::remove_file(place.root.join("a.txt")).expect("gone");
+    place.back(&second).expect("a new point has all of it");
+    assert_eq!(fs::read(place.root.join("a.txt")).expect("there"), b"never committed");
+    empty();
+    let before = place.back(&first).expect("back");
+    place.back(&before).expect("forward");
+    assert_eq!(fs::read(place.root.join("a.txt")).expect("there"), b"never committed");
+}
+
+/// A file is back, somebody saves in it, and then another one cannot be put in.
+#[test]
+fn what_is_saved_while_all_is_moved_back_stays() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let [new, there] = ["new", "there"].map(|name| dir.path().join(name));
+    put(dir.path(), "new", "from the point");
+    let mut moves = Moves::default();
+    moves.put(&new, &there).expect("put");
+    fs::write(&there, "a line of the user").expect("saved");
+    assert!(moves.back().is_err());
+    assert_eq!(fs::read(&there).expect("there"), b"a line of the user");
+}

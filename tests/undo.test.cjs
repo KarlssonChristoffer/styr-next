@@ -247,7 +247,7 @@ const cases = {
     await dialog(t.page).getByText("Nothing to put back").waitFor();
     await picture(t.page, "ignored");
     const text = await dialog(t.page).innerText();
-    assert.match(text, /Files that Git ignores are not saved/, "the window says: " + text.replaceAll("\n", " | "));
+    assert.match(text, /Files that Git ignored then were not saved/, "the window says: " + text.replaceAll("\n", " | "));
   },
   "a name that turns the text around is spelled out": async t => {
     await t.say("hello again");

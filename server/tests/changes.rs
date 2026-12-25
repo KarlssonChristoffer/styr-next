@@ -113,6 +113,7 @@ fn paths(all: &Value) -> Vec<&str> {
     all["files"].as_array().unwrap_or_else(|| panic!("{all:#}")).iter().map(|f| f["path"].as_str().unwrap()).collect()
 }
 /// Everything in a folder with its content and time.
+#[cfg(unix)]
 fn everything(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime, Vec<u8>)> {
     let mut all = vec![];
     for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {

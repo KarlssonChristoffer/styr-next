@@ -41,7 +41,7 @@
           <h3>{group.title} <span>{group.paths.length}</span></h3>
           <ul>{#each group.paths as path, i (i)}<li>{visible(path)}</li>{/each}</ul>
         {/each}
-        <p class="quiet">Files that Git ignores are not saved. They stay as they are now, also if the agent changed or deleted them.</p>
+        <p class="quiet">Files that Git ignored then were not saved. They stay as they are now, also if the agent changed or deleted them.</p>
         {#if look.kept.length}
           <h3>Leave as they are now <span>{look.kept.length}</span></h3>
           <ul>{#each look.kept as { path, why }, i (i)}<li>{visible(path)}<small>{why}</small></li>{/each}</ul>
