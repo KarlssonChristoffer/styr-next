@@ -7,7 +7,7 @@ Styr is a Windows app for working with Claude Code. Start a thread in a project 
 ## Install on Windows
 
 1. Install Claude Code and sign in on this PC. Styr uses your existing Claude Code account and permission rules. The window also needs Microsoft Edge WebView2.
-2. In [GitHub Actions](https://github.com/KarlssonChristoffer/styr-next/actions/workflows/styr.yml), open the **styr** run for the commit you want. Check that **all jobs passed**, including macOS. Download and extract the `styr-windows` artifact. It’s available for seven days. The installer is unsigned.
+2. In [GitHub Actions](https://github.com/KarlssonChristoffer/styr-next/actions/workflows/styr.yml), open the **styr** run for the commit you want. Check that **window, both server jobs and installer passed**. The macOS job is normally skipped. Download and extract the `styr-windows` artifact. It’s available for seven days. The installer is unsigned.
 3. **If you’re upgrading**, this preview shares its app identity and data folder with earlier Styr Next builds. Before installing, follow these steps in order.
 
    - Finish active work and close the window. The server keeps running.

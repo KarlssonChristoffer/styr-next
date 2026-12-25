@@ -46,7 +46,8 @@ En simulering visar bara det som simulerades. Ange hur du själv kan upprepa pro
 Någon annan än författaren granskar den exakta commiten. Ändras den behövs en ny granskning. Nya tester som visar ett
 säkerhetsfel hålls utanför det publika repot tills rättningen är pushad, oavsett vem som skriver dem.
 
-- **Integrationsgrenen** får flyttas fram utan att fråga dig, när commiten är granskad och alla fem jobb är gröna, även macOS.
+- **Integrationsgrenen** får flyttas fram utan att fråga dig, när commiten är granskad och de fyra obligatoriska jobben är gröna:
+  fönster, server på Linux, server på Windows och installer. macOS-jobbet körs bara när någon startar det för hand.
   Bara framåt, aldrig med force-push.
 - **`main`** kräver dessutom ditt ja för just den commiten och att någon annan än författaren slår ihop ändringen.
   Ändras commiten behövs ett nytt ja.

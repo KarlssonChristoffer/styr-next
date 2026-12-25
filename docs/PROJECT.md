@@ -27,6 +27,12 @@ apply, but they don't limit which agents Styr is for.
 the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) as a way to reach others. Don't build it, or add a dependency
 for it, before Christoffer has said yes. Until then, avoid spreading Claude-specific details to more places than a change needs.
 
+## Windows first
+
+Windows comes first. That is where the app is built, packaged and tried. Agents should still work on Linux and Mac, so keep the code
+and tests for both. The server tests on Linux are among the required jobs. Mac is not actively built for now, and its server tests run only
+when someone starts them by hand. Until such a run has passed, don't say that a change works on Mac.
+
 ## What the new version should be able to do
 
 This repository contains only the new Styr. The old Hub remains in the public repository.

@@ -15,7 +15,7 @@ The small-screen toggle is for the preview only. This does not certify the deskt
 ## Promote one UI build
 
 1. Confirm the full SHA on the intended PR, independent review and a completed successful workflow on that SHA
-   including installer, macOS, both server jobs and the window. Never build an arbitrary PR on a trusted host.
+   including installer, both server jobs and the window. The macOS job may be skipped. Never build an arbitrary PR on a trusted host.
    Use an isolated, clean checkout and the committed npm lockfile. Run npm ci --prefix app and npm run build --prefix app.
 2. Run python tools/preview/prepare.py app/dist SHORT_SHA using eight lowercase hex characters from that checkout.
    Stage only the resulting dist files in a new private ui-SHORT_SHA directory under ~/.local/share/styr-preview.

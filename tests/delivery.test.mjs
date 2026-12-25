@@ -53,11 +53,13 @@ function filesRunBy(step) {
 }
 
 // Check whole steps so an extra condition or error override cannot hide below a required command.
-function requiredJob(name) {
+function requiredJob(name, condition) {
   const jobs = workflow.split(/^jobs:\n/m)[1];
   const job = jobs?.split(/^  (?=[\w-]+:\n)/m).find(block => block.startsWith(name + ":\n"));
   assert.ok(job, "Missing job " + name);
-  const [settings, ...steps] = job.split(/^      - /m);
+  const [head, ...steps] = job.split(/^      - /m);
+  if (condition) assert.ok(head.includes(`\n    if: ${condition}\n`), `${name} must run only if ${condition}`);
+  const settings = condition ? head.replace(`    if: ${condition}\n`, "") : head;
   assert.doesNotMatch(settings, /^    ['"]?(?:if|continue-on-error|defaults)['"]?\s*:/m, name + " must keep the workflow failure rules");
   const clean = steps.map(step => step.trimEnd());
   assert.equal(clean.filter(step => step.includes("actions/checkout@")).length, 1, name + " requires one checkout");
@@ -172,11 +174,14 @@ test("Windows packaging waits only for the window and both server matrix jobs", 
   }
 });
 
-test("macOS independently requires the locked server tests for the same checkout", () => {
-  const { settings, steps } = requiredJob("macos");
+test("macOS runs the locked server tests only when asked for by hand, and no other job waits for it", () => {
+  const { settings, steps } = requiredJob("macos", "${{ inputs.macos }}");
   assert.match(settings, /^    runs-on: macos-latest$/m);
   assert.doesNotMatch(settings, /^    ['"]?needs['"]?\s*:/m);
   assert.ok(steps.includes("run: bash tools/test-server.sh"), "Require the full macOS server suite");
+  const jobs = workflow.split(/^jobs:\n/m)[1];
+  assert.deepEqual([...jobs.matchAll(/^  ([\w-]+):\n/gm)].map(m => m[1]), ["window", "server", "installer", "macos"]);
+  assert.deepEqual(jobs.match(/^    ['"]?needs['"]?\s*:.*$/gm), ["    needs: [window, server]"]);
 });
 
 test("the installer requires shell, startup and shutdown tests before upload", () => {
@@ -215,11 +220,16 @@ test("both Windows lifecycle probes copy the target-specific server used by the 
   assert.doesNotMatch(probe, /bin\.join\("styrd\.exe"\)/);
 });
 
-test("pull requests and integration pushes run the whole workflow without path filters", () => {
+test("pull requests and integration pushes run the required jobs without path filters", () => {
   assert.equal(workflow.split("\npermissions:")[0], `name: styr
 on:
   push:
     branches: [main, codex/styr-english-38a0]
   pull_request:
-  workflow_dispatch:`);
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Also run the server tests on macOS
+        type: boolean
+        default: false`);
 });

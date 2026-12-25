@@ -4,6 +4,11 @@ on:
     branches: [main, codex/styr-english-38a0]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Also run the server tests on macOS
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -75,7 +80,9 @@ jobs:
           path: target/release/bundle/nsis/*.exe
           retention-days: 7
 
+  # Windows comes first. Start the workflow by hand with this input to include macOS.
   macos:
+    if: ${{ inputs.macos }}
     runs-on: macos-latest
     timeout-minutes: 25
     steps:
