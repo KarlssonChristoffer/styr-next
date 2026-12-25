@@ -609,8 +609,10 @@ fn place(file: &File) -> std::io::Result<PathBuf> {
 fn hold(path: &Path) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    // Without this a folder cannot be opened, and could not be told from a file nobody may read.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     // If a pipe was put there, the one at the other end of it may not act as the user.
-    File::options().access_mode(FILE_READ_ATTRIBUTES).security_qos_flags(0).open(path)
+    File::options().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).security_qos_flags(0).open(path)
 }
 
 /// Opens what is held, whatever has its name by now.

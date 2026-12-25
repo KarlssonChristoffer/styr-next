@@ -11,14 +11,16 @@
 
   /** More than this takes a while to draw as Markdown. */
   const DRAWN = 100_000;
-  const DRAWN_LINES = 10_000;
+  const DRAWN_LINES = 5000;
+  /** The browser takes seconds to break a word this long, such as a picture written as letters. */
+  const LONG_WORD = /\S{5000}/;
   const view = $derived(files.view);
   const file = $derived(view?.file);
   const name = $derived(base(file?.path ?? view?.name ?? ""));
   const text = $derived(file?.text ?? "");
   const lines = $derived(text ? text.split("\n").length - (text.endsWith("\n") ? 1 : 0) : 0);
   const numbers = $derived(Array.from({ length: lines }, (_, i) => i + 1).join("\n"));
-  const canDraw = $derived(!!file?.markdown && text.length <= DRAWN && lines <= DRAWN_LINES);
+  const canDraw = $derived(!!file?.markdown && text.length <= DRAWN && lines <= DRAWN_LINES && !LONG_WORD.test(text));
   /** What the user chose. Until then Markdown is drawn, unless a line was named. */
   let source = $state<boolean>();
   const drawn = $derived(canDraw && !(source ?? !!view?.line));

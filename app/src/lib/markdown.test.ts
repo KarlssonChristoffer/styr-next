@@ -23,7 +23,7 @@ const table = (n: number) => `${"|a".repeat(n)}|\n${"|-".repeat(n)}|\n${"b\n".re
 const WIDE = table(9000);
 
 test("text made to be slow is drawn anyway", () => {
-  for (const part of ["*a_", "_a*b~", "~~a_", "1. ", "- ", ">", "> ", "[", "    a\n***_*", "*a **b **a*~~~\n", "``` \\", WIDE, `${table(300)}\n`]) {
+  for (const part of ["*a_", "_a*b~", "~~a_", "1. ", "- ", ">", "> ", "[", "    a\n***_*", "*a **b **a*~~~\n", "``` \\", WIDE, WIDE.replace("-|\n", "-|\n\t\n"), `${table(300)}\n`]) {
     const text = part.repeat(90_000 / part.length);
     const since = performance.now();
     for (const block of blocks(text)) draw(settled(block));
@@ -38,8 +38,20 @@ test("ordinary marks are drawn in a long text too", () => {
 });
 
 test("a large ordinary table is drawn", () => {
-  const page = draw(`|a|b|c|\n|-|-|-|\n${"|1|2|3|\n".repeat(9000)}`);
-  expect(page.split("<tr>")).toHaveLength(9002);
+  const page = draw(`|a|b|c|\n|-|-|-|\n${"|1|2|3|\n".repeat(5000)}`);
+  expect(page.split("<tr>")).toHaveLength(5002);
+});
+
+test("tags too deep inside each other are shown as they are written", () => {
+  for (const part of ["<marquee>x", "<del>x", "<ruby>a<rt>b", "<b></i>", "<DIV>"])
+    for (const before of ["", "<div>", "a "]) expect(draw(before + part.repeat(300)), part).toMatch(/^<pre><code>/);
+  // Many beside each other, also those that need no end.
+  for (const part of ["<kbd>x</kbd>", "a<br>", "<li>a", "<details><summary>a</summary>b</details>"])
+    expect(draw(`<div>${part.repeat(300)}</div>`), part).not.toMatch(/^<pre>/);
+});
+
+test("where a link leads is not text of its own", () => {
+  expect(draw("[a]: https://example.com\n")).toBe("");
 });
 
 test("what is too deep to draw is shown as it is written", () => {

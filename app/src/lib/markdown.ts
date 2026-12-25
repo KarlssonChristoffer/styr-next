@@ -7,15 +7,13 @@ let left = 0;
 /** When to give up on the text being read. Ordinary text of 100,000 characters takes a tenth of this. */
 let until = 0;
 const LONGEST = 500;
-/** Cells and tags that may still be made. Ordinary text of 100,000 characters has fewer. */
+/** Cells that may still be made. Ordinary text of 100,000 characters has fewer. */
 let cells = 0;
-let tags = 0;
 
 function begin(text: string) {
   left = 100 * text.length;
   until = performance.now() + LONGEST;
-  cells = 100_000;
-  tags = 5000;
+  cells = 30_000;
 }
 
 function slow(yes: boolean) {
@@ -53,19 +51,13 @@ const marked = new Marked({
     table(src) {
       const [first, second] = src.split("\n", 2);
       if (first.includes("|") && second?.includes("-")) {
-        const end = src.search(/\n[ \t]*(?:\n|$)/);
+        const end = src.search(/\n *(?:\n|$)/);
         const rows = (end < 0 ? src : src.slice(0, end)).split("\n").length;
         const found = rows * first.split("|").length;
         slow(found > cells);
         cells -= found;
       }
       return usual.table.call(this, src);
-    },
-    // Thousands inside each other take long to make safe.
-    tag(src) {
-      const found = usual.tag.call(this, src);
-      if (found) slow(--tags < 0);
-      return found;
     },
     emStrong(src, masked, before = "") {
       return /^[*_]/.test(src) ? within(() => usual.emStrong.call(this, src, masked, before), src, before) : undefined;
@@ -87,11 +79,32 @@ class Careful extends Lexer {
 /** Quotes and lists this deep inside each other are not drawn, since every level is read again for the next. */
 const DEEP = /^(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])(?=[ \t]))){100}/m;
 
+/** Tags that hold nothing, and those that end by themselves where the next one begins. */
+const FLAT = new Set("area base br col embed hr img input link meta source track wbr li p dt dd tr td th thead tbody tfoot option".split(" "));
+
+/** Whether tags are so deep inside each other that the browser would stop or even end the page. Every one that is opened counts
+ * until one with its name is closed, which is never too few. */
+function nested(page: string): boolean {
+  const open = new Map<string, number>();
+  let deep = 0;
+  for (const [, end, tag] of page.matchAll(/<(\/?)([a-z][^\s/>]*)/gi)) {
+    const name = tag.toLowerCase(), now = open.get(name) ?? 0;
+    if (FLAT.has(name) || (end && !now)) continue;
+    open.set(name, now + (end ? -1 : 1));
+    deep += end ? -1 : 1;
+    if (deep > 50) return true;
+  }
+  return false;
+}
+
 /** The block as HTML, not yet safe. What cannot be drawn is shown as it is written. */
 export function draw(block: string): string {
   begin(block);
   try {
-    if (!DEEP.test(block)) return marked.parser(new Careful(marked.defaults).lex(block));
+    if (!DEEP.test(block)) {
+      const page = marked.parser(new Careful(marked.defaults).lex(block));
+      if (!nested(page)) return page;
+    }
   } catch {
     // Too much inside each other, or too slow.
   }
@@ -123,6 +136,8 @@ export function settled(block: string): string {
   return s.replace(/(^|\s)[*_]$/, "$1");
 }
 
+/** What Markdown needs and no more. Others can draw over the window, take its keys, fetch something or stop the browser. */
+const TAGS = "a abbr b blockquote br caption cite code col colgroup dd del details div dl dt em h1 h2 h3 h4 h5 h6 hr i ins kbd li ol p pre q s samp small span strong sub summary sup table tbody td tfoot th thead tr u ul var".split(" ");
 const SAFE = /^(?:https?:|mailto:|#)/i;
 
 // A link to a file goes nowhere as an address, so it is taken away. What it said is kept, for whoever can open the file.
@@ -141,7 +156,7 @@ DOMPurify.addHook?.("uponSanitizeAttribute", (el, { attrName, attrValue }) => {
 /** Safe HTML for one block. `colour` waits until the code is all there. */
 export function html(block: string, colour: boolean): string {
   const raw = draw(block);
-  const page: DocumentFragment = DOMPurify.sanitize(raw, { ALLOWED_URI_REGEXP: SAFE, FORBID_TAGS: ["style", "img", "image", "feimage", "form", "input", "button", "video", "audio"], FORBID_ATTR: ["style", "id"], RETURN_DOM_FRAGMENT: true })!;
+  const page: DocumentFragment = DOMPurify.sanitize(raw, { ALLOWED_URI_REGEXP: SAFE, ALLOWED_TAGS: TAGS, FORBID_ATTR: ["style", "id"], RETURN_DOM_FRAGMENT: true })!;
   // Only the language of a code block may stay: any other class could borrow the look of Styr's own buttons.
   for (const el of page.querySelectorAll("[class]")) if (!el.matches("pre > code") || !/^language-[\w+#-]+$/.test(el.className)) el.removeAttribute("class");
   for (const code of page.querySelectorAll("pre > code")) {

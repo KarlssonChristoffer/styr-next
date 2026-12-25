@@ -240,6 +240,14 @@ const cases = {
     await sleep(500);
     assert.equal(await t.page.locator(".composer img").count(), 0);
   },
+  "a box in a file does not take the Esc that closes it": async t => {
+    t.write("box.md", "# Box\n\n<dialog open>x<dialog open>y\n");
+    await t.say("See box.md");
+    await link(t, "box.md").click();
+    await view(t).locator(".page h1").waitFor();
+    await t.page.keyboard.press("Escape");
+    await view(t).waitFor({ state: "hidden" });
+  },
   "a small file never makes the window stand still": async t => {
     // Marks that are opened and never closed.
     t.write("marks.md", "*a_".repeat(6000));
@@ -248,14 +256,22 @@ const cases = {
     t.write("lines.md", "- " + "=\n".repeat(49000));
     t.write("table.md", "|a".repeat(5500) + "|\n" + "|-".repeat(5500) + "|\n" + "b\n".repeat(5500));
     t.write("tags.md", "<b>".repeat(30000));
-    await t.say("See marks.md and code.md and lines.md and table.md and tags.md");
+    // Rows go on after a line with only a tab.
+    t.write("tab.md", "|a".repeat(4000) + "|\n" + "|-".repeat(4000) + "|\n\t\n" + "b\n".repeat(4000));
+    t.write("cells.md", "|a".repeat(310) + "|\n" + "|-".repeat(310) + "|\n" + "b\n".repeat(310));
+    t.write("ruby.md", "<ruby>a<rt>b".repeat(2400));
+    t.write("crash.md", "<div>" + "<marquee>x".repeat(300));
+    t.write("beside.md", "<div>" + "<marquee>x</marquee>".repeat(1500));
+    t.write("word.md", "x".repeat(99000));
+    const names = ["word", "marks", "code", "lines", "table", "tags", "tab", "cells", "ruby", "crash", "beside"].map(name => name + ".md");
+    await t.say("See " + names.join(" and "));
     await link(t, "marks.md").waitFor();
     await t.page.evaluate(() => {
       window.longest = 0;
       let last = performance.now();
       setInterval(() => { const now = performance.now(); window.longest = Math.max(window.longest, now - last); last = now; }, 20);
     });
-    for (const name of ["marks.md", "code.md", "lines.md", "table.md", "tags.md"]) {
+    for (const name of names) {
       await t.page.evaluate(() => { window.longest = 0; });
       await link(t, name).click();
       await view(t).locator(".page, .text").first().waitFor({ timeout: 40000 });
