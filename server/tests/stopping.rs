@@ -24,16 +24,21 @@ async fn start(dir: &std::path::Path) -> Result<(tokio::process::Child, u16, Str
     Ok((server, port.context("no port")?, std::fs::read_to_string(home.join("token"))?))
 }
 
-async fn quit(port: u16, key: &str) -> Result<()> {
+async fn post(port: u16, key: &str, what: &str, body: &str) -> Result<()> {
     let mut to = TcpStream::connect(("127.0.0.1", port)).await?;
     let ask = format!(
-        "POST /api/quit HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST /api/{what} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
     );
     to.write_all(ask.as_bytes()).await?;
     let mut said = String::new();
     to.read_to_string(&mut said).await?;
-    assert!(said.starts_with("HTTP/1.1 200"), "it did not take the request to stop");
+    assert!(said.starts_with("HTTP/1.1 200"), "it did not take {what}: {said}");
     Ok(())
+}
+
+async fn quit(port: u16, key: &str) -> Result<()> {
+    post(port, key, "quit", "").await
 }
 
 /// While the lock is held, whoever answers on the written port is taken for Styr and gets the key. So a server that stops
@@ -77,6 +82,34 @@ async fn a_stopping_server_keeps_its_port_until_every_window_is_let_go_of() -> R
     assert!(tokio::time::timeout(Duration::from_millis(100), closed).await.is_ok(), "the port was free while a window was still connected");
     server.wait().await?;
     // Whoever gets the lock next can have the port at once.
+    let (_server, ..) = start(dir.path()).await?;
+    Ok(())
+}
+
+/// A program an agent leaves running can hold the agent's output open. On Windows it ends only when the server does, and reading
+/// that output cannot be called off there. The server may not wait for it: nobody could open Styr until it was killed.
+#[tokio::test]
+async fn a_stopping_server_does_not_wait_for_what_an_agent_left_running() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project)?;
+    let (mut server, port, key) = start(dir.path()).await?;
+    post(port, &key, "trust", &serde_json::json!({ "cwd": project }).to_string()).await?;
+    let message =
+        serde_json::json!({ "cwd": project, "uuid": uuid::Uuid::new_v4().to_string(), "text": "abandoned until go", "images": [] });
+    post(port, &key, "threads", &message.to_string()).await?;
+    let since = std::time::Instant::now();
+    while !project.join("left").exists() {
+        assert!(since.elapsed() < Duration::from_secs(20), "the agent left nothing running");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The agent itself has the time to end.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    quit(port, &key).await?;
+    // Less than the 15 seconds that `--quit` waits.
+    let ended = tokio::time::timeout(Duration::from_secs(10), server.wait()).await;
+    std::fs::write(project.join("go"), "")?;
+    assert!(ended.is_ok(), "the server was still waiting for a program that an agent had left running");
     let (_server, ..) = start(dir.path()).await?;
     Ok(())
 }

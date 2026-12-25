@@ -1,5 +1,6 @@
 //! Pretends to be Claude Code, for tests and for trying the window without spending anything. It answers to words in the
 //! message: "långsamt", "verktyg", "fråga", "lov", "plan", "krasch", "fel", "lång", "kvar", "döv", "abandoned", "busy".
+//! "abandoned until go" leaves a silent program that holds the agent's pipes until a file named `go` is in its folder.
 //! Everything else is echoed. `FAKE_COPY` cuts off its start in a separate copy: "none" before it is made, "partial" halfway, "held"
 //! after, and "outlive" also when the server has gone.
 //! At the usual pace, the tool in "långsamt" runs until a file named `go` is in the agent's folder. With a pace above 1, for a while.
@@ -417,7 +418,8 @@ impl Fake {
         if has("abandoned") {
             // The agent ends, but what it started holds its pipes, so nobody hears from them that it is gone.
             let me = std::env::current_exe().expect("own path");
-            drop(std::process::Command::new(me).arg("--left-behind").spawn().expect("a child"));
+            let how = if has("until go") { "--left-until-go" } else { "--left-behind" };
+            drop(std::process::Command::new(me).arg(how).spawn().expect("a child"));
             std::process::exit(3);
         }
         if said == "cancel and hold" || said == "hold half" {
@@ -640,6 +642,15 @@ fn main() {
         let request = json!({"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git fetch"}});
         say(json!({"type":"control_request","request_id":format!("ask-{}", std::process::id()),"request":request}));
         std::thread::sleep(Duration::from_secs(5));
+        return;
+    }
+    if args.iter().any(|a| a == "--left-until-go") {
+        // Says nothing, but holds the pipes for as long as the test wants.
+        let began = std::time::Instant::now();
+        std::fs::write("left", "").expect("a file");
+        while !std::path::Path::new("go").exists() && began.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         return;
     }
     let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
