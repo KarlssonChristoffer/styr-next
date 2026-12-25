@@ -23,7 +23,7 @@ use tokio::process::{Child, Command};
 /// there is a file named `cut`, Styr closes its input, the folder goes away or five minutes have passed. With a file named `lingers`
 /// in the lab a closed input does not end it while the test lives, as when the agent over there does not leave. Git is never there.
 /// What is in `cut` is the last it says about errors. With a file named `fails` in the lab it only says what is there. With one named
-/// `runs` it is the shell over there itself, for a command that ends before there is an agent.
+/// `falls-silent` it says what is there, closes its output and stays. With one named `runs` it is the shell over there itself, for a command that ends before there is an agent.
 /// It ends its own process group, so it first checks that it leads one, as every agent Styr starts does.
 const SSH: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
@@ -32,6 +32,7 @@ while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
 case $3 in *"exec 'claude'"*) ;; *) exit 1 ;; esac
 [ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ] || exit 65
 [ ! -e "$LAB/fails" ] || { cat "$LAB/fails" >&2; exit 255; }
+[ ! -e "$LAB/falls-silent" ] || { cat "$LAB/falls-silent" >&2; exec >&-; exec sleep 45; }
 [ ! -e "$LAB/runs" ] || HOME=$LAB/remote-home exec /bin/sh -c "$3"
 n=1
 until mkdir "$LAB/link-$n" 2>/dev/null; do n=$((n + 1)); [ "$n" -lt 10 ] || exit 66; done
@@ -1044,6 +1045,18 @@ async fn never_sent(ends: Ends) -> Result<()> {
 async fn a_message_that_was_provably_never_sent_can_be_sent_again_at_once() -> Result<()> {
     tokio::try_join!(never_sent(Ends::NoFolder), never_sent(Ends::NoAgent), never_sent(Ends::NoSsh))?;
     Ok(())
+}
+
+/// Styr ends the connection, not the agent over there. What `ssh` wrote before is not why.
+#[tokio::test]
+async fn an_ssh_that_closed_its_output_is_ended_and_the_job_may_still_be_running() -> Result<()> {
+    let lab = Lab::new()?;
+    std::fs::write(lab.at("falls-silent"), "Permission denied (publickey).\n")?;
+    let styr = Styr::start(&lab).await?;
+    styr.begin(&lab, "hej").await?;
+    let failed = styr.lost(&lab).await?;
+    assert_eq!((failed.messages(), &failed.thread["unsent"]), (vec![("hej", "uncertain")], &json!(1)));
+    styr.needs_a_yes(&failed.uuid("hej")?).await
 }
 
 /// Model a remote wrapper returning the same diagnostic and exit code as the preflight shell.
