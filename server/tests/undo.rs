@@ -118,6 +118,8 @@ fn new_project() -> Result<tempfile::TempDir> {
     let project = dir.path().join("project");
     std::fs::create_dir_all(project.join("src"))?;
     git(&project, &["init", "--quiet"])?;
+    // Git for Windows would otherwise write other line ends in the copy than the project has, before the first message.
+    git(&project, &["config", "core.autocrlf", "false"])?;
     for (path, text) in [("README.md", "as it was\r\nwith two kinds\nof lines"), ("old.txt", "old"), ("src/deep.txt", "deep")] {
         std::fs::write(project.join(path), text)?;
     }
@@ -308,7 +310,9 @@ async fn a_message_is_sent_also_when_nothing_can_be_remembered() -> Result<()> {
 #[tokio::test]
 async fn killed_halfway_nothing_is_lost() -> Result<()> {
     let dir = new_project()?;
-    for n in 0..400 {
+    // Windows takes many times as long to force each file to the disk.
+    let many = if cfg!(windows) { 100 } else { 400 };
+    for n in 0..many {
         std::fs::write(dir.path().join(format!("project/src/{n}.txt")), format!("first {n}"))?;
     }
     git(&dir.path().join("project"), &["add", "."])?;
@@ -319,7 +323,7 @@ async fn killed_halfway_nothing_is_lost() -> Result<()> {
     let copy = place(dir.path(), &id);
     let mut cut = 0;
     for round in 0..14u64 {
-        for n in 0..400 {
+        for n in 0..many {
             std::fs::write(copy.join(format!("src/{n}.txt")), format!("work of round {round} in {n}"))?;
         }
         let whole = all_in(&copy)?;
