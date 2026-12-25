@@ -99,6 +99,15 @@ async fn json_that_cannot_be_read_ends_the_agent_with_a_reason() -> Result<()> {
     Ok(())
 }
 
+/// A program the agent runs can print a line that is a number, and one too large to read. That asks for nothing.
+#[tokio::test]
+async fn a_stray_number_is_ignored() -> Result<()> {
+    let styr = Styr::start(r#"printf '%s\n' '1e999' '12345e678' '{"type":"result","subtype":"success"}'"#).await?;
+    let items = styr.until(|items| ended(items).is_some()).await?;
+    assert_eq!(ended(&items), Some(""));
+    Ok(())
+}
+
 /// Every part of an open request stays in memory, so every part has to count.
 #[tokio::test]
 async fn every_part_of_an_open_request_counts() -> Result<()> {
