@@ -473,7 +473,10 @@ fn understood(line: &[u8]) -> Result<Option<(Value, usize)>, &'static str> {
         Err(e) if e.to_string().starts_with("recursion limit exceeded") || e.is_data() => {
             Err("The agent sent something nested too deeply for Styr to read, so Styr stopped the agent.")
         }
-        Err(_) if json => Err("The agent sent something that Styr could not read, so Styr stopped the agent."),
+        // A number too large to read asks for nothing.
+        Err(_) if json && text.trim_start().starts_with('{') => {
+            Err("The agent sent something that Styr could not read, so Styr stopped the agent.")
+        }
         Err(_) => Ok(None),
     }
 }

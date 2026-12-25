@@ -20,7 +20,6 @@ static AGENT: LazyLock<PathBuf> = LazyLock::new(|| {
     let script = format!(
         r#"#!/bin/sh
 if [ -f leaves ]; then
-    sh ./leaves &
     printf '%s\n' '{{"type":"system","subtype":"init","session_id":"s"}}' '{{"type":"stream_event","event":{{"type":"content_block_start","content_block":{{"type":"text"}}}}}}' > say
     i=0
     while [ $i -lt 400 ]; do
@@ -28,6 +27,8 @@ if [ -f leaves ]; then
         printf '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"text":"%s "}}}}}}\n' $i >> say
     done
     cat say
+    # Only now: what it prints could otherwise land in the middle of a line above.
+    sh ./leaves &
     exit 3
 elif [ -f closes ]; then
     while [ ! -f now ]; do sleep 0.02; done
@@ -312,11 +313,12 @@ async fn a_restart_while_rows_wait() -> Result<()> {
         let styr = Styr::start().await?;
         let read = styr.says("hej").await?;
         styr.breaks()?;
-        // Its agent has to start anew, which it cannot. Windows does not move the folder until the old one has left it.
+        // Its agent has to start anew, which it cannot.
         styr.threads.stop_idle(-1).await;
-        let since = Instant::now();
+        // Windows moves no folder that a program still stands in, and the agent takes a moment to end.
+        let ending = std::time::Instant::now();
         while let Err(e) = std::fs::rename(styr.at(""), styr.dir.path().join("away")) {
-            ensure!(since.elapsed() < Duration::from_secs(10), "the folder is still in use: {e}");
+            anyhow::ensure!(ending.elapsed() < Duration::from_secs(10), "the agent does not let go of its folder: {e}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let message = styr.send("keep me").await?;

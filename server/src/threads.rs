@@ -1355,8 +1355,9 @@ impl Threads {
             return Ok(());
         }
         if live.turn.is_none() || live.stopping {
-            // Already interrupted to read what waits, or about to begin with it. This stop came later, so it counts.
-            if !read && (live.turn.is_none() || std::mem::take(&mut live.read_now)) {
+            // Already interrupted, or about to begin with what waits. This stop came later, so it counts, also for what was sent since.
+            if !read {
+                live.read_now = false;
                 self.halt_waiting(live, one);
             }
             return Ok(());
@@ -1930,16 +1931,23 @@ impl Threads {
             Some("started") if !read => {
                 live.engine_started = true;
                 live.repeats.remove(uuid);
-                self.edit(live, item, true, |b| set_status(b, "read"));
+                if live.turn.is_some() && live.first != item && live.last != item {
+                    // Read and moved in one save. A crash between two would leave it above what the agent read before it.
+                    let Some(mut read) = live.open.get(&item).cloned() else { return };
+                    set_status(&mut read.body, "read");
+                    let read = self.move_down(live, read);
+                    if read.id == item {
+                        self.put(live, &read);
+                    }
+                    live.sent.insert(uuid.into(), read.id);
+                    live.open.insert(read.id, read);
+                } else {
+                    self.edit(live, item, true, |b| set_status(b, "read"));
+                }
                 if live.turn.is_none() {
                     live.turn = Some(now());
                     live.first = item;
                     self.doing(live, "waiting", None);
-                } else if live.first != item && live.last != item {
-                    let Some(read) = live.open.get(&item).cloned() else { return };
-                    let read = self.move_down(live, read);
-                    live.sent.insert(uuid.into(), read.id);
-                    live.open.insert(read.id, read);
                 }
                 if live.halted.remove(uuid) && !live.stopping {
                     self.begin_stop(live);
