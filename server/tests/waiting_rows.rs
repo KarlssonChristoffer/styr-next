@@ -326,9 +326,14 @@ async fn a_restart_while_rows_wait() -> Result<()> {
         let styr = Styr::start().await?;
         let read = styr.says("hej").await?;
         styr.breaks()?;
-        std::fs::rename(styr.at(""), styr.dir.path().join("away"))?;
         // Its agent has to start anew, which it cannot.
         styr.threads.stop_idle(-1).await;
+        // Windows moves no folder that a program still stands in, and the agent takes a moment to end.
+        let ending = std::time::Instant::now();
+        while let Err(e) = std::fs::rename(styr.at(""), styr.dir.path().join("away")) {
+            anyhow::ensure!(ending.elapsed() < Duration::from_secs(10), "the agent does not let go of its folder: {e}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let message = styr.send("keep me").await?;
         let shown = styr.items().await?;
         assert_eq!((status(&shown, &message), styr.thread().await?.unsent), (Some("failed"), 1));
